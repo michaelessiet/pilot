@@ -31,38 +31,51 @@ int32_t pr_owner_kind(void) {
     }
 }
 
-/* Asks, and waits up to `wait_ms` for the answer: 1 for yes, 0 for no, -1 when this Mac can't
-   ask. Never called on the main thread, which draws Pilot's windows meanwhile. */
-int32_t pr_owner_ask(const char *reason, int64_t wait_ms) {
+/* What the prompt that is up has said: -2 nothing yet. `asked` counts the prompts, so that a
+   late word from one that was let go isn't taken for the next one's. */
+static _Atomic int32_t answer = 0;
+static _Atomic int64_t asked = 0;
+static LAContext *prompt;
+
+/* Asks: 1 when macOS's prompt is up, -1 when this Mac can't ask. `pr_owner_answer` has what
+   came of it. */
+int32_t pr_owner_ask(const char *reason) {
     @autoreleasepool {
         LAContext *c = [[LAContext alloc] init];
         /* A finger only, where there is Touch ID: no "Enter Password" beside it. */
         c.localizedFallbackTitle = @"";
         LAPolicy policy;
-        int32_t kind = kind_of(c, &policy);
-        if (kind == 0) {
+        if (kind_of(c, &policy) == 0) {
             [c release];
             return -1;
         }
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        __block int32_t yes = 0;
+        int64_t mine = ++asked;
+        answer = -2;
+        prompt = c;
         NSString *why = [NSString stringWithUTF8String:reason];
         [c evaluatePolicy:policy
             localizedReason:(why ? why : @"let a phone in")
                       reply:^(BOOL success, NSError *error) {
                           (void)error;
-                          yes = success ? 1 : 0;
-                          dispatch_semaphore_signal(done);
+                          if (mine == asked) answer = success ? 1 : 0;
                       }];
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, wait_ms * NSEC_PER_MSEC)) != 0) {
-            /* Too late: the prompt goes, and its reply (a no) comes at once. */
-            [c invalidate];
-            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
-            yes = 0;
-        }
-        int32_t answer = yes;
+        return 1;
+    }
+}
+
+/* 1 for yes, 0 for no, -2 while the prompt is still up. */
+int32_t pr_owner_answer(void) {
+    return answer;
+}
+
+/* The prompt is over, or goes now: it no longer counts. */
+void pr_owner_done(void) {
+    asked++;
+    answer = 0;
+    LAContext *c = prompt;
+    prompt = nil;
+    if (c) {
+        [c invalidate];
         [c release];
-        /* `done` is left to the block: it may still hold it. */
-        return answer;
     }
 }
