@@ -25,6 +25,7 @@ Most useful:
 - a page, mail, file or connector that makes Pilot send, delete, post or pay without a yes
 - a way to make Pilot answer a macOS prompt, run as root or change permissions
 - a secret that ends up in a file, the log, a prompt or on the screen
+- a way to see the Mac's screen from a phone without the menu bar saying so, or to click or type through it
 - a way into the phone page for a device that wasn't added, a way to add one without Touch ID on the Mac and the QR
   code, to read, change or repeat what is said through it, or to have a yes count for another
   question than the one it was given to
@@ -38,7 +39,9 @@ Already known, and welcome as ordinary issues or pull requests: another command 
   API key are kept in the login keychain.
 - The phone page (off by default) can be reached from outside your home, through Tailscale, by the devices you
   added. What is said through it is sealed end to end, apart from the https connection. An added phone can answer
-  Pilot's questions with a yes, so whoever holds it unlocked can too. [docs/phone.md](docs/phone.md) says how it works and what it can't promise.
+  Pilot's questions with a yes and watch this Mac's screen live, with everything on it, so whoever holds it unlocked
+  can too. While a phone watches, Pilot's item in the menu bar says so and can stop it; a switch in Settings › Phone
+  turns it off for good. [docs/phone.md](docs/phone.md) says how it works and what it can't promise.
 - The voice kit and the models are downloaded over HTTPS. The kit's version is pinned, but its files aren't checked
   against a hash.
 - The hardened runtime is off, because Pilot loads a library that it downloads. That also means macOS doesn't stop

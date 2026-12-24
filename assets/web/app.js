@@ -4,6 +4,7 @@
 
 import { Link, LinkError, cantCheck, forget, kept, pairing, returning, unb64 } from './link.js';
 import { MOST, Outgoing, chip, given } from './files.js';
+import { Screen, canWatch } from './screen.js';
 import { h, icon, markdown } from './words.js';
 
 const app = document.getElementById('app');
@@ -107,6 +108,7 @@ function howToAdd(note = '') {
 }
 
 function ended(why) {
+  S.screen?.close();
   S.link = null;
   stopWatching();
   forget().catch(() => {});
@@ -189,7 +191,7 @@ async function watching() {
   if (watcher === mine) watcher = null;
 }
 
-document.addEventListener('visibilitychange', () => { if (document.hidden) stopWatching(); else watching(); });
+document.addEventListener('visibilitychange', () => { S.screen?.pause(document.hidden); if (document.hidden) stopWatching(); else watching(); });
 addEventListener('online', () => { stopWatching(); watching(); });
 addEventListener('pageshow', (e) => { if (e.persisted) { stopWatching(); watching(); } });
 
@@ -225,7 +227,7 @@ function shell() {
       h('header', { class: 'head' },
         h('button', { type: 'button', class: 'round only-narrow', 'aria-label': 'Chats', onclick: () => side(true) }, icon('menu')),
         h('div', { class: 'head-mid' }, h('h1'), h('p', { class: 'state', role: 'status' })),
-        h('div', { class: 'head-end' })),
+        h('div', { class: 'head-end' }, h('button', { type: 'button', class: 'round watch', 'aria-label': 'Watch your Mac’s screen', onclick: watch }, icon('screen')))),
       h('div', { class: 'away', role: 'alert', hidden: true }),
       h('button', { type: 'button', class: 'elsewhere', hidden: true, onclick: () => goTo(live().chat) }),
       h('main', { class: 'log', tabIndex: -1, onscroll: scrolled }, h('div', { class: 'older' }), h('div', { class: 'msgs' }), h('div', { class: 'live' })),
@@ -260,6 +262,34 @@ function phaseWords(l) {
   if (l.asking) return 'Needs your answer';
   if (l.phase === 'Working') return `Working · step ${l.steps.length || 1}`;
   return l.phase;
+}
+
+// ---- The Mac's screen.
+
+function watch() {
+  if (S.screen) { S.screen.close(); return; }
+  if (!canWatch()) { toast('Watching needs a newer browser: Safari on iOS 16.4 or later, or Chrome.', true); return; }
+  S.screen = new Screen(() => S.link, (why) => {
+    S.screen = null;
+    document.body.classList.remove('watching');
+    $('.watch')?.setAttribute('aria-pressed', 'false');
+    if (why) toast(why, true);
+  });
+  $('.log').before(S.screen.el);
+  document.body.classList.add('watching');
+  $('.watch').setAttribute('aria-pressed', 'true');
+  drawFoot();
+  if (atEnd) toEnd();
+}
+
+/** Under the screen when it fills the page: what Pilot does, its question, and Stop. */
+let footAsk = null;
+function drawFoot() {
+  if (!S.screen) return;
+  const l = live(), last = l.steps[l.steps.length - 1];
+  if (l.asking) { if (footAsk?.n !== l.ask) footAsk = { n: l.ask, card: asking(l) }; S.screen.foot.replaceChildren(footAsk.card); return; }
+  footAsk = null;
+  S.screen.foot.replaceChildren(...(l.busy ? [h('p', {}, last ? last.text : 'Thinking…'), button('Stop', () => act({ kind: 'stop' }), 'danger')] : []));
 }
 
 // ---- The list of chats.
@@ -392,6 +422,7 @@ let asked = null;
 
 /** What Pilot is doing now, at the end of its chat, until the message it becomes arrives. */
 function drawLive() {
+  drawFoot();
   const box = $('.live');
   if (!box) return;
   const l = live(), stay = !atEnd, here = l.chat === S.chat;

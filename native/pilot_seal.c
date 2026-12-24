@@ -91,7 +91,8 @@ int32_t pr_open(const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, in
 }
 
 #ifndef __APPLE__
-/* What only a Mac has: Touch ID (native/pilot_touch.m) and AVFoundation (pilot_frames.m). */
+/* What only a Mac has: Touch ID (native/pilot_touch.m) AVFoundation (pilot_frames.m)
+   and the screen (pilot_view.m). */
 int32_t pr_owner_kind(void) {
     return 0;
 }
@@ -116,5 +117,27 @@ int32_t pr_owner_answer(void) {
 }
 
 void pr_owner_done(void) {
+}
+
+int32_t pw_start(int32_t side, int32_t fps, int32_t kbps) {
+    (void)side;
+    (void)fps;
+    (void)kbps;
+    return 0;
+}
+
+void pw_stop(void) {
+}
+
+int64_t pw_next(uint8_t *out, int64_t cap, int64_t *about) {
+    (void)out;
+    (void)cap;
+    (void)about;
+    return -1;
+}
+
+void pw_again(int32_t whole, int32_t kbps) {
+    (void)whole;
+    (void)kbps;
 }
 #endif

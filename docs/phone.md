@@ -62,6 +62,14 @@ downloaded, so macOS asks before it opens an app or a script among them. The pho
 sent with a message within a day is deleted. No model Pilot talks to takes video, so a video goes to it as eight pictures
 spread over its length; its sound isn't heard. The phone can bring back a file that went with a message, and no other.
 
+**Watching the screen.** The screen button on the page shows the Mac's main display live, everything on it: other
+apps, notifications, Pilot's own windows. It is H.264 video from the Mac's own encoder, at up to 60 frames a second,
+sealed like everything else, and it takes less when the connection is slow. It is only to look at: nothing done on the
+phone clicks or types on the screen. It needs *Screen & System Audio Recording* for Pilot, which macOS asks for in
+System Settings; Pilot doesn't ask from the phone. While someone watches, Pilot's item in the menu bar reads *Screen
+shown*, its menu names the phone and stops it, and macOS shows its own sign. *Show this Mac's screen* in Settings ›
+Phone switches it off altogether. Only one display is shown, and a locked or sleeping Mac shows what it shows there.
+
 What a phone can do: what you can in Pilot's chat. When Pilot asks first is the same as for a message typed at the
 Mac, and Auto counts for it only with *Auto for scheduled and phone tasks* on.
 
@@ -76,7 +84,7 @@ minutes, and no answer is a no. *Always Allow* is offered on the Mac only.
   tampered with, or a browser with a made-up passkey, could say so without asking. The secret in the QR code, which
   only shows after Touch ID, is what keeps strangers out.
 - **An unlocked phone.** Once added, the page opens without Face ID each time, like a mail app. Whoever holds
-  it can also answer yes. Remove a lost phone in Settings › Phone.
+  it can also answer yes and watch the screen. Remove a lost phone in Settings › Phone.
 - **The page itself comes from the way in.** Tailscale owns the `ts.net` names. In theory it could get a certificate
   for yours and serve another page; that would show in the public certificate logs. With a proxy of your own it is
   whoever runs that.
