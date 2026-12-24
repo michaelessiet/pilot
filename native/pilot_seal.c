@@ -96,9 +96,15 @@ int32_t pr_owner_kind(void) {
     return 0;
 }
 
-int32_t pr_owner_ask(const char *reason, int64_t wait_ms) {
+int32_t pr_owner_ask(const char *reason) {
     (void)reason;
-    (void)wait_ms;
     return -1;
+}
+
+int32_t pr_owner_answer(void) {
+    return 0;
+}
+
+void pr_owner_done(void) {
 }
 #endif
