@@ -7,6 +7,8 @@
 
 import crypto
 import encoding
+import file
+import fs
 import http
 import json
 import process
@@ -67,6 +69,10 @@ fn state_json(s: Shown): json.Value {
     o.set("messages", m)
     return o
 }
+
+/// The phases, as Pilot names them (`menubar.phase_label`), in which it is doing nothing: the
+/// page's button sends a command then, and stops Pilot otherwise. The page's script lists them.
+pub const IDLE_PHASES = ["Ready", "Done", "Didn't work"]
 
 /// Answers one request: the page at `/<key>/`, what Pilot is doing at `/<key>/state`, and a
 /// command or a stop posted to `/<key>/send` and `/<key>/stop`. Anything without the key
@@ -136,7 +142,7 @@ main \{ flex:1; overflow:auto; padding:14px 14px 4px; display:flex; flex-directi
 .pilot \{ align-self:flex-start; background:var(--card); padding:8px 12px; border-radius:16px; max-width:92%; white-space:pre-wrap; overflow-wrap:anywhere \}
 .bad \{ border:1px solid #e5484d \}
 .note \{ color:var(--mute); font-size:13px; align-self:center; text-align:center \}
-.ask \{ border:1px solid #f5a524; background:var(--card); padding:10px 12px; border-radius:14px \}
+.ask \{ border:1px solid #f5a524; background:var(--card); padding:10px 12px; border-radius:14px; white-space:pre-wrap \}
 form \{ display:flex; gap:8px; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); border-top:1px solid var(--line) \}
 input \{ flex:1; font:inherit; padding:10px 14px; border-radius:20px; border:1px solid var(--line); background:var(--card); color:var(--fg) \}
 button \{ font:inherit; border:0; border-radius:20px; padding:10px 16px; background:var(--acc); color:#fff \}
@@ -153,7 +159,7 @@ function el(cls, text) \{ const d = document.createElement('div'); d.className =
 async function load() \{
   try \{
     const s = await (await fetch('state', \{cache: 'no-store'\})).json();
-    busy = s.phase !== 'Ready' && s.phase !== 'Finished' && s.phase !== 'Failed';
+    busy = !["Ready", "Done", "Didn't work"].includes(s.phase);
     document.body.className = busy ? 'busy' : '';
     document.getElementById('chat').textContent = s.chat && s.chat !== 'Main' ? s.chat : 'Pilot';
     document.getElementById('phase').textContent = s.phase;
@@ -168,7 +174,7 @@ async function load() \{
     \}
     if (busy && s.doing) log.appendChild(el('you', s.doing));
     if (busy && s.reply) log.appendChild(el('pilot', s.reply));
-    if (s.asking) log.appendChild(el('ask', s.asking + '\n\nAnswer this on your Mac.'));
+    if (s.asking) log.appendChild(el('ask', s.asking + '\\n\\nAnswer this on your Mac.'));
     if (!s.messages.length && !busy) log.appendChild(el('note', 'Send Pilot something to do on your Mac.'));
     log.scrollTop = log.scrollHeight;
   \} catch (e) \{ document.getElementById('phase').textContent = 'Not reachable'; \}
@@ -210,4 +216,82 @@ test "the page is served only with its key, and takes a command and a stop" {
     assert first.kind == "send" && first.text == "open mail"
     assert (asked.try_receive() ?? return).kind == "stop"
     assert link("10.0.0.5", 8765, "abc") == "http://10.0.0.5:8765/abc/"
+}
+
+/// The page's `<script>`, as it is served.
+fn page_script(page: str): String {
+    const open = page.find("<script>") ?? return String.new()
+    const rest = page[open + 8..page.len]
+    const close = rest.find("</script>") ?? return String.new()
+    return rest[0..close].copy()
+}
+
+/// The line of the first `'…'` or `"…"` string in `js` that runs over a line end, which
+/// JavaScript doesn't allow (a `\n` written in the page's uni text becomes a real line end);
+/// None when there is none. Template literals and comments are passed over.
+fn broken_string(js: str): i64? {
+    const b = js.bytes().to_list()
+    var i = 0
+    var line = 1
+    while i < b.len {
+        const c = b[i]
+        if c == 10 {
+            line += 1
+        } else if c == 47 && i + 1 < b.len && b[i + 1] == 47 {
+            while i < b.len && b[i] != 10 {
+                i += 1
+            }
+            continue
+        } else if c == 47 && i + 1 < b.len && b[i + 1] == 42 {
+            i += 2
+            while i + 1 < b.len && !(b[i] == 42 && b[i + 1] == 47) {
+                if b[i] == 10 {
+                    line += 1
+                }
+                i += 1
+            }
+            i += 1
+        } else if c == 39 || c == 34 || c == 96 {
+            i += 1
+            while i < b.len && b[i] != c {
+                if b[i] == 92 {
+                    i += 1
+                } else if b[i] == 10 {
+                    if c != 96 {
+                        return Some(line)
+                    }
+                    line += 1
+                }
+                i += 1
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+/// Parses `path` as a script with JavaScriptCore, through osascript; it throws on a syntax
+/// error, so osascript fails.
+const JS_PARSE = "function run(argv) \{ ObjC.import('Foundation'); new Function($.NSString.stringWithContentsOfFileEncodingError(argv[0], 4, null).js); return 'parsed'; \}"
+
+test "the page's script parses as JavaScript" {
+    const page = answer(request("GET", "/k/"), "k", Mutex.new(Shown {}), Channel<Asked>.new()).text()
+    const js = page_script(page)
+    assert js.contains("setInterval(load")
+    for p in IDLE_PHASES {
+        assert js.contains("\"{p}\"")
+    }
+    assert broken_string(js) == None
+    assert broken_string("const a = 'one\\ntwo';") == None && broken_string("let x = 1;\nconst a = 'one\n';") == Some(2)
+    // And a JavaScript parser where there is one: JavaScriptCore on a Mac, Node elsewhere.
+    const dir = file.temp_dir("pilot-remote") ?? return
+    const f = "{dir}/page.js"
+    assert fs.write_text(f, js).is_ok()
+    if fs.exists("/usr/bin/osascript") {
+        const o = process.command("/usr/bin/osascript", ["-l", "JavaScript", "-e", JS_PARSE, f]).timeout_ms(30000).output_blocking().ok() ?? return
+        assert o.status.is_success() && o.text().contains("parsed")
+    } else if const o = process.command("node", ["--check", f]).timeout_ms(30000).output_blocking().ok() {
+        assert o.status.is_success()
+    }
+    _ = fs.remove(f)
 }
