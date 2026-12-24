@@ -3,7 +3,8 @@
 // Settings › Remote. The page's address carries a key made on this Mac, and nothing is
 // served without it; the connection is plain HTTP, so it is for a network you trust.
 // Questions Pilot asks before it sends, deletes or pays are still answered on the Mac: the
-// phone shows that one is waiting, and can't say yes.
+// phone shows that one is waiting, and can't say yes. It goes from channel to channel, and
+// replies to a message, by buttons and by a finger's swipes.
 
 import crypto
 import encoding
@@ -11,7 +12,9 @@ import file
 import fs
 import http
 import json
+import net
 import process
+import time
 
 /// What the page shows: what Pilot is doing, the chat, its last messages (each a line of
 /// JSON, `history.Entry`'s), and what is waiting for an answer on the Mac.
@@ -22,12 +25,24 @@ pub struct Shown {
     pub reply: String = ""
     pub asking: String = ""
     pub messages: List<String> = []
+    /// The channels it can go to, in the sidebar's order, Everything (`Main`) first.
+    pub chats: List<Chat> = []
 }
 
-/// What the page asked for: `send` (a command, in `text`) or `stop`.
+/// A channel in the page's list: its name, and whether something in it is new.
+pub struct Chat {
+    pub name: String = ""
+    pub unread: bool = false
+}
+
+/// What the page asked for: `send` (a command, in `text`), `stop`, or `open` (a channel, its
+/// name in `text`).
 pub struct Asked {
     pub kind: String
     pub text: String = ""
+    /// The message a command replies to, by its time, and whether it is yours; 0 for none.
+    pub reply: i64 = 0
+    pub mine: bool = false
 }
 
 /// A new key for the page's address.
@@ -67,6 +82,14 @@ fn state_json(s: Shown): json.Value {
         }
     }
     o.set("messages", m)
+    var c = json.array()
+    for chat in s.chats {
+        var one = json.object()
+        one.set("name", json.text(chat.name))
+        one.set("unread", json.boolean(chat.unread))
+        c.push(one)
+    }
+    o.set("chats", c)
     return o
 }
 
@@ -75,8 +98,8 @@ fn state_json(s: Shown): json.Value {
 pub const IDLE_PHASES = ["Ready", "Done", "Didn't work"]
 
 /// Answers one request: the page at `/<key>/`, what Pilot is doing at `/<key>/state`, and a
-/// command or a stop posted to `/<key>/send` and `/<key>/stop`. Anything without the key
-/// gets nothing.
+/// command, a stop or a channel posted to `/<key>/send`, `/<key>/stop` and `/<key>/open`.
+/// Anything without the key gets nothing.
 pub fn answer(req: http.Request, key: str, shown: Mutex<Shown>, asked: Channel<Asked>): http.Response {
     const parts = req.path().split("/").to_list()
     // "/key/what": an empty part first.
@@ -95,11 +118,21 @@ pub fn answer(req: http.Request, key: str, shown: Mutex<Shown>, asked: Channel<A
         return r
     }
     if req.method == "POST" && what == "send" {
-        const text = (req.json().ok()?.get("text").as_text() ?? "").trim().copy()
+        const body = req.json().ok() ?? json.object()
+        const text = (body.get("text").as_text() ?? "").trim().copy()
         if text.len == 0 || text.len > 4000 {
             return http.text(400, "Nothing to send")
         }
-        asked.send(Asked { kind: "send", text: text })
+        asked.send(Asked { kind: "send", text: text, reply: body.get("reply").as_int() ?? 0, mine: body.get("mine").as_bool() ?? false })
+        return http.text(200, "ok")
+    }
+    if req.method == "POST" && what == "open" {
+        // Only a channel the page was told of.
+        const chat = req.json().ok()?.get("chat").as_text() ?? ""
+        if !shown.lock().chats.iter().any((c) => c.name == chat) {
+            return http.text(404, "No such channel")
+        }
+        asked.send(Asked { kind: "open", text: chat.copy() })
         return http.text(200, "ok")
     }
     if req.method == "POST" && what == "stop" {
@@ -109,16 +142,57 @@ pub fn answer(req: http.Request, key: str, shown: Mutex<Shown>, asked: Channel<A
     return http.text(404, "Not found")
 }
 
+/// How many connections are answered at a time. A phone keeps one or two open between its
+/// requests, and answered one at a time, whatever came on another waited seconds for it.
+const CONNECTIONS = 8
+
 /// Serves the page until `server` is stopped.
 @blocking
 pub fn serve(server: http.Server, key: str, shown: Mutex<Shown>, asked: Channel<Asked>) {
+    for _ in 1..CONNECTIONS {
+        const s = server.copy()
+        const k = key.copy()
+        spawn(() => serve_one_at_a_time(s, k, shown, asked)).detach()
+    }
+    serve_one_at_a_time(server, key, shown, asked)
+}
+
+/// Stops serving, and lets the port go. A thread waiting for a connection sees that it is over
+/// only once it gets one, so each is given one with nothing to ask; one with a phone's open
+/// ends as that closes, in a few seconds at most.
+@blocking
+pub fn stop(server: http.Server) {
+    server.stop()
+    for _ in 0..CONNECTIONS {
+        if const c = net.connect_blocking("127.0.0.1", server.port()).ok() {
+            c.close()
+        }
+    }
+}
+
+@blocking
+fn serve_one_at_a_time(server: http.Server, key: str, shown: Mutex<Shown>, asked: Channel<Asked>) {
     const k = key.copy()
     _ = server.run_blocking((req) => answer(req, k, shown, asked))
 }
 
-/// Starts listening on `port` (0 for any free one).
+/// How long a connection is kept open for a phone's next request (the page asks every 1.5
+/// seconds) or its first.
+const KEPT_OPEN_MS = 4000
+
+/// Starts listening on `port` (0 for any free one), waiting for it a little: a server just
+/// stopped (`stop`, for a new link) lets go of its port once its open connections end.
+@blocking
 pub fn listen(port: i64): Result<http.Server> {
-    return http.listen(port, config: http.Config { max_body: 65536, max_connections: 16 })
+    const config = http.Config { max_body: 65536, max_connections: 16, header_timeout_ms: KEPT_OPEN_MS, idle_timeout_ms: KEPT_OPEN_MS }
+    const until = time.now_ms() + KEPT_OPEN_MS + 1000
+    while time.now_ms() < until {
+        if const s = http.listen(port, config: config).ok() {
+            return s
+        }
+        time.sleep_blocking(50)
+    }
+    return http.listen(port, config: config)
 }
 
 const PAGE = """
@@ -127,64 +201,297 @@ const PAGE = """
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Pilot</title>
 <style>
-:root \{ color-scheme: light dark; --bg:#f5f5f7; --card:#fff; --fg:#1d1d1f; --mute:#6e6e73; --acc:#c8643f; --line:#d2d2d7 \}
+:root \{ color-scheme: light dark; --bg:#f5f5f7; --card:#fff; --fg:#1d1d1f; --mute:#6e6e73; --acc:#c8643f; --line:#d2d2d7; --spring:cubic-bezier(.22,1,.36,1) \}
 @media (prefers-color-scheme: dark) \{ :root \{ --bg:#161618; --card:#232326; --fg:#f2f2f4; --mute:#9a9aa1; --line:#3a3a3f \} \}
 * \{ box-sizing: border-box \}
-body \{ margin:0; font:16px/1.45 -apple-system, system-ui, sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100dvh \}
-header \{ padding:14px 16px 10px; display:flex; align-items:center; gap:10px; border-bottom:1px solid var(--line) \}
+html, body \{ overscroll-behavior:none \}
+body \{ margin:0; font:16px/1.45 -apple-system, system-ui, sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100dvh; overflow:hidden \}
+header \{ display:flex; align-items:center; gap:10px; height:52px; padding:0 16px; border-bottom:1px solid var(--line); touch-action:pan-y pinch-zoom; user-select:none; -webkit-user-select:none \}
 .orb \{ width:14px; height:14px; border-radius:50%; background:var(--acc) \}
 .busy .orb \{ animation:pulse 1s infinite alternate \}
 @keyframes pulse \{ to \{ opacity:.35 \} \}
-h1 \{ font-size:17px; margin:0; flex:1 \}
+.where \{ flex:1; min-width:0; height:44px; position:relative; overflow:hidden \}
+.where button, .where span \{ position:absolute; inset:0; margin:0; padding:0; border:0; border-radius:8px; background:none; color:var(--fg); font:600 17px/44px -apple-system, system-ui, sans-serif; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis \}
+.where button::after \{ content:''; display:inline-block; width:7px; height:7px; margin:0 0 3px 8px; border:solid var(--mute); border-width:0 2px 2px 0; transform:rotate(45deg) \}
+.where button.new::before \{ content:''; position:absolute; right:2px; top:19px; width:7px; height:7px; border-radius:50%; background:#5b8def \}
 #phase \{ color:var(--mute); font-size:13px \}
-main \{ flex:1; overflow:auto; padding:14px 14px 4px; display:flex; flex-direction:column; gap:10px \}
-.you \{ align-self:flex-end; background:var(--acc); color:#fff; padding:8px 12px; border-radius:16px; max-width:85% \}
-.pilot \{ align-self:flex-start; background:var(--card); padding:8px 12px; border-radius:16px; max-width:92%; white-space:pre-wrap; overflow-wrap:anywhere \}
-.bad \{ border:1px solid #e5484d \}
+main \{ flex:1; overflow:hidden auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; padding:14px 14px 4px; display:flex; flex-direction:column; gap:10px \}
+.row \{ position:relative; display:flex; align-items:center; flex:none; touch-action:pan-y pinch-zoom \}
+.row > div \{ padding:8px 12px; border-radius:16px; overflow-wrap:anywhere \}
+.you \{ justify-content:flex-end \}
+.you > div \{ background:var(--acc); color:#fff; max-width:85% \}
+.pilot > div \{ background:var(--card); max-width:92%; white-space:pre-wrap \}
+.bad > div \{ border:1px solid #e5484d \}
+.quote \{ display:block; border-left:3px solid; padding-left:8px; margin-bottom:4px; font-size:13px; opacity:.75; white-space:nowrap; overflow:hidden; text-overflow:ellipsis \}
+.reply \{ position:absolute; left:4px; top:50%; width:32px; height:32px; margin-top:-16px; padding:7px; border:0; border-radius:50%; background:var(--line); color:var(--fg); opacity:0; pointer-events:none \}
+.reply.on \{ background:var(--acc); color:#fff \}
+.reply:focus-visible \{ opacity:1; z-index:1 \}
+.reply svg \{ display:block; width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round \}
 .note \{ color:var(--mute); font-size:13px; align-self:center; text-align:center \}
 .ask \{ border:1px solid #f5a524; background:var(--card); padding:10px 12px; border-radius:14px; white-space:pre-wrap \}
+.back \{ transition:transform .32s var(--spring), opacity .32s var(--spring) \}
+#quoting \{ display:flex; align-items:center; gap:8px; margin:0 12px; padding:6px 6px 6px 12px; border-left:3px solid var(--acc); border-radius:8px; background:var(--card); font-size:13px \}
+#quoting p \{ flex:1; min-width:0; margin:0; color:var(--mute); white-space:nowrap; overflow:hidden; text-overflow:ellipsis \}
+#quoting b \{ display:block; color:var(--fg); font-weight:600 \}
+#quoting button \{ width:36px; height:36px; padding:0; background:none; color:var(--mute); font-size:20px; line-height:36px \}
+[hidden] \{ display:none !important \}
 form \{ display:flex; gap:8px; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); border-top:1px solid var(--line) \}
-input \{ flex:1; font:inherit; padding:10px 14px; border-radius:20px; border:1px solid var(--line); background:var(--card); color:var(--fg) \}
+input \{ flex:1; min-width:0; font:inherit; padding:10px 14px; border-radius:20px; border:1px solid var(--line); background:var(--card); color:var(--fg) \}
 button \{ font:inherit; border:0; border-radius:20px; padding:10px 16px; background:var(--acc); color:#fff \}
 button.stop \{ background:#e5484d \}
+#shade \{ position:fixed; inset:0; background:#000; opacity:0; z-index:2 \}
+#sheet \{ position:fixed; left:0; right:0; bottom:0; max-height:75dvh; display:flex; flex-direction:column; background:var(--bg); border-radius:18px 18px 0 0; padding-bottom:env(safe-area-inset-bottom); transform:translateY(100%); z-index:3; box-shadow:0 -4px 24px rgba(0,0,0,.18) \}
+#grip \{ padding:8px 20px 10px; touch-action:none; user-select:none; -webkit-user-select:none \}
+#grip::before \{ content:''; display:block; width:36px; height:5px; margin:0 auto 10px; border-radius:3px; background:var(--line) \}
+#grip h2 \{ margin:0; font-size:17px \}
+#chats \{ margin:0; padding:0 10px 10px; list-style:none; overflow:auto; overscroll-behavior:contain \}
+#chats button \{ display:flex; align-items:center; gap:10px; width:100%; min-height:48px; padding:0 12px; border-radius:12px; background:none; color:var(--fg); text-align:left \}
+#chats button span \{ flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis \}
+#chats button[aria-current] \{ background:var(--card); font-weight:600 \}
+#chats button.new::after \{ content:''; width:8px; height:8px; border-radius:50%; background:#5b8def \}
+@media (prefers-reduced-motion: reduce) \{ .back \{ transition-duration:.01ms \} .busy .orb \{ animation:none \} \}
 </style></head>
 <body>
-<header><div class="orb"></div><h1 id="chat">Pilot</h1><span id="phase">Ready</span></header>
+<header id="top"><div class="orb"></div><div class="where"><button id="chat" type="button" aria-haspopup="dialog">Pilot</button><span id="beside" aria-hidden="true" hidden></span></div><span id="phase" role="status">Ready</span></header>
 <main id="log"></main>
-<form id="f"><input id="t" placeholder="Message Pilot" autocomplete="off" enterkeyhint="send"><button id="go">Send</button></form>
+<div id="quoting" hidden><p><b id="whose"></b><span id="quote"></span></p><button id="unquote" type="button" aria-label="Cancel the reply">&times;</button></div>
+<form id="f"><input id="t" aria-label="Message Pilot" placeholder="Message Pilot" autocomplete="off" enterkeyhint="send"><button id="go">Send</button></form>
+<div id="shade" hidden></div>
+<section id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" hidden><div id="grip"><h2 id="sheet-title">Channels</h2></div><ul id="chats"></ul></section>
 <script>
-const log = document.getElementById('log'), t = document.getElementById('t'), go = document.getElementById('go');
-let last = '', busy = false;
+const $ = (id) => document.getElementById(id);
+const log = $('log'), t = $('t'), go = $('go'), top_ = $('top'), title = $('chat'), beside = $('beside'), sheet = $('sheet'), shade = $('shade');
+const ARROW = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>';
+let last = '', busy = false, chats = [], here = '', reply = null, held = false, opening = '', openingUntil = 0;
+
 function el(cls, text) \{ const d = document.createElement('div'); d.className = cls; d.textContent = text; return d; \}
-async function load() \{
-  try \{
-    const s = await (await fetch('state', \{cache: 'no-store'\})).json();
-    busy = !["Ready", "Done", "Didn't work"].includes(s.phase);
-    document.body.className = busy ? 'busy' : '';
-    document.getElementById('chat').textContent = s.chat && s.chat !== 'Main' ? s.chat : 'Pilot';
-    document.getElementById('phase').textContent = s.phase;
-    go.textContent = busy ? 'Stop' : 'Send'; go.className = busy ? 'stop' : '';
-    const shape = JSON.stringify(s);
-    if (shape === last) return;
-    last = shape;
-    log.textContent = '';
-    for (const m of s.messages) \{
-      if (m.said) log.appendChild(el('you', m.said));
-      log.appendChild(el('pilot' + (m.ok === false ? ' bad' : ''), m.answer || 'Done.'));
-    \}
-    if (busy && s.doing) log.appendChild(el('you', s.doing));
-    if (busy && s.reply) log.appendChild(el('pilot', s.reply));
-    if (s.asking) log.appendChild(el('ask', s.asking + '\\n\\nAnswer this on your Mac.'));
-    if (!s.messages.length && !busy) log.appendChild(el('note', 'Send Pilot something to do on your Mac.'));
-    log.scrollTop = log.scrollHeight;
-  \} catch (e) \{ document.getElementById('phase').textContent = 'Not reachable'; \}
+function named(chat) \{ return chat === 'Main' ? 'Everything' : chat || 'Pilot'; \}
+
+// One side of an exchange: its bubble, and behind it the button that replies to it, which a
+// swipe uncovers (and a keyboard or a screen reader reaches without one).
+function row(m, mine, text) \{
+  const r = document.createElement('div');
+  r.className = 'row ' + (mine ? 'you' : 'pilot') + (!mine && m.ok === false ? ' bad' : '');
+  const b = document.createElement('div');
+  if (mine && m.reply) \{ const q = document.createElement('span'); q.className = 'quote'; q.textContent = m.reply.text; b.appendChild(q); \}
+  b.appendChild(document.createTextNode(text));
+  if (m.at) \{
+    const a = document.createElement('button');
+    a.type = 'button'; a.className = 'reply'; a.innerHTML = ARROW;
+    a.setAttribute('aria-label', mine ? 'Reply to your message' : "Reply to Pilot");
+    const quote = () => replyTo(\{at: m.at, mine: mine, text: text\});
+    a.addEventListener('click', quote);
+    r.appendChild(a);
+    swipeToReply(r, b, a, quote);
+  \}
+  r.appendChild(b);
+  return r;
 \}
-document.getElementById('f').addEventListener('submit', async (e) => \{
+function replyTo(q) \{
+  reply = q;
+  $('quoting').hidden = !q;
+  if (!q) return;
+  $('whose').textContent = q.mine ? 'Replying to your message' : 'Replying to Pilot';
+  $('quote').textContent = q.text;
+  t.focus();
+\}
+
+async function load() \{
+  let s;
+  try \{ s = await (await fetch('state', \{cache: 'no-store'\})).json(); \}
+  catch (e) \{ $('phase').textContent = 'Not reachable'; return; \}
+  busy = !["Ready", "Done", "Didn't work"].includes(s.phase);
+  document.body.className = busy ? 'busy' : '';
+  $('phase').textContent = s.phase;
+  go.textContent = busy ? 'Stop' : 'Send'; go.className = busy ? 'stop' : '';
+  // Drawn again only when nothing on the page is being touched or selected: it would be
+  // pulled out from under the finger.
+  if (held || selecting()) return;
+  // A channel just gone to: not before the Mac is there, and has read its messages.
+  const wait = openingUntil - Date.now();
+  if (opening && wait > 0 && (s.chat !== opening || (!s.messages.length && wait > 3000))) return;
+  opening = '';
+  const shape = JSON.stringify(s);
+  if (shape === last) return;
+  last = shape;
+  const moved = s.chat !== here;
+  if (moved && here) replyTo(null);
+  here = s.chat;
+  chats = s.chats || [];
+  title.textContent = named(here);
+  title.className = chats.some((c) => c.unread && c.name !== here) ? 'new' : '';
+  if (up) list();
+  const low = moved || log.scrollHeight - log.scrollTop - log.clientHeight < 80, was = log.scrollTop;
+  log.textContent = '';
+  for (const m of s.messages) \{
+    if (m.said) log.appendChild(row(m, true, m.said));
+    log.appendChild(row(m, false, m.answer || 'Done.'));
+  \}
+  if (busy && s.doing) log.appendChild(row(\{\}, true, s.doing));
+  if (busy && s.reply) log.appendChild(row(\{\}, false, s.reply));
+  if (s.asking) log.appendChild(el('ask', s.asking + '\\n\\nAnswer this on your Mac.'));
+  if (!s.messages.length && !busy) log.appendChild(el('note', 'Send Pilot something to do on your Mac.'));
+  // At its foot it follows what is new; scrolled up, it stays where you put it.
+  log.scrollTop = low ? log.scrollHeight : was;
+\}
+function selecting() \{ const s = getSelection(); return !!s && !s.isCollapsed && log.contains(s.anchorNode); \}
+function post(what, body) \{ return fetch(what, \{method: 'POST', headers: \{'content-type': 'application/json'\}, body: JSON.stringify(body || \{\})\}); \}
+
+$('f').addEventListener('submit', async (e) => \{
   e.preventDefault();
-  if (busy) \{ await fetch('stop', \{method: 'POST'\}); \}
-  else if (t.value.trim()) \{ await fetch('send', \{method: 'POST', headers: \{'content-type': 'application/json'\}, body: JSON.stringify(\{text: t.value\})\}); t.value = ''; \}
+  const text = t.value.trim();
+  try \{
+    if (busy) await post('stop');
+    else if (text) \{
+      const sent = await post('send', reply ? \{text: text, reply: reply.at, mine: reply.mine\} : \{text: text\});
+      if (sent.ok) \{ t.value = ''; replyTo(null); log.scrollTop = log.scrollHeight; \}
+    \}
+  \} catch (e) \{ $('phase').textContent = 'Not reachable'; \}
   load();
 \});
+$('unquote').addEventListener('click', () => replyTo(null));
+
+// ---- Gestures. Each does what a button on the page does too, and none sends, stops or
+// answers anything. The browser keeps scrolling up and down (`touch-action`), so a finger
+// that goes that way is never ours; a mouse still selects text.
+
+// Follows one finger over `on` once it has gone 10 points `across` (or down): `begin` says
+// whether to, given which way; `move` is told how far; `end` how far and whether it goes
+// through: past `far`, or flicked. A finger from the very edge is the browser's own swipe.
+function follow(on, across, far, begin, move, end) \{
+  let id = null, x = 0, y = 0, going = false, d = 0, trail = [];
+  const stop = (through) => \{ if (id === null) return; const was = going; id = null; going = false; held = false; if (was) end(d, through); \};
+  on.addEventListener('pointerdown', (e) => \{
+    if (e.pointerType !== 'touch' || id !== null) \{ if (e.pointerType === 'touch') stop(false); return; \}
+    if (across && (e.clientX < 24 || e.clientX > innerWidth - 24)) return;
+    id = e.pointerId; x = e.clientX; y = e.clientY; d = 0; trail = [[e.timeStamp, 0]];
+  \});
+  on.addEventListener('pointermove', (e) => \{
+    if (e.pointerId !== id) return;
+    const dx = e.clientX - x, dy = e.clientY - y, along = across ? dx : dy, other = across ? dy : dx;
+    if (!going) \{
+      if (Math.hypot(dx, dy) < 10) return;
+      if (Math.abs(along) < Math.abs(other) * 1.5 || selecting() || !begin(Math.sign(along))) \{ id = null; return; \}
+      going = true; held = true;
+      on.setPointerCapture(id);
+    \}
+    d = along;
+    trail.push([e.timeStamp, d]);
+    while (trail.length > 2 && e.timeStamp - trail[0][0] > 100) trail.shift();
+    move(d);
+  \});
+  on.addEventListener('pointerup', (e) => \{
+    if (e.pointerId !== id) return;
+    const a = trail[0], b = trail[trail.length - 1], speed = b[0] > a[0] ? (b[1] - a[1]) / (b[0] - a[0]) : 0;
+    const way = Math.sign(d) || 1;
+    stop((d * way >= far && speed * way > -0.2) || (d * way >= 28 && speed * way > 0.5));
+  \});
+  on.addEventListener('pointercancel', (e) => \{ if (e.pointerId === id) stop(false); \});
+  // A swipe is not a tap on what it started on.
+  let ended = 0;
+  on.addEventListener('pointerup', () => \{ if (d) ended = Date.now(); \}, true);
+  on.addEventListener('click', (e) => \{ if (Date.now() - ended < 300 && Math.abs(d) >= 10) \{ e.stopPropagation(); e.preventDefault(); \} d = 0; \}, true);
+\}
+// Further than where it goes through, it gives way less.
+function give(d, far) \{ return d <= far ? d : far + (d - far) * 0.3; \}
+function place(e, how, back) \{ e.classList.toggle('back', back); e.style.transform = how; \}
+
+const FAR = 64;
+function swipeToReply(r, bubble, mark, quote) \{
+  const show = (d, back) => \{
+    place(bubble, d ? 'translateX(' + d + 'px)' : '', back);
+    const share = Math.min(1, d / FAR);
+    mark.classList.toggle('back', back);
+    mark.style.opacity = d ? share : '';
+    mark.style.transform = d ? 'scale(' + (0.5 + share / 2) + ')' : '';
+  \};
+  let armed = false;
+  follow(r, true, FAR, (way) => way > 0, (d) => \{
+    const on = d >= FAR;
+    if (on !== armed) \{ armed = on; mark.classList.toggle('on', on); if (on && navigator.vibrate) navigator.vibrate(8); \}
+    show(Math.max(0, give(d, FAR)), false);
+  \}, (d, through) => \{ armed = false; show(0, true); setTimeout(() => mark.classList.remove('on'), 300); if (through) quote(); \});
+\}
+
+// Across the top, from channel to channel, as Safari goes from tab to tab: the name beside
+// comes in with the finger, and at an end of the list it only gives a little.
+function near(way) \{ const i = chats.findIndex((c) => c.name === here); return chats[way > 0 ? (i < 0 ? 0 : i - 1) : i + 1]; \}
+function slide(d, to, back) \{
+  const w = title.offsetWidth + 24;
+  place(title, d ? 'translateX(' + d + 'px)' : '', back);
+  beside.hidden = !to;
+  if (to) \{ beside.textContent = named(to.name); place(beside, 'translateX(' + (d > 0 ? d - w : d + w) + 'px)', back); \}
+  log.classList.toggle('back', back);
+  log.style.opacity = d ? Math.max(0.35, 1 - Math.abs(d) / w) : '';
+\}
+follow(top_, true, FAR, () => chats.length > 1, (d) => \{ const to = near(Math.sign(d)); slide(to ? d : d * 0.25, to, false); \}, (d, through) => \{
+  const to = near(Math.sign(d)), way = Math.sign(d), w = title.offsetWidth + 24;
+  if (!to || !through) \{
+    place(title, '', true); log.classList.add('back'); log.style.opacity = '';
+    if (to) place(beside, 'translateX(' + -way * w + 'px)', true);
+    setTimeout(() => \{ if (!held) beside.hidden = true; \}, 330);
+    return;
+  \}
+  place(title, 'translateX(' + way * w + 'px)', true); place(beside, 'translateX(0)', true);
+  setTimeout(() => \{ goTo(to.name); slide(0, null, false); \}, 200);
+\});
+
+// A channel is the Mac's too: its window goes there with the phone.
+async function goTo(name) \{
+  if (name === here) return;
+  opening = name; openingUntil = Date.now() + 4000;
+  here = name; last = '';
+  title.textContent = named(name);
+  replyTo(null);
+  log.textContent = '';
+  try \{ const r = await post('open', \{chat: name\}); if (!r.ok) opening = ''; \} catch (e) \{ opening = ''; \}
+  load(); setTimeout(load, 300);
+\}
+
+// The channels, on a sheet: pulled down, or tapped outside, it goes.
+function list() \{
+  $('chats').textContent = '';
+  for (const c of chats) \{
+    const li = document.createElement('li'), b = document.createElement('button'), n = document.createElement('span');
+    b.type = 'button'; n.textContent = named(c.name); b.appendChild(n);
+    if (c.name === here) b.setAttribute('aria-current', 'true');
+    else if (c.unread) \{ b.className = 'new'; b.setAttribute('aria-label', named(c.name) + ', new messages'); \}
+    b.addEventListener('click', () => \{ lower(); goTo(c.name); \});
+    li.appendChild(b); $('chats').appendChild(li);
+  \}
+\}
+let up = false;
+function behind(off) \{ for (const e of [top_, log, $('quoting'), $('f')]) e.inert = off; \}
+function raise() \{
+  if (!chats.length) return;
+  up = true; behind(true);
+  t.blur(); list();
+  sheet.hidden = shade.hidden = false;
+  sheet.getBoundingClientRect();
+  place(sheet, 'translateY(0)', true); shade.classList.add('back'); shade.style.opacity = 0.35;
+  const now = $('chats').querySelector('[aria-current]') || $('chats').querySelector('button');
+  now.focus(\{preventScroll: true\});
+\}
+function lower() \{
+  up = false; behind(false);
+  place(sheet, 'translateY(100%)', true); shade.classList.add('back'); shade.style.opacity = 0;
+  setTimeout(() => \{ if (!up) sheet.hidden = shade.hidden = true; \}, 330);
+  title.focus(\{preventScroll: true\});
+\}
+title.addEventListener('click', raise);
+shade.addEventListener('click', lower);
+addEventListener('keydown', (e) => \{ if (e.key === 'Escape') \{ if (up) lower(); else if (reply) replyTo(null); \} \});
+follow($('grip'), false, 80, () => true, (d) => \{
+  const h = sheet.offsetHeight || 1;
+  place(sheet, 'translateY(' + (d > 0 ? d : d * 0.15) + 'px)', false);
+  shade.classList.remove('back'); shade.style.opacity = 0.35 * (1 - Math.max(0, d) / h);
+\}, (d, through) => \{ if (d > 0 && through) lower(); else \{ place(sheet, 'translateY(0)', true); shade.classList.add('back'); shade.style.opacity = 0.35; \} \});
+
+// Pulling the messages down puts the keyboard away.
+let from = 0;
+log.addEventListener('touchstart', (e) => \{ from = e.touches[0].clientY; \}, \{passive: true\});
+log.addEventListener('touchmove', (e) => \{ if (document.activeElement === t && e.touches[0].clientY - from > 24) t.blur(); \}, \{passive: true\});
+
 load(); setInterval(load, 1500);
 </script>
 </body></html>
@@ -216,6 +523,56 @@ test "the page is served only with its key, and takes a command and a stop" {
     assert first.kind == "send" && first.text == "open mail"
     assert (asked.try_receive() ?? return).kind == "stop"
     assert link("10.0.0.5", 8765, "abc") == "http://10.0.0.5:8765/abc/"
+}
+
+test "the page is told the channels and goes only to one of them, and a command says what it replies to" {
+    const shown = Mutex.new(Shown { chat: "Trip", chats: [Chat { name: "Main" }, Chat { name: "Trip", unread: true }] })
+    const asked = Channel<Asked>.new()
+    const v = json.parse(answer(request("GET", "/k/state"), "k", shown, asked).text()).ok() ?? return
+    const chats = v.items_of("chats")
+    assert chats.len == 2 && chats[0].get("name").as_text() == Some("Main".copy()) && chats[1].get("unread").as_bool() == Some(true)
+    assert answer(request("POST", "/k/open", "\{\"chat\": \"Main\"\}"), "k", shown, asked).status == 200
+    assert answer(request("POST", "/k/open", "\{\"chat\": \"Private\"\}"), "k", shown, asked).status == 404
+    assert answer(request("POST", "/k/open"), "k", shown, asked).status == 404
+    assert answer(request("POST", "/wrong/open", "\{\"chat\": \"Main\"\}"), "k", shown, asked).status == 404
+    assert answer(request("POST", "/k/send", "\{\"text\": \"and then?\", \"reply\": 1500, \"mine\": true\}"), "k", shown, asked).status == 200
+    const first = asked.try_receive() ?? return
+    assert first.kind == "open" && first.text == "Main"
+    const next = asked.try_receive() ?? return
+    assert next.kind == "send" && next.text == "and then?" && next.reply == 1500 && next.mine
+    assert asked.try_receive() == None
+}
+
+/// Serves the page on `port` with `key`, gives `check` the port it is on, and stops.
+@blocking
+fn while_served(port: i64, key: str, check: fn(i64)): i64 {
+    const server = listen(port).ok() ?? panic("port {port} is taken")
+    const on = server.port()
+    const serving = server.copy()
+    const k = key.copy()
+    const shown = Mutex.new(Shown {})
+    const asked = Channel<Asked>.new()
+    spawn(() => serve(serving, k, shown, asked)).detach()
+    check(on)
+    stop(server)
+    return on
+}
+
+test "a connection a phone keeps open doesn't hold up another, and a new link takes over the port" {
+    const port = while_served(0, "old", (port) => {
+        // One that has asked for nothing yet, as a browser opens ahead of time.
+        const idle = net.connect_blocking("127.0.0.1", port).ok()!
+        const from = time.now_ms()
+        assert http.get_blocking("http://127.0.0.1:{port}/old/state").ok()!.status == 200
+        assert time.now_ms() - from < 1500
+        idle.close()
+    })
+    _ = while_served(port, "new", (port) => {
+        for _ in 0..CONNECTIONS + 2 {
+            assert http.get_blocking("http://127.0.0.1:{port}/old/state").ok()!.status == 404
+            assert http.get_blocking("http://127.0.0.1:{port}/new/state").ok()!.status == 200
+        }
+    })
 }
 
 /// The page's `<script>`, as it is served.
