@@ -9,6 +9,7 @@ read on their publishers' pages in December 2026; go by the publisher's page if 
 | What | Licence |
 |---|---|
 | [`native/sherpa-onnx/c-api/c-api.h`](native/sherpa-onnx/c-api/c-api.h), unchanged from [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 1.13.8, © 2023 Xiaomi Corporation | Apache 2.0 |
+| [`native/bearssl`](native/bearssl), the parts of [BearSSL](https://bearssl.org) 0.6 that the phone page's keys need (P-256, AES-GCM), unchanged, © 2016 Thomas Pornin | [MIT](native/bearssl/LICENSE.txt) |
 
 The icon is drawn by [`scripts/icon.swift`](scripts/icon.swift) and is Pilot's own.
 [`assets/pilot_mlx_server.py`](assets/pilot_mlx_server.py) takes ideas, and no code, from oMLX and Splash (both Apache 2.0).
@@ -23,6 +24,7 @@ built app has to include them.
 | What | Licence |
 |---|---|
 | uni's standard library and runtime | MIT |
+| BearSSL, in part (see above) | MIT |
 | FreeType | FreeType Licence. *Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved.* |
 | HarfBuzz | Old MIT |
 | Noto Sans, cut down | SIL Open Font License 1.1 |
