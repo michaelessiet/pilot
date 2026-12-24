@@ -140,6 +140,7 @@ search or run. There is no account, no analytics, and no server of Pilot's.
 | What a connector's tool is called with | That service | When a command uses a connector, and on its own for connected mail, calendars and chats, which Pilot checks for news (`watch = false` turns that off) |
 | What you look for in the connector library | The MCP Registry and GitHub's | When you open it |
 | A request for the latest release | GitHub | Once a day; off in Settings › General |
+| Messages between Pilot and a phone you added, sealed end to end | Your phone, through [Tailscale](docs/phone.md) | Only with Settings › Phone on (off by default) |
 | Downloads: the voice, and models you choose | GitHub, Hugging Face | The first time, or when you ask |
 | Whatever a command line sends | Wherever it says | When Pilot runs one for you |
 

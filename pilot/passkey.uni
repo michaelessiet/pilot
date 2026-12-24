@@ -1,0 +1,151 @@
+// Checks a passkey, which is how a phone says that its owner's face or finger was just
+// recognized: the browser has the phone make a key (`made`) or sign with it (`proved`), and
+// the phone does neither without Face ID, Touch ID or its like. Web Authentication, level 2,
+// sections 7.1 and 7.2, for the one kind of key Pilot asks for (ES256), with no attestation:
+// a page can't prove to Pilot which phone made the key.
+
+import crypto
+import encoding
+import json
+import pilot.seal
+
+/// A passkey: its name on the phone, and its public key.
+pub struct Key {
+    pub id: List<u8> = []
+    pub open: List<u8> = []
+}
+
+/// The page the passkey must be for: `https://name`, and `name`.
+pub struct Site {
+    pub origin: String = ""
+    pub host: String = ""
+}
+
+/// Someone was there, and was recognized (user present, user verified); a new key follows.
+const PRESENT: i64 = 1
+const VERIFIED: i64 = 4
+const NEW_KEY: i64 = 64
+
+/// What the browser says it was asked: the kind, by which page, with which challenge.
+fn asked(client: [u8], kind: str, challenge: [u8], site: Site): Result<void> {
+    const v = json.parse(String.from_utf8_lossy(client))?
+    if v.get("type").as_text() != Some(kind.copy()) {
+        return error("the passkey answered something else")
+    }
+    if v.get("challenge").as_text() != Some(encoding.base64url(challenge)) {
+        return error("the passkey answered another request")
+    }
+    if v.get("origin").as_text() != Some(site.origin.copy()) || v.get("crossOrigin").as_bool() == Some(true) {
+        return error("the passkey is for another page")
+    }
+    return
+}
+
+/// What the phone says: for which site, and that its owner was recognized. Its flags.
+fn seen(auth: [u8], site: Site): Result<i64> {
+    if auth.len < 37 || !crypto.equal(auth[0..32], crypto.sha256(site.host.bytes().to_list())) {
+        return error("the passkey is for another site")
+    }
+    const flags = auth[32] as i64
+    if flags & PRESENT == 0 || flags & VERIFIED == 0 {
+        return error("the phone didn't check whose it is")
+    }
+    return flags
+}
+
+/// The passkey the phone just made, from what its browser sent; an error when it isn't the
+/// answer to `challenge`, or the phone's owner wasn't recognized.
+pub fn made(client: [u8], auth: [u8], challenge: [u8], site: Site): Result<Key> {
+    asked(client, "webauthn.create", challenge, site)?
+    const flags = seen(auth, site)?
+    if flags & NEW_KEY == 0 || auth.len < 55 {
+        return error("the phone made no passkey")
+    }
+    const n = (auth[53] as i64) * 256 + (auth[54] as i64)
+    const at = 55 + n
+    if n == 0 || n > 1023 || auth.len < at + 77 {
+        return error("the passkey is cut short")
+    }
+    // The public key in CBOR, as CTAP2 has every phone write it: {1: 2, 3: -7, -1: 1, -2: x, -3: y}.
+    const head: List<u8> = [165, 1, 2, 3, 38, 32, 1, 33, 88, 32]
+    const between: List<u8> = [34, 88, 32]
+    if auth[at..at + 10].copy() != head || auth[at + 42..at + 45].copy() != between {
+        return error("the passkey is of a kind Pilot doesn't know")
+    }
+    var public_key: List<u8> = [4]
+    public_key.extend(auth[at + 10..at + 42].copy())
+    public_key.extend(auth[at + 45..at + 77].copy())
+    // A point off the curve is no key: agreeing with it fails.
+    if seal.agree(seal.pair().secret, public_key) == None {
+        return error("the passkey isn't a key")
+    }
+    return Key { id: auth[55..at].copy(), open: public_key }
+}
+
+/// Whether `key` signed `challenge` just now, its owner recognized.
+pub fn proved(key: Key, client: [u8], auth: [u8], sig: [u8], challenge: [u8], site: Site): Result<void> {
+    asked(client, "webauthn.get", challenge, site)?
+    _ = seen(auth, site)?
+    var message = auth.copy()
+    message.extend(crypto.sha256(client))
+    if !seal.signed(key.open, message, sig) {
+        return error("that isn't this phone's passkey")
+    }
+    return
+}
+
+/// A phone's answers for tests: made with Node's crypto as section 6 lays them out.
+const TEST_NEW = "6343ac534b7a01f6286467ab4d1e2c80d9facd2a39b20a0d1b5925c9c97385ce45000000000000000000000000000000000000000000100102030405060708090a0b0c0d0e0f10a5010203262001215820f86083a1f811b19fb06ecc6abfde344a769a2d56cc32b8796ee457dd4465ba0922582084c130e630e260ce222bff5f3a3d2557da2992798dceed055ac912d0e12fc329"
+const TEST_AUTH = "6343ac534b7a01f6286467ab4d1e2c80d9facd2a39b20a0d1b5925c9c97385ce0500000001"
+const TEST_SIG = "304402206a90ddbd7dece459226f1a2230279c2ffb5daac3b3caf0721e64dca0caa7f95b02203f1f424978585b7adac9ed796fd864d828051f696fdfbc61561e1233c82cce03"
+
+fn hex(text: str): List<u8> {
+    return encoding.hex_decode(text).ok() ?? []
+}
+
+fn client(kind: str, challenge: [u8], origin: str): List<u8> {
+    return "\{\"type\":\"{kind}\",\"challenge\":\"{encoding.base64url(challenge)}\",\"origin\":\"{origin}\",\"crossOrigin\":false\}".bytes().to_list()
+}
+
+test "a new passkey counts only for this page and this request, with its owner recognized" {
+    const site = Site { origin: "https://mac.example.ts.net", host: "mac.example.ts.net" }
+    const ask = List<u8>.filled(7, 32)
+    const told = client("webauthn.create", ask, site.origin)
+    const auth = hex(TEST_NEW)
+    assert made(told, auth, ask, site).is_ok()
+    const key = made(told, auth, ask, site).ok() ?? return
+    assert key.id.len == 16 && key.open.len == 65
+    assert made(told, auth, List<u8>.filled(8, 32), site).is_error()
+    assert made(client("webauthn.get", ask, site.origin), auth, ask, site).is_error()
+    assert made(client("webauthn.create", ask, "https://evil.example"), auth, ask, site).is_error()
+    assert made(told, auth, ask, Site { origin: site.origin.copy(), host: "ts.net" }).is_error()
+    assert made([], auth, ask, site).is_error() && made(told, [], ask, site).is_error()
+    // Someone there, but not recognized.
+    var unseen = auth.copy()
+    unseen[32] = 65
+    const e = made(told, unseen, ask, site).err() ?? return
+    assert e.message == "the phone didn't check whose it is"
+    // Cut short anywhere, or its key moved off the curve, it is no passkey.
+    for n in 0..auth.len {
+        assert made(told, auth[0..n], ask, site).is_error()
+    }
+    var off = auth.copy()
+    off[off.len - 1] = off[off.len - 1] ^ 1
+    assert made(told, off, ask, site).is_error()
+}
+
+test "a passkey's signature proves the phone, once, for one request" {
+    const site = Site { origin: "https://mac.example.ts.net", host: "mac.example.ts.net" }
+    const ask = List<u8>.filled(7, 32)
+    const key = made(client("webauthn.create", ask, site.origin), hex(TEST_NEW), ask, site).ok() ?? Key {}
+    const told = client("webauthn.get", ask, site.origin)
+    assert proved(key, told, hex(TEST_AUTH), hex(TEST_SIG), ask, site).is_ok()
+    assert proved(key, told, hex(TEST_AUTH), hex(TEST_SIG), List<u8>.filled(8, 32), site).is_error()
+    var unseen = hex(TEST_AUTH)
+    unseen[32] = 1
+    assert proved(key, told, unseen, hex(TEST_SIG), ask, site).is_error()
+    var bad = hex(TEST_SIG)
+    bad[bad.len - 1] = bad[bad.len - 1] ^ 1
+    assert proved(key, told, hex(TEST_AUTH), bad, ask, site).is_error()
+    assert proved(Key { id: key.id.copy(), open: seal.pair().open.copy() }, told, hex(TEST_AUTH), hex(TEST_SIG), ask, site).is_error()
+}

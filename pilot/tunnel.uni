@@ -1,0 +1,284 @@
+// How a phone reaches this Mac from anywhere: Tailscale, which the user installs and signs in
+// to. Pilot serves its page on this Mac only (127.0.0.1), and asks Tailscale to lead an https
+// address to it, in one of two ways:
+//
+//   private  `tailscale serve`: only the user's own devices, with Tailscale on them, reach it.
+//   public   `tailscale funnel`: any browser reaches it, with nothing installed on the phone.
+//
+// Either way the https connection ends in Tailscale on this Mac. Its relays pass on what they
+// can't read. What the page says to Pilot is sealed once more, with keys from the QR code
+// (`pilot/remote.uni`).
+
+import file
+import fs
+import json
+import process
+
+/// Where Tailscale's command is: its app's, from its site or the App Store, or Homebrew's.
+const PLACES = ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/bin/tailscale"]
+/// The ports Funnel may use, tried in order.
+const PORTS: [i64; 3] = [443, 8443, 10000]
+/// How long Tailscale may wait for the user to turn on in its console what it asks for.
+const CONSENT_MS: i64 = 180000
+
+/// How Tailscale is on this Mac.
+pub struct Status {
+    pub installed: bool = false
+    pub running: bool = false
+    /// This Mac's name in the tailnet (`mac.tail1234.ts.net`).
+    pub name: String = ""
+    /// What the user has to do first, in words; empty when nothing.
+    pub note: String = ""
+}
+
+/// The address a tunnel answers at.
+pub struct Way {
+    pub address: String = ""
+    pub port: i64 = 443
+    pub public_: bool = false
+}
+
+/// The command's path (`with`, for a test's); None when Tailscale isn't installed.
+@blocking
+fn tool(with: str): String? {
+    if with.len > 0 {
+        return Some(with.copy())
+    }
+    for p in PLACES {
+        if fs.exists(p) {
+            return Some(p.copy())
+        }
+    }
+    return None
+}
+
+@blocking
+fn run(cmd: str, args: [str], ms: i64 = 15000): Result<process.Output> {
+    // The app's program is its window too: it is a command when it is told so.
+    return process.command(cmd, args).env("TAILSCALE_BE_CLI", "1").timeout_ms(ms).output_blocking()
+}
+
+/// What `tailscale status --json` says.
+pub fn read_status(text: str): Status {
+    var s = Status { installed: true }
+    const v = json.parse(text).ok() ?? json.object()
+    s.name = v.get("Self").get("DNSName").as_text() ?? ""
+    while s.name.ends_with(".") {
+        s.name = s.name[0..s.name.len - 1].copy()
+    }
+    const state = v.get("BackendState").as_text() ?? ""
+    s.running = state == "Running" && s.name.len > 0
+    if !s.running {
+        s.note = match state {
+            "NeedsLogin" => "Sign in to Tailscale on this Mac first."
+            "NeedsMachineAuth" => "This Mac waits for approval in your Tailscale console."
+            "Stopped" => "Tailscale is switched off on this Mac. Turn it on first."
+            "Starting" => "Tailscale is still starting. Try again in a moment."
+            "Running" => "Turn on MagicDNS in your Tailscale console, so that this Mac has a name."
+            _ => "Tailscale isn't running on this Mac. Open it first."
+        }
+    }
+    return s
+}
+
+@blocking
+pub fn status(with: str = ""): Status {
+    const t = tool(with) ?? return Status { note: "Install Tailscale on this Mac first: it's free for personal use." }
+    match run(t, ["status", "--json", "--peers=false"]) {
+        Ok(o) => return read_status(o.text())
+        Err(_) => return Status { installed: true, note: "Tailscale didn't answer. Open it, then try again." }
+    }
+}
+
+fn keys(v: json.Value): List<String> {
+    var out: List<String> = []
+    match v {
+        Object(fields) => {
+            for k, _ in fields {
+                out.push(k.copy())
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+/// Which port to use, going by `tailscale serve status --json`: the first that is free, or
+/// already leads to Pilot. None when the user's own services have them all.
+pub fn free_port(text: str, target: str): i64? {
+    const v = json.parse(text).ok() ?? json.object()
+    for p in PORTS {
+        if v.get("TCP").get("{p}").is_null() {
+            return Some(p)
+        }
+        const web = v.get("Web")
+        for host in keys(web) {
+            if host.ends_with(":{p}") {
+                const handlers = web.get(host).get("Handlers")
+                if keys(handlers).len == 1 && handlers.get("/").get("Proxy").as_text() == Some(target.copy()) {
+                    return Some(p)
+                }
+            }
+        }
+    }
+    return None
+}
+
+/// The address in what Tailscale prints when something has to be turned on in its console
+/// first; only one of its own.
+pub fn consent_link(text: str): String? {
+    for word in text.replace("\n", " ").split(" ") {
+        if word.starts_with("https://login.tailscale.com/") {
+            return Some(word.copy())
+        }
+    }
+    return None
+}
+
+/// The address a phone opens for a name and a port.
+pub fn address(name: str, port: i64): String {
+    return if port == 443 { "https://{name}" } else { "https://{name}:{port}" }
+}
+
+/// Has Tailscale lead an address to `127.0.0.1:port`, and says which. What the user has to
+/// turn on in Tailscale's console first (https for the tailnet, or Funnel) is given to `ask` as
+/// its address, and waited for.
+@blocking
+pub fn start(port: i64, public_way: bool, ask: fn(String), with: str = ""): Result<Way> {
+    const st = status(with: with)
+    if st.note.len > 0 {
+        return error(st.note)
+    }
+    const t = tool(with) ?? return error("Install Tailscale on this Mac first")
+    const target = "http://127.0.0.1:{port}"
+    const listed = run(t, ["serve", "status", "--json"])?.text()
+    const at = free_port(listed, target) ?? return error("Tailscale on this Mac already serves something else on ports 443, 8443 and 10000. Free one of them first.")
+    const kind = if public_way { "funnel" } else { "serve" }
+    const child = process.command(t, [kind, "--bg", "--yes", "--https={at}", target]).env("TAILSCALE_BE_CLI", "1").stdin(process.Stdio.Null).stdout(process.Stdio.Piped).stderr(process.Stdio.Piped).timeout_ms(CONSENT_MS).spawn()?
+    var printed = String.new()
+    var asked = false
+    const out = child.stdout.with_timeout(CONSENT_MS)
+    while true {
+        const part = out.read_blocking().ok() ?? []
+        if part.len == 0 {
+            break
+        }
+        printed.push(String.from_utf8_lossy(part))
+        if !asked {
+            if const l = consent_link(printed) {
+                asked = true
+                ask(l)
+            }
+        }
+    }
+    const wrong = child.stderr.with_timeout(5000).read_text_blocking().ok() ?? ""
+    const ended = child.terminate_blocking(grace_ms: 3000)
+    // What counts is what Tailscale now serves, not what it said.
+    const now = json.parse(run(t, ["serve", "status", "--json"])?.text()).ok() ?? json.object()
+    if !leads(now, st.name, at, target, public_way) {
+        if asked {
+            return error("Tailscale still waits for you to turn that on in its console. Do that, then switch this on again.")
+        }
+        const why = last_line(wrong)
+        return error(if why.len > 0 { "Tailscale said: {why}" } else { "Tailscale didn't open the way ({if const e = ended.ok() { "{e.code}" } else { "it was stopped" }})" })
+    }
+    return Way { address: address(st.name, at), port: at, public_: public_way }
+}
+
+/// Whether `serve status --json` has `name:port` lead to `target`, to the internet only when
+/// `public_way`.
+fn leads(v: json.Value, name: str, port: i64, target: str, public_way: bool): bool {
+    const at = "{name}:{port}"
+    const to = v.get("Web").get(at).get("Handlers").get("/").get("Proxy").as_text()
+    const open = v.get("AllowFunnel").get(at).as_bool() ?? false
+    return to == Some(target.copy()) && open == public_way
+}
+
+fn last_line(text: str): String {
+    var out = String.new()
+    for l in text.lines() {
+        if l.trim().len > 0 {
+            out = l.trim().copy()
+        }
+    }
+    return if out.len > 200 { out[0..200].copy() } else { out }
+}
+
+/// Takes the way down again. Only Pilot's own: what else Tailscale serves stays.
+@blocking
+pub fn stop(way: Way, with: str = "") {
+    const t = tool(with) ?? return
+    _ = run(t, [if way.public_ { "funnel" } else { "serve" }, "--https={way.port}", "off"])
+}
+
+test "what Tailscale says of itself is read, and what to do first is said" {
+    const on = read_status("\{\"BackendState\":\"Running\",\"Self\":\{\"DNSName\":\"mac.tail1a2b.ts.net.\"\}\}")
+    assert on.running && on.name == "mac.tail1a2b.ts.net" && on.note.len == 0
+    const out = read_status("\{\"BackendState\":\"NeedsLogin\",\"Self\":\{\"DNSName\":\"\"\}\}")
+    assert !out.running && out.note.starts_with("Sign in to Tailscale")
+    assert read_status("not json").note.len > 0
+    assert address("mac.ts.net", 443) == "https://mac.ts.net" && address("mac.ts.net", 8443) == "https://mac.ts.net:8443"
+}
+
+test "a port is taken only when it is free or already Pilot's" {
+    const me = "http://127.0.0.1:8765"
+    assert free_port("\{\}", me) == Some(443) && free_port("", me) == Some(443)
+    const mine = "\{\"TCP\":\{\"443\":\{\"HTTPS\":true\}\},\"Web\":\{\"mac.ts.net:443\":\{\"Handlers\":\{\"/\":\{\"Proxy\":\"http://127.0.0.1:8765\"\}\}\}\}\}"
+    assert free_port(mine, me) == Some(443)
+    assert free_port(mine, "http://127.0.0.1:9000") == Some(8443)
+    const all = "\{\"TCP\":\{\"443\":\{\},\"8443\":\{\},\"10000\":\{\}\}\}"
+    assert free_port(all, me) == None
+    const v = json.parse(mine).ok() ?? json.object()
+    assert leads(v, "mac.ts.net", 443, me, false) && !leads(v, "mac.ts.net", 443, me, true) && !leads(v, "mac.ts.net", 8443, me, false)
+}
+
+test "only Tailscale's own address is offered for the user to open" {
+    assert consent_link("Serve is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/serve?node=abc\n") == Some("https://login.tailscale.com/f/serve?node=abc")
+    assert consent_link("see https://login.tailscale.com.evil.example/x") == None
+}
+
+/// A stand-in for Tailscale's command, which keeps what it serves in a file beside it.
+const FAKE = """
+#!/bin/sh
+at="$(dirname "$0")/served.json"
+[ -f "$at" ] || echo '\{\}' > "$at"
+case "$1 $2" in
+"status --json") echo '\{"BackendState":"Running","Self":\{"DNSName":"mac.tail1a2b.ts.net."\}\}' ;;
+"serve status") cat "$at" ;;
+*off*|*--https=443) echo '\{\}' > "$at" ;;
+*)
+    if [ "$1" = funnel ]; then
+        printf 'Funnel is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/funnel?node=abc\n\n'
+        [ -f "$(dirname "$0")/refused" ] && exit 0
+        sleep 0.2
+        echo Success.
+    fi
+    on=false; [ "$1" = funnel ] && on=true
+    echo '\{"TCP":\{"443":\{"HTTPS":true\}\},"Web":\{"mac.tail1a2b.ts.net:443":\{"Handlers":\{"/":\{"Proxy":"'"$5"'"\}\}\}\},"AllowFunnel":\{"mac.tail1a2b.ts.net:443":'$on'\}\}' > "$at" ;;
+esac
+"""
+
+test "the way is opened and closed, and what Tailscale wants turned on first is passed on" {
+    const dir = file.temp_dir("pilot-tunnel-") ?? return
+    const t = "{dir}/tailscale"
+    assert fs.write_text(t, FAKE.trim()).is_ok()
+    assert process.run_blocking("chmod", ["+x", t]).is_ok()
+    const asked = Mutex.new(List<String>.new())
+    const ask = (link: String) => {
+        asked.lock().push(link.copy())
+    }
+    const private_way = start(8765, false, ask, with: t)
+    assert private_way.is_ok()
+    const w = private_way.ok() ?? Way {}
+    assert w.address == "https://mac.tail1a2b.ts.net" && !w.public_ && asked.lock().len == 0
+    stop(w, with: t)
+    assert !(fs.read_text("{dir}/served.json").ok() ?? "x").contains("8765")
+    const open_way = start(8765, true, ask, with: t).ok() ?? Way {}
+    assert open_way.public_ && asked.lock().copy() == ["https://login.tailscale.com/f/funnel?node=abc"]
+    stop(open_way, with: t)
+    // The console's page closed without turning it on.
+    assert fs.write_text("{dir}/refused", "").is_ok()
+    const e = start(8765, true, ask, with: t)
+    assert e.is_error()
+    assert status(with: "{dir}/none").note.starts_with("Tailscale didn't answer")
+}

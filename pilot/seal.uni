@@ -1,0 +1,215 @@
+// What keeps a phone's messages to Pilot closed to everyone between the two: keys agreed on
+// P-256, and AES-256-GCM, both as a browser's WebCrypto has them. The work is BearSSL's, through
+// `native/pilot_seal.c`; this file is the only one that calls it. `pilot/remote.uni` says what
+// is sent and why.
+
+import crypto
+import encoding
+
+extern fn pr_public(key: *u8, out: *u8): i32
+extern fn pr_agree(key: *u8, other: *u8, out: *u8): i32
+extern fn pr_verify(public_key: *u8, hash: *u8, sig: *u8, n: i64): i32
+extern fn pr_seal(key: *u8, nonce: *u8, aad: *u8, aad_n: i64, data: *u8, n: i64)
+extern fn pr_open(key: *u8, nonce: *u8, aad: *u8, aad_n: i64, data: *u8, n: i64): i32
+
+/// A key pair: the private half (32 bytes) and the public one (65: 4, X and Y).
+pub struct Pair {
+    pub secret: List<u8> = []
+    pub open: List<u8> = []
+}
+
+/// A new key pair.
+pub fn pair(): Pair {
+    while true {
+        // A draw that isn't a key (once in 2^32) is drawn again.
+        if const p = pair_of(crypto.random_bytes(32)) {
+            return p
+        }
+    }
+}
+
+/// The pair whose private half is `secret`; None when that isn't a key.
+pub fn pair_of(secret: [u8]): Pair? {
+    if secret.len != 32 {
+        return None
+    }
+    var public_half = List<u8>.filled(0, 65)
+    unsafe {
+        if pr_public(&secret[0], &public_half[0]) == 0 {
+            return None
+        }
+    }
+    return Some(Pair { secret: secret.copy(), open: public_half })
+}
+
+/// What this side's private key and the other side's public one have in common (32 bytes):
+/// the same for both sides, and for nobody else. None for something that isn't a key, which
+/// includes a point off the curve.
+pub fn agree(secret: [u8], other: [u8]): List<u8>? {
+    if secret.len != 32 || other.len != 65 {
+        return None
+    }
+    var out = List<u8>.filled(0, 32)
+    unsafe {
+        if pr_agree(&secret[0], &other[0], &out[0]) == 0 {
+            return None
+        }
+    }
+    return Some(out)
+}
+
+/// Whether `sig` (as a passkey writes one) is `public_key`'s signature of `message`.
+pub fn signed(public_key: [u8], message: [u8], sig: [u8]): bool {
+    if public_key.len != 65 || sig.len == 0 || sig.len > 80 {
+        return false
+    }
+    const hash = crypto.sha256(message)
+    unsafe {
+        return pr_verify(&public_key[0], &hash[0], &sig[0], sig.len) != 0
+    }
+}
+
+/// HKDF-SHA256 (RFC 5869): `n` bytes for the purpose `info`, from what is secret in `from`.
+pub fn derive(from: [u8], salt: [u8], info: str, n: i64): List<u8> {
+    const prk = crypto.hmac_sha256(salt, from)
+    var out: List<u8> = []
+    var last: List<u8> = []
+    var k: u8 = 1
+    while out.len < n {
+        var block = last.copy()
+        block.extend(info.bytes().to_list())
+        block.push(k)
+        last = crypto.hmac_sha256(prk, block)
+        out.extend(last.copy())
+        k += 1
+    }
+    return out[0..n].copy()
+}
+
+/// The 12 bytes a message is sealed with: its number, which is never used twice with one key.
+fn nonce(n: i64): List<u8> {
+    var out = List<u8>.filled(0, 4)
+    out.extend(number(n))
+    return out
+}
+
+/// `n` in 8 bytes, the largest first.
+pub fn number(n: i64): List<u8> {
+    var out: List<u8> = []
+    for k in 0..8 {
+        out.push(((n >> (56 - 8 * k)) & 255) as u8)
+    }
+    return out
+}
+
+/// The number in the 8 bytes at `at`; -1 when they aren't there, or it is too large.
+pub fn number_at(b: [u8], at: i64): i64 {
+    if b.len < at + 8 || b[at] > 127 {
+        return -1
+    }
+    var n: i64 = 0
+    for k in 0..8 {
+        n = (n << 8) | (b[at + k] as i64)
+    }
+    return n
+}
+
+/// Seals message number `n` with `key` (32 bytes). `about` isn't sealed but can't be changed:
+/// `open` needs the same.
+pub fn seal(key: [u8], n: i64, about: [u8], own data: List<u8>): List<u8> {
+    const len = data.len
+    var out = data
+    out.extend(List<u8>.filled(0, 16))
+    const iv = nonce(n)
+    // One byte more than counts, so that there is a first one to point at.
+    var aad = about.copy()
+    aad.push(0)
+    unsafe {
+        pr_seal(&key[0], &iv[0], &aad[0], about.len, &out[0], len)
+    }
+    return out
+}
+
+/// Opens message number `n`; None when it isn't what was sealed.
+pub fn open(key: [u8], n: i64, about: [u8], own data: List<u8>): List<u8>? {
+    if data.len < 16 || key.len != 32 {
+        return None
+    }
+    var out = data
+    const iv = nonce(n)
+    var aad = about.copy()
+    aad.push(0)
+    unsafe {
+        if pr_open(&key[0], &iv[0], &aad[0], about.len, &out[0], out.len) == 0 {
+            return None
+        }
+    }
+    return Some(out[0..out.len - 16].copy())
+}
+
+fn hex(text: str): List<u8> {
+    return encoding.hex_decode(text).ok() ?? []
+}
+
+test "P-256: a public key, what two sides have in common, and what isn't a key" {
+    // RFC 5903, section 8.1.
+    const a = pair_of(hex("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433")) ?? Pair {}
+    const b = pair_of(hex("C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53")) ?? Pair {}
+    assert encoding.hex(a.open) == "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"
+    const common = encoding.hex(agree(a.secret, b.open) ?? [])
+    assert common == "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"
+    assert encoding.hex(agree(b.secret, a.open) ?? []) == common
+    // Zero, the group's order and a short key aren't private keys; a point moved off the curve
+    // isn't a public one.
+    assert pair_of(List<u8>.filled(0, 32)) == None
+    assert pair_of(hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")) == None
+    assert pair_of([1, 2, 3]) == None
+    var off = b.open.copy()
+    off[64] = off[64] ^ 1
+    assert agree(a.secret, off) == None && agree(a.secret, [4]) == None
+    const fresh = pair()
+    assert fresh.open.len == 65 && fresh.secret != pair().secret
+}
+
+test "a signature is checked against its key and its message" {
+    // RFC 6979, A.2.5: P-256 with SHA-256, message "sample".
+    const key = hex("0460FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB67903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299")
+    const sig = hex("3046022100EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716022100F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8")
+    const msg = "sample".bytes().to_list()
+    assert signed(key, msg, sig)
+    assert !signed(key, "samplf".bytes().to_list(), sig)
+    var bad = sig.copy()
+    bad[20] = bad[20] ^ 1
+    assert !signed(key, msg, bad) && !signed(key, msg, []) && !signed([], msg, sig)
+}
+
+test "HKDF gives RFC 5869's bytes" {
+    // Test case 3: no salt and no info.
+    const none = derive(hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), [], "", 42)
+    assert encoding.hex(none) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+}
+
+test "a sealed message opens only whole, with its key, its number and what it is about" {
+    // McGrew and Viega's AES-256-GCM test case 14: a block of zeros under a key of zeros.
+    const zero = List<u8>.filled(0, 32)
+    assert encoding.hex(seal(zero, 0, [], List<u8>.filled(0, 16))) == "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"
+    const key = crypto.random_bytes(32)
+    const about = "up".bytes().to_list()
+    const text = "open the garage".bytes().to_list()
+    const box = seal(key, 7, about, text.copy())
+    assert box.len == text.len + 16 && box[0..text.len].copy() != text
+    assert open(key, 7, about, box.copy()) == Some(text.copy())
+    assert open(key, 8, about, box.copy()) == None
+    assert open(key, 7, "down".bytes().to_list(), box.copy()) == None
+    assert open(crypto.random_bytes(32), 7, about, box.copy()) == None
+    assert open(key, 7, about, box[0..box.len - 1].copy()) == None
+    assert open(key, 7, about, []) == None
+    for k in 0..box.len {
+        var changed = box.copy()
+        changed[k] = changed[k] ^ 1
+        assert open(key, 7, about, changed) == None
+    }
+    // Nothing at all can be sealed too.
+    assert open(key, 1, [], seal(key, 1, [], [])) == Some([])
+    assert number_at(number(1234567890123), 0) == 1234567890123 && number_at([1, 2], 0) == -1 && number_at(List<u8>.filled(255, 8), 0) == -1
+}
