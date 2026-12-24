@@ -62,7 +62,7 @@ import pilot.secrets
 import pilot.demo
 import pilot.devices
 import pilot.llm.{Lm}
-import pilot.subagents.{Board, Sub, SubEvent, Turns}
+import pilot.subagents.{Answer, Board, Sub, SubEvent, Turns}
 import pilot.mac
 import pilot.mac.{Mac}
 import pilot.context
@@ -110,6 +110,8 @@ pub struct Note {
     /// For `screen` and `tasks`, pictures of the screen, and for `tasks` the key of each.
     pub images: List<image.Image> = []
     pub keys: List<String> = []
+    /// For `ask`, which question it is (`subagents.Answer`).
+    pub n: i64 = 0
 }
 
 /// Kokoro's English voices to pick from, and how the menu names them. The rest are other
@@ -231,7 +233,9 @@ pub struct Job {
 struct Bridge implements agent.Person {
     voice: Voice
     events: Channel<Note>
-    answers: Channel<bool>
+    answers: Channel<Answer>
+    /// The number of the last question.
+    asked: Atomic<i64> = Atomic.new(0)
     /// Whether the command being run was spoken, so that a yes or no may be too.
     spoken: Atomic<bool>
     /// Pilot's log file (`pilot.log`): what was heard, written, done and said.
@@ -281,19 +285,19 @@ struct Bridge implements agent.Person {
 
     @blocking
     pub fn confirm(mut self, question: str): bool {
-        // An answer clicked before this question was asked is not an answer to it.
-        while self.answers.try_receive() != None {}
+        // What answers this question names it: one meant for the question before doesn't count.
+        const n = subagents.question_number(self.asked)
         // Voice off in the chat window: asked in the window, not aloud, and not listened for.
         const out_loud = self.spoken.load() && self.aloud()
         log.line(self.log, "asked", question)
         // The hooks for a question (Settings › Automation), as a sound or a message elsewhere.
         const home = pilot_home()
         _ = auto.run_hooks(auto.load("{home}/automation.json").hooks, "ask", "", question, "", home)
-        self.events.send(Note { kind: "ask", text: question.copy(), ok: out_loud })
+        self.events.send(Note { kind: "ask", text: question.copy(), ok: out_loud, n: n })
         if out_loud {
             self.voice.speak("{question} Say yes or no.", wait: true)
             // A click while Pilot was asking out loud answers it too.
-            if const clicked = self.answers.try_receive() {
+            if const clicked = self.clicked(n, 0) {
                 return self.answered(clicked)
             }
             const heard = voice.clean(self.voice.listen() ?? "")
@@ -305,9 +309,22 @@ struct Bridge implements agent.Person {
         } else if self.aloud() {
             self.voice.speak(question)
         }
-        // Two minutes for a click; no answer is a no.
-        const got = self.answers.receive_timeout_blocking(120000) ?? None
-        return self.answered(got ?? false)
+        // Two minutes for a click, ten for a phone that has to be picked up; no answer is a no.
+        return self.answered(self.clicked(n, if self.quiet.load() { 600000 } else { 120000 }) ?? false)
+    }
+
+    /// The answer to question `n` that comes within `wait_ms`, in the window or on a phone.
+    @blocking
+    fn clicked(self, n: i64, wait_ms: i64): bool? {
+        const until = time.now_ms() + wait_ms
+        while true {
+            const left = until - time.now_ms()
+            const a = (self.answers.receive_timeout_blocking(if left > 0 { left } else { 0 }) ?? None) ?? return None
+            if a.n == n {
+                return Some(a.yes)
+            }
+        }
+        return None
     }
 
     @blocking
@@ -696,7 +713,7 @@ fn keep_memory(common: Mutex<Shared>, forgets: Channel<String>, events: Channel<
 /// heard as nothing, and a voice that stops working don't end it: the voice is started again
 /// and the call goes on. You can talk over Pilot while it speaks: it stops, and hears you.
 @blocking
-fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs: Channel<Job>, events: Channel<Note>, answers: Channel<bool>, model_jobs: Channel<Job>, reconnected: Channel<String>, quiet: Quiet, crew: Crew) {
+fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs: Channel<Job>, events: Channel<Note>, answers: Channel<Answer>, model_jobs: Channel<Job>, reconnected: Channel<String>, quiet: Quiet, crew: Crew) {
     const spoken = Atomic.new(false)
     var s = common.lock().s.copy()
     // With recorded voices fed to the microphone (the test hook), no turn teaches Pilot the
@@ -4088,7 +4105,7 @@ pub struct Pilot implements ui.Component {
     /// The plugin library's: searching the registries, installing, signing in.
     pub library_jobs: Channel<Job> = Channel<Job>.new()
     pub events: Channel<Note> = Channel<Note>.new()
-    pub answers: Channel<bool> = Channel<bool>.new()
+    pub answers: Channel<Answer> = Channel<Answer>.new()
     /// The facts deleted on the Memory page, for the memory keeper (`keep_memory`).
     pub forgets: Channel<String> = Channel<String>.new()
     /// The conversations with a new command, for the reader that remembers on its own
@@ -4115,6 +4132,8 @@ pub struct Pilot implements ui.Component {
     @state pub replying: bool = false
     @state pub result: String = ""
     @state pub asking: String = ""
+    /// Which question that is (`subagents.Answer`).
+    pub ask_n: i64 = 0
     @state pub out_loud: bool = false
     @state pub saved: List<String> = []
     /// What the model has thought so far in the command being run, before it answered, and
@@ -7413,11 +7432,12 @@ pub struct Pilot implements ui.Component {
                                     .transition(Fade)
                             }
                             if s.asking.len > 0 {
+                                const ask_n = s.ask_n
                                 Column(gap: 10, padding: 12, radius: 14, background: Elevated, border: Warning, key: 6490) {
                                     Text(s.asking.copy(), weight: Medium)
                                     Row(gap: 8) {
-                                        Button("Do it", on_click: (mut me) => me.sub_send(id, "answer", "", true), style: Primary, size: Small, radius: 14)
-                                        Button("Don't", on_click: (mut me) => me.sub_send(id, "answer", "", false), style: Outline, size: Small, radius: 14)
+                                        Button("Do it", on_click: (mut me) => me.sub_send(id, "answer", "", true, n: ask_n), style: Primary, size: Small, radius: 14)
+                                        Button("Don't", on_click: (mut me) => me.sub_send(id, "answer", "", false, n: ask_n), style: Outline, size: Small, radius: 14)
                                     }
                                 }
                                     .transition(Scale)
@@ -9251,9 +9271,9 @@ pub struct Pilot implements ui.Component {
         self.sub_windows = kept
     }
 
-    /// Tells the subagents' board: `stop`, `remove`, `answer` (`yes`), `message` (`text`).
-    fn sub_send(mut self, id: i64, kind: str, text: str, yes: bool) {
-        self.board.send(SubEvent { id: id, kind: kind.copy(), text: text.copy(), ok: yes })
+    /// Tells the subagents' board: `stop`, `remove`, `answer` (`yes`, to question `n`), `message` (`text`).
+    fn sub_send(mut self, id: i64, kind: str, text: str, yes: bool, n: i64 = 0) {
+        self.board.send(SubEvent { id: id, kind: kind.copy(), text: text.copy(), ok: yes, n: n })
         if kind == "remove" {
             var kept: List<subagents.Sub> = []
             for s in self.subs {
@@ -9542,7 +9562,7 @@ pub struct Pilot implements ui.Component {
 
     pub fn answer(mut self, yes: bool) {
         if self.asking.len > 0 {
-            self.answers.send(yes)
+            self.answers.send(Answer { n: self.ask_n, yes: yes })
         }
     }
 
@@ -9554,7 +9574,7 @@ pub struct Pilot implements ui.Component {
                 self.allowed_rules.push(rule.copy())
             }
             self.side.send(Job { action: "allow_add", value: rule })
-            self.answers.send(true)
+            self.answers.send(Answer { n: self.ask_n, yes: true })
         }
     }
 
@@ -9828,6 +9848,7 @@ pub struct Pilot implements ui.Component {
             "allowed" => self.allowed_rules = n.items
             "ask" => {
                 self.asking = n.text
+                self.ask_n = n.n
                 self.out_loud = n.ok
                 self.phase = Asking
                 // With the text overlay a question is asked in the floating chat, not the bar.
@@ -10538,7 +10559,7 @@ pub struct Pilot implements ui.Component {
         }
         self.stopper.store(true)
         if self.asking.len > 0 {
-            self.answers.send(false)
+            self.answers.send(Answer { n: self.ask_n, yes: false })
         }
         if self.in_call {
             self.end_call()
@@ -10911,7 +10932,7 @@ pub struct Pilot implements ui.Component {
         for st in self.steps {
             steps.push(phone.Step { text: st.text.copy(), mark: match st.mark { Doing => "doing", Did => "did", Missed => "missed" }, output: st.output.copy() })
         }
-        const live = phone.Live { phase: phase_label(self.phase), busy: self.busy(), chat: if self.running_in.len > 0 { self.running_in.copy() } else { self.conversation.copy() }, said: self.heard.copy(), thought: self.thought.copy(), looking: self.looking.copy(), steps: steps, reply: self.reply.copy(), result: self.result.copy(), ok: self.phase != Failed, asking: self.asking.copy() }
+        const live = phone.Live { phase: phase_label(self.phase), busy: self.busy(), chat: if self.running_in.len > 0 { self.running_in.copy() } else { self.conversation.copy() }, said: self.heard.copy(), thought: self.thought.copy(), looking: self.looking.copy(), steps: steps, reply: self.reply.copy(), result: self.result.copy(), ok: self.phase != Failed, asking: self.asking.copy(), ask_n: self.ask_n }
         var news = self.told_phones.lock().put("live", live.to_json())
         var chats: List<json.Value> = []
         for c in self.chats {
@@ -10958,6 +10979,14 @@ pub struct Pilot implements ui.Component {
                 self.start_from_phone(Job { text: text, channel: chat.copy(), away: chat != self.conversation })
             }
             "stop" => self.stop()
+            "answer" => {
+                // Only to the question the phone shows, which has to be the one that is up.
+                if self.asking.len == 0 || v.get("n").as_int() != Some(self.ask_n) {
+                    return error("That question is over. Nothing was answered.")
+                }
+                const yes = v.get("yes").as_bool() ?? return error("That isn't a yes or a no.")
+                self.answer(yes)
+            }
             _ => return error("This page is newer than Pilot on your Mac.")
         }
         return "null"
@@ -12196,7 +12225,7 @@ pub struct Pilot implements ui.Component {
         const consent = self.remote_consent.copy()
         const missing = self.remote_on && self.remote_note.starts_with("Install Tailscale")
         return Column(gap: 22, key: 8800) {
-            settings_title("Phone", "Use Pilot from your phone, at home or away: send it things to do, watch it work and stop it. Only phones you add here get in, and what you send is sealed between the phone and this Mac.")
+            settings_title("Phone", "Use Pilot from your phone, at home or away: send it things to do, watch it work, answer it and stop it. Only phones you add here get in, and what you send is sealed between the phone and this Mac.")
             // The code to scan is all the page is about while it is up.
             if const c = self.phone_code {
                 settings_card(8818) {
@@ -13230,7 +13259,7 @@ fn subagents_note(b: Board): Note {
 struct Run {
     id: i64
     inbox: Channel<String>
-    answers: Channel<bool>
+    answers: Channel<Answer>
     stop: Atomic<bool>
 }
 
@@ -13272,7 +13301,7 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
             "answer" => {
                 for r in runs {
                     if r.id == ev.id {
-                        r.answers.send(ev.ok)
+                        r.answers.send(Answer { n: ev.n, yes: ev.ok })
                     }
                 }
             }
@@ -13334,7 +13363,7 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
 fn start_run(common: Mutex<Shared>, crew: Crew, sub: Sub, mut threads: List<Task<void>>): Run {
     const s = common.lock().s.copy()
     const inbox = Channel<String>.new()
-    const answers = Channel<bool>.new()
+    const answers = Channel<Answer>.new()
     const stop = Atomic.new(false)
     const c = crew.copy()
     const mine = sub.copy()
@@ -13345,7 +13374,7 @@ fn start_run(common: Mutex<Shared>, crew: Crew, sub: Sub, mut threads: List<Task
 /// A subagent's thread: its agent reads and acts through the screen's turns, and asks the model
 /// after Pilot.
 @blocking
-fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<String>, answers: Channel<bool>, stop: Atomic<bool>) {
+fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<String>, answers: Channel<Answer>, stop: Atomic<bool>) {
     const said = Mutex.new(String.new())
     var a = setup.agent(s, false, Box.new(subagents.Asker { id: sub.id, events: crew.board, answers: answers, stop: stop, said: said }))
     a.desktop = Box.new(subagents.Steady { inner: Box.new(Mac {}), turns: crew.turns.copy(), id: sub.id, reads: sub.reads, events: crew.board, stop: stop })
@@ -14479,11 +14508,11 @@ test "in the chat, Pilot's question is answered by its buttons, and by Return an
     t.settle()
     t.expect_text("Send it?")
     t.click(text: "Do it")
-    assert t.root.answers.try_receive() == Some(true)
+    assert t.root.answers.try_receive()?.yes == Some(true)
     t.press("enter")
-    assert t.root.answers.try_receive() == Some(true)
+    assert t.root.answers.try_receive()?.yes == Some(true)
     t.press("escape")
-    assert t.root.answers.try_receive() == Some(false)
+    assert t.root.answers.try_receive()?.yes == Some(false)
     t.root.got(Note { kind: "answered", text: "yes" })
     t.root.got(Note { kind: "done", text: "Sent." })
     t.refresh()
@@ -15106,7 +15135,7 @@ test "the mode is picked by the message box, Always Allow is offered and listed,
     t.root.got(Note { kind: "ask", text: "I'm about to run “trash ~/old.txt”, which deletes. Should I?" })
     t.refresh()
     t.click(text: "Always Allow")
-    assert t.root.answers.try_receive() == Some(true)
+    assert t.root.answers.try_receive()?.yes == Some(true)
     const added = side_job(mut t, "allow_add")
     assert added.value == "command\ttrash\tdelete" && t.root.allowed_rules == ["command\ttrash\tdelete".copy()]
     assert rule_words("command\ttrash\tdelete") == "Running trash (deleting)" && rule_words("app\tSlack\tsend") == "Sending in Slack"
@@ -15197,7 +15226,7 @@ test "Esc puts the floating panel away, and is No while Pilot asks" {
     t.refresh()
     t.expect_text("Should I send the email to Dana?")
     t.press("escape")
-    assert t.root.answers.try_receive() == Some(false)
+    assert t.root.answers.try_receive()?.yes == Some(false)
     t.root.got(Note { kind: "answered", text: "no" })
     t.root.asking = String.new()
     t.refresh()
@@ -16633,4 +16662,66 @@ test "what a phone asks is done here as if by hand, in the chat it names, and wh
     // One command at a time; and Stop.
     assert t.root.phone_act(o).is_error()
     assert t.root.phone_act(say("\{\"kind\":\"stop\"\}")).is_ok() && t.root.stopper.load()
+}
+
+test "a phone answers the question it shows, and no other" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    const say = (n: i64, yes: bool) => {
+        var o = json.object()
+        o.set("kind", json.text("answer"))
+        o.set("n", json.int(n))
+        o.set("yes", json.boolean(yes))
+        return o
+    }
+    // Nothing is asked.
+    assert t.root.phone_act(say(0, true)).is_error() && t.root.answers.try_receive() == None
+    t.root.start(Job { text: "email Dana the invoice" })
+    t.root.got(Note { kind: "ask", text: "Send it to Dana?", n: 41 })
+    t.root.publish()
+    const board = t.root.told_phones.lock().newer("", 0) ?? ""
+    assert board.contains("\"asking\":\"Send it to Dana?\"") && board.contains("\"ask\":41")
+    // The one before, one with no number, and one that says neither yes nor no.
+    assert t.root.phone_act(say(40, true)).is_error()
+    var none = json.object()
+    none.set("kind", json.text("answer"))
+    none.set("yes", json.boolean(true))
+    assert t.root.phone_act(none).is_error()
+    none.set("n", json.int(41))
+    none.set("yes", json.text("yes"))
+    assert t.root.phone_act(none).is_error() && t.root.answers.try_receive() == None
+    assert t.root.phone_act(say(41, true)).is_ok() && t.root.answers.try_receive() == Some(Answer { n: 41, yes: true })
+    // Over, it takes no answer; the next question has its own.
+    t.root.got(Note { kind: "answered", text: "yes" })
+    assert t.root.phone_act(say(41, true)).is_error()
+    t.root.got(Note { kind: "ask", text: "Delete the draft?", n: 42 })
+    assert t.root.phone_act(say(41, true)).is_error() && t.root.phone_act(say(42, false)).is_ok()
+    assert t.root.answers.try_receive() == Some(Answer { n: 42, yes: false })
+}
+
+test "an answer to an earlier question is not taken for this one" {
+    const answers = Channel<Answer>.new()
+    const events = Channel<Note>.new()
+    var b = Bridge { voice: Voice {}, events: events, answers: answers, spoken: Atomic.new(false), mode: Atomic.new(SPEAK_NEVER) }
+    // Clicked for the question before, a moment too late.
+    answers.send(Answer { n: 1, yes: true })
+    const asker = spawn(() => {
+        const n = events.receive_blocking() ?? Note { kind: "" }
+        answers.send(Answer { n: n.n - 1, yes: true })
+        answers.send(Answer { n: n.n, yes: false })
+        return n.kind.copy()
+    })
+    assert !b.confirm("Send it?")
+    assert asker.wait() == "ask"
+    // The next question has another number.
+    const second = spawn(() => {
+        while const n = events.receive_blocking() {
+            if n.kind == "ask" {
+                answers.send(Answer { n: n.n, yes: true })
+                return n.n
+            }
+        }
+        return 0
+    })
+    assert b.confirm("Send it now?") && second.wait() > 1000000
 }

@@ -59,13 +59,18 @@ for three months has to be added again.
 What a phone can do: what you can in Pilot's chat. When Pilot asks first is the same as for a message typed at the
 Mac, and Auto counts for it only with *Auto for scheduled and phone tasks* on.
 
+**Answering Pilot's questions.** When Pilot asks before it sends, deletes or pays, the question shows on the Mac and on
+the phone, and the first answer counts. Each question has a number and an answer names it: a tap meant for a question
+that is over, or has made way for another, does nothing and says so. For a command from the phone Pilot waits ten
+minutes, and no answer is a no. *Always Allow* is offered on the Mac only.
+
 ## What it can't promise
 
 - **The phone's word for Face ID.** Pilot checks that the passkey says its owner was recognized. A phone that was
   tampered with, or a browser with a made-up passkey, could say so without asking. The secret in the QR code, which
   only shows after Touch ID, is what keeps strangers out.
-- **An unlocked phone.** Once added, the page opens without Face ID each time, like a mail app. Remove a lost phone
-  in Settings › Phone.
+- **An unlocked phone.** Once added, the page opens without Face ID each time, like a mail app. Whoever holds
+  it can also answer yes. Remove a lost phone in Settings › Phone.
 - **The page itself comes from the way in.** Tailscale owns the `ts.net` names. In theory it could get a certificate
   for yours and serve another page; that would show in the public certificate logs. With a proxy of your own it is
   whoever runs that.

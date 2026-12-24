@@ -42,6 +42,10 @@ only*). No answer is a no.
 payment, a permanent delete, a public post, writing over a file, or code Pilot can't read first. Settings › Asking first lists what you
 allowed, each with Remove.
 
+A phone you added can answer a question with *Do It* or *Don't*, not with Always Allow. The answer counts only for the
+question the phone shows (tests: *a phone answers the question it shows, and no other*, *an answer to an earlier
+question is not taken for this one*). See [phone.md](phone.md).
+
 ## The three modes
 
 The picker is beside the message box, and in Settings › Asking first.
