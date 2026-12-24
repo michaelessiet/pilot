@@ -1,0 +1,44 @@
+# Security
+
+Pilot controls a Mac with the rights of the person who runs it, so holes in it matter. Read
+[docs/safety.md](docs/safety.md) first: it lists what Pilot asks before doing, and the ways past those rules that
+are already known.
+
+## Reporting a problem
+
+Please don't open a public issue for something that could hurt people who use Pilot. On this repository's
+**Security** tab, choose **Report a vulnerability**. It opens a private thread with the maintainer.
+
+Say what an attacker controls, what they get, the commit (or version), and the shortest way to see it. The made-up
+Mac in `pilot/demo.uni` is often enough to show a hole in the rules without a real Mac or a model.
+
+**Take private things out of logs and screenshots.** `~/.pilot/pilot.log` holds what you said and what was on
+your screen.
+
+Pilot is one person's project at version 0.9. There is no promised response time and no bounty. Fixes go to
+`main`; older builds aren't patched.
+
+## What counts
+
+Most useful:
+
+- a page, mail, file or connector that makes Pilot send, delete, post or pay without a yes
+- a way to make Pilot answer a macOS prompt, run as root or change permissions
+- a secret that ends up in a file, the log, a prompt or on the screen
+- a way to reach the phone page without its key, or to say yes from it
+- a way for another program or user on the Mac to drive Pilot that it doesn't have already
+
+Already known, and welcome as ordinary issues or pull requests: another command line that `pilot/guard.uni` misses.
+
+## Things to know
+
+- `api_key`, `brave_key` and `remote_key` in `settings.toml` are kept as plain text. Connector tokens and a Claude
+  API key are kept in the login keychain.
+- The phone page (off by default) is plain HTTP on your network, with a key in its address. Use it only on a
+  network you trust.
+- The voice kit and the models are downloaded over HTTPS. The kit's version is pinned, but its files aren't checked
+  against a hash.
+- The hardened runtime is off, because Pilot loads a library that it downloads. That also means macOS doesn't stop
+  other code from being loaded into Pilot, which holds Accessibility.
+- With `PILOT_TEST_INJECT=1` in its environment, Pilot takes test speech and a pressed hotkey from files in `/tmp`.
+  Don't set it outside tests.

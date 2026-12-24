@@ -1,0 +1,492 @@
+// The frontier models as Pilot's planner (`agent.Brain`), through the agent programs on this
+// Mac (`providers`): Claude through Claude Code's print mode, Codex through its app-server.
+//
+// Pilot keeps the conversation itself (it trims and compacts it, `agent.trim`), so each round
+// is a request of its own: Pilot's instructions as the system prompt, and the conversation so
+// far in one message with the pictures of the latest look. Neither program keeps a session of
+// it (`--no-session-persistence`, an ephemeral thread). What the model writes streams back as
+// plan lines, read as they come, as a local model's are; what it thinks shows as it thinks.
+import encoding
+import fs
+import json
+import process
+import time
+import pilot.agent
+import pilot.agent.{Brain, Message}
+import pilot.providers
+import pilot.providers.{Codex}
+
+/// Said after the conversation: a frontier model answered a first question in plain words,
+/// not as a plan, and was asked three times more.
+pub const FORMAT = "(Reply only in Pilot's plan lines, as your instructions describe: the actions, say \"…\" for anything the user should hear, then done. Never plain prose.)"
+
+/// The longest a round may take, start to end.
+const ROUND_MS: i64 = 240000
+
+/// The conversation for a frontier model: Pilot's instructions, the conversation in one
+/// message (earlier turns marked, the latest as it is), and the latest turn's pictures.
+pub fn transcript(messages: [Message]): (String, String, List<String>) {
+    var system = String.new()
+    var last = -1
+    for i, m in messages {
+        if m.role == "system" {
+            system = if system.len > 0 { "{system}\n\n{m.content}" } else { m.content.copy() }
+        } else if m.role == "user" {
+            last = i
+        }
+    }
+    var text = String.new()
+    var earlier = String.new()
+    for i, m in messages {
+        if m.role == "system" || i >= last {
+            continue
+        }
+        earlier.push("[{if m.role == "assistant" { "You (Pilot)" } else { "User" }}]\n{m.content.trim()}\n\n")
+    }
+    if earlier.len > 0 {
+        text.push("The conversation so far, oldest first (your own replies are marked You):\n\n{earlier}[User, now]\n")
+    }
+    var images: List<String> = []
+    if last >= 0 {
+        // A reply of the model's after the latest message (a round that stopped part way) is
+        // part of now.
+        text.push(messages[last].content.trim())
+        for k in last + 1..messages.len {
+            if messages[k].role == "assistant" {
+                text.push("\n\n[You (Pilot), so far]\n{messages[k].content.trim()}")
+            }
+        }
+        for u in messages[last].images {
+            images.push(u.copy())
+        }
+        text.push("\n\n{FORMAT}")
+    }
+    return (system, text, images)
+}
+
+/// What to do about a provider's error, after it: sign in again in Terminal (Pilot never does),
+/// or wait for a usage limit. Empty for any other error.
+pub fn hint(why: str, login: str): String {
+    const w = why.to_lower()
+    if w.contains("authenticat") || w.contains("log in") || w.contains("login") || w.contains("401") || w.contains("unauthorized") || w.contains("not signed in") {
+        return ". Sign in again in Terminal ({login}), then Check Again in Settings, Providers.".copy()
+    }
+    if w.contains("usage limit") || w.contains("rate limit") || w.contains("429") || w.contains("quota") {
+        return ". That's the subscription's usage limit: wait for it to reset, or plan on this Mac for now.".copy()
+    }
+    return String.new()
+}
+
+/// A data URL's media type and its base64; None for one that isn't base64 data.
+pub fn data_url(u: str): (String, String)? {
+    if !u.starts_with("data:") {
+        return None
+    }
+    const semi = u.find(";base64,") ?? return None
+    return Some((u[5..semi].copy(), u[semi + 8..u.len].copy()))
+}
+
+/// Claude, through the installed Claude Code: `claude -p`, one run a round, its replies
+/// streamed as JSON lines. It runs with no tools, no MCP servers, none of the user's settings
+/// or skills, and in a folder of its own, so it only writes the plan.
+pub struct ClaudeCode implements Brain {
+    pub path: String = "claude"
+    /// The account's config folder (`CLAUDE_CONFIG_DIR`); empty for Claude Code's own.
+    pub config_dir: String = ""
+    /// The model, as Claude Code takes it (`opus`, `sonnet`, `haiku`, or a full name).
+    pub model: String = "sonnet"
+    /// How hard it thinks (`--effort`); empty for its own.
+    pub effort: String = ""
+    child: process.Child? = None
+    pending: String = ""
+    asked_ms: i64 = 0
+    first_ms: i64 = 0
+    ended: bool = false
+    streamed: bool = false
+    pub thought: String = ""
+    tokens_in: i64 = 0
+    tokens_out: i64 = 0
+    pub last_error: String = ""
+
+    /// The program's arguments for a round.
+    pub fn args(self, system: str): List<String> {
+        var a: List<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", self.model.copy(), "--system-prompt", system.copy(), "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"]
+        if self.effort.len > 0 {
+            a.push("--effort")
+            a.push(self.effort.copy())
+        }
+        return a
+    }
+
+    @blocking
+    pub fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        self.stop()
+        const (system, text, images) = transcript(messages)
+        var content = json.array()
+        var t = json.object()
+        t.set("type", json.text("text"))
+        t.set("text", json.text(text))
+        content.push(t)
+        for u in images {
+            const d = data_url(u) ?? continue
+            if d.1.len > 0 {
+                var src = json.object()
+                src.set("type", json.text("base64"))
+                src.set("media_type", json.text(d.0))
+                src.set("data", json.text(d.1))
+                var img = json.object()
+                img.set("type", json.text("image"))
+                img.set("source", src)
+                content.push(img)
+            }
+        }
+        var msg = json.object()
+        msg.set("role", json.text("user"))
+        msg.set("content", content)
+        var line = json.object()
+        line.set("type", json.text("user"))
+        line.set("message", msg)
+        const run = providers.run_folder("claude-run")
+        var child = providers.command(self.path, self.args(system), providers.claude_env(self.config_dir)).cwd(run).stdin(process.Stdio.Piped).stdout(process.Stdio.Piped).stderr(process.Stdio.Null).new_process_group().spawn()?
+        child.stdin.write_blocking("{line.to_json()}\n")?
+        child.stdin.close()
+        self.child = Some(child)
+        self.pending.clear()
+        self.thought.clear()
+        self.asked_ms = time.now_ms()
+        self.first_ms = 0
+        self.ended = false
+        self.streamed = false
+        self.last_error.clear()
+        return
+    }
+
+    @blocking
+    pub fn next(mut self): Result<String?> {
+        if self.ended {
+            return None
+        }
+        while true {
+            while const nl = self.pending.find("\n") {
+                const line = self.pending[0..nl].trim().copy()
+                self.pending = self.pending[nl + 1..self.pending.len].copy()
+                const m = json.parse(line).ok() ?? continue
+                const kind = m.get("type").as_text() ?? ""
+                if kind == "stream_event" {
+                    const e = m.get("event")
+                    if e.get("type").as_text() == Some("content_block_delta") {
+                        const d = e.get("delta")
+                        const dk = d.get("type").as_text() ?? ""
+                        if dk == "text_delta" {
+                            const piece = d.get("text").as_text() ?? ""
+                            if piece.len > 0 {
+                                if self.first_ms == 0 {
+                                    self.first_ms = time.now_ms() - self.asked_ms
+                                }
+                                self.streamed = true
+                                return Some(piece)
+                            }
+                        } else if dk == "thinking_delta" {
+                            self.thought.push(d.get("thinking").as_text() ?? "")
+                            return Some(String.new())
+                        }
+                    }
+                } else if kind == "assistant" && !self.streamed {
+                    // No pieces came (an older Claude Code): the whole reply at once.
+                    var whole = String.new()
+                    for b in m.get("message").items_of("content") {
+                        if b.get("type").as_text() == Some("text") {
+                            whole.push(b.get("text").as_text() ?? "")
+                        }
+                    }
+                    if whole.len > 0 {
+                        self.streamed = true
+                        if self.first_ms == 0 {
+                            self.first_ms = time.now_ms() - self.asked_ms
+                        }
+                        return Some(whole)
+                    }
+                } else if kind == "result" {
+                    self.ended = true
+                    const u = m.get("usage")
+                    self.tokens_in = (u.get("input_tokens").as_int() ?? 0) + (u.get("cache_read_input_tokens").as_int() ?? 0) + (u.get("cache_creation_input_tokens").as_int() ?? 0)
+                    self.tokens_out = u.get("output_tokens").as_int() ?? 0
+                    if m.get("is_error").as_bool() ?? false {
+                        const why = m.get("result").as_text() ?? (m.get("subtype").as_text() ?? "an error")
+                        self.last_error = why.copy()
+                        self.stop()
+                        return error("Claude Code: {why}{hint(why, "claude auth login")}")
+                    }
+                    self.stop()
+                    return None
+                }
+            }
+            const left = self.asked_ms + ROUND_MS - time.now_ms()
+            if left <= 0 {
+                self.stop()
+                return error("Claude Code didn't finish in {ROUND_MS / 1000} seconds")
+            }
+            const got = match self.child {
+                Some(c) => c.stdout.with_timeout(if left > 1000 { 1000 } else { left }).read_blocking().ok()
+                None => return None
+            }
+            if const bytes = got {
+                if bytes.len == 0 {
+                    self.ended = true
+                    self.stop()
+                    return error("Claude Code ended without an answer. Is it signed in? (Settings, Providers)")
+                }
+                self.pending.push(String.from_utf8_lossy(bytes))
+            }
+        }
+        return None
+    }
+
+    @blocking
+    pub fn stop(mut self) {
+        if const c = self.child {
+            _ = c.terminate_blocking(grace_ms: 500)
+        }
+        self.child = None
+    }
+
+    @blocking
+    pub fn warm(mut self, messages: [Message]) {}
+
+    pub fn prefetch(mut self, messages: [Message]) {}
+
+    pub fn stats(self): String {
+        var out = if self.first_ms > 0 { "model's first word {self.first_ms} ms" } else { String.new() }
+        if self.tokens_in > 0 {
+            out.push("{if out.len > 0 { " " } else { "" }}({self.tokens_in} tokens read, {self.tokens_out} written, Claude Code)")
+        }
+        return out
+    }
+
+    pub fn thought_so_far(self): String {
+        return self.thought.copy()
+    }
+}
+
+/// Codex, through its app-server: one server kept for as long as the brain is, a thread of its
+/// own each round (ephemeral: nothing is kept of it), with Pilot's instructions as the thread's
+/// own instructions, every tool off and any approval declined (`providers.Codex`).
+pub struct CodexAgent implements Brain {
+    pub path: String = "codex"
+    /// `CODEX_HOME`; empty for Codex's own.
+    pub home: String = ""
+    pub model: String = ""
+    pub effort: String = ""
+    server: Codex = Codex {}
+    thread: String = ""
+    turn: String = ""
+    asked_ms: i64 = 0
+    first_ms: i64 = 0
+    ended: bool = false
+    pub thought: String = ""
+    tokens_in: i64 = 0
+    tokens_out: i64 = 0
+
+    @blocking
+    fn ready(mut self): Result<void> {
+        if self.server.running() {
+            return
+        }
+        self.server.close()
+        self.server = Codex.start(self.path, self.home)?
+        return
+    }
+
+    @blocking
+    pub fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        self.stop()
+        self.ready()?
+        const (system, text, images) = transcript(messages)
+        const run = providers.run_folder("codex-run")
+        var features = json.object()
+        for f in providers.CODEX_OFF {
+            features.set(f, json.boolean(false))
+        }
+        var config = json.object()
+        config.set("features", features)
+        var p = json.object()
+        if self.model.len > 0 {
+            p.set("model", json.text(self.model))
+        }
+        p.set("cwd", json.text(run))
+        p.set("approvalPolicy", json.text("untrusted"))
+        p.set("sandbox", json.text("read-only"))
+        p.set("ephemeral", json.boolean(true))
+        p.set("baseInstructions", json.text(system))
+        p.set("developerInstructions", json.text(""))
+        p.set("config", config)
+        const started = self.server.request("thread/start", p, 30000)?
+        self.thread = started.get("thread").get("id").as_text() ?? return error("Codex gave no thread")
+        var input = json.array()
+        var t = json.object()
+        t.set("type", json.text("text"))
+        t.set("text", json.text(text))
+        input.push(t)
+        for k, u in images {
+            const d = data_url(u) ?? continue
+            const bytes = encoding.base64_decode(d.1) ?? continue
+            const file = "{run}/picture-{k}.{if d.0.contains("png") { "png" } else { "jpg" }}"
+            match fs.write_bytes(file, bytes) {
+                Ok(_) => {
+                    var img = json.object()
+                    img.set("type", json.text("localImage"))
+                    img.set("path", json.text(file))
+                    input.push(img)
+                }
+                Err(_) => {}
+            }
+        }
+        var tp = json.object()
+        tp.set("threadId", json.text(self.thread))
+        tp.set("input", input)
+        if self.effort.len > 0 {
+            tp.set("effort", json.text(self.effort))
+        }
+        self.asked_ms = time.now_ms()
+        const turn = self.server.request("turn/start", tp, 30000)?
+        self.turn = turn.get("turn").get("id").as_text() ?? ""
+        self.first_ms = 0
+        self.ended = false
+        self.thought.clear()
+        return
+    }
+
+    @blocking
+    pub fn next(mut self): Result<String?> {
+        if self.ended {
+            return None
+        }
+        while true {
+            const left = self.asked_ms + ROUND_MS - time.now_ms()
+            if left <= 0 {
+                self.stop()
+                return error("Codex didn't finish in {ROUND_MS / 1000} seconds")
+            }
+            var got: json.Value? = None
+            if self.server.events.len > 0 {
+                got = Some(self.server.events.remove(0))
+            } else {
+                got = match self.server.read(if left > 1000 { 1000 } else { left }) {
+                    Ok(m) => m
+                    Err(e) => {
+                        self.ended = true
+                        self.server.close()
+                        return error(e.message.copy())
+                    }
+                }
+            }
+            const m = got ?? continue
+            const method = m.get("method").as_text() ?? continue
+            const p = m.get("params")
+            // Another thread's (one stopped before) is not this round's.
+            if const tid = p.get("threadId").as_text() {
+                if tid != self.thread {
+                    continue
+                }
+            }
+            if method == "item/agentMessage/delta" {
+                const piece = p.get("delta").as_text() ?? ""
+                if piece.len > 0 {
+                    if self.first_ms == 0 {
+                        self.first_ms = time.now_ms() - self.asked_ms
+                    }
+                    return Some(piece)
+                }
+            } else if method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/textDelta" {
+                self.thought.push(p.get("delta").as_text() ?? "")
+                return Some(String.new())
+            } else if method == "thread/tokenUsage/updated" {
+                const u = p.get("tokenUsage").get("last")
+                self.tokens_in = u.get("inputTokens").as_int() ?? self.tokens_in
+                self.tokens_out = u.get("outputTokens").as_int() ?? self.tokens_out
+            } else if method == "error" {
+                if !(p.get("willRetry").as_bool() ?? false) {
+                    self.ended = true
+                    const why = p.get("error").get("message").as_text() ?? "an error"
+                    return error("Codex: {why}{hint(why, "codex login")}")
+                }
+            } else if method == "turn/completed" {
+                self.ended = true
+                self.turn.clear()
+                const turn = p.get("turn")
+                if turn.get("status").as_text() == Some("failed") {
+                    return error("Codex: {turn.get("error").get("message").as_text() ?? "the turn failed"}")
+                }
+                return None
+            }
+        }
+        return None
+    }
+
+    @blocking
+    pub fn stop(mut self) {
+        if self.turn.len > 0 {
+            var p = json.object()
+            p.set("threadId", json.text(self.thread))
+            p.set("turnId", json.text(self.turn))
+            _ = self.server.request("turn/interrupt", p, 5000)
+            self.turn.clear()
+        }
+    }
+
+    @blocking
+    pub fn warm(mut self, messages: [Message]) {
+        // Started ahead, so the first command doesn't wait for the server.
+        _ = self.ready()
+    }
+
+    pub fn prefetch(mut self, messages: [Message]) {}
+
+    pub fn stats(self): String {
+        var out = if self.first_ms > 0 { "model's first word {self.first_ms} ms" } else { String.new() }
+        if self.tokens_in > 0 {
+            out.push("{if out.len > 0 { " " } else { "" }}({self.tokens_in} tokens read, {self.tokens_out} written, Codex)")
+        }
+        return out
+    }
+
+    pub fn thought_so_far(self): String {
+        return self.thought.copy()
+    }
+}
+
+test "the conversation is one message, the earlier turns marked, the latest look's pictures with it" {
+    const msgs: List<Message> = [
+        Message { role: "system", content: "You plan." },
+        Message { role: "user", content: "Screen: a\nCommand: open Mail" },
+        Message { role: "assistant", content: "open \"Mail\"\ndone" },
+        Message { role: "user", content: "Screen: b\nCommand: what's new?", images: ["data:image/png;base64,AAAA"] },
+    ]
+    const (system, text, images) = transcript(msgs)
+    assert system == "You plan."
+    assert text == "The conversation so far, oldest first (your own replies are marked You):\n\n[User]\nScreen: a\nCommand: open Mail\n\n[You (Pilot)]\nopen \"Mail\"\ndone\n\n[User, now]\nScreen: b\nCommand: what's new?\n\n{FORMAT}"
+    assert images == ["data:image/png;base64,AAAA"]
+    // The first command alone is just itself; a round asked again carries what was written.
+    const (_, first, none) = transcript([msgs[0].copy(), msgs[1].copy()])
+    assert first == "Screen: a\nCommand: open Mail\n\n{FORMAT}" && none.len == 0
+    const (_, again, _) = transcript([msgs[0].copy(), msgs[1].copy(), msgs[2].copy(), Message { role: "user", content: "That didn't go as planned." }])
+    assert again.ends_with("[User, now]\nThat didn't go as planned.\n\n{FORMAT}")
+    assert data_url("data:image/jpeg;base64,QUJD") == Some(("image/jpeg".copy(), "QUJD".copy())) && data_url("https://x") == None
+}
+
+test "Claude Code is run with no tools, MCP servers or settings of its own" {
+    const c = ClaudeCode { path: "/opt/homebrew/bin/claude", model: "opus", effort: "high" }
+    const a = c.args("You plan.")
+    assert a.contains("--no-session-persistence") && a.contains("--strict-mcp-config") && a.contains("--disable-slash-commands")
+    var i = 0
+    while a[i] != "--tools" {
+        i += 1
+    }
+    assert a[i + 1] == "" && a[a.len - 2] == "--effort" && a[a.len - 1] == "high"
+}
+
+test "a provider's sign-in and limit errors say what to do" {
+    assert hint("Failed to authenticate: OAuth session expired", "claude auth login") == ". Sign in again in Terminal (claude auth login), then Check Again in Settings, Providers."
+    assert hint("You've hit your usage limit", "codex login").starts_with(". That's the subscription's usage limit")
+    assert hint("model not found", "codex login") == ""
+}

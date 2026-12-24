@@ -1,0 +1,1039 @@
+// This Mac: the front window read through the Accessibility API, and actions done through it
+// or as mouse and keyboard events.
+//
+// Both need the permission in System Settings, Privacy & Security, Accessibility: for the
+// terminal when run with `uni run`, for Pilot.app when built as an app.
+@experimental import accessibility
+@experimental import input
+@experimental import screen
+import date
+import file
+import fs
+import os
+import process
+import pilot.providers
+@experimental import signal
+import time
+import pilot.apps
+import pilot.context
+import pilot.front
+import pilot.native
+import pilot.front.{Candidate, Shown}
+import pilot.agent
+import pilot.agent.{Desktop, Shell}
+import pilot.overlay
+import pilot.overlay.{Mark, Overlay}
+import pilot.plan
+import pilot.plan.{Act}
+import pilot.screen.{Node, Rect, Screen}
+
+/// Containers that say nothing themselves: left out of the outline, with what they hold
+/// lifted a level.
+const QUIET: [str; 9] = ["AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXLayoutItem", "AXUnknown", "AXGrowArea", "AXMatte", "AXRuler"]
+
+/// Roles pressed by their own action (`AXPress`) rather than a click where they are: asking
+/// each element what it can do would double the time a look takes, so the role decides, and a
+/// press that fails is a click.
+const PRESSED: [str; 11] = ["AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle", "AXTab", "AXComboBox"]
+
+pub struct Mac implements Desktop {
+    /// How deep and how many elements a look reads. Web pages and Electron apps (Slack,
+    /// Discord, VS Code) nest their elements deeply: a row of Slack's sidebar is some thirty
+    /// levels down, most of them groups that the outline leaves out.
+    pub max_depth: i64 = 40
+    pub max_nodes: i64 = 3000
+    /// How long to wait for an app's answer before giving up on it, in milliseconds: for the
+    /// first questions (which app, which window), and then for reading the window.
+    pub ask_ms: i64 = 700
+    pub timeout_ms: i64 = 2000
+    /// How long an app that didn't answer is passed over, in milliseconds.
+    pub silent_ms: i64 = 30000
+    /// Apps that didn't answer lately, with when to try them again.
+    silent: Map<i64, i64> = Map<i64, i64>.new()
+    /// The command line running (`run_start`), and what it has printed so far.
+    job: process.Child? = None
+    job_out: String = ""
+    /// The app read in place of the one in front, when it didn't answer: brought to the front
+    /// before anything is clicked or typed, so the keys go where the model meant them.
+    stand_in: i64 = 0
+    stand_in_name: String = ""
+    /// The elements of the latest look, by path, to act on.
+    elements: Map<String, accessibility.Element> = Map<String, accessibility.Element>.new()
+    /// The windows of the app read, as the outline numbers them (`w1`, `w2`...): in an order
+    /// kept from look to look (`front.window_order`), by their titles in `window_titles`, for
+    /// the app `read_pid`.
+    windows: List<accessibility.Element> = []
+    window_titles: List<String> = []
+    this_window: i64 = 0
+    read_pid: i64 = 0
+    /// The apps already asked to build their whole tree (Electron apps, Chromium browsers).
+    asked: Set<i64> = Set<i64>.new()
+    /// The clear window above everything that Pilot draws its rings, arrows and notes on.
+    marks: Overlay = Overlay {}
+    /// Told true just before Pilot clicks or types in an app and false just after, for the
+    /// floating chat: it lets that app have the keys for the step, and takes them back.
+    pub lend_keys: Channel<bool>? = None
+    /// Whether Pilot's floating chat was on screen at the last look: its keys and text then go
+    /// to the app read alone (`keys_to`), and the chat keeps the keys you type with.
+    panel_up: bool = false
+    /// The apps installed, read once; the default browser, read once; the recent files, read
+    /// again after a minute.
+    apps_seen: List<String> = []
+    browser: String = ""
+    browser_read: bool = false
+    recent: List<context.Recent> = []
+    recent_ms: i64 = 0
+
+    /// Whether this program may read and act on other apps; with `ask`, shows the system's
+    /// dialog that leads to the setting when it may not.
+    pub fn allowed(ask: bool = false): bool {
+        if !accessibility.available() {
+            return false
+        }
+        if accessibility.is_trusted() {
+            return true
+        }
+        if ask {
+            _ = accessibility.ask_trust()
+        }
+        return false
+    }
+
+    /// Reads the app in front, and when it doesn't answer (some apps never answer the
+    /// Accessibility API, or take too long), the next app with a window, front to back, saying
+    /// which in the screen's note.
+    @blocking
+    pub fn look(mut self): Result<Screen> {
+        if !accessibility.is_trusted() {
+            return error("Pilot isn't allowed to use Accessibility yet: turn it on in System Settings, Privacy & Security, Accessibility")
+        }
+        const now = time.now_ms()
+        var silent: List<i64> = []
+        for pid, until in self.silent {
+            if until > now {
+                silent.push(pid)
+            }
+        }
+        var shown: List<Shown> = []
+        for w in screen.windows() {
+            // A prompt from macOS (a permission, a password) floats over the apps, above the
+            // windows Pilot reads (it isn't at their level), and a click meant for the app
+            // under it could answer it. While one is on screen, it is what Pilot reads, and
+            // the agent leaves it to the person (`agent.is_system_prompt`).
+            if agent.is_system_prompt(w.app) && w.frame.width >= 40 && w.frame.height >= 40 {
+                return Screen { app: w.app.copy(), window: w.title.copy() }
+            }
+            shown.push(Shown { pid: w.pid, app: w.app.copy(), layer: w.layer, width: w.frame.width, height: w.frame.height })
+        }
+        var focused: Candidate? = None
+        var why = String.new()
+        // With Pilot's own window in front, the system asks Pilot itself which app that is, on
+        // this thread, which isn't its window's: it isn't asked then (Pilot is left out anyway).
+        // Nor with Pilot's floating panel up, which may hold the keys over the app in front.
+        self.panel_up = mine_floating(shown)
+        if !mine_in_front(shown) && !self.panel_up {
+            const everyone = accessibility.system_wide()
+            everyone.set_timeout_ms(self.ask_ms)
+            match everyone.element("AXFocusedApplication") {
+                Ok(app) => {
+                    app.set_timeout_ms(self.ask_ms)
+                    const pid = app.pid() ?? 0
+                    focused = Some(Candidate { pid: pid, app: (app.title() ?? "").copy() })
+                }
+                Err(e) => why = "the app in front didn't say which it is ({e.message})"
+            }
+        } else {
+            focused = Some(Candidate { pid: signal.pid(), app: "Pilot" })
+        }
+        const tries = front.order(focused, shown, signal.pid(), silent)
+        var skipped: List<String> = []
+        for c in tries {
+            match self.read(c) {
+                Ok(s) => {
+                    native.screen_hint(c.pid)
+                    var seen = s
+                    seen.note = front.note(skipped, seen.app)
+                    self.stand_in = if skipped.len > 0 || front.needs_raise(focused, c.pid) { c.pid } else { 0 }
+                    self.stand_in_name = seen.app.copy()
+                    return seen
+                }
+                Err(e) => {
+                    self.silent[c.pid] = now + self.silent_ms
+                    skipped.push(c.app.copy())
+                    why = "{if c.app.len > 0 { c.app.copy() } else { "an app".copy() }} didn't answer ({e.message})"
+                }
+            }
+        }
+        // Nothing open (every app hidden or closed): the desktop, empty, is the screen; an app
+        // can still be opened from it. Every command failed here before.
+        if tries.len == 0 {
+            self.stand_in = 0
+            return Screen { app: "Desktop", window: "(no window)", note: "No app has a window open." }
+        }
+        if why.len == 0 {
+            why = "no app has a window open"
+        }
+        return error("I couldn't read any app: {why}")
+    }
+
+    /// Reads one app's front window, or errors when the app doesn't answer.
+    @blocking
+    fn read(mut self, c: Candidate): Result<Screen> {
+        const app = accessibility.application(c.pid)
+        app.set_timeout_ms(self.ask_ms)
+        // Electron apps and Chromium browsers build their tree only when asked, and the first
+        // look after asking may find it nearly empty: it is read again a few times while it fills.
+        const first = self.asked.insert(c.pid)
+        if first {
+            _ = app.enable_full_tree()
+        }
+        const name = match app.title() {
+            Ok(t) => if t.len > 0 { t } else { c.app.copy() }
+            Err(e) => {
+                if front.is_silent(e.message) {
+                    return Err(e)
+                }
+                c.app.copy()
+            }
+        }
+        var s = Screen { app: name }
+        self.elements.clear()
+        const window = match app.element("AXFocusedWindow") {
+            Ok(w) => w
+            Err(e) => {
+                if front.is_silent(e.message) {
+                    return Err(e)
+                }
+                // No window in focus: the app's first window, or none (the Finder's desktop, an
+                // app with all windows closed).
+                const all = app.elements("AXWindows") ?? []
+                if all.len == 0 {
+                    s.window = "(no window)"
+                    return s
+                }
+                all[0].copy()
+            }
+        }
+        window.set_timeout_ms(self.timeout_ms)
+        // All of the app's windows, numbered the same way from one look to the next, so that
+        // "the other window" means something and a window brought forward keeps its number.
+        var front_first: List<accessibility.Element> = [window.copy()]
+        for w in app.elements("AXWindows") ?? [] {
+            if !w.is_same(window) && (w.role() ?? "") == "AXWindow" {
+                front_first.push(w.copy())
+            }
+        }
+        if c.pid != self.read_pid {
+            self.window_titles.clear()
+        }
+        self.read_pid = c.pid
+        var titles: List<String> = []
+        for w in front_first {
+            titles.push((w.title() ?? "").copy())
+        }
+        const order = front.window_order(titles, mut self.window_titles)
+        self.windows.clear()
+        var named: List<String> = []
+        for (at, i) in order.iter().enumerate() {
+            self.windows.push(front_first[i].copy())
+            named.push(titles[i].copy())
+            if i == 0 {
+                self.this_window = at
+            }
+        }
+        var tries = if first { 4 } else { 1 }
+        while true {
+            const root = window.snapshot(max_depth: self.max_depth, max_nodes: self.max_nodes, actions: false)?
+            s.window = if root.title.len > 0 { root.title.copy() } else { s.app.copy() }
+            s.windows = named.copy()
+            s.this_window = self.this_window
+            if self.this_window < s.windows.len {
+                s.windows[self.this_window] = s.window.copy()
+            }
+            s.nodes.clear()
+            self.elements.clear()
+            var taken = Map<String, i64>.new()
+            self.add(root, "", 0, mut s, mut taken, true)
+            tries -= 1
+            if tries <= 0 || s.nodes.len >= 25 {
+                break
+            }
+            time.sleep_blocking(300)
+        }
+        return s
+    }
+
+    /// Adds an element and those inside it to the screen, with paths from the window down.
+    fn add(mut self, n: accessibility.Node, parent: str, depth: i64, mut s: Screen, mut taken: Map<String, i64>, is_root: bool) {
+        const quiet = !is_root && is_quiet(n)
+        var path = String.new()
+        var d = depth
+        if quiet {
+            path = parent.copy()
+        } else {
+            const role = short_role(n)
+            var name = if n.identifier.len > 0 { n.identifier.copy() } else if n.title.len > 0 { n.title.copy() } else if n.description.len > 0 { n.description.copy() } else { String.new() }
+            if name.len > 40 {
+                name = name[0..byte_floor(name, 40)].copy()
+            }
+            path = if is_root { "window".copy() } else { "{parent}/{role}:{name}" }
+            // Two elements with the same role and name in one place get numbers after the first.
+            taken.get_or_insert(path.copy(), 0) += 1
+            const seen = taken[path]
+            if seen > 1 {
+                path = "{path}#{seen}"
+            }
+            var node = Node { role: role, path: path.copy(), depth: depth, enabled: n.is_enabled, focused: n.is_focused }
+            const text_like = n.role == "AXStaticText" || n.role == "AXHeading"
+            node.title = if n.title.len > 0 { n.title.copy() } else if n.description.len > 0 { n.description.copy() } else if text_like { n.value.copy() } else { String.new() }
+            if !text_like {
+                node.value = n.value.copy()
+            }
+            if const f = n.frame {
+                node.frame = Rect { x: f.x, y: f.y, w: f.width, h: f.height }
+            }
+            node.pressable = PRESSED.contains(n.role.copy())
+            node.url = n.url.copy()
+            node.busy = n.is_busy
+            // Text with nothing in it, and images with no name, tell the model nothing.
+            const empty = node.title.len == 0 && node.value.len == 0
+            if !(empty && (n.role == "AXStaticText" || n.role == "AXImage")) {
+                self.elements[path.copy()] = n.element.copy()
+                s.nodes.push(node)
+            }
+            d = depth + 1
+        }
+        for c in n.children {
+            self.add(c, path, d, mut s, mut taken, false)
+        }
+    }
+
+    /// Where Pilot's keys go: with the floating chat up, to the app read alone, so that the
+    /// chat keeps the keys you type with and Pilot's never land in its box; else (0) to the
+    /// app in front, as yours do.
+    fn keys_to(self): i64 {
+        return if self.panel_up && self.read_pid > 0 { self.read_pid } else { 0 }
+    }
+
+    /// Does `act`; a click or keys go to the app with the floating chat's keys lent to it
+    /// (`lend_keys`) for the step alone.
+    @blocking
+    pub fn act(mut self, act: Act, node: Node?): Result<void> {
+        const lend = touches(act) && self.lend_keys != None
+        if lend {
+            if const c = self.lend_keys {
+                c.send(true)
+            }
+        }
+        const done = self.act_now(act, node)
+        if lend {
+            if const c = self.lend_keys {
+                c.send(false)
+            }
+        }
+        return done
+    }
+
+    @blocking
+    fn act_now(mut self, act: Act, node: Node?): Result<void> {
+        const el = if const n = node { self.elements.get(n.path)?.copy() } else { None }
+        // What Pilot does with the mouse and keys isn't the user taking over.
+        if touches(act) {
+            native.own_input()
+        }
+        // Opening an app, a page or a file brings what it opens forward, and the next keys are
+        // for that: not for the app read from behind Pilot's window before (they went to
+        // Finder after "open Brave", raised again for them).
+        match act {
+            Open(_) | Url(_) | File(_) => self.stand_in = 0
+            _ => {}
+        }
+        if self.stand_in > 0 && touches(act) {
+            // The app read wasn't the one in front: bring it forward so the click or the keys
+            // reach it.
+            _ = accessibility.application(self.stand_in).set("AXFrontmost", accessibility.Value.Flag(true))
+            _ = self.wait_for(self.stand_in_name, pid: self.stand_in)
+        }
+        match act {
+            Click(_) => {
+                const n = node ?? return error("nothing to click")
+                if n.pressable {
+                    if const e = el {
+                        if e.press().is_ok() {
+                            return
+                        }
+                    }
+                }
+                input.click(n.frame.center_x(), n.frame.center_y())
+            }
+            DoubleClick(_) => {
+                const n = node ?? return error("nothing to click")
+                input.double_click(n.frame.center_x(), n.frame.center_y())
+            }
+            RightClick(_) => {
+                const n = node ?? return error("nothing to click")
+                if const e = el {
+                    if e.perform("AXShowMenu").is_ok() {
+                        return
+                    }
+                }
+                input.right_click(n.frame.center_x(), n.frame.center_y())
+            }
+            Type(_, text) => {
+                if const n = node {
+                    // Focus the field: by the Accessibility API, or a click where it is.
+                    var focused = false
+                    if const e = el {
+                        focused = e.focus().is_ok()
+                    }
+                    if !focused {
+                        input.click(n.frame.center_x(), n.frame.center_y())
+                    }
+                    time.sleep_blocking(60)
+                    // A one-line field is replaced; a text area is typed into where the caret is.
+                    if n.role != "text area" {
+                        input.press("cmd+a", to: self.keys_to())?
+                    }
+                }
+                input.type_text(text, to: self.keys_to())
+            }
+            Key(k) => input.press(key_name(k), to: self.keys_to())?
+            Open(heard) => {
+                // "my browser": the one you have open, else the default.
+                if apps.means_browser(heard) {
+                    const b = self.your_browser()
+                    if b.len == 0 {
+                        return error("I don't know which browser you use")
+                    }
+                    const o = process.command("open", ["-a", b]).output_blocking()?
+                    if !o.status.is_success() {
+                        return error("{b} didn't open")
+                    }
+                    _ = self.wait_for(b)
+                    return
+                }
+                // "open downloads": a folder in your home, in Finder.
+                if const folder = context.home_folder(heard) {
+                    if apps.match_app(heard, self.installed()) == None {
+                        const home = os.home() ?? return error("I can't find your home folder")
+                        const path = if folder.len > 0 { "{home}/{folder}" } else { home.copy() }
+                        _ = process.command("open", [path]).output_blocking()?
+                        _ = self.wait_for("Finder")
+                        return
+                    }
+                }
+                // Speech gets app names wrong ("open eye message") and people say short names
+                // ("open Brave"), so the name is matched against the apps installed.
+                const app = apps.match_app(heard, self.installed()) ?? heard.copy()
+                // An app that has no window yet is most likely starting: it is given longer to
+                // come up (an Electron app takes seconds), and when it still hasn't, the model
+                // is told so. Told only "the screen did not change", it said Hoppscotch wasn't
+                // installed.
+                const running = self.has_window_of(app)
+                const o = process.command("open", ["-a", app]).output_blocking()?
+                if !o.status.is_success() {
+                    return error("there is no app called {heard}")
+                }
+                if !self.wait_for(app, ms: if running { 2000 } else { 8000 }) && !running {
+                    return error("{app} is installed and starting, but no window of it has come up yet: wait, then look again")
+                }
+            }
+            Screenshot(what) => {
+                // Taken here, as ⇧⌘3 does, rather than the screenshot tool opened for the user
+                // to finish. macOS asks once whether Pilot may record the screen: that prompt
+                // is the user's, and until they allow it screencapture fails.
+                var args: List<String> = ["-x"]
+                if what.contains("window") {
+                    const id = top_window_id() ?? return error("there is no window in front to take")
+                    args.push("-o")
+                    args.push("-l{id}")
+                }
+                const to_clipboard = what.contains("copy") || what.contains("clipboard")
+                const path = screenshot_path()
+                if to_clipboard {
+                    args.push("-c")
+                } else {
+                    args.push(path.copy())
+                }
+                const o = process.command("screencapture", args).output_blocking()?
+                if !o.status.is_success() || (!to_clipboard && !fs.exists(path)) {
+                    return error("the screenshot wasn't taken: Pilot may not be allowed to record the screen yet (System Settings, Privacy & Security, Screen & System Audio Recording)")
+                }
+            }
+            File(name) => {
+                const path = self.find_file(name) ?? return error("I couldn't find a file called {name}")
+                const o = process.command("open", [path]).output_blocking()?
+                if !o.status.is_success() {
+                    return error("{name} didn't open")
+                }
+            }
+            Url(u) => {
+                if !u.starts_with("https://") && !u.starts_with("http://") {
+                    return error("only web links open: {u}")
+                }
+                // In the browser you have open, front to back; else the Mac's default browser.
+                var open_apps: List<String> = []
+                for w in screen.windows() {
+                    if w.layer == 0 && !open_apps.contains(w.app.copy()) {
+                        open_apps.push(w.app.copy())
+                    }
+                }
+                if const b = apps.open_browser(open_apps) {
+                    const o = process.command("open", ["-a", b, u]).output_blocking()?
+                    if o.status.is_success() {
+                        _ = self.wait_for(b)
+                        return
+                    }
+                }
+                _ = process.command("open", [u]).output_blocking()?
+            }
+            Window(t) => {
+                const w = self.window_named(t) ?? return error("there is no window \"{t}\": the app has {self.windows.len}")
+                _ = w.set("AXMinimized", accessibility.Value.Flag(false))
+                _ = w.raise()
+                _ = w.set("AXMain", accessibility.Value.Flag(true))
+                if self.read_pid > 0 {
+                    _ = accessibility.application(self.read_pid).set("AXFrontmost", accessibility.Value.Flag(true))
+                }
+            }
+            Scroll(_, down, amount) => {
+                // A scroll goes to what is under the pointer: an element's middle, or with none
+                // named, the middle of the window in front. Left where it was, "scroll up"
+                // scrolled whatever the pointer happened to be over (Pilot's own window, another
+                // app's), and the window asked about didn't move.
+                if const n = node {
+                    // The middle of what shows of it: a long document's text area is taller
+                    // than its window, and its own middle was off the screen, where the wheel
+                    // scrolled nothing (a saved "scroll down" in TextEdit didn't move).
+                    var x = n.frame.center_x()
+                    var y = n.frame.center_y()
+                    if const f = top_window_frame() {
+                        const left = if n.frame.x > f.x { n.frame.x } else { f.x }
+                        const top = if n.frame.y > f.y { n.frame.y } else { f.y }
+                        const right = if n.frame.x + n.frame.w < f.x + f.width { n.frame.x + n.frame.w } else { f.x + f.width }
+                        const bottom = if n.frame.y + n.frame.h < f.y + f.height { n.frame.y + n.frame.h } else { f.y + f.height }
+                        if right > left && bottom > top {
+                            x = (left + right) / 2
+                            y = (top + bottom) / 2
+                        }
+                    }
+                    input.move_mouse(x, y)
+                } else if const f = top_window_frame() {
+                    input.move_mouse(f.x + f.width / 2, f.y + f.height / 2)
+                }
+                // The wheel goes where the pointer is once the window under it is known: sent at
+                // once, the first scroll of a saved skill, done as the command was typed, was lost.
+                time.sleep_blocking(80)
+                // Down is towards the end: negative, as `input.scroll` takes it. It was the other
+                // way round, so "scroll up" went down (by pixels, until uni-lang #133).
+                input.scroll(if down { -amount } else { amount })
+            }
+            Show(_, label) => {
+                const n = node ?? return error("nothing to show")
+                self.marks.show(Mark.Ring(n.frame.x, n.frame.y, n.frame.w, n.frame.h, label.copy()))?
+            }
+            Point(_, label) => {
+                const n = node ?? return error("nothing to point at")
+                const tip = arrow_tail(n.frame)
+                self.marks.show(Mark.Arrow(tip.0, tip.1, tip.2, tip.3))?
+                if !label.is_empty() {
+                    self.marks.show(Mark.Note(tip.0, tip.1 + 12, label.copy()))?
+                }
+            }
+            Note(_, text) => {
+                if const n = node {
+                    self.marks.show(Mark.Note(n.frame.x, n.frame.y + n.frame.h + 10, text.copy()))?
+                } else {
+                    self.marks.show(Mark.Note(60, 60, text.copy()))?
+                }
+            }
+            Clear => self.marks.clear()
+            Caption(text) => self.marks.show(Mark.Caption(text.copy()))?
+            Drag(from, to) => {
+                // The agent gives both ends as places on the screen, in points.
+                const (x0, y0) = plan.point(from) ?? return error("nowhere to drag from")
+                const (x1, y1) = plan.point(to) ?? return error("nowhere to drag to")
+                input.drag_blocking(x0 as f64, y0 as f64, x1 as f64, y1 as f64)
+                // The drag took a moment: what follows it is still Pilot's own.
+                native.own_input()
+            }
+            Hold(k, ms) => {
+                const (code, mods) = input.parse_shortcut(key_name(k))?
+                input.key_down(code, mods, to: self.keys_to())
+                // Held in short stretches, so that the hold is known to be Pilot's own all
+                // through it, and never outlasts what was asked by much.
+                var left = ms
+                while left > 0 {
+                    const part = if left > 200 { 200 } else { left }
+                    time.sleep_blocking(part)
+                    native.own_input()
+                    left -= part
+                }
+                input.key_up(code, mods, to: self.keys_to())
+            }
+            _ => {}
+        }
+        return
+    }
+
+    /// Runs a command line in zsh as a login shell (so the PATH is the user's, Homebrew and
+    /// all), in the home folder, with no input, in a process group of its own so that what it
+    /// starts is stopped with it at the time limit.
+    @blocking
+    pub fn run_start(mut self, command: str): Result<void> {
+        // What it opens comes forward, and the next keys are for that (as with `open`).
+        self.stand_in = 0
+        self.run_stop()
+        // In the account's own home folder (`providers.account_home`), whatever HOME Pilot was
+        // started with: "~/Downloads" is the user's Downloads.
+        const home = providers.account_home()
+        // Its errors with its output, in the order they came, so that what was printed before
+        // a stop is all there.
+        self.job = Some(process.command("/bin/zsh", ["-lc", "exec 2>&1\n{command}"]).cwd(home).env("HOME", home).stdin(process.Stdio.Null).stdout(process.Stdio.Piped).new_process_group().spawn()?)
+        self.job_out.clear()
+        return
+    }
+
+    @blocking
+    pub fn run_poll(mut self, ms: i64): Result<Shell> {
+        const c = self.job ?? return Shell { code: -1, out: self.job_out.copy() }
+        const until = time.now_ms() + ms
+        while true {
+            const left = until - time.now_ms()
+            match c.stdout.with_timeout(if left > 0 { left } else { 1 }).read_blocking() {
+                Ok(bytes) => {
+                    if bytes.len == 0 {
+                        // Its output closed: it has ended, or is ending.
+                        const status = c.wait_blocking()?
+                        self.job = None
+                        return Shell { code: status.code, out: self.job_out.copy() }
+                    }
+                    self.job_out.push(String.from_utf8_lossy(bytes))
+                }
+                Err(_) => {}
+            }
+            if time.now_ms() >= until {
+                break
+            }
+        }
+        return Shell { out: self.job_out.copy(), ended: false }
+    }
+
+    @blocking
+    pub fn run_stop(mut self) {
+        if const c = self.job {
+            _ = c.terminate_blocking(grace_ms: 500)
+        }
+        self.job = None
+    }
+
+    /// The window a `window` action names: `w2`, or text in its title.
+    @blocking
+    fn window_named(self, t: str): accessibility.Element? {
+        if plan.is_window(t) {
+            const n = i64.parse(t[1..t.len]) ?? 0
+            return if n >= 1 && n <= self.windows.len { Some(self.windows[n - 1].copy()) } else { None }
+        }
+        const want = t.to_lower()
+        for w in self.windows {
+            if (w.title() ?? "").to_lower().contains(want) {
+                return w.copy()
+            }
+        }
+        return None
+    }
+
+    /// The Mac beyond the front window, for the model: the apps open front to back with their
+    /// windows, the browser, the files touched lately.
+    @blocking
+    pub fn about(mut self): String {
+        var open: List<context.Open> = []
+        for w in screen.windows() {
+            if w.layer != 0 || w.app.len == 0 {
+                continue
+            }
+            var found = false
+            for i in 0..open.len {
+                if open[i].app == w.app {
+                    found = true
+                    if w.title.len > 0 {
+                        open[i].titles.push(w.title.copy())
+                    }
+                }
+            }
+            if !found && open.len < 8 {
+                var titles: List<String> = []
+                if w.title.len > 0 {
+                    titles.push(w.title.copy())
+                }
+                open.push(context.Open { app: w.app.copy(), titles: titles })
+            }
+        }
+        const now = time.now_ms()
+        if now - self.recent_ms > 60000 {
+            self.recent = context.recent(os.home() ?? "", now)
+            self.recent_ms = now
+        }
+        return context.line(open, self.default_browser(), self.recent, now)
+    }
+
+    /// The apps installed, read once.
+    @blocking
+    pub fn installed(mut self): List<String> {
+        if self.apps_seen.len == 0 {
+            self.apps_seen = apps.installed()
+        }
+        return self.apps_seen.copy()
+    }
+
+    /// The Mac's default browser, by name; empty when it can't be told.
+    @blocking
+    fn default_browser(mut self): String {
+        if !self.browser_read {
+            self.browser_read = true
+            const out = process.command("defaults", ["read", "com.apple.LaunchServices/com.apple.launchservices.secure", "LSHandlers"]).output_blocking()
+            const id = if const o = out.ok() { context.default_browser_id(o.text()) } else { String.new() }
+            self.browser = if id.len == 0 { "Safari".copy() } else { context.browser_name(id) }
+        }
+        return self.browser.copy()
+    }
+
+    /// The browser to open for "my browser": the first one with a window open, else the
+    /// default.
+    @blocking
+    fn your_browser(mut self): String {
+        var open_apps: List<String> = []
+        for w in screen.windows() {
+            if w.layer == 0 && !open_apps.contains(w.app.copy()) {
+                open_apps.push(w.app.copy())
+            }
+        }
+        if const b = apps.open_browser(open_apps) {
+            return b
+        }
+        return self.default_browser()
+    }
+
+    /// The file `name` names, through Spotlight in your home: the newest of those whose name
+    /// holds it.
+    @blocking
+    fn find_file(self, name: str): String? {
+        const home = os.home() ?? return None
+        const o = process.command("mdfind", ["-onlyin", home, "-name", name]).output_blocking().ok() ?? return None
+        var best: String? = None
+        var best_ms: i64 = -1
+        var looked = 0
+        for raw in o.text().split("\n") {
+            const p = raw.trim()
+            if p.len == 0 || p.contains("/Library/") || p.contains("/.") {
+                continue
+            }
+            looked += 1
+            if looked > 200 {
+                break
+            }
+            const info = file.info(p) ?? continue
+            if info.is_file() && info.modified_ms > best_ms {
+                best = Some(p.copy())
+                best_ms = info.modified_ms
+            }
+        }
+        return best
+    }
+
+    /// Whether `app` has a window on screen now.
+    @blocking
+    fn has_window_of(self, app: str): bool {
+        for w in screen.windows() {
+            if w.app.to_lower() == app.to_lower() && w.layer == 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Waits up to `ms` (two seconds) for `app` to come to the front: to say it is, and to have
+    /// its window on top, as keys go to the window on top. An app says it is in front a moment
+    /// before its window comes up (Brave), and keys pressed then went to the app before. False
+    /// when it didn't come in time.
+    @blocking
+    fn wait_for(self, app: str, pid: i64 = 0, ms: i64 = 2000): bool {
+        const until = time.now_ms() + ms
+        var id = pid
+        while time.now_ms() < until {
+            // The app itself says whether it is in front: asking the system which app is goes
+            // unanswered while a Chromium or Electron app (Brave, Slack) is in front, and this
+            // would wait its whole two seconds. The app is found by the name on its windows.
+            if id == 0 {
+                for w in screen.windows() {
+                    if w.app.to_lower() == app.to_lower() {
+                        id = w.pid
+                        break
+                    }
+                }
+            }
+            if id > 0 {
+                // Its window on top is enough: keys go there. An app with no window has only
+                // its word for it, which an Electron app (Cursor, Slack) is slow to give.
+                const top = top_pid()
+                if top == id {
+                    return true
+                }
+                if !has_window(id) {
+                    const it = accessibility.application(id)
+                    it.set_timeout_ms(self.ask_ms)
+                    const says = it.text("AXFrontmost") ?? ""
+                    if says == "1" || says == "true" {
+                        return true
+                    }
+                }
+            } else if !mine_on_top() {
+                if const a = accessibility.focused_application().ok() {
+                    if (a.title() ?? "").to_lower() == app.to_lower() {
+                        return true
+                    }
+                }
+            }
+            time.sleep_blocking(100)
+        }
+        return false
+    }
+}
+
+/// Whether the window on top is one of Pilot's own, of those on screen front to back.
+fn mine_in_front(shown: [Shown]): bool {
+    for w in shown {
+        if w.layer == 0 && w.width >= 40 && w.height >= 40 {
+            return w.pid == signal.pid()
+        }
+    }
+    return false
+}
+
+/// Whether Pilot's floating panel is on screen: a window of Pilot's above the apps' (its
+/// overlay is a program of its own).
+fn mine_floating(shown: [Shown]): bool {
+    for w in shown {
+        if w.layer > 0 && w.layer < 20 && w.pid == signal.pid() && w.width >= 40 && w.height >= 40 {
+            return true
+        }
+    }
+    return false
+}
+
+/// The app the floating panel was called over, and the text selected in it: the app with
+/// the frontmost ordinary window that isn't Pilot's, and what its focused element has
+/// selected (empty when nothing is, or the app doesn't say). That app alone is asked, never
+/// the system as a whole, which with the panel holding the keys would be Pilot itself.
+@blocking
+pub fn front_context(ask_ms: i64 = 400): (String, String) {
+    const me = signal.pid()
+    for w in screen.windows() {
+        if w.pid == me || w.layer != 0 || w.frame.width < 40 || w.frame.height < 40 {
+            continue
+        }
+        var selected = String.new()
+        if accessibility.is_trusted() {
+            const app = accessibility.application(w.pid)
+            app.set_timeout_ms(ask_ms)
+            if const focused = app.element("AXFocusedUIElement").ok() {
+                focused.set_timeout_ms(ask_ms)
+                selected = focused.text("AXSelectedText").ok() ?? String.new()
+            }
+        }
+        return (w.app.copy(), selected)
+    }
+    return (String.new(), String.new())
+}
+
+/// Whether the window on top is one of Pilot's own.
+@blocking
+fn mine_on_top(): bool {
+    var shown: List<Shown> = []
+    for w in screen.windows() {
+        shown.push(Shown { pid: w.pid, app: w.app.copy(), layer: w.layer, width: w.frame.width, height: w.frame.height })
+    }
+    return mine_in_front(shown)
+}
+
+/// Where a screenshot is saved: the folder the Mac keeps screenshots in (Screenshot's
+/// Options, else the Desktop), named as macOS names them.
+@blocking
+fn screenshot_path(): String {
+    const home = os.home() ?? "/tmp"
+    var folder = "{home}/Desktop".copy()
+    if const o = process.command("defaults", ["read", "com.apple.screencapture", "location"]).output_blocking().ok() {
+        const set = o.text().trim()
+        if o.status.is_success() && set.len > 0 {
+            folder = if set.starts_with("~") { "{home}{set[1..set.len]}" } else { set.copy() }
+        }
+    }
+    const now = date.now_local()
+    return "{folder}/Screenshot {now.format("%Y-%m-%d at %H.%M.%S")}.png"
+}
+
+/// The window server's number for the ordinary window on top that isn't Pilot's own.
+@blocking
+fn top_window_id(): i64? {
+    const me = signal.pid()
+    for w in screen.windows() {
+        if w.layer == 0 && w.pid != me && w.frame.width >= 40 && w.frame.height >= 40 {
+            return w.id
+        }
+    }
+    return None
+}
+
+/// Where the ordinary window on top that isn't Pilot's own is on the screen.
+@blocking
+fn top_window_frame(): screen.Frame? {
+    const me = signal.pid()
+    for w in screen.windows() {
+        if w.layer == 0 && w.pid != me && w.frame.width >= 40 && w.frame.height >= 40 {
+            return w.frame.copy()
+        }
+    }
+    return None
+}
+
+/// The app with the window on top, of the ordinary windows on screen; 0 for none.
+@blocking
+fn top_pid(): i64 {
+    for w in screen.windows() {
+        if w.layer == 0 && w.frame.width >= 40 && w.frame.height >= 40 {
+            return w.pid
+        }
+    }
+    return 0
+}
+
+/// Whether app `pid` has an ordinary window on screen.
+@blocking
+fn has_window(pid: i64): bool {
+    for w in screen.windows() {
+        if w.pid == pid && w.layer == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether an action clicks, types, presses keys or scrolls in the app in front.
+fn touches(a: Act): bool {
+    return match a {
+        Click(_) => true
+        DoubleClick(_) => true
+        RightClick(_) => true
+        Type(_, _) => true
+        Key(_) => true
+        Scroll(_, _, _) => true
+        Window(_) => true
+        Drag(_, _) => true
+        Hold(_, _) => true
+        _ => false
+    }
+}
+
+/// Whether an element is a container with nothing of its own to say.
+fn is_quiet(n: accessibility.Node): bool {
+    if n.title.len > 0 || n.description.len > 0 || n.identifier.len > 0 && n.role != "AXGroup" {
+        return false
+    }
+    for r in QUIET {
+        if n.role == r {
+            return true
+        }
+    }
+    return false
+}
+
+/// A role as the outline writes it: `button`, `field`, `text area`, `link`.
+pub fn short_role(n: accessibility.Node): String {
+    if n.subrole == "AXSearchField" || n.subrole == "AXSecureTextField" {
+        return if n.subrole == "AXSecureTextField" { "password field".copy() } else { "field".copy() }
+    }
+    return match n.role {
+        "AXTextField" => "field"
+        "AXTextArea" => "text area"
+        "AXStaticText" => "text"
+        "AXPopUpButton" => "popup"
+        "AXMenuButton" => "menu button"
+        "AXComboBox" => "combo box"
+        "AXCheckBox" => "checkbox"
+        "AXRadioButton" => "radio"
+        "AXTabGroup" => "tabs"
+        "AXWebArea" => "web page"
+        "AXDisclosureTriangle" => "disclosure"
+        "AXIncrementor" => "stepper"
+        "AXMenuItem" => "menu item"
+        "AXMenuBarItem" => "menu"
+        _ => plain(n.role)
+    }.copy()
+}
+
+/// `AXSplitGroup` as `split group`.
+fn plain(role: str): String {
+    const r = if role.starts_with("AX") { role[2..role.len] } else { role }
+    var out = String.new()
+    for ch in r.chars() {
+        if ch >= 'A' && ch <= 'Z' {
+            if out.len > 0 {
+                out.push_char(' ')
+            }
+            out.push_char(((ch as u32) + 32) as char)
+        } else {
+            out.push_char(ch)
+        }
+    }
+    return out
+}
+
+/// A key as the plan writes it, as `input.press` reads it.
+pub fn key_name(k: str): String {
+    var out: List<String> = []
+    for part in k.to_lower().split("+") {
+        out.push(match part.trim() {
+            "escape" => "esc"
+            "enter" => "return"
+            "backspace" => "delete"
+            "pageup" => "page_up"
+            "pagedown" => "page_down"
+            "option" | "opt" => "alt"
+            "command" => "cmd"
+            "control" => "ctrl"
+            p => p
+        }.copy())
+    }
+    return out.join("+")
+}
+
+/// The largest index at most `at` that starts a character of `s`.
+fn byte_floor(s: str, at: i64): i64 {
+    var i = at
+    while i > 0 && (s[i] & 0xC0) == 0x80 {
+        i -= 1
+    }
+    return i
+}
+
+test "keys from the plan are named as input reads them" {
+    assert key_name("cmd+L") == "cmd+l"
+    assert key_name("escape") == "esc"
+    assert key_name("shift+cmd+pagedown") == "shift+cmd+page_down"
+}
+
+test "roles are written short" {
+    assert plain("AXSplitGroup") == "split group"
+}
+
+/// Where an arrow at `r` starts and ends: from below and to the left of it, or to the right
+/// when it sits near the left edge, to just outside its left or right middle.
+fn arrow_tail(r: Rect): (f64, f64, f64, f64) {
+    const y1 = r.center_y()
+    if r.x < 200 {
+        const x1 = r.x + r.w + 6
+        return (x1 + 140, y1 + 90, x1, y1)
+    }
+    const x1 = r.x - 6
+    return (x1 - 140, y1 + 90, x1, y1)
+}

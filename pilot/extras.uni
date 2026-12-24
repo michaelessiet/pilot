@@ -1,0 +1,288 @@
+// What sits between the chat window and the pieces it uses: what is given to the model with
+// a message (its files, and what it names with an `@`), the settings the window changes, the
+// workspace and the automation as lines for the window, whether a model fits this Mac's
+// memory, and how full the conversation is.
+
+@experimental import image
+import file
+import fs
+import process
+import pilot.history
+import pilot.attach
+import pilot.auto
+import pilot.history.{History}
+import pilot.setup
+import pilot.work
+
+/// What goes to the model with a command: the text of its files and mentions, its pictures
+/// as data URLs, and the files' paths, to keep with the message.
+pub struct Given {
+    pub text: String = ""
+    pub images: List<String> = []
+    pub files: List<String> = []
+}
+
+/// Reads the files given with a command and what it names with an `@` (`@clipboard`,
+/// `@memory`, `@chat:Name`, `@a/file`): pictures become pictures, the rest text, of which a
+/// long one gives only the passages nearest the command.
+@blocking
+pub fn gather(files: [String], command: str, past: History, memory_text: str, shrink: fn(image.Image, i64): image.Image): Given {
+    var out = Given {}
+    var reads: List<attach.Read> = []
+    var paths: List<String> = []
+    for f in files {
+        paths.push(attach.expand(f))
+    }
+    for m in attach.mentions(command) {
+        if m.kind == "file" {
+            const p = attach.expand(m.value)
+            if !paths.contains(p) {
+                paths.push(p)
+            }
+        } else if m.kind == "clipboard" {
+            const o = process.command("pbpaste", []).timeout_ms(5000).output_blocking()
+            const text = if const got = o.ok() { got.text() } else { String.new() }
+            reads.push(attach.Read { name: "the clipboard", text: text.copy(), error: if text.trim().len == 0 { "it holds no text" } else { "" } })
+        } else if m.kind == "memory" {
+            reads.push(attach.Read { name: "what Pilot remembers about the user", text: memory_text.copy(), error: if memory_text.trim().len == 0 { "nothing is remembered yet" } else { "" } })
+        } else if m.kind == "chat" {
+            if const text = past.text_of(m.value) {
+                reads.push(attach.Read { name: "the chat “{m.value}”", text: text })
+            } else {
+                reads.push(attach.Read { name: "the chat “{m.value}”", error: "there is no chat of that name" })
+            }
+        }
+    }
+    for p in paths {
+        out.files.push(p.copy())
+        if attach.kind_of(p) == "image" {
+            match attach.picture_url(p, shrink) {
+                Ok(url) => out.images.push(url)
+                Err(e) => reads.push(attach.Read { name: attach.name_of(p), error: e.message.copy() })
+            }
+            continue
+        }
+        match attach.read_text(p) {
+            Ok(text) => reads.push(attach.Read { name: attach.name_of(p), text: text })
+            Err(e) => reads.push(attach.Read { name: attach.name_of(p), error: e.message.copy() })
+        }
+    }
+    out.text = attach.told(reads, command)
+    if out.images.len > 0 {
+        out.text = "{out.text}{if out.text.len > 0 { "\n\n" } else { "" }}The user attached {if out.images.len == 1 { "a picture" } else { "{out.images.len} pictures" }}, after the picture of the screen if there is one."
+    }
+    return out
+}
+
+/// Sets one of the settings the window changes, from its value as text; the value as the
+/// settings file writes it, or none for a setting that isn't one of these or a value that
+/// isn't one of its.
+pub fn apply(mut s: setup.Settings, key: str, value: str): String? {
+    const v = value.trim()
+    const yes = v == "true"
+    match key {
+        "temperature" => {
+            s.temperature = f64.parse(v) ?? return None
+            return "{s.temperature}"
+        }
+        "top_p" => {
+            s.top_p = f64.parse(v) ?? return None
+            return "{s.top_p}"
+        }
+        "max_tokens" => {
+            const n = i64.parse(v) ?? return None
+            if n < 100 || n > 32000 {
+                return None
+            }
+            s.max_tokens = n
+            return "{n}"
+        }
+        "preset" => {
+            s.preset = setup.preset_name(v)
+            return setup.quoted(s.preset)
+        }
+        "text_size" => {
+            if !setup.TEXT_SIZES.contains(v) {
+                return None
+            }
+            s.text_size = v.copy()
+            return setup.quoted(v)
+        }
+        "density" => {
+            if v != "cozy" && v != "compact" {
+                return None
+            }
+            s.density = v.copy()
+            return setup.quoted(v)
+        }
+        "notify" => s.notify = yes
+        "onboarded" => s.onboarded = yes
+        "auto_update" => s.auto_update = yes
+        "watch" => s.watch = yes
+        "remote" => s.remote = yes
+        "plan_first" => s.plan_first = yes
+        "auto" => s.auto = yes
+        "auto_unattended" => s.auto_unattended = yes
+        "remote_key" => {
+            s.remote_key = v.copy()
+            return setup.quoted(v)
+        }
+        "workspace" => {
+            s.workspace = setup.expand(v)
+            return setup.quoted(s.workspace)
+        }
+        _ => return None
+    }
+    return if yes { "true".copy() } else { "false".copy() }
+}
+
+/// The workspace for the window, a line each, fields between tabs: `b` and the branch (or
+/// `none` when the folder isn't a repository); `c`, what happened to a file, `1` if that is
+/// staged, and its path; `k`, a checkpoint's commit, when it was made, and what before.
+@blocking
+pub fn workspace_lines(dir: str): List<String> {
+    var out: List<String> = []
+    if dir.len == 0 || !work.is_repo(dir) {
+        out.push("b\tnone")
+        return out
+    }
+    out.push("b\t{work.branch(dir)}")
+    for c in work.changes(dir) {
+        out.push("c\t{c.state}\t{if c.staged { "1" } else { "0" }}\t{c.path}")
+    }
+    for k in work.checkpoints(dir, most: 12) {
+        out.push("k\t{k.commit}\t{k.at_ms}\t{k.label}")
+    }
+    return out
+}
+
+/// What a change is, in a word.
+pub fn state_word(state: str): String {
+    return match state {
+        "?" => "New"
+        "A" => "Added"
+        "D" => "Deleted"
+        "R" => "Renamed"
+        _ => "Changed"
+    }.copy()
+}
+
+/// The automation for the window: `t`, a scheduled task's id, `1` if on, when in words, its
+/// command, and the channel it posts in (none for Main); `h`, a hook's place, `1` if on, its event in words, and what it runs.
+pub fn automation_lines(a: auto.Automation): List<String> {
+    var out: List<String> = []
+    for t in a.tasks {
+        out.push("t\t{t.id}\t{if t.on { "1" } else { "0" }}\t{auto.when_words(t.when)}\t{t.command}\t{t.chat}")
+    }
+    for i in 0..a.hooks.len {
+        const h = a.hooks[i]
+        out.push("h\t{i}\t{if h.enabled { "1" } else { "0" }}\t{auto.event_words(h.on)}\t{h.run}")
+    }
+    return out
+}
+
+/// This Mac's memory, in bytes; 0 when it can't be told.
+@blocking
+pub fn memory_bytes(): i64 {
+    const o = process.command("sysctl", ["-n", "hw.memsize"]).timeout_ms(3000).output_blocking().ok() ?? return 0
+    return i64.parse(o.text().trim()) ?? 0
+}
+
+/// Whether a model of `size` bytes runs well in `ram` bytes of memory: `fits` when it and
+/// the room it needs to work take under six tenths of it, `tight` under 85 hundredths, else
+/// `too big`; empty when either isn't known.
+pub fn fit(size: i64, ram: i64): String {
+    if size <= 0 || ram <= 0 {
+        return String.new()
+    }
+    const needs = (size as f64) * 1.2
+    const have = ram as f64
+    return if needs <= have * 0.6 { "fits" } else if needs <= have * 0.85 { "tight" } else { "too big" }.copy()
+}
+
+pub fn fit_words(fit: str, ram: i64): String {
+    const gb = (ram + 536870912) / 1073741824
+    return match fit {
+        "fits" => "Fits this Mac ({gb} GB)"
+        "tight" => "Tight on this Mac ({gb} GB): other apps will be squeezed"
+        "too big" => "Too big for this Mac ({gb} GB)"
+        _ => ""
+    }.copy()
+}
+
+/// About how many tokens the conversation takes of what it may before it is compacted, as a
+/// share from 0 to 1: four characters to a token.
+pub fn context_share(chars: i64, compact_at: i64): f64 {
+    if compact_at <= 0 {
+        return 0.0
+    }
+    const share = (chars as f64) / 4.0 / (compact_at as f64)
+    return if share > 1.0 { 1.0 } else { share }
+}
+
+/// "3.2k of 12k tokens used": how full the conversation is, and what happens when it is.
+pub fn context_words(chars: i64, compact_at: i64): String {
+    return "Context: about {thousands(chars / 4)} of {thousands(compact_at)} tokens used. Older messages are summarized when it is full."
+}
+
+fn thousands(n: i64): String {
+    if n < 1000 {
+        return "{n}"
+    }
+    const tenths = (n + 50) / 100
+    return if tenths % 10 == 0 { "{tenths / 10}k" } else { "{tenths / 10}.{tenths % 10}k" }
+}
+
+fn as_is(img: image.Image, most: i64): image.Image {
+    return img.copy()
+}
+
+test "a model's size is weighed against the Mac's memory" {
+    const gb: i64 = 1073741824
+    assert fit(4 * gb, 16 * gb) == "fits" && fit(10 * gb, 16 * gb) == "tight" && fit(14 * gb, 16 * gb) == "too big"
+    assert fit(0, 16 * gb) == "" && fit(4 * gb, 0) == ""
+    assert fit_words("tight", 16 * gb).starts_with("Tight on this Mac (16 GB)")
+}
+
+test "how full the conversation is" {
+    assert context_share(24000, 12000) == 0.5 && context_share(999999, 12000) == 1.0 && context_share(10, 0) == 0.0
+    assert context_words(12800, 12000) == "Context: about 3.2k of 12k tokens used. Older messages are summarized when it is full."
+    assert thousands(900) == "900"
+}
+
+test "the window's settings are set from text, within what they may be" {
+    var s = setup.Settings {}
+    assert apply(mut s, "temperature", "0.7") == Some("0.7".copy()) && s.temperature == 0.7
+    assert apply(mut s, "max_tokens", "50") == None && s.max_tokens == 600
+    assert apply(mut s, "max_tokens", "2000") == Some("2000".copy())
+    assert apply(mut s, "text_size", "huge") == None && apply(mut s, "text_size", "large") == Some("\"large\"".copy())
+    assert apply(mut s, "notify", "false") == Some("false".copy()) && !s.notify
+    assert apply(mut s, "preset", "Terse/../x") == Some("\"Terse\"".copy())
+    assert apply(mut s, "server", "x") == None
+}
+
+test "what a message names and attaches is read for the model" {
+    var past = History {}
+    past.listed.push(history.Listed { name: "Main", file: "main.jsonl" })
+    past.start("Trip", 1)
+    past.add(history.Entry { at_ms: 5, said: "find flights", answer: "Three found." })
+    past.start("Other", 2)
+    const dir = file.temp_dir("pilot-given-").ok() ?? return
+    _ = fs.write_text("{dir}/notes.txt", "The launch is on the 9th.")
+    const g = gather(["{dir}/notes.txt".copy()], "when is the launch, per @chat:Trip and @memory and @chat:Nope", past, "Likes window seats.", as_is)
+    assert g.files.len == 1 && g.images.len == 0
+    assert g.text.contains("The launch is on the 9th.") && g.text.contains("Three found.") && g.text.contains("Likes window seats.")
+    assert g.text.contains("there is no chat of that name")
+    assert gather([], "hello", past, "", as_is).text == ""
+    _ = file.remove_all(dir)
+}
+
+test "the automation is listed for the window" {
+    var a = auto.Automation {}
+    _ = a.add("summarize my inbox", "09:00", "Work")
+    a.hooks.push(auto.Hook { on: "done", run: "say done" })
+    const l = automation_lines(a)
+    assert l.len == 2 && l[0].starts_with("t\t") && l[0].ends_with("\tsummarize my inbox\tWork") && l[1].starts_with("h\t0\t1\t")
+    assert state_word("?") == "New" && state_word("M") == "Changed"
+    assert workspace_lines("") == ["b\tnone".copy()]
+}

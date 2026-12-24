@@ -1,0 +1,1450 @@
+// A plan: what the model writes, one action a line, read as it streams in so that the first
+// action runs while the model is still writing the rest.
+//
+//   click e12                  presses element 12 of the outline
+//   click "Downloads"          presses the first element with that text
+//   double e4 / right e4       a double click, a right click
+//   type e7 "hello"            puts text in a field (`type "hello"` types where the focus is)
+//   key cmd+l                  a key with its modifiers: cmd, shift, alt (option), ctrl
+//   open "Safari"              opens an app, or brings it to the front
+//   url "https://example.com"  opens a link in the browser that is open, else the default one
+//   run "ls ~/Downloads"       runs a command in the shell (zsh), and gives the model what it
+//                              printed
+//   tool slack.search {"query": "from:ana"}
+//                              calls a connector's tool with its arguments in JSON, and gives
+//                              the model what it answered
+//   skill "expense-report"     reads a skill's instructions, for the model to follow
+//   screenshot                 takes a picture of the whole screen and saves it, as ⇧⌘3 does
+//                              (`screenshot window` the window in front, `screenshot copy` to
+//                              the clipboard)
+//   window w2                  brings another window of the app to the front (or "its title")
+//   scroll e3 down 5           scrolls an element, or the window with no element
+//   wait 500                   waits, in milliseconds
+//   expect "Downloads"         checks that the screen now shows this; if not, plans again
+//   confirm "Send it to Ana?"  asks the user for a yes before going on
+//   say "Done, it's sent."     says this aloud
+//   ask "Which Ana?"           asks the user, and stops
+//   ignore                     what was heard wasn't meant for Pilot (a video, someone else)
+//   done                       the command is done
+//
+// A line that is none of these is a problem the agent tells the model about when it plans
+// again. Anything between `<think>` and `</think>`, and code fences, are left out.
+
+/// One action of a plan. A `target` is an element's number (`e12`), its text in quotes, or,
+/// in a saved macro, its path (`@window/button:Back`).
+import json
+
+pub enum Act {
+    Click(target: String)
+    DoubleClick(target: String)
+    RightClick(target: String)
+    Type(target: String, text: String)
+    Key(keys: String)
+    Open(app: String)
+    /// Finds a file by its name, or part of it, and opens it.
+    File(name: String)
+    Url(url: String)
+    /// Runs a command line in zsh, as the user, with a time limit; what it prints goes back to
+    /// the model. Never with sudo, and never one that changes what macOS allows (`guard`).
+    Run(command: String)
+    /// Calls a connector's tool (an MCP server's): its name as `server.tool`, and its arguments
+    /// as JSON; what it answers goes back to the model, as a command's output does.
+    Tool(name: String, args: String)
+    /// Reads a skill's instructions (`skills`), for the model to follow.
+    Skill(name: String)
+    /// Looks words up on the web (`web`); the results go back to the model.
+    Search(query: String)
+    /// Looks further back in the saved chats, by a time or by words (`Agent.archive`); the
+    /// messages found go back to the model, as information.
+    Recall(query: String)
+    /// Reads a web page as text, for the model.
+    Fetch(url: String)
+    /// Takes a picture of the screen and saves it where the Mac keeps screenshots: the whole
+    /// screen, or with `window` in `what` the window in front, or with `copy` to the clipboard.
+    /// Done by Pilot, not by opening the screenshot tool for the user to finish.
+    Screenshot(what: String)
+    /// Brings one of the app's windows to the front: `w2`, or text in its title.
+    Window(target: String)
+    Scroll(target: String, down: bool, amount: i64)
+    Wait(ms: i64)
+    Expect(text: String)
+    Confirm(question: String)
+    Say(text: String)
+    /// Keeps a lasting fact about the user, for every conversation after this one.
+    Remember(fact: String)
+    /// Hands a piece of work to a subagent of the conversation, with a conversation of its own;
+    /// `reads` when it only reads (it then runs beside Pilot rather than taking turns on the
+    /// screen).
+    Delegate(task: String, reads: bool)
+    /// Has Pilot keep an eye on a connected service from now on (`watch`), and tell the user
+    /// what is new: what to look for in words, and how often in minutes (0 for the usual).
+    Monitor(what: String, every_min: i64)
+    /// Has Pilot run a command by itself later, or again and again (`auto`): when, as people
+    /// write it (`weekdays at 9`, `tomorrow at 5pm`, `every 30m`), and the command.
+    Schedule(when: String, command: String)
+    Ask(question: String)
+    /// Draws a ring around an element, with a label beside it when there is one.
+    Show(target: String, label: String)
+    /// Draws an arrow pointing at an element, with a note at its tail when there is one.
+    Point(target: String, label: String)
+    /// Writes a note beside an element, or at the top of the screen with no element.
+    Note(target: String, text: String)
+    /// Takes away what was drawn.
+    Clear
+    /// Presses the mouse at one point, moves to another and lets go: the ends are points of the
+    /// picture the model was given (`is_point`), or elements.
+    Drag(from: String, to: String)
+    /// Holds keys down for some milliseconds, as a game reads them: `w`, `shift+w`, `space`.
+    Hold(keys: String, ms: i64)
+    /// Stops the plan here to see the screen as it is now, as a picture, after `ms`
+    /// milliseconds: how the model watches something that moves (a game, a video, the camera)
+    /// and acts on what it sees, again and again.
+    Look(ms: i64)
+    /// Shows words as a caption at the foot of the screen, in place of the last, unsaid.
+    Caption(text: String)
+    /// What was heard wasn't said to Pilot: a video, someone else in the room.
+    Ignore
+    Done
+}
+
+/// Whether an action only draws over the screen, which changes nothing in the apps under it.
+pub fn draws(a: Act): bool {
+    return match a {
+        Show(_, _) => true
+        Point(_, _) => true
+        Note(_, _) => true
+        Clear => true
+        Caption(_) => true
+        _ => false
+    }
+}
+
+/// An action as a plan line, which is also how macros are saved.
+pub fn write(a: Act): String {
+    return match a {
+        Click(t) => "click {target(t)}"
+        DoubleClick(t) => "double {target(t)}"
+        RightClick(t) => "right {target(t)}"
+        Type(t, text) => if t.len == 0 { "type {quote(text)}" } else { "type {target(t)} {quote(text)}" }
+        Key(k) => "key {k}"
+        Open(app) => "open {quote(app)}"
+        File(name) => "file {quote(name)}"
+        Url(u) => "url {quote(u)}"
+        Run(c) => "run {quote(c)}"
+        Tool(name, args) => if args.len > 0 { "tool {name} {args}" } else { "tool {name}" }
+        Skill(name) => "skill {quote(name)}"
+        Search(q) => "search {quote(q)}"
+        Recall(q) => "recall {quote(q)}"
+        Fetch(u) => "fetch {quote(u)}"
+        Screenshot(what) => if what.len == 0 { "screenshot" } else { "screenshot {what}" }
+        Window(t) => if is_window(t) { "window {t}" } else { "window {quote(t)}" }
+        Scroll(t, down, n) => if t.len == 0 { "scroll {if down { "down" } else { "up" }} {n}" } else { "scroll {target(t)} {if down { "down" } else { "up" }} {n}" }
+        Wait(ms) => "wait {ms}"
+        Expect(text) => "expect {quote(text)}"
+        Confirm(q) => "confirm {quote(q)}"
+        Say(text) => "say {quote(text)}"
+        Remember(fact) => "remember {quote(fact)}"
+        Delegate(task, reads) => if reads { "delegate read {quote(task)}" } else { "delegate {quote(task)}" }
+        Monitor(what, every) => if every > 0 { "monitor {quote(what)} every {every}m" } else { "monitor {quote(what)}" }
+        Schedule(when, command) => "schedule {quote(when)} {quote(command)}"
+        Ask(q) => "ask {quote(q)}"
+        Show(t, l) => if l.len == 0 { "show {target(t)}" } else { "show {target(t)} {quote(l)}" }
+        Point(t, l) => if l.len == 0 { "point {target(t)}" } else { "point {target(t)} {quote(l)}" }
+        Note(t, text) => if t.len == 0 { "note {quote(text)}" } else { "note {target(t)} {quote(text)}" }
+        Clear => "clear"
+        Drag(from, to) => "drag {target(from)} {target(to)}"
+        Hold(k, ms) => "hold {k} {ms}"
+        Look(ms) => if ms > 0 { "look {ms}" } else { "look" }
+        Caption(text) => "caption {quote(text)}"
+        Ignore => "ignore"
+        Done => "done"
+    }
+}
+
+/// Whether `t` is a window's number in the outline, `w2`.
+pub fn is_window(t: str): bool {
+    if t.len < 2 || !t.starts_with("w") {
+        return false
+    }
+    return t[1..t.len].bytes().all((b) => b >= 48 && b <= 57)
+}
+
+/// A link as the model may write it, made whole: `github.com/x` is `https://github.com/x`.
+pub fn full_url(u: str): String {
+    const t = u.trim()
+    if t.starts_with("https://") || t.starts_with("http://") || t.len == 0 {
+        return t.copy()
+    }
+    if t.starts_with("www.") || (t.contains(".") && !t.contains(" ") && !t.contains(":")) {
+        return "https://{t}"
+    }
+    return t.copy()
+}
+
+/// A target as written in a line: numbers and paths bare, text in quotes.
+fn target(t: str): String {
+    // An element's path with a space in it ("@window/scroll area:_NS:8") is quoted, or it is
+    // read back as two words and the line doesn't read.
+    if is_id(t) || (t.starts_with("@") && !t.contains(" ") && !t.contains("\"")) || is_point(t) {
+        return t.copy()
+    }
+    return quote(t)
+}
+
+/// Whether `t` is an element's number, `e12`.
+pub fn is_id(t: str): bool {
+    if t.len < 2 || !t.starts_with("e") {
+        return false
+    }
+    return t[1..t.len].bytes().all((b) => b >= 48 && b <= 57)
+}
+
+/// Whether `t` is a point of the picture the model was given, `412,300`: x then y, in the
+/// picture's pixels from its top left.
+pub fn is_point(t: str): bool {
+    return point(t) != None
+}
+
+/// The x and y of a point written `412,300`; `None` for anything else.
+pub fn point(t: str): (i64, i64)? {
+    const comma = t.find(",") ?? return None
+    const x = t[0..comma].trim()
+    const y = t[comma + 1..t.len].trim()
+    if !is_number(x) || !is_number(y) || x.len > 5 || y.len > 5 {
+        return None
+    }
+    return Some((i64.parse(x) ?? return None, i64.parse(y) ?? return None))
+}
+
+/// The verbs whose target may be a point.
+const POINT_VERBS = ["click", "press", "double", "right", "drag", "type", "scroll", "show", "circle", "highlight", "point", "note"]
+
+/// A line with the points in it made one word each: a model writes a point as `412,300`,
+/// `412, 300`, `(412, 300)` or `[412, 300]`, and each becomes `412,300`. What is in quotes is
+/// left as it is (`click "3, 4"` names an element), and so is a line whose verb takes no point.
+fn points_joined(line: str): String {
+    const sp = line.find(" ") ?? return line.copy()
+    if !POINT_VERBS.contains(line[0..sp].to_lower()) {
+        return line.copy()
+    }
+    const b = line.bytes().to_list()
+    var out = String.new()
+    var quoted = false
+    var escaped = false
+    var i = 0
+    while i < b.len {
+        const c = b[i]
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if c == 92 {
+                escaped = true
+            } else if c == 34 {
+                quoted = false
+            }
+        } else if c == 34 {
+            quoted = true
+        } else if (c == 40 || c == 91) && i + 1 < b.len && digit(b[i + 1]) {
+            // An opening bracket before a number.
+            i += 1
+            continue
+        } else if (c == 41 || c == 93) && i > 0 && digit(b[i - 1]) {
+            i += 1
+            continue
+        } else if c == 32 && i > 1 && b[i - 1] == 44 && digit(b[i - 2]) && i + 1 < b.len && digit(b[i + 1]) {
+            // The space after a comma between two numbers.
+            i += 1
+            continue
+        }
+        i += 1
+        out.push(line[i - 1..i])
+    }
+    return out
+}
+
+fn digit(b: u8): bool {
+    return b >= 48 && b <= 57
+}
+
+pub fn quote(text: str): String {
+    var out = String.new()
+    out.push_char('"')
+    for ch in text.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push_char('\\')
+            out.push_char(ch)
+        } else if ch == '\n' {
+            out.push("\\n")
+        } else {
+            out.push_char(ch)
+        }
+    }
+    out.push_char('"')
+    return out
+}
+
+/// The longest an action held for its closing quote may grow, in bytes: past it, the lines go
+/// on one at a time, so that a stray quote can't swallow a whole plan.
+const MOST_HELD: i64 = 40000
+
+/// Whether `line` has a quote (`"`) that isn't closed, past any `\"` in it.
+fn open_quote(line: str): bool {
+    var open = false
+    var escaped = false
+    for b in line.bytes() {
+        if escaped {
+            escaped = false
+        } else if b == 92 {
+            escaped = true
+        } else if b == 34 {
+            open = !open
+        }
+    }
+    return open
+}
+
+/// A line read: an action, nothing (a blank line, a comment, a fence), or a problem.
+pub enum Read {
+    Step(act: Act)
+    Skip
+    Problem(text: String)
+}
+
+/// What a `say` line says when it is in quotes with quotes inside it that weren't escaped
+/// (`say "It says "LIGHTHOUSE 42", in blue."`, as Claude writes): everything between the first
+/// quote and the last, so the inner quotes are kept rather than read as the ends of words.
+/// None for a line whose quotes are already as they should be.
+fn said_text(line: str): String? {
+    const t = line.trim()
+    if !t.starts_with("say \"") || !t.ends_with("\"") || t.len < 6 {
+        return None
+    }
+    const inner = t[5..t.len - 1]
+    // Quotes inside that aren't escaped: count them.
+    var bare = 0
+    var escaped = false
+    for c in inner.bytes() {
+        if escaped {
+            escaped = false
+        } else if c == 92 {
+            escaped = true
+        } else if c == 34 {
+            bare += 1
+        }
+    }
+    if bare == 0 || bare % 2 == 1 {
+        return None
+    }
+    return Some(inner.replace("\\\"", "\"").replace("\\n", "\n").copy())
+}
+
+/// The words of a line: bare words, and quoted strings with `\"`, `\\` and `\n` in them.
+fn words(line: str): List<String> {
+    var out: List<String> = []
+    var cur = String.new()
+    var quoted = false
+    var in_word = false
+    var escape = false
+    for ch in line.chars() {
+        if quoted {
+            if escape {
+                cur.push_char(if ch == 'n' { '\n' } else if ch == 't' { '\t' } else { ch })
+                escape = false
+            } else if ch == '\\' {
+                escape = true
+            } else if ch == '"' {
+                quoted = false
+                out.push(cur.copy())
+                cur.clear()
+                in_word = false
+            } else {
+                cur.push_char(ch)
+            }
+        } else if ch == '"' {
+            if in_word {
+                out.push(cur.copy())
+                cur.clear()
+            }
+            quoted = true
+            in_word = true
+        } else if ch == ' ' || ch == '\t' {
+            if in_word {
+                out.push(cur.copy())
+                cur.clear()
+                in_word = false
+            }
+        } else {
+            cur.push_char(ch)
+            in_word = true
+        }
+    }
+    if in_word || quoted {
+        out.push(cur.copy())
+    }
+    return out
+}
+
+/// Reads one line of a plan.
+pub fn read(raw: str): Read {
+    var line = raw.trim()
+    // Lists the model may make of it: "- click e3", "1. click e3", "* click e3".
+    if line.starts_with("- ") || line.starts_with("* ") {
+        line = line[2..line.len].trim()
+    }
+    if const dot = line.find(". ") {
+        if dot > 0 && dot <= 3 && line[0..dot].bytes().all((b) => b >= 48 && b <= 57) {
+            line = line[dot + 2..line.len].trim()
+        }
+    }
+    if line.len == 0 || line.starts_with("#") || line.starts_with("//") || line.starts_with("```") {
+        return Skip
+    }
+    if const c = command_of(line) {
+        return if c.len > 0 { Step(Run(c)) } else { bad(line) }
+    }
+    if const t = tool_of(line) {
+        return t
+    }
+    const w = words(points_joined(line))
+    const verb = w[0].to_lower()
+    const n = w.len
+    const arg = if n > 1 { w[1].copy() } else { String.new() }
+    return match verb {
+        "click" | "press" => if n == 2 { Step(Click(arg)) } else { bad(line) }
+        "double" => if n == 2 { Step(DoubleClick(arg)) } else { bad(line) }
+        "right" => if n == 2 { Step(RightClick(arg)) } else { bad(line) }
+        "type" => if n == 2 { Step(Type("", arg)) } else if n == 3 { Step(Type(arg, w[2].copy())) } else { bad(line) }
+        "key" | "keys" => if n == 2 { Step(Key(arg.to_lower())) } else { bad(line) }
+        "open" => if n >= 2 { Step(Open(w[1..n].join(" "))) } else { bad(line) }
+        "file" => if n >= 2 { Step(File(w[1..n].join(" "))) } else { bad(line) }
+        "url" | "link" => if n == 2 { Step(Url(full_url(arg))) } else { bad(line) }
+        "search" | "websearch" | "web_search" => if n >= 2 { Step(Search(w[1..n].join(" "))) } else { bad(line) }
+        "recall" | "look_back" | "lookback" => if n >= 2 { Step(Recall(w[1..n].join(" "))) } else { bad(line) }
+        "fetch" | "browse" => if n == 2 { Step(Fetch(full_url(arg))) } else { bad(line) }
+        "screenshot" | "screengrab" => Step(Screenshot(w[1..n].join(" ").to_lower()))
+        "window" => if n >= 2 { Step(Window(w[1..n].join(" "))) } else { bad(line) }
+        "ignore" => Step(Ignore)
+        "scroll" => scroll(w, line)
+        "wait" => match i64.parse(arg) {
+            Ok(ms) => Step(Wait(if ms > 10000 { 10000 } else { ms }))
+            Err(_) => bad(line)
+        }
+        "expect" => if n == 2 { Step(Expect(arg)) } else { bad(line) }
+        "confirm" => if n == 2 { Step(Confirm(arg)) } else { bad(line) }
+        "say" => if n >= 2 { Step(Say(said_text(line) ?? w[1..n].join(" "))) } else { bad(line) }
+        "skill" => if n >= 2 { Step(Skill(w[1..n].join(" "))) } else { bad(line) }
+        "remember" => if n >= 2 { Step(Remember(w[1..n].join(" "))) } else { bad(line) }
+        "delegate" => if n >= 3 && arg.to_lower() == "read" { Step(Delegate(w[2..n].join(" "), true)) } else if n >= 2 { Step(Delegate(w[1..n].join(" "), false)) } else { bad(line) }
+        "monitor" => monitor(w, line)
+        "schedule" => if n == 3 && w[1].trim().len > 0 && w[2].trim().len > 0 { Step(Schedule(w[1].copy(), w[2].copy())) } else { bad(line) }
+        "ask" => if n >= 2 { Step(Ask(w[1..n].join(" "))) } else { bad(line) }
+        "show" | "circle" | "highlight" => if n == 2 { Step(Show(arg, "")) } else if n == 3 { Step(Show(arg, w[2].copy())) } else { bad(line) }
+        "point" => if n == 2 { Step(Point(arg, "")) } else if n == 3 { Step(Point(arg, w[2].copy())) } else { bad(line) }
+        "note" => if n == 2 { Step(Note("", arg)) } else if n == 3 { Step(Note(arg, w[2].copy())) } else { bad(line) }
+        "clear" => Step(Clear)
+        "drag" => if n == 3 { Step(Drag(arg, w[2].copy())) } else if n == 4 && w[2].to_lower() == "to" { Step(Drag(arg, w[3].copy())) } else { bad(line) }
+        "hold" => if n == 2 { Step(Hold(arg.to_lower(), HOLD_MS)) } else if n == 3 {
+            match i64.parse(w[2]) {
+                Ok(ms) => Step(Hold(arg.to_lower(), if ms > HOLD_MOST { HOLD_MOST } else if ms < 0 { 0 } else { ms }))
+                Err(_) => bad(line)
+            }
+        } else { bad(line) }
+        "look" | "watch" => if n == 1 { Step(Look(0)) } else {
+            match i64.parse(arg) {
+                Ok(ms) => Step(Look(if ms > LOOK_MOST { LOOK_MOST } else if ms < 0 { 0 } else { ms }))
+                Err(_) => bad(line)
+            }
+        }
+        "caption" | "subtitle" => if n >= 2 { Step(Caption(w[1..n].join(" "))) } else { bad(line) }
+        "done" => Step(Done)
+        _ => bad(line)
+    }
+}
+
+/// The command of a `run` line: in quotes as the model is asked to write it, else the rest of
+/// the line as it is, since a shell line has quotes of its own (`run osascript -e 'beep'`).
+/// `None` when the line isn't one.
+fn command_of(line: str): String? {
+    var rest = String.new()
+    for verb in ["run ", "shell ", "sh "] {
+        if line.len > verb.len && line[0..verb.len].to_lower() == verb {
+            rest = line[verb.len..line.len].trim().copy()
+            break
+        }
+    }
+    if rest.len == 0 {
+        return None
+    }
+    if rest.starts_with("\"") {
+        const w = words(rest)
+        if w.len == 1 {
+            return w[0].copy()
+        }
+    }
+    return rest
+}
+
+/// A `monitor` line: what to keep an eye on, and after `every` how often (`30m`, `2h`,
+/// `45 minutes`), which is left to Pilot when it isn't said.
+fn monitor(w: [String], line: str): Read {
+    const n = w.len
+    if n < 2 {
+        return bad(line)
+    }
+    var end = n
+    var every = 0
+    for i in 2..n {
+        if w[i].to_lower() == "every" && i + 1 < n && every == 0 {
+            const span = w[i + 1..n].join("").to_lower()
+            var digits = String.new()
+            var unit = String.new()
+            for c in span.bytes() {
+                if c >= 48 && c <= 57 && unit.len == 0 {
+                    digits.push_char(c as char)
+                } else {
+                    unit.push_char(c as char)
+                }
+            }
+            const count = i64.parse(digits) ?? return bad(line)
+            every = if unit.starts_with("h") { count * 60 } else if unit.starts_with("d") { count * 1440 } else { count }
+            end = i
+        }
+    }
+    const what = w[1..end].join(" ").trim().copy()
+    if what.len == 0 || every < 0 {
+        return bad(line)
+    }
+    return Step(Monitor(what, every))
+}
+
+/// A `tool` line: the tool's name, then its arguments as JSON, taken as written (JSON has quotes
+/// and `&&` of its own). `None` when the line isn't one.
+fn tool_of(line: str): Read? {
+    if line.len < 5 || line[0..5].to_lower() != "tool " {
+        return None
+    }
+    const rest = line[5..line.len].trim()
+    // Written as a function call, `tool slack.search({"query": "x"})`: the same.
+    if const paren = rest.find("(") {
+        const space_before = if const sp = rest.find(" ") { sp < paren } else { false }
+        if !space_before && rest.ends_with(")") {
+            return Step(Tool(rest[0..paren].copy(), rest[paren + 1..rest.len - 1].trim().copy()))
+        }
+    }
+    const space = rest.find(" ")
+    const name = if const at = space { rest[0..at].copy() } else { rest.copy() }
+    const args = if const at = space { rest[at + 1..rest.len].trim().copy() } else { String.new() }
+    if name.len == 0 || name.starts_with("\"") || name.starts_with("\{") {
+        return bad(line)
+    }
+    return Step(Tool(name, args))
+}
+
+/// How long `hold` keeps a key down with no number, and at most; and the longest a `look`
+/// waits before it looks, in milliseconds.
+pub const HOLD_MS: i64 = 300
+pub const HOLD_MOST: i64 = 5000
+pub const LOOK_MOST: i64 = 10000
+
+/// The verbs of a plan line, which the model at times writes as a call in its own format.
+const VERBS = ["drag", "hold", "look", "caption", "click", "press", "double", "right", "type", "key", "open", "url", "search", "recall", "fetch", "file", "run", "window", "scroll", "wait", "expect", "confirm", "say", "ask", "skill", "remember", "delegate", "screenshot", "point", "note", "ignore", "clear", "done"]
+
+/// The verbs whose argument may run over many lines: a command line, and words.
+const MANY_LINES = ["run", "type", "say", "ask", "confirm", "remember", "delegate", "note"]
+
+/// A plan line from a call the model made in its own format, which the server gives apart from
+/// the text (`tool_calls`), so that it isn't lost as an empty answer: `open {"app": "Keet"}` is
+/// `open "Keet"`, and the model's `{"Keet": ""}` (the name as the key) is too. A connector's
+/// tool, or any other name, is a `tool` line, for the agent to run or tell the model about.
+pub fn from_call(name: str, args: str): String {
+    // The whole line as the call's name, and the model's markup after it: `open "Signal"` then
+    // `</parameter`.
+    const first = first_line(name)
+    if const sp = first.find(" ") {
+        const v = first[0..sp].to_lower()
+        if VERBS.contains(v.copy()) {
+            // A command line, or words, keep all their lines.
+            return if MANY_LINES.contains(v) { name.trim().copy() } else { first.copy() }
+        }
+    }
+    const verb = name.trim().to_lower()
+    const given = args.trim()
+    if name.contains(".") || !VERBS.contains(verb.copy()) {
+        return "tool {name.trim()} {if given.len > 0 { given.copy() } else { "\{\}" }}"
+    }
+    var line = verb.copy()
+    const v = json.parse(if given.len > 0 { given } else { "\{\}" }).ok() ?? return line
+    match v {
+        Object(fields) => {
+            for k in fields.keys().to_list() {
+                const f = fields[k].copy()
+                // A command line, or words to type or say, keep all their lines: a heredoc
+                // cut at its first line wrote an empty file and looked done.
+                const whole = MANY_LINES.contains(verb.copy())
+                var text = unquoted(f.as_text() ?? f.to_json(), whole)
+                if text.len == 0 {
+                    text = unquoted(k, whole)
+                }
+                if text.len == 0 {
+                    continue
+                }
+                line.push(" {if bare_word(verb, text) { text.copy() } else { quoted(text) }}")
+            }
+        }
+        _ => {}
+    }
+    return line
+}
+
+/// The plan line a call in the model's own markup stands for, as it writes them in the text
+/// when no tools are given to the server:
+/// `<tool_call><function=search><parameter=query>ferry times</parameter></function>` is
+/// `search "ferry times"`, and `<parameter=ferry times>` (the words as the name) is too.
+pub fn from_markup(text: str): String? {
+    const f = text.find("<function=") ?? return None
+    const after = text[f + 10..text.len]
+    // The whole action in the tag (`<function=run "ls 2>/dev/null">`), as the model writes it
+    // at times: up to the markup that closes it, not the first `>`, which may be the command's
+    // own (it was cut there: `grep x 2>/dev/null` ran as `grep x 2`).
+    const sp = after.find(" ") ?? after.len
+    const verb = after[0..sp].trim().to_lower()
+    if sp < after.len && MANY_LINES.contains(verb.copy()) && after[sp..after.len].trim().starts_with("\"") {
+        var end = after.len
+        for close in ["</parameter>", "</function>", "</tool_call>", "<parameter="] {
+            if const at = after.find(close) {
+                if at < end {
+                    end = at
+                }
+            }
+        }
+        var line = after[0..end].trim().copy()
+        if line.ends_with(">") {
+            line = line[0..line.len - 1].trim().copy()
+        }
+        // What is between its outer quotes, whatever quotes it holds inside (a file's code
+        // does), quoted again as a plan line is.
+        var inner = line[sp..line.len].trim().copy()
+        if inner.starts_with("\"") {
+            inner = inner[1..inner.len].copy()
+        }
+        if inner.ends_with("\"") {
+            inner = inner[0..inner.len - 1].copy()
+        }
+        var args = json.object()
+        args.set("text", json.text(inner))
+        return Some(from_call(verb, args.to_json()))
+    }
+    const gt = after.find(">") ?? after.find("\n") ?? after.len
+    const name = after[0..gt].trim().copy()
+    if name.len == 0 {
+        return None
+    }
+    var args = json.object()
+    var rest = after[gt..after.len]
+    while const p = rest.find("<parameter=") {
+        rest = rest[p + 11..rest.len]
+        const end_key = rest.find(">") ?? rest.find("\n") ?? rest.len
+        const key = rest[0..end_key].trim().copy()
+        rest = rest[if end_key < rest.len { end_key + 1 } else { end_key }..rest.len]
+        const end_value = rest.find("</parameter>") ?? rest.find("<parameter=") ?? rest.find("</function>") ?? rest.len
+        args.set(key, json.text(rest[0..end_value].trim()))
+        rest = rest[end_value..rest.len]
+    }
+    return Some(from_call(name, args.to_json()))
+}
+
+/// The word that ends a heredoc started at the end of `line` (`<<'EOF'`, `<<EOF`, `<<-EOF`):
+/// none when it doesn't end with one.
+fn heredoc_word(line: str): String? {
+    var at = line.find("<<") ?? return None
+    while const next = line[at + 2..line.len].find("<<") {
+        at = at + 2 + next
+    }
+    var rest = line[at + 2..line.len].trim().copy()
+    if rest.starts_with("<") {
+        return None
+    }
+    if rest.starts_with("-") {
+        rest = rest[1..rest.len].trim().copy()
+    }
+    var word = String.new()
+    for ch in rest.chars() {
+        if ch == '\'' || ch == '"' {
+            continue
+        }
+        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') {
+            return None
+        }
+        word.push_char(ch)
+    }
+    return if word.len > 0 { Some(word) } else { None }
+}
+
+/// Whether a call's argument is written without quotes: an element (`e12`), a number, a key
+/// chord, or a scroll's direction.
+fn bare_word(verb: str, text: str): bool {
+    if text.len == 0 || text.contains(" ") || text.contains("\"") {
+        return false
+    }
+    const element = text.len > 1 && text.starts_with("e") && is_number(text[1..text.len])
+    return element || is_number(text) || verb == "key" || text == "up" || text == "down"
+}
+
+/// A call's argument without the quotes and line breaks the model wraps it in at times: its
+/// first line, or all of it (`whole`) for what takes many lines, a command line above all.
+fn unquoted(text: str, whole: bool = false): String {
+    var t = if whole { text.trim().copy() } else { first_line(text) }
+    while t.len >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        t = t[1..t.len - 1].trim().copy()
+    }
+    return t
+}
+
+fn first_line(text: str): String {
+    const t = text.trim()
+    return if const nl = t.find("\n") { t[0..nl].trim().copy() } else { t.copy() }
+}
+
+fn is_number(text: str): bool {
+    return text.len > 0 && text.bytes().all((b) => b >= 48 && b <= 57)
+}
+
+fn quoted(text: str): String {
+    return "\"{text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+/// Whether a line the reader couldn't take looks like an action gone wrong (its first word a
+/// verb of the plan, or the model's markup) rather than words for the user.
+pub fn starts_like_action(line: str): bool {
+    const t = line.trim()
+    if t.starts_with("<") || t.starts_with("\{") || t.starts_with("`") {
+        return true
+    }
+    const first = t.split(" ").to_list()[0].to_lower()
+    return VERBS.contains(first.copy()) || first == "tool" || first == "monitor"
+}
+
+/// The words of a reply that is only words, as the user should read them: without the
+/// model's thinking, or a `done` at its end.
+pub fn answer_text(written: str): String {
+    var t = written.copy()
+    while const start = t.find("<think>") {
+        const end = t.find("</think>") ?? t.len
+        t = "{t[0..start]}{if end < t.len { t[end + 8..t.len] } else { "" }}"
+    }
+    if const end = t.find("</think>") {
+        t = t[end + 8..t.len].copy()
+    }
+    var lines: List<String> = []
+    for line in t.trim().split("\n") {
+        lines.push(line.copy())
+    }
+    while lines.len > 0 && (lines[lines.len - 1].trim() == "done" || lines[lines.len - 1].trim().len == 0) {
+        _ = lines.pop()
+    }
+    return lines.join("\n").trim().copy()
+}
+
+/// Whether a line is a sentence rather than an action: it starts with a capital letter and has
+/// at least four words, and ends like a sentence.
+pub fn is_prose(line: str): bool {
+    const b = line.bytes().to_list()
+    if b.len == 0 || b[0] < 65 || b[0] > 90 {
+        return false
+    }
+    if line.split(" ").to_list().len < 4 {
+        return false
+    }
+    return line.ends_with(".") || line.ends_with("!") || line.ends_with("?")
+}
+
+/// Where the last whole sentence of `text` ends: just after its `.`, `!` or `?`, when a space
+/// follows (so "3.5" and a sentence still being written don't count); 0 for none.
+pub fn sentence_end(text: str): i64 {
+    const b = text.bytes().to_list()
+    var end = 0
+    var i = 0
+    while i + 1 < b.len {
+        const c = b[i]
+        if (c == 46 || c == 33 || c == 63) && b[i + 1] == 32 {
+            end = i + 1
+        }
+        i += 1
+    }
+    return end
+}
+
+fn scroll(w: [String], line: str): Read {
+    // scroll [target] up|down [amount]
+    var i = 1
+    var t = String.new()
+    if w.len > i && w[i] != "up" && w[i] != "down" {
+        t = w[i].copy()
+        i += 1
+    }
+    if w.len <= i || (w[i] != "up" && w[i] != "down") {
+        return bad(line)
+    }
+    const down = w[i] == "down"
+    // With no number, a page: three lines moved so little that "scroll up" looked like nothing.
+    const amount = if w.len > i + 1 { i64.parse(w[i + 1]) ?? PAGE_LINES } else { PAGE_LINES }
+    return Step(Scroll(t, down, amount))
+}
+
+/// About a page of lines, as a scroll with no number moves.
+pub const PAGE_LINES: i64 = 20
+
+fn bad(line: str): Read {
+    return Problem("not an action: {line}")
+}
+
+/// Reads a plan as it streams in: text goes in as it comes, and whole lines come out as they
+/// are completed, without what the model thought aloud.
+pub struct Reader {
+    pending: String = ""
+    thinking: bool = false
+    /// The lines of an action whose quotes aren't closed yet: the model writes a list inside a
+    /// `say` with real line breaks, and each line read alone made its first line a whole `say`,
+    /// spoken, and the rest a problem, so the model was asked again and the start said again
+    /// ("The top five videos on your screen are:" three times).
+    held: String = ""
+    /// A call the model is writing in its own markup, in the text (`<tool_call>`,
+    /// `<function=search>`, `<parameter=...>`), until it ends; then it is a plan line.
+    calling: String = ""
+    /// A `run "...` line that starts a heredoc (`cat > f <<'EOF'`), held with the lines after it
+    /// until the line that ends it and the closing quote: the text between may hold quotes of
+    /// its own (a file's code), which ended the line too soon. The heredoc's word, and whether
+    /// its end has come.
+    heredoc: String = ""
+    heredoc_ended: bool = false
+
+    /// Adds text that came, and gives the lines it completed.
+    pub fn feed(mut self, text: str): List<Read> {
+        self.pending.push(text)
+        var out: List<Read> = []
+        while const nl = self.pending.find("\n") {
+            var line = self.pending[0..nl].copy()
+            self.pending = self.pending[nl + 1..self.pending.len].copy()
+            if !self.thinking && self.call_line(line, mut out) {
+                continue
+            }
+            if !self.thinking && self.heredoc_line(line, mut out) {
+                continue
+            }
+            if self.held.len > 0 {
+                line = "{self.held}\n{line}"
+                self.held.clear()
+            }
+            if !self.thinking && open_quote(line) && line.len < MOST_HELD {
+                self.held = line
+                continue
+            }
+            self.take(line, mut out)
+        }
+        return out
+    }
+
+    /// Forgets what is still being written: the last line, unfinished, when the reply was cut.
+    pub fn drop_rest(mut self) {
+        self.pending.clear()
+        self.held.clear()
+        self.calling.clear()
+        self.heredoc.clear()
+    }
+
+    /// The last line, which had no line break after it.
+    pub fn finish(mut self): List<Read> {
+        var out: List<Read> = []
+        var line = self.pending.copy()
+        self.pending.clear()
+        if !self.thinking && self.call_line(line, mut out) {
+            line = String.new()
+        }
+        // A call left open at the end is read as far as it went.
+        if self.calling.len > 0 {
+            if const l = from_markup(self.calling) {
+                self.take(l, mut out)
+            }
+            self.calling.clear()
+        }
+        if self.held.len > 0 {
+            line = if line.len > 0 { "{self.held}\n{line}" } else { self.held.copy() }
+            self.held.clear()
+        }
+        self.take(line, mut out)
+        return out
+    }
+
+    /// The words of a `say` line still being written, so far: what may be spoken before the
+    /// line is whole. `None` when the line being written isn't one.
+    pub fn saying(self): String? {
+        if self.thinking {
+            return None
+        }
+        const whole = if self.held.len > 0 { "{self.held}\n{self.pending}" } else { self.pending.copy() }
+        var line = whole.trim()
+        if line.starts_with("- ") || line.starts_with("* ") {
+            line = line[2..line.len].trim()
+        }
+        if const dot = line.find(". ") {
+            if dot > 0 && dot <= 3 && line[0..dot].bytes().all((b) => b >= 48 && b <= 57) {
+                line = line[dot + 2..line.len].trim()
+            }
+        }
+        if !line.starts_with("say ") {
+            return None
+        }
+        var text = line[4..line.len].trim().copy()
+        if text.starts_with("\"") {
+            text = text[1..text.len].copy()
+            // What follows the closing quote isn't said (`say "Done." && done`).
+            var escaped = false
+            for (i, c) in text.bytes().enumerate() {
+                if escaped {
+                    escaped = false
+                } else if c == 92 {
+                    escaped = true
+                } else if c == 34 {
+                    text = text[0..i].copy()
+                    break
+                }
+            }
+        }
+        return text.replace("\\\"", "\"")
+    }
+
+    /// Takes `line` when it starts or carries on a `run "...` with a heredoc in it; false for a
+    /// line that doesn't.
+    fn heredoc_line(mut self, line: str, mut out: List<Read>): bool {
+        if self.heredoc.len == 0 {
+            const t = line.trim()
+            if !t.starts_with("run \"") || self.held.len > 0 {
+                return false
+            }
+            const word = heredoc_word(t) ?? return false
+            self.heredoc = word
+            self.heredoc_ended = false
+            self.held = t.copy()
+            return true
+        }
+        self.held.push("\n{line}")
+        const t = line.trim()
+        if !self.heredoc_ended && (t == self.heredoc || t == "{self.heredoc}\"") {
+            self.heredoc_ended = true
+        }
+        // The run ends at the quote that closes it, on the heredoc's last line or after.
+        if self.heredoc_ended && t.ends_with("\"") && !t.ends_with("\\\"") {
+            const whole = self.held.copy()
+            self.held.clear()
+            self.heredoc.clear()
+            var inner = whole.trim()["run \"".len..whole.trim().len].copy()
+            inner = inner[0..inner.len - 1].copy()
+            var args = json.object()
+            args.set("text", json.text(inner))
+            self.take(from_call("run", args.to_json()), mut out)
+        }
+        return true
+    }
+
+    /// Takes `line` when it is part of a call in the model's markup: kept until the call ends,
+    /// then read as the plan line it stands for. False for a line that isn't.
+    fn call_line(mut self, line: str, mut out: List<Read>): bool {
+        const t = line.trim()
+        if self.calling.len == 0 {
+            if t == "</tool_call>" {
+                return true
+            }
+            if !t.starts_with("<tool_call>") && !t.starts_with("<function=") {
+                return false
+            }
+        }
+        self.calling.push("{line}\n")
+        if t.contains("</function>") || (t.contains("</tool_call>") && self.calling.contains("<function=")) {
+            if const l = from_markup(self.calling) {
+                self.take(l, mut out)
+            }
+            self.calling.clear()
+        }
+        return true
+    }
+
+    fn take(mut self, line: str, mut out: List<Read>) {
+        var rest = line.copy()
+        if self.thinking {
+            if const end = rest.find("</think>") {
+                self.thinking = false
+                rest = rest[end + 8..rest.len].copy()
+            } else {
+                return
+            }
+        }
+        if const start = rest.find("<think>") {
+            const before = rest[0..start].copy()
+            if const end = rest.find("</think>") {
+                rest = "{before}{rest[end + 8..rest.len]}"
+            } else {
+                self.thinking = true
+                rest = before
+            }
+        }
+        // The model sometimes chains two on a line, as in a shell: `say "Done." && done`. A
+        // command line is the shell's, `&&` and all.
+        var parts: List<String> = []
+        if command_of(rest.trim()) != None || tool_of(rest.trim()) != None {
+            parts.push(rest.trim().copy())
+        } else {
+            for part in chained(rest) {
+                parts.extend(trailing_done(part))
+            }
+        }
+        for part in parts {
+            const r = read(part)
+            match r {
+                Skip => {}
+                _ => out.push(r)
+            }
+        }
+    }
+}
+
+/// A line's actions where the model chained them with `&&` (outside quotes), each alone.
+pub fn chained(line: str): List<String> {
+    var out: List<String> = []
+    var start = 0
+    var quoted = false
+    var escaped = false
+    const b = line.bytes().to_list()
+    var i = 0
+    while i < b.len {
+        const c = b[i]
+        if escaped {
+            escaped = false
+        } else if c == 92 {
+            escaped = true
+        } else if c == 34 {
+            quoted = !quoted
+        } else if !quoted && c == 38 && i + 1 < b.len && b[i + 1] == 38 {
+            out.push(line[start..i].trim().copy())
+            start = i + 2
+            i += 1
+        }
+        i += 1
+    }
+    out.push(line[start..line.len].trim().copy())
+    return out
+}
+
+/// A line's action and the `done` the model wrote after it on the same line, apart: `say
+/// "Done." done`, `click e13 done`. Kept whole when `done` is the action's own words (`say All
+/// done`): it is taken apart only after a closing quote, or when the line reads as an action
+/// only without it. Said whole, the `done` was said with the answer.
+pub fn trailing_done(line: str): List<String> {
+    const t = line.trim()
+    // The last word, outside quotes.
+    var last_space = -1
+    var quoted = false
+    var escaped = false
+    const b = t.bytes().to_list()
+    for i in 0..b.len {
+        const c = b[i]
+        if escaped {
+            escaped = false
+        } else if c == 92 {
+            escaped = true
+        } else if c == 34 {
+            quoted = !quoted
+        } else if !quoted && (c == 32 || c == 9) {
+            last_space = i
+        }
+    }
+    if quoted || last_space <= 0 {
+        return [t.copy()]
+    }
+    const word = t[last_space + 1..t.len].trim().to_lower()
+    if word != "done" && word != "done." {
+        return [t.copy()]
+    }
+    var before = t[0..last_space].trim().copy()
+    // Joined to it in words: `say "391." and done`, `click e13, then done`, `key return; done`.
+    // The joining word goes with the done, after a closing quote or when the line reads only
+    // without it; `say Sales and done` stays whole.
+    for join in [" and then", " and", " then", ",", ";"] {
+        if before.to_lower().ends_with(join) {
+            var cut = before[0..before.len - join.len].trim().copy()
+            if cut.ends_with(",") || cut.ends_with(";") {
+                cut = cut[0..cut.len - 1].trim().copy()
+            }
+            const reads = match read(cut) {
+                Step(_) => true
+                _ => false
+            }
+            if cut.ends_with("\"") || (reads && is_problem(read(t))) {
+                before = cut
+            }
+            break
+        }
+    }
+    const after_quote = before.ends_with("\"")
+    const only_without = match read(t) {
+        Problem(_) => match read(before) {
+            Step(_) => true
+            _ => false
+        }
+        _ => false
+    }
+    return if after_quote || only_without { [before, "done".copy()] } else { [t.copy()] }
+}
+
+fn is_problem(r: Read): bool {
+    return match r {
+        Problem(_) => true
+        _ => false
+    }
+}
+
+/// A whole plan read at once.
+pub fn parse(text: str): List<Read> {
+    var r = Reader {}
+    var out = r.feed(text)
+    out.extend(r.finish())
+    return out
+}
+
+test "a piece of work is handed to a subagent, to act or only to read" {
+    assert read("schedule \"weekdays at 9\" \"summarize my inbox\"") == Step(Act.Schedule("weekdays at 9", "summarize my inbox"))
+    assert write(Act.Schedule("tomorrow at 5pm", "call the bank")) == "schedule \"tomorrow at 5pm\" \"call the bank\""
+    assert read("schedule \"weekdays at 9\"") == Read.Problem("not an action: schedule \"weekdays at 9\"")
+    assert read("monitor \"mail from Ana about the contract\"") == Step(Act.Monitor("mail from Ana about the contract", 0))
+    assert read("monitor \"the #launch channel in Slack\" every 30m") == Step(Act.Monitor("the #launch channel in Slack", 30))
+    assert read("monitor \"my calendar\" every 2 hours") == Step(Act.Monitor("my calendar", 120))
+    assert write(Act.Monitor("my calendar", 120)) == "monitor \"my calendar\" every 120m" && write(Act.Monitor("mail from Ana", 0)) == "monitor \"mail from Ana\""
+    assert read("delegate \"Find the cheapest flight to Lisbon\"") == Step(Act.Delegate("Find the cheapest flight to Lisbon", false))
+    assert read("delegate read \"Sum the invoices in Downloads\"") == Step(Act.Delegate("Sum the invoices in Downloads", true))
+    assert write(Act.Delegate("Tidy the desktop", false)) == "delegate \"Tidy the desktop\""
+    assert write(Act.Delegate("Read the inbox", true)) == "delegate read \"Read the inbox\""
+}
+
+test "plan lines are read into actions" {
+    const steps = parse("<think>\nthe user wants downloads\n</think>\n1. click \"Downloads\"\n- type e3 \"say \\\"hi\\\"\"\nkey cmd+L\nscroll down\nscroll e4 up 2\nexpect \"Downloads\"\nwave\ndone")
+    var lines: List<String> = []
+    for s in steps {
+        match s {
+            Step(a) => lines.push(write(a))
+            Problem(p) => lines.push("! {p}")
+            Skip => {}
+        }
+    }
+    assert lines.join("|") == "click \"Downloads\"|type e3 \"say \\\"hi\\\"\"|key cmd+l|scroll down 20|scroll e4 up 2|expect \"Downloads\"|! not an action: wave|done"
+}
+
+test "windows, links and ignore are read" {
+    var lines: List<String> = []
+    for s in parse("window w2\nwindow \"Pull requests\"\nurl \"github.com/michaelessiet/uni-lang/pull/112\"\nignore") {
+        match s {
+            Step(a) => lines.push(write(a))
+            _ => lines.push("?")
+        }
+    }
+    assert lines.join("|") == "window w2|window \"Pull requests\"|url \"https://github.com/michaelessiet/uni-lang/pull/112\"|ignore"
+    assert full_url("mailto:a@b.c") == "mailto:a@b.c" && full_url("http://x.y") == "http://x.y"
+}
+
+test "drawing lines are read and written back" {
+    var lines: List<String> = []
+    for s in parse("show e4 \"Address bar\"\ncircle e2\npoint \"Send\" \"Press this\"\nnote \"Here it is\"\nnote e9 \"Your draft\"\nclear") {
+        match s {
+            Step(a) => {
+                assert draws(a)
+                lines.push(write(a))
+            }
+            _ => lines.push("?")
+        }
+    }
+    assert lines.join("|") == "show e4 \"Address bar\"|show e2|point \"Send\" \"Press this\"|note \"Here it is\"|note e9 \"Your draft\"|clear"
+}
+
+test "a streamed plan gives each line once it is whole" {
+    var r = Reader {}
+    assert r.feed("click e").len == 0
+    assert r.feed("1\nkey ret").len == 1
+    assert r.feed("urn\n").len == 1
+    assert r.finish().len == 0
+}
+
+test "a say line's first sentences can be spoken while it is still written" {
+    var r = Reader {}
+    _ = r.feed("click e3\nsay \"Opening Safari. Then")
+    const so_far = r.saying() ?? ""
+    assert so_far == "Opening Safari. Then"
+    assert so_far[0..sentence_end(so_far)] == "Opening Safari."
+    _ = r.feed(" the tab.\"\n")
+    assert r.saying() == None
+    var t = Reader {}
+    _ = t.feed("1. click e3")
+    assert t.saying() == None
+    assert sentence_end("It costs 3.5 dollars") == 0
+    assert sentence_end("Done! Next? Yes") == 11
+}
+
+test "a done written after the action on its line ends the plan, and isn't said" {
+    assert trailing_done("say \"The ball costs 5 cents.\" done") == ["say \"The ball costs 5 cents.\"", "done"]
+    assert trailing_done("click e13 done") == ["click e13", "done"]
+    assert trailing_done("say \"Opened it.\" Done.") == ["say \"Opened it.\"", "done"]
+    // `done` in the action's own words stays.
+    assert trailing_done("say All done") == ["say All done"]
+    assert trailing_done("say \"Is it done\"") == ["say \"Is it done\""]
+    assert trailing_done("done") == ["done"]
+    assert trailing_done("type e4 \"well done\"") == ["type e4 \"well done\""]
+    // Joined by a word: "and done", "then done", "; done" (Pilot said "Hey! 391. and done").
+    assert trailing_done("say \"Hey! 391.\" and done") == ["say \"Hey! 391.\"", "done"]
+    assert trailing_done("say \"Opened it.\" and then done.") == ["say \"Opened it.\"", "done"]
+    assert trailing_done("say \"Here.\", then done") == ["say \"Here.\"", "done"]
+    assert trailing_done("click e13 and done") == ["click e13", "done"]
+    assert trailing_done("key return; done") == ["key return", "done"]
+    // In the answer's own words it stays.
+    assert trailing_done("say Sales and done") == ["say Sales and done"]
+    assert trailing_done("say \"We're signed and done\"") == ["say \"We're signed and done\""]
+    const joined = parse("say \"Hey! 391.\" and done")
+    assert joined.len == 2 && joined[0] == Step(Say("Hey! 391.")) && joined[1] == Step(Done)
+    // As the model streamed it: the answer is said without the done, and the plan ends.
+    const r = parse("say \"9.9 is bigger than 9.11.\" done")
+    assert r.len == 2
+    assert r[0] == Step(Act.Say("9.9 is bigger than 9.11."))
+    assert r[1] == Step(Act.Done)
+    const c = parse("click e13 done")
+    assert c.len == 2 && c[0] == Step(Act.Click("e13")) && c[1] == Step(Act.Done)
+}
+
+test "two actions chained on a line, as in a shell, are two" {
+    assert chained("say \"Got it!\" && done") == ["say \"Got it!\"", "done"]
+    assert chained("say \"rock && roll\"") == ["say \"rock && roll\""]
+    const r = parse("say \"Got it!\" && done")
+    assert r.len == 2
+    assert r[0] == Step(Say("Got it!"))
+    assert r[1] == Step(Done)
+}
+
+test "a command line is read whole, in quotes or not" {
+    assert read("run \"ls ~/Downloads\"") == Step(Act.Run("ls ~/Downloads"))
+    assert read("search \"lisbon ferry times\"") == Step(Act.Search("lisbon ferry times"))
+    assert from_markup("<tool_call>\n<function=search>\n<parameter=query>\nlisbon ferry times\n</parameter>\n</function>\n</tool_call>") == Some("search \"lisbon ferry times\"".copy())
+    assert from_markup("<function=fetch>\n<parameter=https://ttsl.pt/a>\n</parameter>\n</function>") == Some("fetch \"https://ttsl.pt/a\"".copy())
+    assert from_markup("no call here") == None
+    var calls = Reader {}
+    var got = calls.feed("<tool_call>\n<function=search>\n<parameter=ferry times in Lisbon>\n")
+    assert got.len == 0
+    got.extend(calls.feed("</parameter>\n</function>\n</tool_call>\ndone\n"))
+    assert got == [Step(Act.Search("ferry times in Lisbon")), Step(Act.Done)]
+    assert read("search lisbon ferry times") == Step(Act.Search("lisbon ferry times"))
+    assert read("fetch \"ttsl.pt/horarios\"") == Step(Act.Fetch("https://ttsl.pt/horarios"))
+    assert read(write(Act.Search("say \"hi\""))) == Step(Act.Search("say \"hi\""))
+    assert write(Act.Fetch("https://a.b/c")) == "fetch \"https://a.b/c\""
+    assert read("run osascript -e 'tell application \"Music\" to play'") == Step(Act.Run("osascript -e 'tell application \"Music\" to play'"))
+    assert read("shell \"cd ~/x && ls\"") == Step(Act.Run("cd ~/x && ls"))
+    assert write(Act.Run("echo \"hi\"")) == "run \"echo \\\"hi\\\"\""
+    assert read(write(Act.Run("echo \"hi\" && pwd"))) == Step(Act.Run("echo \"hi\" && pwd"))
+    assert read("running") == Problem("not an action: running")
+    var lines: List<String> = []
+    for r in parse("run mkdir -p ~/x && cd ~/x && touch a\nsay \"Made it.\" && done") {
+        match r {
+            Step(a) => lines.push(write(a))
+            _ => {}
+        }
+    }
+    assert lines.join("|") == "run \"mkdir -p ~/x && cd ~/x && touch a\"|say \"Made it.\"|done"
+}
+
+test "a tool call is read with its JSON whole, and a skill by its name" {
+    assert read("tool slack.send_message \{\"channel\": \"C1\", \"text\": \"a && b\"\}") == Step(Act.Tool("slack.send_message", "\{\"channel\": \"C1\", \"text\": \"a && b\"\}"))
+    assert read("tool gmail.list_labels") == Step(Act.Tool("gmail.list_labels", ""))
+    assert read("tool ms.docs_search(\{\"query\": \"a (b)\"\})") == Step(Act.Tool("ms.docs_search", "\{\"query\": \"a (b)\"\}"))
+    assert read("tool gmail.list_labels()") == Step(Act.Tool("gmail.list_labels", ""))
+    assert write(Act.Tool("slack.search", "\{\"q\":\"x\"\}")) == "tool slack.search \{\"q\":\"x\"\}"
+    assert read("skill \"expense-report\"") == Step(Act.Skill("expense-report"))
+    assert read(write(Act.Skill("expense report"))) == Step(Act.Skill("expense report"))
+    var lines: List<String> = []
+    for r in parse("tool slack.search \{\"query\": \"in:#general && from:ana\"\}\nsay \"Found it.\" && done") {
+        match r {
+            Step(a) => lines.push(write(a))
+            _ => {}
+        }
+    }
+    assert lines.join("|") == "tool slack.search \{\"query\": \"in:#general && from:ana\"\}|say \"Found it.\"|done"
+}
+
+test "a say with line breaks in its quotes is one action, not its first line" {
+    // As the model wrote it on the Mac, which had Pilot say its first line three times.
+    const plan = "say \"The top five videos currently visible on your screen are:\n1. 'Stream Snipe Us' by HisWattson\n2. 'Avengers Doomsday' by Battleworld Central\"\ndone"
+    var lines: List<String> = []
+    var r = Reader {}
+    var reads: List<Read> = []
+    // Streamed in small pieces, as tokens come.
+    var i = 0
+    while i < plan.len {
+        const end = if i + 7 < plan.len { i + 7 } else { plan.len }
+        reads.extend(r.feed(plan[i..end]))
+        i = end
+    }
+    reads.extend(r.finish())
+    for x in reads {
+        match x {
+            Step(a) => lines.push(write(a))
+            Problem(p) => lines.push("! {p}")
+            Skip => {}
+        }
+    }
+    assert lines.len == 2
+    assert lines[0] == "say \"The top five videos currently visible on your screen are:\\n1. 'Stream Snipe Us' by HisWattson\\n2. 'Avengers Doomsday' by Battleworld Central\""
+    assert lines[1] == "done"
+    // While it is being written, what may be spoken early runs on past the line break.
+    var early = Reader {}
+    _ = early.feed("say \"The top five are:\n1. Stream Snipe")
+    assert early.saying() == Some("The top five are:\n1. Stream Snipe")
+    // A stray quote doesn't swallow the plan: an unclosed one is read when the plan ends.
+    assert parse("say \"Done\n").len == 1
+    assert parse("click \"Downloads\"\nkey cmd+l").len == 2
+}
+
+test "a sentence is told from an action" {
+    assert is_prose("Brownies came from Chicago in 1893, made for the World's Fair.")
+    assert !is_prose("clik e3")
+}
+
+test "a call the model made in its own format is read as a plan line" {
+    assert from_call("open", "\{\"app\": \"Keet\"\}") == "open \"Keet\""
+    assert from_call("open", "\{\"Keet\": \"\"\}") == "open \"Keet\""
+    assert from_call("type", "\{\"target\": \"e4\", \"text\": \"hi \\\"there\\\"\"\}") == "type e4 \"hi \\\"there\\\"\""
+    assert from_call("scroll", "\{\"target\": \"e3\", \"direction\": \"down\", \"amount\": 5\}") == "scroll e3 down 5"
+    assert from_call("key", "\{\"keys\": \"cmd+l\"\}") == "key cmd+l"
+    assert from_call("done", "") == "done"
+    // As the model writes them at times: the line as the name, the name in quotes as the key.
+    assert from_call("open \"Signal\"\n</parameter", "\{\}") == "open \"Signal\""
+    assert from_call("open", "\{\"\\\"Vitre\\\"\": \"\"\}") == "open \"Vitre\""
+    assert from_call("open", "\{\}") == "open"
+    assert from_call("slack.search", "\{\"query\": \"x\"\}") == "tool slack.search \{\"query\": \"x\"\}"
+    // Each is read as the line it stands for.
+    assert match read(from_call("open", "\{\"Keet\": \"\"\}")) {
+        Step(Open(app)) => app == "Keet"
+        _ => false
+    }
+}
+
+test "a scroll with no number is a page" {
+    assert match read("scroll up") {
+        Step(Scroll(t, down, n)) => t.len == 0 && !down && n == PAGE_LINES
+        _ => false
+    }
+    assert match read("scroll e3 down 4") {
+        Step(Scroll(t, down, n)) => t == "e3" && down && n == 4
+        _ => false
+    }
+}
+
+test "points, drags, holds, looks and captions are read and written back" {
+    assert point("412,300") == Some((412, 300))
+    assert point("e12") == None && point("412") == None && point("a,b") == None
+    for line in ["click 412,300", "click 412, 300", "click (412, 300)", "click [412,300]"] {
+        assert match read(line) {
+            Step(Click(t)) => t == "412,300"
+            _ => false
+        }
+    }
+    // What is in quotes names an element, whatever it looks like.
+    assert match read("click \"3, 4\"") {
+        Step(Click(t)) => t == "3, 4"
+        _ => false
+    }
+    assert match read("drag (10, 20) to (300, 400)") {
+        Step(Drag(a, b)) => a == "10,20" && b == "300,400"
+        _ => false
+    }
+    assert match read("drag e3 120,80") {
+        Step(Drag(a, b)) => a == "e3" && b == "120,80"
+        _ => false
+    }
+    assert match read("hold shift+W 99999") {
+        Step(Hold(k, ms)) => k == "shift+w" && ms == HOLD_MOST
+        _ => false
+    }
+    assert read("hold space") == Step(Hold("space", HOLD_MS))
+    assert read("look") == Step(Look(0)) && read("look 500") == Step(Look(500)) && read("watch") == Step(Look(0))
+    assert read("caption \"Hello, how are you?\"") == Step(Caption("Hello, how are you?"))
+    assert draws(Caption("x")) && !draws(Look(0))
+    for line in ["click 412,300", "double 5,6", "drag 10,20 300,400", "hold shift+w 400", "look", "look 500", "caption \"Hi there\"", "type 40,50 \"milk\""] {
+        assert match read(line) {
+            Step(act) => write(act) == line
+            _ => false
+        }
+    }
+    // A say with numbers in it is left alone.
+    assert read("say \"3, 4 and 5\"") == Step(Say("3, 4 and 5"))
+}
+
+test "an element's path with a space in it is quoted, and reads back" {
+    const line = write(Scroll("@window/scroll area:_NS:8", true, 20))
+    assert line == "scroll \"@window/scroll area:_NS:8\" down 20"
+    assert match read(line) {
+        Step(act) => act == Scroll("@window/scroll area:_NS:8", true, 20)
+        _ => false
+    }
+    assert write(Click("@window/toolbar/button:Back")) == "click @window/toolbar/button:Back"
+}
+
+test "a say with quotes inside it that weren't escaped keeps them" {
+    assert match read("say \"It says \"LIGHTHOUSE 42\", with a blue circle.\"") {
+        Step(act) => act == Say("It says \"LIGHTHOUSE 42\", with a blue circle.")
+        _ => false
+    }
+    assert match read("say \"Plain words.\"") {
+        Step(act) => act == Say("Plain words.")
+        _ => false
+    }
+    assert match read("say \"Escaped \\\"well\\\" already.\"") {
+        Step(act) => act == Say("Escaped \"well\" already.")
+        _ => false
+    }
+}
+
+test "a command line written as a call over many lines is kept whole, heredoc and all" {
+    var r = Reader {}
+    var got = r.feed("<tool_call>\n<function=run>\n<parameter=run>\ncd ~/scratch && cat > t.uni <<'UNI'\nimport http\nprint(\"a \\\"quoted\\\" word\")\nUNI\nwc -l t.uni\n</parameter>\n</function>\n</tool_call>\n")
+    got.extend(r.finish())
+    assert got.len >= 1
+    assert got[0] == Step(Act.Run("cd ~/scratch && cat > t.uni <<'UNI'\nimport http\nprint(\"a \\\"quoted\\\" word\")\nUNI\nwc -l t.uni"))
+    // Written as a plain line, its text running over many lines, too.
+    var plain = Reader {}
+    var lines = plain.feed("run \"cat > ~/scratch/n.txt <<'EOF'\none\ntwo\nEOF\"\ndone\n")
+    lines.extend(plain.finish())
+    assert lines[0] == Step(Act.Run("cat > ~/scratch/n.txt <<'EOF'\none\ntwo\nEOF"))
+    // Words to say keep their lines; an app's name keeps only its first.
+    assert from_call("say", "\{\"text\": \"Two things:\\n1. one\\n2. two\"\}") == "say \"Two things:\n1. one\n2. two\""
+    assert from_call("open", "\{\"app\": \"Safari\\nmore\"\}") == "open \"Safari\""
+}
+
+test "an action written whole in the function tag keeps its > and its lines" {
+    assert from_markup("<tool_call>\n<function=run \"grep -rn x src 2>/dev/null | head\"\n</parameter>\n</function>\n</tool_call>") == Some("run \"grep -rn x src 2>/dev/null | head\"".copy())
+    assert from_markup("<function=run \"cat > t.uni <<'EOF'\nimport http\nEOF\">\n</function>") == Some("run \"cat > t.uni <<'EOF'\nimport http\nEOF\"".copy())
+    var r = Reader {}
+    var got = r.feed("<tool_call>\n<function=run \"cat > t.uni <<'EOF'\nimport http\nprint(\"a \{x\}\")\nEOF\"\n</parameter>\n</function>\n</tool_call>\n")
+    got.extend(r.finish())
+    // The code's own quotes stay in it.
+    assert got[0] == Step(Act.Run("cat > t.uni <<'EOF'\nimport http\nprint(\"a \{x\}\")\nEOF"))
+}
+
+test "a heredoc written as a plain run line keeps the quotes in its text" {
+    var r = Reader {}
+    var got = r.feed("run \"cat > t.uni <<'UNI'\n")
+    got.extend(r.feed("print(\"hello \{name\}\")\n"))
+    got.extend(r.feed("UNI\n"))
+    got.extend(r.feed("wc -l t.uni\"\n"))
+    got.extend(r.feed("done\n"))
+    got.extend(r.finish())
+    assert got[0] == Step(Act.Run("cat > t.uni <<'UNI'\nprint(\"hello \{name\}\")\nUNI\nwc -l t.uni"))
+    assert got[1] == Step(Act.Done)
+    // Its end on the heredoc's own last line.
+    var two = Reader {}
+    var b = two.feed("run \"cat > n.txt <<EOF\none \"two\"\nEOF\"\n")
+    b.extend(two.finish())
+    assert b[0] == Step(Act.Run("cat > n.txt <<EOF\none \"two\"\nEOF"))
+    assert heredoc_word("cat > f <<'UNI'") == Some("UNI".copy()) && heredoc_word("grep x <<< y") == None
+}

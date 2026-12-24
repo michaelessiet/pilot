@@ -1,0 +1,634 @@
+// What Pilot remembers on its own: when a command has finished and Pilot is idle, the model
+// reads the conversation since it last looked (not the one command alone: what you are
+// working on, who people are and how you like things done often come out over several
+// messages), with what Pilot remembers already and what you had it forget, and says what in
+// it is worth keeping about you for later chats, if anything. Not the task itself, what is on
+// the screen, anything that holds only now, nor anything sensitive. The facts go in Pilot's
+// memory with those you ask it to keep (`memory.Memory`), where you can read and forget them.
+//
+// How far each conversation was read is kept (`Seen`, ~/.pilot/memory-seen.json), so a
+// message is read once, and one that couldn't be read (the model was busy) is read with the
+// next. A name, a number or a path in a fact must be in the conversation, or the fact is
+// dropped: the model made it up. And one of them must be in your own words: a fact made only
+// of what Pilot found on the screen is a guess about you.
+//
+// What you corrected is read the same way (`rule`): when what you say after a command sounds
+// like a correction (`learn.is_correction`), the model is asked for the one rule in it, to
+// follow from then on (`learn.Learned`), or none.
+//
+// Thinking off, a few short lines. It gives way to a command that starts meanwhile.
+import fs
+import json
+import time
+import pilot.agent.{Brain, Message}
+import pilot.demo
+import pilot.history
+import pilot.learn
+import pilot.llm.{Lm}
+
+/// How long the model has for one reading, and the most facts it may keep from it.
+pub const BUDGET_MS: i64 = 30000
+pub const MOST: i64 = 4
+/// The most commands read at once; how many of a conversation never read before; and how
+/// many before those are given so that the new ones make sense.
+pub const NEWEST: i64 = 8
+const FIRST: i64 = 3
+const CONTEXT: i64 = 2
+const LONGEST: i64 = 160
+/// The most conversations whose place is kept.
+const MOST_SEEN: i64 = 300
+
+const SYSTEM: str = "You keep the memory of Pilot, an assistant that works the user's Mac. You read part of a conversation and say what in it is worth remembering about the user in future conversations. Worth keeping: their name; the people they mention and who those people are to them; the projects they work on and what each one is; the apps, tools, sites and accounts they use and what for; how they like things done, above all when they corrected Pilot (\"no, use Brave\", \"shorter answers\"); their routines; places; things they own or plan to get; what they are working toward. A fact may come from several messages together. Not worth keeping: the task itself (\"the user asked to close ten tasks\"), what was on the screen, what Pilot found or answered (it only helps you understand what the user meant), anything that holds only today, what is pending or in progress right now (open tasks, decisions waiting), and anything the user's own words don't support: never guess what a name or a short word stands for. Some messages were spoken and may have been heard wrong or cut short: skip any that don't make sense, and build nothing on them. Never keep passwords, codes, card or bank numbers, or health details. Leave out what Pilot remembers already, and what the user had Pilot forget. Write each fact as the user would say it about themselves (\"My manager is Ana\", \"I prefer Brave for work links\", \"I'm building Vitre, a window library\"), one a line, at most four, the most useful first, each starting with I or My, and nothing else: no explanation. If nothing new is worth remembering, write NONE."
+
+/// The commands of a conversation to read: those after `upto_ms` (the last one read; 0 for a
+/// conversation never read, of which the last few are), the newest `NEWEST` at most, and a
+/// couple before them for context. Only what you asked: not what a subagent or a watch
+/// reported.
+pub fn pick(entries: [history.Entry], upto_ms: i64): (List<history.Entry>, List<history.Entry>) {
+    var yours: List<history.Entry> = []
+    for e in entries {
+        if e.said.trim().len > 0 && e.from.len == 0 && !e.watched {
+            yours.push(e.copy())
+        }
+    }
+    var first = yours.len
+    for i, e in yours {
+        if e.at_ms > upto_ms && i < first {
+            first = i
+        }
+    }
+    if upto_ms <= 0 {
+        first = if yours.len > FIRST { yours.len - FIRST } else { 0 }
+    }
+    if yours.len - first > NEWEST {
+        first = yours.len - NEWEST
+    }
+    const from = if first > CONTEXT { first - CONTEXT } else { 0 }
+    var context: List<history.Entry> = []
+    var fresh: List<history.Entry> = []
+    for i, e in yours {
+        if i >= from && i < first {
+            context.push(e.copy())
+        } else if i >= first {
+            fresh.push(e.copy())
+        }
+    }
+    return (context, fresh)
+}
+
+/// What the model is asked: the facts kept already, those taken away, and the conversation.
+pub fn prompt(context: [history.Entry], fresh: [history.Entry], known: [String], declined: [String]): List<Message> {
+    var text = String.new()
+    if known.len > 0 {
+        text.push("Pilot remembers already:\n")
+        for k in known {
+            text.push("- {k}\n")
+        }
+        text.push("\n")
+    }
+    if declined.len > 0 {
+        text.push("The user had Pilot forget (don't write these again):\n")
+        for d in declined {
+            text.push("- {d}\n")
+        }
+        text.push("\n")
+    }
+    if context.len > 0 {
+        text.push("Earlier in the conversation, read already (only so that the rest makes sense):\n")
+        for e in context {
+            text.push("User: {cut(e.said, 240)}\n")
+            if e.answer.len > 0 {
+                text.push("Pilot said: {cut(e.answer, 160)}\n")
+            }
+        }
+        text.push("\n")
+    }
+    text.push("The conversation since:\n")
+    for e in fresh {
+        text.push("User: {cut(e.said, 500)}\n")
+        if e.did.len > 0 {
+            text.push("Pilot did: {cut(e.did.join("; "), 200)}\n")
+        }
+        if e.answer.len > 0 {
+            text.push("Pilot said: {cut(e.answer, 300)}\n")
+        }
+    }
+    text.push("\nWhat is new and worth remembering about the user (or NONE):")
+    return [Message { role: "system", content: SYSTEM.copy() }, Message { role: "user", content: text }]
+}
+
+fn cut(s: str, most: i64): String {
+    const flat = s.replace("\n", " ")
+    if flat.len <= most {
+        return flat
+    }
+    const b = flat.bytes().to_list()
+    var end = most
+    while end > 0 && (b[end] & 0xC0) == 0x80 {
+        end -= 1
+    }
+    return "{flat[0..end]}…"
+}
+
+/// The facts in what the model wrote: a line each, without bullets, numbers and emphasis, as
+/// you would say them (they start with I, My, We or Our: anything else is the model thinking
+/// aloud, or telling the task); none for NONE, one too long, or one that holds a secret's
+/// marks (a long run of digits).
+pub fn parse(text: str, most: i64 = MOST): List<String> {
+    var out: List<String> = []
+    for raw in text.split("\n") {
+        var l = raw.replace("**", "").replace("__", "").trim().copy()
+        for bullet in ["- ", "* ", "• "] {
+            if l.starts_with(bullet) {
+                l = l[bullet.len..l.len].trim().copy()
+            }
+        }
+        const b = l.bytes().to_list()
+        var i = 0
+        while i < b.len && b[i] >= 48 && b[i] <= 57 {
+            i += 1
+        }
+        if i > 0 && i < b.len && (b[i] == 46 || b[i] == 41) {
+            l = l[i + 1..l.len].trim().copy()
+        }
+        while l.starts_with("\"") || l.starts_with("“") {
+            l = l[if l.starts_with("\"") { 1 } else { "“".len }..l.len].trim().copy()
+        }
+        while l.ends_with("\"") || l.ends_with("”") {
+            l = l[0..l.len - (if l.ends_with("\"") { 1 } else { "”".len })].trim().copy()
+        }
+        const low = l.to_lower().replace("’", "'")
+        var yours = false
+        for lead in ["i ", "i'm ", "i've ", "i'd ", "i'll ", "my ", "we ", "we're ", "our "] {
+            if low.starts_with(lead) {
+                yours = true
+            }
+        }
+        if !yours || l.ends_with(":") || l.len > LONGEST || has_long_number(l) {
+            continue
+        }
+        out.push(l)
+        if out.len >= most {
+            break
+        }
+    }
+    return out
+}
+
+/// Whether `s` holds six digits in a row: a code, a card or an account, not for memory.
+fn has_long_number(s: str): bool {
+    var run = 0
+    for c in s.bytes() {
+        if c >= 48 && c <= 57 {
+            run += 1
+            if run >= 6 {
+                return true
+            }
+        } else if c != 32 && c != 45 {
+            run = 0
+        }
+    }
+    return false
+}
+
+/// Lower case letters and digits only, nothing between them.
+fn bare(t: str): String {
+    var out = String.new()
+    for c in t.to_lower().bytes() {
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 128 {
+            out.push_char(c as char)
+        }
+    }
+    return out
+}
+
+/// Whether every name, number and path in `fact` is in `source` (the conversation it is said
+/// to come from), and at least one of them in `yours` (what you said in it): a word after the
+/// first with a capital, a digit, or `/`, `~`, `@` or `_` in it. "My manager is Ana" needs an
+/// Ana in the conversation, said by you. A fact with none of these is taken as it is.
+pub fn grounded(fact: str, yours: str, source: str): bool {
+    const all = bare(source)
+    const mine = bare(yours)
+    // Your name is what you said it is ("my name is Sam", "I'm Sam", "call me Sam"): words
+    // heard wrong have been taken for one.
+    const whole = bare(fact)
+    for lead in ["mynameis", "imcalled", "iamcalled"] {
+        if whole.starts_with(lead) {
+            const name = whole[lead.len..whole.len].copy()
+            var told = false
+            for way in ["mynameis", "callme", "im", "iam", "thisis", "its"] {
+                if name.len > 0 && mine.contains("{way}{name}") {
+                    told = true
+                }
+            }
+            if !told {
+                return false
+            }
+        }
+    }
+    var first = true
+    var named = 0
+    var said = 0
+    for word in fact.split(" ") {
+        if word.len == 0 {
+            continue
+        }
+        if first {
+            first = false
+            continue
+        }
+        var w = word.replace("’", "'").copy()
+        if w.ends_with("'s") {
+            w = w[0..w.len - 2].copy()
+        }
+        if ["I", "I'm", "I've", "I'd", "I'll", "Mac", "macOS", "Pilot"].contains(w) {
+            continue
+        }
+        var names = false
+        for c in w.bytes() {
+            if (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 47 || c == 126 || c == 64 || c == 95 {
+                names = true
+            }
+        }
+        const b = bare(w)
+        if !names || b.len == 0 {
+            continue
+        }
+        if !all.contains(b) {
+            return false
+        }
+        named += 1
+        if mine.contains(b) {
+            said += 1
+        }
+    }
+    return named == 0 || said > 0
+}
+
+/// What a reading came to: the facts, or why there are none to trust (`failed`: the model
+/// couldn't be asked or took too long; `halted`: a command started, and the reading gave way).
+pub struct Review {
+    pub facts: List<String> = []
+    /// What the model wrote that the conversation doesn't bear out, for the log.
+    pub dropped: List<String> = []
+    pub failed: String = ""
+    pub halted: bool = false
+}
+
+/// What the model wrote, or why there is nothing to trust.
+struct Said {
+    text: String = ""
+    failed: String = ""
+    halted: bool = false
+}
+
+/// Asks the model and reads what it writes: within `budget_ms`, and only until `halt` is set.
+@blocking
+fn ask<B: Brain>(mut brain: B, messages: [Message], halt: Atomic<bool>, budget_ms: i64): Said {
+    const started = time.now_ms()
+    if const e = brain.start(messages, true).err() {
+        return Said { failed: e.message.copy() }
+    }
+    var text = String.new()
+    while true {
+        if halt.load() {
+            brain.stop()
+            return Said { halted: true }
+        }
+        if time.now_ms() - started > budget_ms {
+            brain.stop()
+            return Said { failed: "it took too long" }
+        }
+        match brain.next() {
+            Ok(Some(piece)) => text.push(piece)
+            Ok(None) => break
+            Err(e) => return Said { failed: e.message.copy() }
+        }
+    }
+    return Said { text: text }
+}
+
+const RULE_SYSTEM: str = "You keep the rules that Pilot, an assistant that works the user's Mac, follows. The user has just corrected Pilot, or said how they want something done. Write the one rule Pilot should follow from now on, so that it gets this right the first time: one line that starts with When, Always or Never, in plain words, about the kind of thing that was asked and not this one time (\"When opening work links, use Brave\", \"Always answer in one sentence unless asked for more\", \"Never close Slack\", \"When sending a file to Ana, use Slack, not Mail\"). No wider than what the user said, and only with names the user used. Write NONE if the user was only giving the next step or more detail for this one task (\"no, the second window\", \"not that file, the one from today\"), if they changed their mind, if Pilot already has the rule, or if what they want isn't clear: some messages were spoken and may have been heard wrong. Write the rule or NONE, and nothing else."
+
+/// What the model is asked of a correction: the rules kept already, the command it follows
+/// when there is one (`before`, with what Pilot did and said), and what the user said then.
+pub fn rule_prompt(before: [history.Entry], fix: history.Entry, rules: [String]): List<Message> {
+    var text = String.new()
+    if rules.len > 0 {
+        text.push("Pilot's rules already:\n")
+        for r in rules {
+            text.push("- {r}\n")
+        }
+        text.push("\n")
+    }
+    for e in before {
+        text.push("The user asked: {cut(e.said, 400)}\n")
+        if e.did.len > 0 {
+            text.push("Pilot did: {cut(e.did.join("; "), 300)}\n")
+        }
+        if e.answer.len > 0 {
+            text.push("Pilot said: {cut(e.answer, 300)}\n")
+        }
+    }
+    text.push("{if before.len > 0 { "Then the user said" } else { "The user said" }}: {cut(fix.said, 400)}\n\nThe rule (or NONE):")
+    return [Message { role: "system", content: RULE_SYSTEM.copy() }, Message { role: "user", content: text }]
+}
+
+/// The rule in what the model wrote: its first line that starts as a rule does, without
+/// bullets, quotes and emphasis; empty for NONE, one too long, or one with a secret's marks.
+pub fn parse_rule(text: str): String {
+    for raw in text.split("\n") {
+        var l = raw.replace("**", "").replace("__", "").trim().copy()
+        for bullet in ["- ", "* ", "• ", "Rule: ", "rule: "] {
+            if l.starts_with(bullet) {
+                l = l[bullet.len..l.len].trim().copy()
+            }
+        }
+        while l.starts_with("\"") || l.starts_with("“") {
+            l = l[if l.starts_with("\"") { 1 } else { "“".len }..l.len].trim().copy()
+        }
+        while l.ends_with("\"") || l.ends_with("”") {
+            l = l[0..l.len - (if l.ends_with("\"") { 1 } else { "”".len })].trim().copy()
+        }
+        if l.ends_with(".") && !l.ends_with("..") {
+            l = l[0..l.len - 1].trim().copy()
+        }
+        const low = l.to_lower().replace("’", "'")
+        var starts = false
+        for lead in ["when ", "always ", "never ", "don't ", "do not ", "before ", "after ", "for ", "if ", "use ", "prefer "] {
+            if low.starts_with(lead) {
+                starts = true
+            }
+        }
+        if starts && l.len <= learn.LONGEST_RULE && !l.ends_with(":") && !has_long_number(l) {
+            return l
+        }
+    }
+    return String.new()
+}
+
+/// What asking for a rule came to: the rule (empty when there is none in the correction), or
+/// why there is nothing to trust, as for a reading.
+pub struct Ruling {
+    pub rule: String = ""
+    /// What the model wrote that the user's words don't bear out, for the log.
+    pub dropped: String = ""
+    pub failed: String = ""
+    pub halted: bool = false
+}
+
+/// Has the model say what rule is in a correction: `fix`, said after `before` (none when it
+/// stands alone). A name in the rule must be in the user's own words.
+@blocking
+pub fn rule<B: Brain>(mut brain: B, before: [history.Entry], fix: history.Entry, rules: [String], halt: Atomic<bool>, budget_ms: i64): Ruling {
+    const said = ask(mut brain, rule_prompt(before, fix, rules), halt, budget_ms)
+    if said.halted || said.failed.len > 0 {
+        return Ruling { failed: said.failed.copy(), halted: said.halted }
+    }
+    const r = parse_rule(said.text)
+    if r.len == 0 {
+        return Ruling {}
+    }
+    var yours = "{fix.said} ".copy()
+    var source = "{fix.said} ".copy()
+    for e in before {
+        yours.push("{e.said} ")
+        source.push("{e.said} {e.did.join(" ")} {e.answer} ")
+    }
+    if !grounded(r, yours, source) {
+        return Ruling { dropped: r }
+    }
+    return Ruling { rule: r }
+}
+
+/// The model as a reading asks it: in the background, without thinking, a few short lines.
+pub fn tuned(model: Lm): Lm {
+    var lm = model.copy()
+    lm.in_background(BUDGET_MS)
+    lm.reasoning = "off"
+    lm.max_tokens = 220
+    lm.temperature = 0.2
+    return lm
+}
+
+/// Has the model read `fresh` (with `context` before it) and say what is worth remembering:
+/// within `budget_ms`, and only until `halt` is set.
+@blocking
+pub fn review<B: Brain>(mut brain: B, context: [history.Entry], fresh: [history.Entry], known: [String], declined: [String], halt: Atomic<bool>, budget_ms: i64): Review {
+    if fresh.len == 0 {
+        return Review {}
+    }
+    const said = ask(mut brain, prompt(context, fresh, known, declined), halt, budget_ms)
+    if said.halted || said.failed.len > 0 {
+        return Review { failed: said.failed.copy(), halted: said.halted }
+    }
+    const text = said.text.copy()
+    var source = String.new()
+    var yours = String.new()
+    for e in context {
+        source.push("{e.said} {e.answer} ")
+        yours.push("{e.said} ")
+    }
+    for e in fresh {
+        source.push("{e.said} {e.did.join(" ")} {e.answer} ")
+        yours.push("{e.said} ")
+    }
+    var facts: List<String> = []
+    var dropped: List<String> = []
+    for f in parse(text) {
+        if grounded(f, yours, source) {
+            facts.push(f.copy())
+        } else {
+            dropped.push(f.copy())
+        }
+    }
+    return Review { facts: facts, dropped: dropped }
+}
+
+/// How far each conversation was read: the time of its last command read, by its name.
+pub struct Seen {
+    pub file: String = ""
+    pub upto: List<(String, i64)> = []
+
+    @blocking
+    pub fn load(file: str): Seen {
+        var s = Seen { file: file.copy() }
+        const v = json.parse(fs.read_text(file).ok() ?? "").ok() ?? return s
+        for x in v.items_of("seen") {
+            const chat = x.get("chat").as_text() ?? continue
+            s.upto.push((chat, x.get("upto").as_int() ?? 0))
+        }
+        return s
+    }
+
+    /// The time of the last command of `chat` that was read; 0 for one never read.
+    pub fn of(self, chat: str): i64 {
+        for u in self.upto {
+            if u.0 == chat {
+                return u.1
+            }
+        }
+        return 0
+    }
+
+    /// Keeps that `chat` was read up to `at_ms`.
+    @blocking
+    pub fn set(mut self, chat: str, at_ms: i64) {
+        self.upto.retain((u) => u.0 != chat)
+        self.upto.push((chat.copy(), at_ms))
+        while self.upto.len > MOST_SEEN {
+            _ = self.upto.remove(0)
+        }
+        if self.file.len == 0 {
+            return
+        }
+        var list = json.array()
+        for u in self.upto {
+            var o = json.object()
+            o.set("chat", json.text(u.0))
+            o.set("upto", json.int(u.1))
+            list.push(o)
+        }
+        var o = json.object()
+        o.set("seen", list)
+        _ = fs.write_text(self.file, o.to_json())
+    }
+}
+
+/// A conversation for the tests: what was said, a minute apart.
+fn talk(said: [str]): List<history.Entry> {
+    var out: List<history.Entry> = []
+    for i, s in said {
+        out.push(history.Entry { at_ms: (i + 1) * 60000, said: s.copy(), answer: "Done." })
+    }
+    return out
+}
+
+test "the commands since the last reading are read, with a couple before them" {
+    var all = talk(["one", "two", "three", "four", "five"])
+    // Never read: the last few, and what came before for context.
+    var got = pick(all, 0)
+    assert got.1.len == 3 && got.1[0].said == "three" && got.0.len == 2 && got.0[0].said == "one"
+    // Read up to the third: the two after it.
+    got = pick(all, 180000)
+    assert got.1.len == 2 && got.1[0].said == "four" && got.0.len == 2 && got.0[1].said == "three"
+    // Read to the end: nothing.
+    got = pick(all, 300000)
+    assert got.1.len == 0
+    // What a subagent or a watch reported is not what you said.
+    all.push(history.Entry { at_ms: 360000, said: "New mail", from: "Gmail", watched: true, answer: "- Ana wrote" })
+    all.push(history.Entry { at_ms: 420000, said: "Find a flight", from: "Flights", answer: "Found one." })
+    got = pick(all, 300000)
+    assert got.1.len == 0
+    // A long stretch unread: the newest only.
+    var long: List<str> = []
+    for i in 0..12 {
+        long.push("something")
+    }
+    got = pick(talk(long), 60000)
+    assert got.1.len == NEWEST && got.0.len == CONTEXT
+}
+
+test "the model reads what is kept, what was taken away, and the conversation" {
+    const all = [history.Entry { at_ms: 1, said: "open the Vitre repo", answer: "Opened." }, history.Entry { at_ms: 2, said: "send this to Ana, my manager", did: ["Open Slack"], answer: "Sent it to Ana." }]
+    const m = prompt(all[0..1], all[1..2], ["I prefer Brave for work"], ["My dog is Rex"])
+    assert m.len == 2 && m[0].role == "system"
+    assert m[1].content.contains("Pilot remembers already:\n- I prefer Brave for work\n")
+    assert m[1].content.contains("The user had Pilot forget (don't write these again):\n- My dog is Rex\n")
+    assert m[1].content.contains("read already (only so that the rest makes sense):\nUser: open the Vitre repo\nPilot said: Opened.\n")
+    assert m[1].content.contains("The conversation since:\nUser: send this to Ana, my manager\nPilot did: Open Slack\nPilot said: Sent it to Ana.")
+}
+
+test "facts a line each; nothing for NONE, headings, long lines, the task or numbers" {
+    assert parse("NONE") == []
+    assert parse("none.") == []
+    assert parse("Facts:\n- My manager is Ana\n2. I prefer Brave for work\nMy card is 4111 1111 1111 1111") == ["My manager is Ana", "I prefer Brave for work"]
+    assert parse("\"My standup is at 9:30\"") == ["My standup is at 9:30"]
+    assert parse("{"x".repeat(200)}") == []
+    assert parse("The user asked to close ten tasks\nPilot closed them\nI use Claude for my tasks") == ["I use Claude for my tasks"]
+    // The model thinking aloud, as it did on the Mac, is no fact.
+    assert parse("Let me review what's already known and what's new.\n- The user uses **Claude Duet** (an app with a Tasks panel)\n- **I use Claude Duet for my tasks**") == ["I use Claude Duet for my tasks"]
+    assert parse("I a\nI b\nI c\nI d\nI e").len == MOST && parse("I a\nI b\nI c", 2).len == 2
+}
+
+test "a name, a number or a path the conversation doesn't hold is made up, and one must be yours" {
+    const said = "send this to ana, my manager. my standup's at 9.30. where's the uni repo on this machine?"
+    const all = "{said} Sent it to Ana Kowalski. It is in ~/Developer/open-source, next to Vitre."
+    assert grounded("My manager is Ana", said, all)
+    assert grounded("My standup is at 9:30", said, all)
+    assert grounded("My manager is Ana Kowalski", said, all)
+    assert grounded("I'm often asking for things to be sent to my manager", said, all)
+    // Not in the conversation at all.
+    assert !grounded("My standup is at 10:00", said, all)
+    assert !grounded("I work at Northwind", said, all)
+    // In it, but only in what Pilot found: a guess about you.
+    assert !grounded("My side project is called Vitre", said, all)
+    assert !grounded("My repos are in ~/Developer/open-source/", said, all)
+    // A name is yours when you said so.
+    assert !grounded("My name is Ana", said, all) && !grounded("My name is Talk with Claude", "talk with claude", "talk with claude")
+    assert grounded("My name is Sam", "hi, I'm Sam", "hi, I'm Sam") && grounded("My name is Sam Okafor", "my name is sam okafor", "my name is sam okafor")
+}
+
+test "a conversation is read for what is worth keeping, and what it doesn't hold is dropped" {
+    var all = talk(["open the Vitre repo, that's my window library", "send the build log to Ana, she's my manager"])
+    all[1].answer = "Sent it to Ana in #northwind.".copy()
+    var model = demo.Script { plans: ["- I'm building Vitre, a window library\n- My manager is Ana\n- My dog is called Rex\n- I work at Northwind\n"] }
+    const (context, fresh) = pick(all, 0)
+    const r = review(mut model, context, fresh, [], [], Atomic.new(false), BUDGET_MS)
+    assert r.failed.len == 0 && !r.halted
+    assert r.facts == ["I'm building Vitre, a window library", "My manager is Ana"]
+    assert r.dropped == ["My dog is called Rex", "I work at Northwind"]
+    // Nothing new to read asks nothing; a command that started stops the reading.
+    var idle = demo.Script { plans: ["- My manager is Ana\n"] }
+    assert review(mut idle, [], [], [], [], Atomic.new(false), BUDGET_MS).facts.len == 0 && idle.asked == 0
+    var busy = demo.Script { plans: ["- My manager is Ana\n"] }
+    assert review(mut busy, context, fresh, [], [], Atomic.new(true), BUDGET_MS).halted
+}
+
+test "how far a conversation was read is kept" {
+    const file = "/tmp/pilot-memory-seen-test.json"
+    _ = fs.remove(file)
+    var s = Seen.load(file)
+    assert s.of("Main") == 0
+    s.set("Main", 500)
+    s.set("Trip to Lisbon", 700)
+    s.set("Main", 900)
+    const again = Seen.load(file)
+    assert again.of("Main") == 900 && again.of("Trip to Lisbon") == 700 && again.upto.len == 2
+    _ = fs.remove(file)
+}
+
+test "the model is asked for the rule in a correction, with the command it follows" {
+    const before = history.Entry { at_ms: 1, said: "open the staging dashboard", did: ["Open Safari"], answer: "Opened it in Safari." }
+    const fix = history.Entry { at_ms: 2, said: "no, use Brave for work links" }
+    const m = rule_prompt([before], fix, ["Never close Slack"])
+    assert m.len == 2 && m[0].role == "system"
+    assert m[1].content == "Pilot's rules already:\n- Never close Slack\n\nThe user asked: open the staging dashboard\nPilot did: Open Safari\nPilot said: Opened it in Safari.\nThen the user said: no, use Brave for work links\n\nThe rule (or NONE):"
+    assert rule_prompt([], fix, [])[1].content.starts_with("The user said: no, use Brave")
+}
+
+test "a rule is one line that starts as one; NONE and talk are none" {
+    assert parse_rule("When opening work links, use Brave") == "When opening work links, use Brave"
+    assert parse_rule("- **Always answer in one sentence unless asked for more**") == "Always answer in one sentence unless asked for more"
+    assert parse_rule("Rule: \"Never close Slack\"") == "Never close Slack" && parse_rule("Never quit Slack.") == "Never quit Slack"
+    assert parse_rule("NONE") == "" && parse_rule("The user wants Brave.") == "" && parse_rule("") == ""
+    assert parse_rule("Let me think.\nWhen sending a file to Ana, use Slack, not Mail\nNever use Mail") == "When sending a file to Ana, use Slack, not Mail"
+    assert parse_rule("When {"x".repeat(200)}") == "" && parse_rule("Always pay with card 4111 1111 1111 1111") == ""
+}
+
+test "a correction becomes a rule in the user's own terms, or none" {
+    const before: List<history.Entry> = [history.Entry { at_ms: 1, said: "open the staging dashboard", did: ["Open Safari"], answer: "Opened it in Safari." }]
+    const fix = history.Entry { at_ms: 2, said: "no, use Brave for work links" }
+    var model = demo.Script { plans: ["When opening work links, use Brave\n"] }
+    const r = rule(mut model, before, fix, [], Atomic.new(false), BUDGET_MS)
+    assert r.rule == "When opening work links, use Brave" && r.failed.len == 0 && !r.halted
+    // A name the user never used is the model's guess; NONE is none; a command that started
+    // stops the asking.
+    var guess = demo.Script { plans: ["When opening work links, use Chrome\n"] }
+    const g = rule(mut guess, before, fix, [], Atomic.new(false), BUDGET_MS)
+    assert g.rule == "" && g.dropped == "When opening work links, use Chrome"
+    var none = demo.Script { plans: ["NONE\n"] }
+    assert rule(mut none, before, fix, [], Atomic.new(false), BUDGET_MS).rule == ""
+    var busy = demo.Script { plans: ["Never close Slack\n"] }
+    assert rule(mut busy, [], fix, [], Atomic.new(true), BUDGET_MS).halted
+}

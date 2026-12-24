@@ -1,0 +1,778 @@
+// The model, through a model server on this Mac, with the plan streamed back token by token as
+// server-sent events: LM Studio (http://127.0.0.1:1234), oMLX (http://127.0.0.1:8000) or
+// Splash (Pilot starts it on http://127.0.0.1:8001), or any server with OpenAI's API.
+//
+// Nothing leaves the Mac: the server is local, and the model runs on it. Every server here
+// keeps the beginning of what it last read (its prefix cache), and the agent keeps each
+// conversation's beginning the same, so a new command only costs the model the new lines.
+//
+// Thinking is off unless asked for: the model writes the plan at once. oMLX and Splash take
+// that in each request (`chat_template_kwargs` and `reasoning_effort`); LM Studio's OpenAI API
+// ignores both, so with LM Studio the plan comes from its own chat API (`/api/v1/chat`), which
+// takes `reasoning: "off"`.
+import http
+import json
+import time
+import pilot.agent
+import pilot.agent.{Brain, Message}
+import pilot.plan
+
+/// A plan asked for ahead (`Lm.prefetch`): the request it was, and the answer as it has come.
+/// Each method is one step under the lock (`ahead.lock().add(...)`), so none sees another
+/// half done.
+pub struct Ahead {
+    pub key: String = ""
+    pub text: String = ""
+    pub done: bool = false
+    pub failed: bool = false
+
+    /// Takes `key` as the plan wanted, unless it already is; false then.
+    pub fn begin(mut self, key: str): bool {
+        if self.key == key {
+            return false
+        }
+        self.key = key.copy()
+        self.text = String.new()
+        self.done = false
+        self.failed = false
+        return true
+    }
+
+    /// Adds a piece of the plan for `key`; false when another plan is wanted now.
+    pub fn add(mut self, key: str, piece: str): bool {
+        if self.key != key {
+            return false
+        }
+        self.text.push(piece)
+        return true
+    }
+
+    /// The plan for `key` has ended, or failed.
+    pub fn finish(mut self, key: str, failed: bool) {
+        if self.key == key {
+            self.done = true
+            self.failed = failed
+        }
+    }
+
+    /// Whether this is the plan for `key`, and it hasn't failed.
+    pub fn has(self, key: str): bool {
+        return self.key == key && !self.failed
+    }
+
+    /// What there is of the plan from byte `from` on, and whether it has ended or failed.
+    pub fn read(self, from: i64): (String, bool, bool) {
+        const rest = if from < self.text.len { self.text[from..self.text.len].copy() } else { String.new() }
+        return (rest, self.done, self.failed)
+    }
+}
+
+/// How much the model may think before it plans, as Settings offers it: off, then three
+/// efforts, each slower by seconds and sometimes better on hard commands.
+pub const REASONING: [str; 4] = ["off", "low", "medium", "high"]
+
+/// `REASONING`, as a list.
+pub fn reasoning_levels(): List<String> {
+    var out: List<String> = []
+    for r in REASONING {
+        out.push(r.copy())
+    }
+    return out
+}
+
+/// A level as Pilot keeps it: one of `REASONING`, whatever its case; anything else is off.
+pub fn reasoning_level(s: str): String {
+    const l = s.trim().to_lower()
+    for r in REASONING {
+        if l == r {
+            return l.copy()
+        }
+    }
+    return "off".copy()
+}
+
+/// Tokens a second for `pieces` that came over `ms`, the first of which starts the clock;
+/// 0 for fewer than eight pieces or no time at all, which say nothing.
+pub fn rate_of(pieces: i64, ms: i64): f64 {
+    if pieces < 8 || ms <= 0 {
+        return 0.0
+    }
+    return ((pieces - 1) as f64) * 1000.0 / (ms as f64)
+}
+
+/// A speed as the chat shows it: "42 tok/s", and with a decimal under ten.
+pub fn speed_words(rate: f64): String {
+    if rate < 10.0 {
+        const tenths = (rate * 10.0 + 0.5) as i64
+        return "{tenths / 10}.{tenths % 10} tok/s"
+    }
+    return "{(rate + 0.5) as i64} tok/s"
+}
+
+/// The speed in a timing line (`Lm.stats`), as it was written there; empty when it has none.
+pub fn speed_in(stats: str): String {
+    const at = stats.find(" tok/s") ?? return String.new()
+    var from = at
+    const b = stats.bytes().to_list()
+    while from > 0 && ((b[from - 1] >= 48 && b[from - 1] <= 57) || b[from - 1] == 46) {
+        from -= 1
+    }
+    return if from < at { "{stats[from..at]} tok/s" } else { String.new() }
+}
+
+/// The most times `max_tokens` a reply may be given (`Lm.room`).
+const MOST_ROOM = 16
+
+pub struct Lm implements Brain {
+    /// The server, with `/v1` and without a trailing slash.
+    pub base: String = "http://127.0.0.1:1234/v1"
+    /// Which server it is: `lmstudio`, `omlx`, `splash`, or `openai` for any other.
+    pub kind: String = "lmstudio"
+    /// The model that plans, as the server names it; empty for the first one loaded.
+    pub model: String = ""
+    /// A small, quick model for the first try at each command, when set.
+    pub quick_model: String = ""
+    pub temperature: f64 = 0.1
+    pub max_tokens: i64 = 600
+    /// How many times `max_tokens` a reply may take now: raised when one was cut at the limit
+    /// (a file's text in a heredoc doesn't fit in 600 tokens, and thinking first used all of
+    /// them, which left an empty reply), back to 1 once one fits.
+    room: i64 = 1
+    /// The reply being written was cut at its length limit; and what it was asked with, to ask
+    /// again with more room when nothing came of it but thinking.
+    pub cut_at_limit: bool = false
+    asked: List<Message> = []
+    asked_quick: bool = false
+    /// Nucleus sampling: the model picks among the likeliest words that make up this share;
+    /// 1 leaves it to the server.
+    pub top_p: f64 = 1.0
+    /// For the speed shown with an answer: the pieces of it that came (about a token each),
+    /// when the first and the last did, and the server's own count when it gives one.
+    pieces: i64 = 0
+    wrote_ms: i64 = 0
+    ended_ms: i64 = 0
+    rate: f64 = 0.0
+    /// How much the model thinks before it writes the plan (`REASONING`): "off", or "low",
+    /// "medium" or "high", each slower by seconds.
+    pub reasoning: String = "off"
+    /// Sent with every request: `Authorization: Bearer ...` when the server asks for a key.
+    pub api_key: String = ""
+    client: http.Client = http.Client { timeout_ms: 120000, total_timeout_ms: 120000, max_body: 0 }
+    res: http.StreamingResponse? = None
+    /// What the model thought, which some models write before answering; kept for the log,
+    /// never read as plan.
+    pub thought: String = ""
+    /// Calls the model made in its own format, which the server gives apart from the text: each
+    /// one's name and arguments, read as plan lines when the answer ends (`plan.from_call`).
+    call_names: List<String> = []
+    call_args: List<String> = []
+    /// The server refused the fields that turn thinking off, so they aren't sent again.
+    no_thinking_fields: bool = false
+    /// LM Studio's chat keeps each conversation: the last answer's id, and how many messages
+    /// the conversation had with that answer, so a follow-up sends only what is new.
+    last_id: String = ""
+    last_count: i64 = 0
+    sent_count: i64 = 0
+    /// For the timing line: when the request was sent, when the first word of the plan came,
+    /// and what the server said of it (time to first token, tokens thought).
+    asked_ms: i64 = 0
+    pub first_ms: i64 = 0
+    stats: String = ""
+    /// The plan asked for ahead, shared with the thread that asks for it; and how much of it
+    /// `next` has given, when `start` is serving it (-1 when not).
+    ahead: Mutex<Ahead> = Mutex.new(Ahead {})
+    served: i64 = -1
+    /// This copy is the one asking ahead: it asks the server, never `ahead`.
+    asking_ahead: bool = false
+    /// The messages of a plan being served from `ahead`, to ask the server with if that fails.
+    ahead_messages: List<Message> = []
+
+    /// The server's root, without `/v1`.
+    pub fn root(self): String {
+        return if self.base.ends_with("/v1") { self.base[0..self.base.len - 3].copy() } else { self.base.copy() }
+    }
+
+    /// The models the server can answer with, by name.
+    @blocking
+    pub fn models(self): Result<List<String>> {
+        const r = self.client.send_blocking("GET", "{self.base}/models", self.headers(), List<u8>.new())?
+        if !r.is_success() {
+            return error("the server answered {r.status} to GET /models: {r.text()}")
+        }
+        var out: List<String> = []
+        for m in r.json()?.items_of("data") {
+            out.push(m.get("id").as_text() ?? continue)
+        }
+        return out
+    }
+
+    fn headers(self): Map<String, String> {
+        var h = Map<String, String>.new()
+        h["content-type"] = "application/json".copy()
+        if self.api_key.len > 0 {
+            h["authorization"] = "Bearer {self.api_key}"
+        }
+        return h
+    }
+
+    fn model_for(self, quick: bool): String {
+        return if quick && self.quick_model.len > 0 { self.quick_model.copy() } else { self.model.copy() }
+    }
+
+    /// The request's body for OpenAI's chat completions API: the conversation, streamed, with
+    /// the settings above.
+    pub fn body(self, messages: [Message], quick: bool): String {
+        var list = json.array()
+        for m in messages {
+            var o = json.object()
+            o.set("role", json.text(m.role))
+            if m.images.len > 0 {
+                // Pictures first, then the words, which end with the command.
+                var parts = json.array()
+                for url in m.images {
+                    var pic = json.object()
+                    pic.set("type", json.text("image_url"))
+                    var u = json.object()
+                    u.set("url", json.text(url))
+                    pic.set("image_url", u)
+                    parts.push(pic)
+                }
+                var words = json.object()
+                words.set("type", json.text("text"))
+                words.set("text", json.text(m.content))
+                parts.push(words)
+                o.set("content", parts)
+            } else {
+                o.set("content", json.text(m.content))
+            }
+            list.push(o)
+        }
+        var b = json.object()
+        const model = self.model_for(quick)
+        if model.len > 0 {
+            b.set("model", json.text(model))
+        }
+        b.set("messages", list)
+        b.set("stream", json.boolean(true))
+        b.set("temperature", json.number(self.temperature))
+        if self.top_p > 0.0 && self.top_p < 1.0 {
+            b.set("top_p", json.number(self.top_p))
+        }
+        b.set("max_tokens", json.int(self.max_tokens * self.room))
+        if !self.no_thinking_fields {
+            // Off: the template's switch, and OpenAI's "none", for servers that read either.
+            // A level: thinking on, at that effort, for templates and servers that take one.
+            var k = json.object()
+            k.set("enable_thinking", json.boolean(self.thinks()))
+            b.set("chat_template_kwargs", k)
+            b.set("reasoning_effort", json.text(if self.thinks() { self.reasoning } else { "none" }))
+        }
+        return b.to_json()
+    }
+
+    /// Whether the model is asked to think at all.
+    pub fn thinks(self): bool {
+        return self.reasoning != "off"
+    }
+
+    /// The request's body for LM Studio's own chat API: the system prompt, and the new user
+    /// message after the last answer when the conversation goes on, or the whole of it.
+    pub fn native_body(self, messages: [Message], quick: bool): String {
+        var b = json.object()
+        b.set("model", json.text(self.model_for(quick)))
+        var system = String.new()
+        var start = 0
+        if messages.len > 0 && messages[0].role == "system" {
+            system = messages[0].content.copy()
+            start = 1
+        }
+        if system.len > 0 {
+            b.set("system_prompt", json.text(system))
+        }
+        if self.last_id.len > 0 && messages.len == self.last_count + 1 {
+            b.set("previous_response_id", json.text(self.last_id))
+            b.set("input", json.text(messages[messages.len - 1].content))
+        } else if messages.len - start == 1 {
+            b.set("input", json.text(messages[start].content))
+        } else {
+            // A conversation LM Studio didn't keep: written out, the last message last.
+            var all = String.new()
+            for m in messages[start..messages.len] {
+                if all.len > 0 {
+                    all.push("\n\n")
+                }
+                all.push(if m.role == "assistant" { "You answered:\n" } else { "" })
+                all.push(m.content)
+            }
+            b.set("input", json.text(all))
+        }
+        b.set("stream", json.boolean(true))
+        b.set("temperature", json.number(self.temperature))
+        b.set("max_output_tokens", json.int(self.max_tokens))
+        if !self.no_thinking_fields {
+            b.set("reasoning", json.text(if self.thinks() { self.reasoning } else { "off" }))
+        }
+        if self.max_tokens == 1 {
+            // A warm-up, not kept.
+            b.set("store", json.boolean(false))
+        }
+        return b.to_json()
+    }
+
+    fn native(self): bool {
+        return self.kind == "lmstudio"
+    }
+
+    @blocking
+    pub fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        self.res = None
+        self.thought.clear()
+        self.stats.clear()
+        self.first_ms = 0
+        self.pieces = 0
+        self.wrote_ms = 0
+        self.ended_ms = 0
+        self.rate = 0.0
+        self.asked_ms = time.now_ms()
+        self.sent_count = messages.len
+        self.served = -1
+        self.cut_at_limit = false
+        self.asked.clear()
+        for m in messages {
+            self.asked.push(m.copy())
+        }
+        self.asked_quick = quick
+        var guarded = 0
+        // Asked for while the user spoke, with these very messages: the answer is taken from
+        // there, as far as it has come.
+        if !self.native() && !quick && !self.asking_ahead {
+            const key = self.body(messages, false)
+            if self.ahead.lock().has(key) {
+                self.served = 0
+                self.stats = "asked for while you spoke"
+                self.ahead_messages.clear()
+                for m in messages {
+                    self.ahead_messages.push(m.copy())
+                }
+                return
+            }
+        }
+        while true {
+            const url = if self.native() { "{self.root()}/api/v1/chat" } else { "{self.base}/chat/completions" }
+            const body = if self.native() { self.native_body(messages, quick) } else { self.body(messages, quick) }
+            const r = self.client.send_streaming_blocking("POST", url, self.headers(), body.bytes().to_list())?
+            if r.is_success() {
+                self.res = Some(r)
+                return
+            }
+            const text = r.collect_blocking()?.text()
+            // oMLX turns a prompt away when reading it now would take more memory than it has
+            // left: while a warm-up or a plan asked for ahead is being read beside it. Those give
+            // up at once, as they are only to save time, which leaves room for the command's
+            // own, asked again a few times as it frees.
+            if r.status == 400 && text.contains("memory guard") {
+                if self.asking_ahead {
+                    return error("the model's server is busy")
+                }
+                if guarded < 6 {
+                    guarded += 1
+                    time.sleep_blocking(500 * guarded)
+                    continue
+                }
+                return error("the model's server is short of memory right now: try again in a moment, or load a smaller model")
+            }
+            // A server or model that doesn't take the fields that set thinking: asked again
+            // without them, and they aren't sent again.
+            if r.status >= 400 && r.status < 500 && !self.no_thinking_fields && (text.contains("reasoning") || text.contains("chat_template_kwargs") || text.contains("enable_thinking")) {
+                self.no_thinking_fields = true
+                continue
+            }
+            // An answer LM Studio no longer has: the conversation is sent whole.
+            if self.native() && self.last_id.len > 0 && r.status >= 400 && r.status < 500 {
+                self.last_id.clear()
+                continue
+            }
+            return error("the model's server answered {r.status}: {text}")
+        }
+        return
+    }
+
+    @blocking
+    pub fn next(mut self): Result<String?> {
+        if self.served >= 0 {
+            return self.next_ahead()
+        }
+        const r = self.res ?? return None
+        while const e = r.next_event_blocking()? {
+            if e.data == "[DONE]" {
+                break
+            }
+            const v = e.json()?
+            if self.native() {
+                const kind = v.get("type").as_text() ?? e.name.copy()
+                if kind == "error" {
+                    return error("LM Studio: {v.get("error").get("message").as_text() ?? v.get("message").as_text() ?? e.data}")
+                }
+                if kind == "reasoning.delta" {
+                    self.thought.push(v.get("content").as_text() ?? "")
+                    // Back with nothing written yet, so the thinking can be shown as it comes.
+                    return ""
+                } else if kind == "message.delta" {
+                    const t = v.get("content").as_text() ?? ""
+                    if t.len > 0 {
+                        self.first_word()
+                        self.piece()
+                        return t
+                    }
+                } else if kind == "chat.end" {
+                    const res = v.get("result")
+                    self.last_id = res.get("response_id").as_text() ?? ""
+                    self.last_count = self.sent_count + 1
+                    const st = res.get("stats")
+                    const ttft = st.get("time_to_first_token_seconds").as_number() ?? 0.0
+                    const thought = st.get("reasoning_output_tokens").as_int() ?? 0
+                    self.stats = "LM Studio: first token {(ttft * 1000.0) as i64} ms, {thought} thinking tokens"
+                    self.rate = st.get("tokens_per_second").as_number() ?? 0.0
+                }
+                continue
+            }
+            if const err = v.get("error").get("message").as_text() {
+                return error("the model's server: {err}")
+            }
+            if (v.get("choices").at(0).get("finish_reason").as_text() ?? "") == "length" {
+                self.cut_at_limit = true
+            }
+            const delta = v.get("choices").at(0).get("delta")
+            var thinking = false
+            if const t = delta.get("reasoning_content").as_text() {
+                self.thought.push(t)
+                thinking = t.len > 0
+            }
+            if const t = delta.get("reasoning").as_text() {
+                self.thought.push(t)
+                thinking = thinking || t.len > 0
+            }
+            if const t = delta.get("content").as_text() {
+                if t.len > 0 {
+                    self.first_word()
+                    self.piece()
+                    return t
+                }
+            }
+            if thinking {
+                // Back with nothing written yet, so the thinking can be shown as it comes.
+                return ""
+            }
+            for c in delta.items_of("tool_calls") {
+                const i = c.get("index").as_int() ?? self.call_names.len
+                while self.call_names.len <= i {
+                    self.call_names.push(String.new())
+                    self.call_args.push(String.new())
+                }
+                self.call_names[i].push(c.get("function").get("name").as_text() ?? "")
+                self.call_args[i].push(c.get("function").get("arguments").as_text() ?? "")
+            }
+        }
+        self.res = None
+        // Cut at the length limit: more room from now on. With nothing written but thinking,
+        // asked again at once with it, rather than coming back empty.
+        if self.cut_at_limit && self.room < MOST_ROOM {
+            self.room = self.room * 4
+            if self.pieces == 0 && self.call_names.len == 0 && self.served < 0 && !self.native() {
+                const again = self.asked.copy()
+                self.start(again, self.asked_quick)?
+                self.stats = "the reply was cut at the length limit, asked again with more room"
+                return ""
+            }
+        } else if !self.cut_at_limit && self.room > 1 && self.pieces > 0 {
+            self.room = 1
+        }
+        if self.cut_at_limit && self.pieces > 0 {
+            // Its last line is unfinished: the agent drops it (`agent.CUT_AT_LIMIT`).
+            self.stats = agent.CUT_AT_LIMIT.copy()
+        }
+        if self.call_names.len > 0 {
+            var lines = String.new()
+            for (i, name) in self.call_names.iter().enumerate() {
+                if name.trim().len > 0 {
+                    lines.push("{plan.from_call(name, self.call_args[i])}\n")
+                }
+            }
+            self.call_names.clear()
+            self.call_args.clear()
+            if lines.len > 0 {
+                self.first_word()
+                return lines
+            }
+        }
+        if self.thought.len > 0 && self.stats.len == 0 {
+            self.stats = "the model thought {self.thought.len} characters first"
+        }
+        return None
+    }
+
+    /// The next piece of the plan asked for ahead, waiting for it while it is still coming.
+    @blocking
+    fn next_ahead(mut self): Result<String?> {
+        while true {
+            const (piece, done, failed) = self.ahead.lock().read(self.served)
+            if piece.len > 0 {
+                self.served += piece.len
+                self.first_word()
+                return piece
+            }
+            if failed {
+                const had = self.served
+                self.served = -1
+                if had > 0 {
+                    return error("the plan asked for ahead stopped part way")
+                }
+                // Nothing of it came: the server is asked now, as it would have been.
+                const msgs = self.ahead_messages.copy()
+                self.asking_ahead = true
+                const asked = self.start(msgs, false)
+                self.asking_ahead = false
+                asked?
+                self.stats = String.new()
+                return self.next()
+            }
+            if done {
+                self.served = -1
+                return None
+            }
+            time.sleep_blocking(5)
+        }
+        return None
+    }
+
+    /// Asks for the plan for `messages` on a thread of its own, keeping the answer in `ahead`
+    /// as it streams in. Not for LM Studio's own chat, which keeps conversations itself.
+    pub fn prefetch(mut self, messages: [Message]) {
+        if self.native() {
+            return
+        }
+        const key = self.body(messages, false)
+        if !self.ahead.lock().begin(key) {
+            return
+        }
+        var asker = self.copy()
+        asker.res = None
+        asker.served = -1
+        asker.asking_ahead = true
+        var msgs: List<Message> = []
+        for m in messages {
+            msgs.push(m.copy())
+        }
+        spawn(() => ask_ahead(asker.copy(), msgs.copy(), key.copy())).detach()
+    }
+
+    fn first_word(mut self) {
+        if self.first_ms == 0 {
+            self.first_ms = time.now_ms() - self.asked_ms
+        }
+    }
+
+    /// Sends `messages` for one token, so the server reads them now and keeps them read: on a
+    /// thread of its own, since reading a screen takes the server a second, and the user is
+    /// still speaking.
+    @blocking
+    pub fn warm(mut self, messages: [Message]) {
+        var w = self.copy()
+        w.res = None
+        w.served = -1
+        w.asking_ahead = true
+        var msgs: List<Message> = []
+        for m in messages {
+            msgs.push(m.copy())
+        }
+        spawn(() => warm_now(w.copy(), msgs.copy())).detach()
+    }
+
+    /// `warm`, here and now.
+    @blocking
+    pub fn warm_now(mut self, messages: [Message]) {
+        const max = self.max_tokens
+        const id = self.last_id.copy()
+        const count = self.last_count
+        self.max_tokens = 1
+        // LM Studio isn't to keep this as the conversation.
+        self.last_id.clear()
+        if self.start(messages, false).is_ok() {
+            while const _ = self.next() ?? None {}
+        }
+        self.res = None
+        self.max_tokens = max
+        self.last_id = id
+        self.last_count = count
+        self.stats.clear()
+    }
+
+    pub fn thought_so_far(self): String {
+        return self.thought.copy()
+    }
+
+    pub fn stats(self): String {
+        var out = if self.first_ms > 0 { "model's first word {self.first_ms} ms" } else { String.new() }
+        if self.stats.len > 0 {
+            out.push(if out.len > 0 { " ({self.stats})" } else { self.stats.copy() })
+        }
+        const speed = self.speed()
+        if speed > 0.0 {
+            out.push("{if out.len > 0 { ", " } else { "" }}{speed_words(speed)}")
+        }
+        return out
+    }
+
+    /// A piece of the answer came: counted, for the speed.
+    fn piece(mut self) {
+        const now = time.now_ms()
+        if self.pieces == 0 {
+            self.wrote_ms = now
+        }
+        self.pieces += 1
+        self.ended_ms = now
+    }
+
+    /// How fast the last answer was written, in tokens a second: the server's own figure
+    /// when it gives one, else the pieces that came over the time they took (a server sends
+    /// about a token a piece). 0 when too little came to tell.
+    pub fn speed(self): f64 {
+        if self.rate > 0.0 {
+            return self.rate
+        }
+        return rate_of(self.pieces, self.ended_ms - self.wrote_ms)
+    }
+
+    /// For a request that only helps (the suggestions over the box): it gives up at once when
+    /// the server is short of memory, rather than waiting its turn, and after `ms` in all.
+    pub fn in_background(mut self, ms: i64) {
+        self.asking_ahead = true
+        self.client = http.Client { timeout_ms: ms, total_timeout_ms: ms, max_body: 0 }
+    }
+
+    pub fn stop(mut self) {
+        // Dropping the response closes its connection, which tells the server to stop
+        // writing. LM Studio then keeps an answer that isn't what the agent kept.
+        if self.res != None {
+            self.last_id.clear()
+        }
+        self.res = None
+    }
+}
+
+/// The thread `warm` starts.
+@blocking
+fn warm_now(own lm: Lm, own messages: List<Message>) {
+    var l = lm
+    l.warm_now(messages)
+}
+
+/// The thread `prefetch` starts: the plan for `messages`, into `lm.ahead` as it comes, as long
+/// as `key` is still the plan wanted.
+@blocking
+fn ask_ahead(own lm: Lm, own messages: List<Message>, own key: String) {
+    var l = lm
+    if !l.start(messages, false).is_ok() {
+        l.ahead.lock().finish(key, true)
+        return
+    }
+    while true {
+        match l.next() {
+            Ok(got) => {
+                const piece = got ?? break
+                if !l.ahead.lock().add(key, piece) {
+                    // Another plan is wanted now: this one is dropped.
+                    l.stop()
+                    return
+                }
+            }
+            Err(_) => {
+                l.ahead.lock().finish(key, true)
+                return
+            }
+        }
+    }
+    l.ahead.lock().finish(key, false)
+}
+
+test "a plan asked for ahead is served to the same request, and only to it" {
+    var lm = Lm { kind: "omlx" }
+    const msgs = [Message { role: "system", content: "s" }, Message { role: "user", content: "open the first result" }]
+    const key = lm.body(msgs, false)
+    // As the thread asking ahead leaves it.
+    assert lm.ahead.lock().begin(key)
+    assert lm.ahead.lock().add(key, "click e3\n")
+    lm.ahead.lock().finish(key, false)
+    assert lm.start(msgs, false).is_ok()
+    var got = String.new()
+    while const piece = lm.next().ok() ?? None {
+        got.push(piece)
+    }
+    assert got == "click e3\n"
+    // The copy that asks ahead doesn't serve itself.
+    var asker = lm.copy()
+    asker.asking_ahead = true
+    assert !asker.ahead.lock().begin(key)
+}
+
+test "a plan asked for ahead that failed is asked for again, rather than failing the command" {
+    var lm = Lm { kind: "omlx", base: "http://127.0.0.1:9/v1" }
+    const msgs = [Message { role: "system", content: "s" }, Message { role: "user", content: "open the first result" }]
+    const key = lm.body(msgs, false)
+    assert lm.ahead.lock().begin(key)
+    lm.ahead.lock().finish(key, true)
+    // A failed plan isn't served: the server is asked (here, one that isn't there).
+    const r = lm.start(msgs, false)
+    assert !r.is_ok() || lm.next().ok() == None
+}
+
+test "the request streams the conversation to the model asked for, thinking off" {
+    const lm = Lm { model: "qwen", quick_model: "small", kind: "omlx" }
+    const msgs = [Message { role: "system", content: "s" }, Message { role: "user", content: "say \"hi\"" }]
+    assert lm.body(msgs, false) == "\{\"model\":\"qwen\",\"messages\":[\{\"role\":\"system\",\"content\":\"s\"\},\{\"role\":\"user\",\"content\":\"say \\\"hi\\\"\"\}],\"stream\":true,\"temperature\":0.1,\"max_tokens\":600,\"chat_template_kwargs\":\{\"enable_thinking\":false\},\"reasoning_effort\":\"none\"\}"
+    assert lm.body(msgs, true).contains("\"model\":\"small\"")
+    assert !(Lm {}).body(msgs, false).contains("\"model\"")
+}
+
+test "a reasoning level turns thinking on, at that effort" {
+    const msgs = [Message { role: "user", content: "open mail" }]
+    for level in ["low", "medium", "high"] {
+        const b = (Lm { model: "qwen", reasoning: level.copy() }).body(msgs, false)
+        assert b.contains("\"chat_template_kwargs\":\{\"enable_thinking\":true\}")
+        assert b.contains("\"reasoning_effort\":\"{level}\"")
+        assert (Lm { model: "qwen", reasoning: level.copy() }).native_body(msgs, false).contains("\"reasoning\":\"{level}\"")
+    }
+    assert reasoning_level("High") == "high" && reasoning_level("none") == "off" && reasoning_level("") == "off"
+}
+
+test "LM Studio's own chat is asked with thinking off" {
+    const lm = Lm { model: "qwen" }
+    const msgs = [Message { role: "system", content: "s" }, Message { role: "user", content: "open mail" }]
+    const b = lm.native_body(msgs, false)
+    assert b.contains("\"system_prompt\":\"s\"")
+    assert b.contains("\"input\":\"open mail\"")
+    assert b.contains("\"reasoning\":\"off\"")
+    assert lm.root() == "http://127.0.0.1:1234"
+}
+
+test "a follow-up to LM Studio sends only what is new" {
+    var lm = Lm { model: "qwen" }
+    lm.last_id = "resp_1"
+    lm.last_count = 3
+    const msgs = [Message { role: "system", content: "s" }, Message { role: "user", content: "a" }, Message { role: "assistant", content: "b" }, Message { role: "user", content: "c" }]
+    const b = lm.native_body(msgs, false)
+    assert b.contains("\"previous_response_id\":\"resp_1\"")
+    assert b.contains("\"input\":\"c\"")
+    lm.last_id.clear()
+    assert lm.native_body(msgs, false).contains("You answered:\\nb")
+}
+
+test "the speed of an answer is its pieces over the time they took" {
+    assert rate_of(101, 2000) == 50.0 && rate_of(5, 100) == 0.0 && rate_of(50, 0) == 0.0
+    assert speed_words(50.0) == "50 tok/s" && speed_words(7.26) == "7.3 tok/s" && speed_words(41.6) == "42 tok/s"
+    assert speed_in("model's first word 300 ms (x), 42 tok/s") == "42 tok/s" && speed_in("7.3 tok/s") == "7.3 tok/s"
+    assert speed_in("model's first word 300 ms") == ""
+    const with = Lm { top_p: 0.9, temperature: 0.7, max_tokens: 900 }.body([Message { role: "user", content: "hi" }], false)
+    assert with.contains("\"top_p\":0.9") && with.contains("\"max_tokens\":900")
+    assert !Lm {}.body([Message { role: "user", content: "hi" }], false).contains("top_p")
+}

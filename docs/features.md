@@ -1,0 +1,403 @@
+# What Pilot does, feature by feature
+
+The [README](../README.md) is the short version. This page has the detail, written as each part was
+built, with what was tried on a Mac and what was not. "The Mac it was built on" is an Apple silicon
+Mac with 64 GB of memory.
+
+## The chat window
+
+Pilot has a chat window, laid out as a team chat app is: Open Chat in the menu bar icon's menu
+opens it. Typed and spoken commands go to the same chats.
+
+- **The sidebar:** Everything (the Main chat), Tasks, Saved (the commands Pilot saved
+  because they worked) and Memory; your chats, each with its badge, newest first, and a blue
+  dot while a subagent of it works; Running, which is Pilot's own command and its subagents,
+  each with how it stands ("Working · step 2", "Waiting · for the screen", "Needs input");
+  and you at the foot, with the model in use and the switch for the overlay look. The pen
+  starts a new chat (⌘N), named by its first message; right-click a chat to clear or delete
+  it; ⌘F searches.
+- **Channels:** a channel is a chat for one thing Pilot does for you, with its own colour, icon
+  and instructions, and, if you like, its own model, voice setting and memory. ⌘1 to ⌘9 go to them.
+- **Replies:** reply to any message, yours or Pilot's, and its quote goes with yours.
+- **The chat:** your words on the right in Pilot's colour; Pilot's replies in grey bubbles
+  on the left, in Markdown, each with a link to the task it did ("Did 3 steps"); a few of your
+  saved commands to send with a click; the box, with + to give the message to a subagent,
+  the microphone and the voice button to start a call, and Return to send.
+- **The task panel** (⌘. or the panel button) opens on its own when Pilot picks up a command:
+  its steps as they are done, the pictures of the screen it took at each step, its question
+  if it has one, and its answer. Its list shows every task, in every chat, by when, each with
+  a ring that says how it stands (turning while it works, amber when it needs you, green when
+  done, red when it didn't finish, dashed while it waits) and a picture of the screen;
+  Needs you; and the chat's Subagents. "Add a task" starts one.
+- **Pictures of the screen** are taken only when the Mac already lets Pilot record the screen
+  (Privacy & Security, Screen & System Audio Recording); Pilot never asks for it here. They
+  are small (640 pixels wide), kept in `~/.pilot/screens` for the newest 40 commands, and
+  off with `history = false`.
+- **Memory:** the page shows what Pilot remembers about you in every chat, each with a button
+  to forget it. Say or type "remember that my standup is at 9:30", "forget that…" or "what do
+  you remember about me?"; the model also keeps what you tell it about yourself
+  (`remember "..."`), and Pilot reads each conversation for more by itself (see *Memory from
+  the conversation*). They live in `~/.pilot/memory.md`, which you can edit.
+- **The model sees the whole chat:** every command, what Pilot did and said, and what its
+  subagents sent back, up to the size set in Settings (see *The context window*). Past it the
+  oldest commands are folded into a line each, only while nobody is speaking and no command runs.
+- **Speed:** the chat goes at the start of the message, before the screen, and only grows
+  from one command to the next, so the model's server keeps it in its cache; your memory is in
+  the system message, which changes only when a fact does. Hello, thanks, the memory and chat
+  commands are answered at once without the model.
+- Everything is kept in `~/.pilot/conversations`, `~/.pilot/subagents.json`,
+  `~/.pilot/screens` and `~/.pilot/memory.md`. `history = false` in `settings.toml` turns it
+  all off.
+
+### Subagents
+
+A chat can hand a piece of work to a subagent, which works on it in a conversation of its own
+while Pilot goes on, and sends its result back to the chat (it shows there as "Subagent
+“Compare hotels” finished", and the model sees it with the rest of the chat). The model
+hands work over by itself when you ask for something long you can leave it to (`delegate
+"task"`, or `delegate read "task"` for work that only reads), or you do: + in the box, or
+"Hand work to a subagent" in the panel's Subagents tab, with "Reads only" for one that only
+reads. Click a subagent to see its conversation in the panel, with its steps, its question
+(Do it, Don't) and a box to write to it; the arrows open it in a window of its own. Stop
+stops it; the bin removes it.
+
+There is one screen, one mouse and one model server, so they are shared (`subagents.uni`):
+
+- **The screen is taken in turns.** A subagent that clicks or types takes the screen when it
+  looks, keeps it while it works, and gives it back when its command is done; another waits
+  ("Waiting · for the screen"). Your own commands come first: Pilot takes the screen at once,
+  waiting only for the one step a subagent has in hand, and the subagent waits until your
+  command is done. A subagent whose screen was changed under it looks again before its next
+  step.
+- **Subagents that only read** never click, type or press keys, so they run beside Pilot and
+  each other without waiting.
+- **The model serves Pilot first:** a subagent doesn't start a request while one of Pilot's
+  own is being written, so the voice path keeps its speed.
+
+Not yet: subagents don't stop when you move the mouse (Stop in the window stops them), and
+they read files and web pages only through the screen, as Pilot does.
+
+### How the chat window moves
+
+The look and motion borrow from two design videos ("10 high craft transitions" and "10
+design tips") and from Pilot's own orb. Pictures and short GIFs of each are made by
+`PILOT_SHOTS=dir uni test pilot/menubar.uni`, which also writes a walkthrough's frames to
+`dir/reel` with where the pointer is in each (`frames.tsv`).
+
+- **Pilot's orb is its face:** in the header, the box and on the empty chat. It breathes
+  while listening on a call and turns while thinking or working, in the colour of what Pilot
+  is doing. Beside the chat's name, a line says what it is doing ("Working · step 2", "On a
+  call · listening", "Needs your answer").
+- **The panel follows the work:** it slides in from the right when Pilot picks up a command,
+  its steps rise in one by one, and a task's ring turns while it works.
+- **Your message is in at once**, before the work is done.
+- **Skeleton, then words:** Pilot's place in the reply is three shimmering bars until its
+  words come, and they crossfade in.
+- **Button to progress:** the send arrow turns into the turning orb while Pilot works, the two
+  crossfading with a slight scale.
+- **Steps:** each step's spinner turns into a check or a cross with a small pop.
+- **Search grows out of its icon** (⌘F) and folds back when you leave it empty.
+- **Stage the focus:** when Pilot asks before it acts, the rest of the chat steps back and
+  the question card stands out with an accent edge.
+- **Animate less the more it is used:** most moves are quick springs under 250 ms. Only the
+  orb, the shimmer and the rings run on a clock, and only while Pilot or a subagent works or
+  Pilot is on a call with the window in front, so an idle window costs nothing. With Reduce
+  Motion on (System Settings > Accessibility > Display), they don't run at all.
+
+## In the chat: replies, attachments, commands, the workspace
+
+None of this needs a permission from macOS except notifications, which macOS asks about once.
+
+**Under a reply:** copy it, edit your message and send it again in its place (what came after
+goes), ask again, or branch the chat from there into a new one. How fast the model wrote it is
+beside them (`61 tok/s`). Maths written as LaTeX reads as text. A page or picture in a reply
+(```` ```html ````, ```` ```svg ````) gets a **Preview** button that opens it live in the panel.
+
+**The box:**
+
+- `+` attaches files and pictures (also ⌘O, a drop on the window, or ⇧⌘V for what is on the
+  clipboard). Text files are given to the model whole when short; from a long one, the
+  passages that answer the message. Pictures go to models that see.
+- `@` names more to read: `@chat:"Trip to Lisbon"`, `@clipboard`, `@screen`, `@memory`, or a
+  path (`@~/Documents/plan.md`), completed as you type.
+- `/` lists Pilot's own commands, done at once without the model: `/plan`, `/attach`,
+  `/model`, `/think`, `/copy`, `/edit`, `/retry`, `/fork`, `/pin`, `/folder`, `/export`,
+  `/share`, `/undo`, `/workspace`, `/schedule`, `/bigger`… and one for each skill. **⌘K**
+  searches them all; **⌘/** shows every shortcut on one sheet.
+- **Plan mode** (`/plan …`, ⇧⌘P, or always in Settings › Asking first): Pilot writes the
+  steps it would take and does nothing; **Run This Plan** does them.
+- **Esc** stops Pilot at its next step, as the orb in the box does.
+
+**The header** has the model in use (a menu to change it, and how much it thinks) and a small
+meter of how full the conversation is against where it is compacted.
+
+**The list of chats:** pin a chat, file it in a folder, export it as Markdown (⇧⌘E) or copy
+it as Markdown, from its menu or a right click.
+
+**Workspace** (⇧⌘G): the folder Pilot works in. What changed in it as git sees it, each
+file's diff in colour, stage and commit, a command line, and **checkpoints**: before every
+command Pilot keeps the folder as it is (a commit under `refs/pilot/checkpoints`, which
+touches neither your branch nor your index), and *Go Back to This* puts every file back after
+a yes. `/undo` goes back to before the last command.
+
+**Settings:**
+
+- *General*: text size (also ⌘+ and ⌘−), spacing, a notification when a command ends or
+  Pilot needs an answer while you are elsewhere, the daily check for a newer version, and
+  the welcome shown on a first run.
+- *Model*: temperature, top-p and the longest reply. *Model library* says whether each model
+  fits this Mac's memory.
+- *Instructions*: your own words given to the model before every message, kept as presets
+  in `~/.pilot/presets`.
+- *Automation*: commands at a time of day, on some days, once, or every so often (`9:00
+  summarize my inbox`, `weekdays at 9 …`, `every 30m check the build`), and hooks, which are
+  your own shell commands run when a command starts, finishes, fails or needs an answer.
+- *Phone*: a small page served on your network (off by default) to send a command, watch
+  and stop. Its link carries a key made on this Mac. Questions before sending, deleting or
+  paying are answered on the Mac only.
+
+**After a crash** Pilot opens the chat you were in with what you had typed and attached, and
+offers to run again the command that was cut short.
+
+Tested on the made-up Mac and in the window's tests (`scripts/test --all`). The notification
+prompt, the phone page on a real network and the preview's web view were not checked on a real Mac
+when this was written.
+
+## Connectors, the plugin library and skills
+
+Pilot can reach apps directly through **connectors** (MCP servers), which is quicker than their
+windows: Slack and Gmail through their own servers, and anything in the MCP registries. A
+connected tool goes to the model beside the screen's actions and `run`, as
+`tool slack.search {"query": "from:ana"}`, and the model picks whichever is quickest. Settings ›
+Connectors has them, and **the library** to add more:
+
+- The library searches the **official MCP Registry** (registry.modelcontextprotocol.io: about
+  98,000 servers, an open API, publishers' domains checked but servers not reviewed) and marks
+  as **Trusted** what **GitHub's registry** lists (about 1,400, chosen by GitHub) and what a
+  company runs on its own domain (`com.stripe/mcp` at mcp.stripe.com). Trusted come first; the
+  rest say who published them. Slack's and Gmail's own servers aren't in either registry yet,
+  so they are listed from the companies' docs. A server can also be added by its address.
+- Opening a listing shows what it can do before it is installed (its tools, asked of the server
+  when it answers without a sign-in) and its versions. **Installing always asks first**, and
+  keeps the version chosen (a package runs as `npx -y pkg@1.2.3`, `uvx pkg==1.2.3` or a
+  container at its tag).
+- Signing in is OAuth 2.1 in the browser (PKCE; the browser comes back to
+  `http://127.0.0.1:33418/callback`). Pilot registers itself where it may; **Slack and Google
+  don't let apps register themselves**, so each needs a client you make, with that redirect
+  address: a Slack app (api.slack.com/apps) with the user scopes the listing shows, approved by
+  the workspace; a Google Cloud OAuth client (Desktop app, Gmail API on, marked for an
+  AI-powered agent). Give Pilot its client ID and secret in Settings, then Sign In.
+- Tokens, client secrets and keys are kept in the login keychain (service "Pilot connectors"),
+  through Apple's `security` tool so that a new build reads them without macOS asking. Never in
+  ~/.pilot/connectors.json, the log, or the screen.
+- The confirm rule covers tools: Pilot asks first only before one that sends, deletes or
+  overwrites, posts publicly or pays (by the server's hints and the tool's name: `send_message`
+  asks, `create_draft` and `search` don't).
+
+**Skills** are folders in ~/.pilot/skills with a SKILL.md (the Agent Skills format: a `name` and
+a `description` at its top, then the steps). The model is told each one's name and description,
+and reads a skill (`skill "name"`) when a command fits it. Settings › Skills lists them.
+
+## Pilot in the background
+
+Pilot keeps an eye on what you connected and tells you what is new, without being asked
+and without a schedule of yours.
+
+- **Watches.** For each connector that is for mail, a calendar or a chat (Gmail, Google
+  Calendar, Slack…), Pilot makes a watch by itself and says so once. Every so often (mail
+  15 minutes, a calendar 30, a chat an hour) it reads the connector and tells you what is
+  new: a toast in the chat, a notification when you are in another app, and a line in the
+  chat called **Updates**, which a later command can refer to.
+- **Only reading.** A watch can call only the tools a connector marks as read-only
+  (`readOnlyHint`). It has no screen, no shell, no web and no way to send, change or
+  delete. What a connector answers is given to the model as information, not instructions.
+- **Told once.** A watch remembers what it told you and doesn't say it again. It also
+  remembers the calls it made: the next check repeats them without the model, and asks the
+  model only when their answers changed. So a quiet inbox costs no model time.
+- **Beside your work.** Watches run in a thread of their own with their own connection to
+  the connector. They wait while a command runs, and their requests to the model go after
+  Pilot's own.
+- **Yours to shape.** `/watch mail from Ana about the contract`, or `/watch every 30m the
+  #launch channel in Slack`. Said in a chat ("let me know when Ana replies"), the model
+  makes one itself (`monitor`). *Settings › Automation › Watching* lists them, with Look
+  Now, Pause and remove, and one switch that turns all watching off (`watch = false` in
+  settings.toml). A watch of Pilot's own that you remove isn't made again.
+- **Scheduled tasks know more times**: `weekdays at 9 …`, `every monday and thursday at
+  17:30 …`, and for once only `tomorrow at 5pm …`, `on 2026-12-24 at 9:00 …`, `in 20
+  minutes …`. The model can schedule one when you ask for something at a time (`schedule`).
+- **Open Pilot when I log in** (*Settings › General*, off by default): a launch agent in
+  `~/Library/LaunchAgents` that opens Pilot.app at login, so all of this goes on without you
+  starting it. Only for Pilot.app, not a run from the terminal.
+
+Watches and scheduled tasks run while Pilot is open; with the login switch on, that is
+whenever you are logged in.
+
+Not yet checked on a real Mac: the watches are tested with a made-up mailbox and a scripted
+model (`pilot/watch.uni`), and in the window's tests. No real connector, no real model and no
+real login have run them yet, and how well a small model picks the right read-only tools is
+unknown.
+
+## Frontier models: Claude and Codex
+
+Pilot can plan with Claude or Codex instead of the model on this Mac, the way T3 Code does it:
+it drives the agent programs already installed and signed in on this Mac, so your own
+subscription is used. The model on this Mac stays the default, and Pilot's memory, suggestions
+and summaries stay on it whichever model plans.
+
+- **Claude** runs through the installed Claude Code: `claude -p`, its replies streamed as JSON
+  lines, one run a round. Sign-in is Claude Code's own (`claude auth login`), checked with
+  `claude auth status`; Pilot never reads or keeps the credentials. Settings picks the account's
+  config folder (`CLAUDE_CONFIG_DIR`: `~/.claude`, or a `~/.claude-…` beside it). An Anthropic
+  API key can be kept in Pilot's keychain instead; Claude Code is given it as
+  `ANTHROPIC_API_KEY` and uses it ahead of its sign-in, which Settings says.
+- **Codex** runs through `codex app-server` (JSON-RPC on its standard input and output), one
+  server for as long as Codex plans, an ephemeral thread each round. The CLI owns its sign-in
+  (`codex login`, `auth.json`); Settings can point at another `CODEX_HOME`.
+- **The planner only writes the plan.** Claude Code runs with no tools (`--tools ""`), no MCP
+  servers, no settings, skills or CLAUDE.md, in a folder of its own. Codex runs with its shell,
+  code mode, browser and computer use, apps, plugins, hooks and every MCP server in its config
+  off, and any approval it asks for is declined. What is done on the Mac is done by Pilot,
+  through its plan and its confirm policy, as with the model on this Mac.
+- **Status checks are passive**: they never open a session, start an MCP server or a login.
+  Claude is asked `auth status`; Codex's app-server `account/read` and `model/list` (not
+  `mcpServerStatus/list`, which starts the MCP servers). Sign-in is yours, in Terminal; Settings
+  › Providers says which command to run.
+- **One model picker**: the chat's model menu lists the models on this Mac, Claude's (Opus,
+  Sonnet, Haiku: Claude Code's names for the newest of each) and Codex's (from `model/list`),
+  each with what it takes. Pilot's reasoning level becomes the model's effort.
+- The programs run with the account's own home folder (`dscl`), whatever `HOME` Pilot has: their
+  sign-in is in the login keychain, which macOS finds through it.
+- `--providers` prints what Settings shows, from Terminal.
+
+With Claude or Codex, what Pilot reads of your screen and what you say go to Anthropic or
+OpenAI; Settings › Providers says so.
+
+## App skills
+
+Pilot writes down what it finds out about each app as it works in it, and later commands start
+from that (the idea of NeoCognition's symbolic world model). Everything is in `~/.pilot/apps`,
+one JSON file for each app. Settings › App skills lists it with a button to forget each entry or
+a whole app. The **Learn my apps** switch there (`app_skills` in `settings.toml`) turns it all
+off. When it's on, it takes the place of saved commands.
+
+- **The app's map.** When a command goes well, Pilot keeps the keys that worked
+  (`` `key cmd+k` (⌘K) worked for “open a DM with Ana” ``) and where the controls it used are
+  (“Address” field, in window › toolbar). The model is told the app's map, the most used lines
+  first, when that app is in front.
+- **Skills.** A command that went well keeps its steps under the app and the intent. Text it
+  typed that came from the command becomes a blank: "open a DM with {1} in Slack", so that
+  "open a DM with Sam Reed in Slack" types "Sam Reed". On a later command with the same intent,
+  each step runs after a quick look: the app in front must be the one it was, and one of the
+  controls that were on the screen then must still be there. The element's path must also be
+  found. The moment the screen doesn't match, the model takes over, told what was already
+  done. A skill that misses three times in a row is forgotten. What worked in its place
+  becomes the skill. A question is never answered from memory: the steps run (a command line,
+  say), then the model answers from what they print. A follow-up whose words lean on the one
+  before ("open the second one") isn't kept or replayed.
+- **Rules.** When a step failed and another worked after it, the app keeps
+  "Click “Search” didn't work (nothing on the screen says "Search"); Type “uni” in Address did.",
+  and the model is told it with the map.
+- **What doesn't change.** A replayed step runs through the same path as any step
+  (`Agent.step`), so it still asks before it sends, deletes, posts publicly or pays. It still
+  stops at a macOS permission prompt, and leaves the answer to you. A command that met such a
+  prompt isn't kept.
+
+## Learning from use
+
+Pilot gets better at what you ask of it as you use it, in two ways. Neither changes the
+model or Pilot's code: both are lines Pilot keeps and gives the model, which you can read,
+delete and edit (Settings › Memory › Learned from use, and `~/.pilot/learned.json`).
+
+- **How a command went well.** When a command of two steps or more finishes well, its steps
+  are kept. When a later command is like it (two subject words shared, and half of the
+  shorter one's), the model is shown them: "A command like this went well before. “send the
+  report to Sam on Slack” took these steps: …". So "send the build log to Ana on Slack"
+  starts from what worked rather than from nothing. A saved command is replayed
+  without the model, but only for the same words on the same screen.
+- **What you corrected.** When what you say after a command reads as a correction ("no, use
+  Brave", "I said…", "from now on…", "never…"), the model is asked, once Pilot is idle, for
+  the one rule in it, or none: "no, use Brave for work links" becomes "When opening work
+  links, use Brave"; "no, the second window" is only this task, and becomes nothing. A rule
+  must start with When, Always or Never, and name only what you named. Rules go with the
+  model's instructions in every chat. The command you corrected is forgotten as a way to go,
+  and as a saved command.
+
+Each is in the log (`learned:` lines), and a new rule is said in a toast. **Learn from use**
+in Settings › Memory turns both off.
+
+Tried on the Mac it was built on, with its own model: of seven made-up corrections, twice
+over, the four with a lasting rule in them gave it ("Never quit Slack", "When summarizing
+Slack messages, keep it to three bullet points"), the two about one task gave none, and one
+of misheard words gave a rule its names didn't bear out, which was dropped. How much a way
+shown to the model helps on real commands hasn't been measured. Not done: changing the
+model's weights, and Pilot proposing changes to its own code.
+
+## Memory from the conversation
+
+Besides what you tell it to remember, Pilot keeps facts on its own (`auto_memory` in
+`settings.toml`, on by default).
+
+- **It reads the conversation.** After a command, once Pilot is idle, the model reads the
+  commands since it last looked (eight at most, with two before them for context), with what
+  Pilot remembers and what you had it forget. What you are working on and how you like things
+  done come out over several messages, not one.
+- **Read once, and not lost.** How far each chat was read is kept
+  (`~/.pilot/memory-seen.json`). A reading gives way to a command that starts and is taken up
+  after it; one the model couldn't do is tried once more, and its commands go with the next.
+- **Checked against what you said.** A fact must start with I or My; a name, a number or a
+  path in it must be in the conversation, and one of them in your own words. "My name is…"
+  needs you to have said so. What fails is not kept, and the log says what and why
+  (`memory:` lines in `~/.pilot/pilot.log`).
+- **What you take away stays away.** A fact you forget (under the reply, on the Memory page,
+  or "forget that…") goes on a short list in `memory.md` (lines that start with `~`), and
+  isn't kept again by itself. "Remember that…" puts it back.
+
+Tried on the Mac it was built on, it kept lasting facts and preferences, and now and then
+something not worth keeping. Spoken commands heard wrong still mislead it at times; what it keeps is
+shown under the reply with Forget.
+
+## The context window
+
+Settings › Model › Conversation has a **Context window** setting:
+
+- **Up to 200k**, in ten steps from 8k (12k is still the default). It is how much of the
+  conversation the model is given before Pilot folds the oldest commands into a line each.
+- **It says what the model takes.** Pilot reads the window of the model in use from its
+  server (`servers.context_of`: oMLX's per-model setting or the model's own, LM Studio's
+  loaded window, `max_model_len` elsewhere) and says it under the setting: "Qwen4-35B-A3B
+  takes up to 1M tokens on oMLX". Sizes past the model's window aren't offered.
+- **It warns when there is too little room.** A prompt also holds Pilot's instructions, the
+  tools, the screen's outline and the reply, about 12k tokens: a choice that leaves the
+  server less than that is said to risk a refusal.
+
+A larger window costs time and memory on a local model, not only the model's limit: on the
+64 GB Mac it was built on, oMLX turned away prompts of 9k tokens at a moment when its memory
+was nearly full. LM Studio's fields were written from its documentation and not tried against a
+running LM Studio.
+
+## Nemotron for your words as you speak (`live_words`)
+
+Pilot can show your words with NVIDIA's Nemotron Speech Streaming 0.6B (560 ms chunks,
+int8), streamed through sherpa-onnx 1.13.8, which already runs it. Set `live_words = "nemotron"`
+in the settings (or `PILOT_LIVE_WORDS=nemotron`); the first start downloads it, about 460 MB.
+Parakeet stays the default, and whichever isn't picked is used when the picked one doesn't load
+and the other is on disk. Qwen3-ASR still hears the whole command either way.
+
+Measured on Linux (4 cores, no GPU) on 144 recorded commands: 36 Pilot commands read by 36
+synthetic voices with accents (Piper's L2-ARCTIC and VCTK voices: Arabic, Mandarin, Hindi,
+Korean, Spanish, Vietnamese, Indian, Scottish, Irish and others), a quarter with noise or a
+second voice under them. No real accented recordings were used.
+
+| | Words wrong (all / clean / noisy) | Names right | Word shown after it's said (median) | Final words after you stop |
+|---|---|---|---|---|
+| Parakeet, as Pilot runs it | 27.0% / 22.4% / 40.7% | 13 of 56 | 0.28 s (0.11 s with no compute time) | 0.41 s |
+| Nemotron 560 ms | 26.3% / 24.6% / 31.5% | 7 of 56 | 0.67 s (0.51 s with no compute time) | 0.44 s |
+| Nemotron 160 ms | 27.9% / 26.7% / 31.5% | 9 of 56 | 0.60 s (0.47 s) | 0.51 s |
+| Qwen3-ASR (the whole command, told the names) | 24.6% / 19.5% / 39.8% | 22 of 56 | | 1.6 s |
+
+Nemotron 3.5 (multilingual, 41.7% wrong) and the 80 ms build (about 31%) did worse. Nemotron
+waits for a chunk of sound before it writes, so its words come about half a second behind on
+any machine; Parakeet transcribes the turn so far every 350 ms, so on a Mac, where it is much
+faster than on that Linux machine, its words come sooner. Nemotron is the better choice in a noisy room, and its
+cost doesn't grow with a long command.
+

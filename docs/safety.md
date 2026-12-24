@@ -1,0 +1,123 @@
+# What Pilot may do to your Mac, and what it can get wrong
+
+Pilot clicks, types and runs command lines as you. This page says when it asks first, what stops it, and
+where those rules have holes. Each rule names the code or the test that shows it, so that you can check it,
+and break it: [SECURITY.md](../SECURITY.md) says how to report what you find.
+
+**In one line: the rules are a seat belt, not a sandbox.** They work from the names of buttons, keys, tools
+and programs. They catch what an honest model does by mistake. They are not a wall against a hostile one.
+
+## When Pilot asks first
+
+The rule is in [`pilot/guard.uni`](../pilot/guard.uni), which reads command lines with
+[`pilot/shell.uni`](../pilot/shell.uni), and doesn't depend on the model remembering it. Pilot
+goes ahead with what you asked, and stops for a yes before a step that would:
+
+| Kind | How Pilot recognizes it |
+|---|---|
+| **Send** | A button with a word such as Send, Reply, Forward or Share; Return in a text box of a chat app it knows, or in the message box of a chat's page in a browser; ⌘Return; `mail`, `sendmail`; `scp`, `rsync` and `ssh` when they send files; an AppleScript that tells an app to send |
+| **Delete or destroy** | Delete, Remove, Erase, Trash, Discard; ⌘Delete; `rm`, `trash`, `dd`, `kill` and others; `find -delete`; `crontab -r`, `defaults delete`; `git clean`, `git reset --hard`, `git stash drop`; `docker rm`; `drop table`; the same in Python, Perl, Ruby or Node code that is in the line; writing over a file that exists with `>`, `tee`, `mv`, `cp` or `curl -o` |
+| **Post publicly** | Post, Publish, Submit, Deploy; `git push`; `gh pr create` and the like; `npm publish`; `curl` that sends data, or an address with what a command prints in it |
+| **Pay** | Pay, Buy, Order, Checkout, Transfer, Book, Reserve |
+| **Can't tell** | A line that runs code which isn't in it to be read: `curl … \| sh`, `… \| base64 -d \| sh`, `eval "$(curl …)"` |
+
+Button words are known in English, and the common ones in Spanish, French, German, Portuguese, Italian, Dutch,
+Chinese, Japanese and Korean.
+
+A command line is read as the shell reads it: each program in it is looked at, also those inside `sh -c "…"`,
+`$(…)`, `xargs`, `find -exec` and a text given to a shell. Words a program only prints, searches for or names
+are left alone: `grep -rn "rm -rf" .`, `git commit -m "remove rm"` and `echo "the trash"` run without a
+question (test: *words a command only prints, searches for or names aren't what it does*). A program Pilot
+doesn't know is judged by the words it is given, so `ssh host rm x` asks.
+
+A connector's tool is judged by what its server says of it (read-only, destructive) and by its name
+(`send_message` asks, `search` doesn't).
+
+A yes covers that step. A line that does two kinds of thing (`trash a && mail …`) is asked about as both, and a
+yes to one doesn't cover the other. If the model asked in its own words first, your yes also covers the next step of the
+same kind, so you aren't asked twice (test: *a yes to the model's question covers a command of the same kind
+only*). No answer is a no.
+
+**Always Allow** on a question makes Pilot stop asking about that app or command. It isn't offered for a
+payment, a permanent delete, a public post, writing over a file, or code Pilot can't read first. Settings › Asking first lists what you
+allowed, each with Remove.
+
+## The three modes
+
+The picker is beside the message box, and in Settings › Asking first.
+
+- **Ask** is the default. Every step in the table waits for you.
+- **Auto** lets a step in the table run when a short, separate request to the model says that your command
+  plainly asked for it. The step is shown with the reason. These still ask, whatever that check says:
+  payments, deleting for good (not the Trash), public posts, writing over a file, and code it can't read first. So does a step whose
+  words came from a page, a mail or a file and not from you, and one the check isn't sure of. Commands from a
+  schedule or a phone don't use Auto unless you switch that on too.
+- **Plan first** has Pilot write the steps down and do nothing until you say yes. After your yes, the plan runs
+  by Auto's rules, not Ask's: a message the plan plainly covers is sent without a second question. The four
+  kinds that always ask still do.
+
+Auto's check is a model's judgement. It can be wrong in both directions.
+
+## What Pilot never does
+
+- **Answer macOS.** At a permission prompt or a password prompt it stops and leaves it to you (test: *a prompt
+  from macOS is never answered*).
+- **Run as root, or change permissions.** `sudo`, `su`, `tccutil`, `csrutil` and similar are refused, not asked
+  about (test: *Pilot never runs a command as root, or one that changes macOS's permissions*). There is one
+  exception, a delete you said yes to that only an administrator may do: macOS then asks you for Touch ID or your
+  password in its own window, and nothing is deleted without it.
+- **Give Claude or Codex its hands.** Used as the planner, they only write the plan. Claude Code runs with no
+  tools (test: *Claude Code is run with no tools, MCP servers or settings of its own*).
+
+## How to stop it
+
+Esc twice stops Pilot anywhere. Stop in the window stops it, and so does talking over it on a call. In the
+overlay look, moving the mouse stops it too; with the chat window it doesn't, so that you can use your Mac
+beside it. A command line that hangs is stopped at its time limit: 30 seconds, or longer for one that only
+reads.
+
+## What gets past the rules
+
+Checked against `pilot/guard.uni` as it is in this commit:
+
+- **A script run by its name.** `sh clean.sh`, `python3 tidy.py` and `make` run without a question, whatever is in
+  the file: only a script written in the same line is read. So does a program Pilot doesn't know that deletes
+  under a name of its own.
+- **Code that hides on purpose.** Python and the others are judged by the names they call (`shutil.rmtree`,
+  `fs.rmSync`, `requests.post`). Code that builds the name from pieces, or uses a call that isn't on the list,
+  gets past. Swift and Go code isn't read at all.
+- **Changes outside the four kinds.** Installing packages, `chmod` (unless it is the whole home folder),
+  `defaults write`, `launchctl load`, `sed -i`, unpacking an archive over files, creating a new file, and moving
+  files with `find … -exec mv` run without a question.
+- **This Mac's own addresses.** `curl` that posts to `localhost` doesn't ask (a `DELETE` does), though a program
+  listening there may pass it on.
+- **An address with something private typed into it.** `https://site/?q=$(cat key)` asks. The same address with
+  the key already written out doesn't, in `curl`, in `open` or in the browser.
+- **Buttons with other names.** A Send button drawn as an icon with no name, called "OK", or in a language not
+  listed above isn't recognized. Return sends only in the chat apps and chat pages listed in `guard.uni`; a page
+  is known by its window's title and its message box, so a chat that names itself differently isn't one.
+- **A connector that lies.** A tool whose server marks it read-only is never asked about.
+
+## Words that try to steer it
+
+Anything Pilot reads can hold instructions written by someone else: a web page, a mail, a file name, a chat
+message. What helps: pages, command output and tool answers are handed to the model as information; in Ask,
+once a command has searched the web or fetched a page, every command line needs a yes (test: *after reading the
+web, a command line runs only after a yes*); in Auto, a step whose words came from what was read asks.
+
+What doesn't: the text of the window in front goes to the model as it is, so a page open in your browser can
+try to steer it, and only the table above stands between that and your Mac. Don't leave Pilot in Auto, or on a
+schedule, with things you wouldn't want a stranger's web page to reach.
+
+## What it gets wrong without anyone's help
+
+- **It mishears.** On 60 recordings in six synthetic accents, 49 came back word for word; heavy accents over
+  noise are much worse. Read the command as Pilot heard it.
+- **It clicks the wrong thing.** The model picks from an outline of the window. When two things have one name it
+  can pick the other one. An app that gives macOS little Accessibility information is hard for it.
+- **It says it did what it didn't.** Pilot checks a step with `expect` where the model wrote one. Otherwise look at
+  the steps in the task panel, not only at the answer.
+- **It misreads numbers** in long output. Check any figure that matters.
+
+Start with files and accounts you can afford to lose. Keep a backup, and use `--dry-run` or Plan first until
+you know what your model does.

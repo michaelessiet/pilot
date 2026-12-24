@@ -1,0 +1,781 @@
+// Subagents: a chat can hand a piece of work to a subagent, which works on it in a
+// conversation of its own while Pilot goes on, and sends its result back to the chat.
+//
+// The model hands work over with `delegate "task"` (or `delegate read "task"` for work that
+// only reads), and the chat window starts one from its panel. Each subagent runs on a thread of
+// its own, with its own agent, and keeps its conversation; you can write to it, answer its
+// questions and stop it from the chat window.
+//
+// There is one screen, one mouse and one model server, so subagents share them:
+//
+// - **The screen is taken in turns** (`Turns`). A subagent that clicks or types takes the
+//   screen when it looks, keeps it while it works and gives it back when its command is done.
+//   Pilot itself comes first: a command of yours takes the screen at once, waiting only for the
+//   one step a subagent has in hand, and the subagent waits until your command is done. A
+//   subagent whose screen was changed under it looks again before its next step.
+// - **Subagents that only read** never click, type or press keys, so they run beside Pilot
+//   and each other without waiting.
+// - **The model serves Pilot first** (`Lane`): a subagent doesn't start a request while one of
+//   Pilot's own is being written, so the voice path keeps its speed.
+import fs
+import json
+import time
+import pilot.agent
+import pilot.agent.{Agent, Brain, Desktop, Message, Outcome, Person, Shell}
+import pilot.demo.{Desk, Script}
+import pilot.history
+import pilot.plan
+import pilot.plan.{Act}
+import pilot.screen.{Node, Screen}
+
+/// The screen's owner when it is Pilot itself rather than a subagent.
+pub const PILOT: i64 = -1
+
+/// How many of a subagent's commands the window is sent, and the most subagents kept.
+const SHOWN_ENTRIES = 50
+const MOST_KEPT = 60
+
+/// A subagent: the chat it works for, what it was asked, and its conversation.
+pub struct Sub {
+    pub id: i64 = 0
+    pub chat: String = ""
+    pub name: String = ""
+    pub task: String = ""
+    /// Whether it only reads the screen, and so runs beside Pilot rather than in turns.
+    pub reads: bool = false
+    /// `queued`, `working`, `waiting` (for its turn on the screen), `asking`, `done`,
+    /// `failed` or `stopped`.
+    pub state: String = "queued"
+    /// The steps of the command it is on, and its reply as it is written.
+    pub steps: List<String> = []
+    pub reply: String = ""
+    /// What it asks before a step, while it waits for the answer.
+    pub asking: String = ""
+    pub started_ms: i64 = 0
+    pub ended_ms: i64 = 0
+    /// Its conversation: the task first, then what you wrote to it.
+    pub entries: List<history.Entry> = []
+    /// What it is working on now.
+    pub doing: String = ""
+
+    pub fn busy(self): bool {
+        return self.state == "queued" || self.state == "working" || self.state == "waiting" || self.state == "asking"
+    }
+
+    /// Its last answer: its result.
+    pub fn result(self): String {
+        if self.entries.len == 0 {
+            return String.new()
+        }
+        return self.entries[self.entries.len - 1].answer.copy()
+    }
+
+    pub fn to_json(self, most: i64 = SHOWN_ENTRIES): json.Value {
+        var o = json.object()
+        o.set("id", json.int(self.id))
+        o.set("chat", json.text(self.chat))
+        o.set("name", json.text(self.name))
+        o.set("task", json.text(self.task))
+        o.set("reads", json.boolean(self.reads))
+        o.set("state", json.text(self.state))
+        var st = json.array()
+        for s in self.steps {
+            st.push(json.text(s))
+        }
+        o.set("steps", st)
+        o.set("reply", json.text(self.reply))
+        o.set("asking", json.text(self.asking))
+        o.set("doing", json.text(self.doing))
+        o.set("started", json.int(self.started_ms))
+        o.set("ended", json.int(self.ended_ms))
+        var es = json.array()
+        const from = if self.entries.len > most { self.entries.len - most } else { 0 }
+        for e in self.entries[from..self.entries.len] {
+            es.push(e.to_json())
+        }
+        o.set("entries", es)
+        return o
+    }
+}
+
+/// A subagent as `Sub.to_json` wrote it; none for anything else.
+pub fn sub_from(v: json.Value): Sub? {
+    const id = v.get("id").as_int() ?? return None
+    var steps: List<String> = []
+    for s in v.items_of("steps") {
+        steps.push(s.as_text() ?? continue)
+    }
+    var entries: List<history.Entry> = []
+    for e in v.items_of("entries") {
+        if const got = history.entry_from(e.to_json()) {
+            entries.push(got)
+        }
+    }
+    return Sub { id: id, chat: v.get("chat").as_text() ?? "", name: v.get("name").as_text() ?? "", task: v.get("task").as_text() ?? "", reads: v.get("reads").as_bool() ?? false, state: v.get("state").as_text() ?? "done", steps: steps, reply: v.get("reply").as_text() ?? "", asking: v.get("asking").as_text() ?? "", doing: v.get("doing").as_text() ?? "", started_ms: v.get("started").as_int() ?? 0, ended_ms: v.get("ended").as_int() ?? 0, entries: entries }
+}
+
+/// What happens to a subagent, from its thread, the worker or the window: `new` (in `chat`,
+/// the task in `text`, `reads` in `ok`), `message` (you wrote `text` to it), `answer` (your
+/// yes or no in `ok`), `stop`, `remove`; and from its thread `working`, `waiting`, `step`,
+/// `saying`, `said`, `ask`, `done` (its entry as a JSON line in `items`, whether it worked in
+/// `ok`).
+pub struct SubEvent {
+    pub id: i64 = 0
+    pub kind: String = ""
+    pub text: String = ""
+    pub chat: String = ""
+    pub ok: bool = true
+    pub items: List<String> = []
+}
+
+/// Every subagent, kept in a file (`subagents.json`) or, with no file, in memory.
+pub struct Board {
+    pub path: String = ""
+    pub subs: List<Sub> = []
+    next_id: i64 = 1
+
+    @blocking
+    pub fn open(path: str): Board {
+        var b = Board { path: path.copy() }
+        if path.len > 0 {
+            if const text = fs.read_text(path).ok() {
+                if const v = json.parse(text).ok() {
+                    for item in v.items_of("subagents") {
+                        var s = sub_from(item) ?? continue
+                        // One that was working when Pilot quit was stopped by it.
+                        if s.busy() {
+                            s.state = "stopped"
+                            s.asking = String.new()
+                            s.doing = String.new()
+                        }
+                        b.subs.push(s)
+                    }
+                }
+            }
+        }
+        for s in b.subs {
+            if s.id >= b.next_id {
+                b.next_id = s.id + 1
+            }
+        }
+        return b
+    }
+
+    @blocking
+    pub fn save(self) {
+        if self.path.len == 0 {
+            return
+        }
+        var list = json.array()
+        for s in self.subs {
+            list.push(s.to_json(most: 400))
+        }
+        var root = json.object()
+        root.set("subagents", list)
+        _ = fs.write_text(self.path, root.pretty())
+    }
+
+    /// A new subagent of `chat`, for `task`, named by it.
+    pub fn add(mut self, chat: str, task: str, reads: bool, now_ms: i64): Sub {
+        const s = Sub { id: self.next_id, chat: chat.copy(), name: history.title_of(task), task: task.trim().copy(), reads: reads, started_ms: now_ms, doing: task.trim().copy() }
+        self.next_id += 1
+        self.subs.insert(0, s.copy())
+        // The oldest that are done go first.
+        while self.subs.len > MOST_KEPT {
+            var i = self.subs.len - 1
+            while i >= 0 && self.subs[i].busy() {
+                i -= 1
+            }
+            if i < 0 {
+                break
+            }
+            _ = self.subs.remove(i)
+        }
+        return s
+    }
+
+    pub fn index_of(self, id: i64): i64? {
+        for i in 0..self.subs.len {
+            if self.subs[i].id == id {
+                return i
+            }
+        }
+        return None
+    }
+
+    pub fn get(self, id: i64): Sub? {
+        const i = self.index_of(id) ?? return None
+        return self.subs[i].copy()
+    }
+
+    pub fn remove(mut self, id: i64) {
+        if const i = self.index_of(id) {
+            _ = self.subs.remove(i)
+        }
+    }
+
+    /// What an event from a subagent's thread changes; whether to keep the file.
+    pub fn apply(mut self, ev: SubEvent, now_ms: i64): bool {
+        const i = self.index_of(ev.id) ?? return false
+        var s = self.subs[i].copy()
+        var keep = false
+        match ev.kind {
+            "working" => {
+                s.state = "working"
+                s.doing = ev.text.copy()
+                s.steps.clear()
+                s.reply = String.new()
+                s.ended_ms = 0
+            }
+            "waiting" => s.state = "waiting"
+            "resumed" => if s.state == "waiting" {
+                s.state = "working"
+            }
+            "step" => {
+                if s.state == "waiting" {
+                    s.state = "working"
+                }
+                s.steps.push(ev.text.copy())
+            }
+            "saying" => if ev.text.len > s.reply.len {
+                s.reply = ev.text.copy()
+            }
+            "said" => s.reply = ev.text.copy()
+            "ask" => {
+                s.state = "asking"
+                s.asking = ev.text.copy()
+            }
+            "answered" => {
+                s.state = "working"
+                s.asking = String.new()
+            }
+            "done" => {
+                for line in ev.items {
+                    if const e = history.entry_from(line) {
+                        s.entries.push(e)
+                    }
+                }
+                s.state = if ev.text == "stopped" { "stopped" } else if ev.ok { "done" } else { "failed" }
+                s.asking = String.new()
+                s.ended_ms = now_ms
+                keep = true
+            }
+            _ => {}
+        }
+        self.subs[i] = s
+        return keep
+    }
+
+    /// The subagents for the window, as JSON lines, the newest first.
+    pub fn lines(self): List<String> {
+        var out: List<String> = []
+        for s in self.subs {
+            out.push(s.to_json().to_json())
+        }
+        return out
+    }
+}
+
+/// What a subagent's agent is told before the screen: whose subagent it is, its task, whether
+/// it only reads, and its conversation so far.
+pub fn context(s: Sub): String {
+    var out = "You are a subagent of the chat “{s.chat}”, working on: {s.task}\n"
+    if s.reads {
+        out.push("You only read: look at the screen and say what you found. Never click, type, press keys or open anything.\n")
+    }
+    out.push("Pilot and other subagents may use the screen between your steps; look again when it changed.\n")
+    if s.entries.len > 0 {
+        out.push("Your conversation so far, oldest first:\n")
+        for e in s.entries {
+            out.push("- “{e.said}”")
+            if e.did.len > 0 {
+                out.push(" → {e.did.join("; ")}")
+            }
+            if e.answer.len > 0 {
+                out.push(" → said: {e.answer}")
+            }
+            out.push("\n")
+        }
+    }
+    return out
+}
+
+/// What a subagent's command comes to, as an entry of its conversation; `answer` is what it
+/// said.
+pub fn entry_of(command: str, o: Outcome, did: [String], said: str, now_ms: i64): history.Entry {
+    const (answer, ok) = match o {
+        Finished(words) => (if words.len > 0 { words.copy() } else { said.copy() }, true)
+        Asked(q) => (q.copy(), true)
+        Declined(step) => ("I stopped before: {step}, as you said.", true)
+        Failed(why) => (why.copy(), false)
+        Interrupted(_) => ("Stopped.".copy(), false)
+        Ignored => (String.new(), true)
+    }
+    var steps: List<String> = []
+    for d in did {
+        steps.push(d.copy())
+    }
+    return history.Entry { at_ms: now_ms, said: command.trim().copy(), did: steps, answer: if answer.len > 0 { answer } else if ok { "Done.".copy() } else { "It didn't work.".copy() }, ok: ok }
+}
+
+// ---- Sharing the screen and the model.
+
+/// Who has the screen, shared by Pilot and every subagent.
+pub struct Turns {
+    /// 0 for nobody, `PILOT`, or a subagent's id.
+    pub owner: Atomic<i64> = Atomic.new(0)
+    /// Pilot itself wants the screen: subagents let it have it at their next step.
+    pub pilot_wants: Atomic<bool> = Atomic.new(false)
+    /// Who is doing a step on the screen this moment, or 0.
+    pub acting: Atomic<i64> = Atomic.new(0)
+    /// Every step done on the screen, by anyone, so that a subagent knows the screen changed
+    /// under it.
+    pub moves: Atomic<i64> = Atomic.new(0)
+    /// Whether one of Pilot's own requests to the model is being written.
+    pub thinking: Atomic<bool> = Atomic.new(false)
+}
+
+/// Pilot takes the screen for a command, waiting only for the step a subagent has in hand.
+@blocking
+pub fn take_for_pilot(t: Turns) {
+    t.pilot_wants.store(true)
+    var waited = 0
+    while waited < 5000 {
+        const a = t.acting.load()
+        if a == 0 || a == PILOT {
+            break
+        }
+        time.sleep_blocking(5)
+        waited += 5
+    }
+    t.owner.store(PILOT)
+}
+
+/// Pilot's command is done: the screen goes back to whoever waits for it.
+pub fn give_back_pilot(t: Turns) {
+    _ = t.owner.compare_exchange(PILOT, 0)
+    t.pilot_wants.store(false)
+}
+
+/// Whether subagent `id` has the screen now, taking it if nobody has.
+pub fn try_take(t: Turns, id: i64): bool {
+    if t.pilot_wants.load() {
+        return false
+    }
+    return t.owner.load() == id || t.owner.compare_exchange(0, id)
+}
+
+/// Subagent `id` gives the screen back.
+pub fn give_back(t: Turns, id: i64) {
+    _ = t.owner.compare_exchange(id, 0)
+}
+
+/// The desktop as Pilot or a subagent uses it: a subagent's looks and steps wait for its turn
+/// on the screen, one that only reads does no steps, and a subagent draws nothing over the
+/// screen (the marks are Pilot's).
+pub struct Steady implements Desktop {
+    pub inner: Box<any Desktop>
+    pub turns: Turns
+    pub id: i64 = PILOT
+    pub reads: bool = false
+    /// Where a subagent tells the window it waits for the screen.
+    pub events: Channel<SubEvent>? = None
+    pub stop: Atomic<bool> = Atomic.new(false)
+    seen_moves: i64 = 0
+
+    /// Waits for this subagent's turn on the screen; false when it was stopped meanwhile.
+    @blocking
+    fn wait_turn(mut self): bool {
+        if self.id == PILOT || self.reads {
+            return true
+        }
+        var told = false
+        while !try_take(self.turns, self.id) {
+            if self.stop.load() {
+                return false
+            }
+            if !told {
+                told = true
+                if const ev = self.events {
+                    ev.send(SubEvent { id: self.id, kind: "waiting" })
+                }
+            }
+            time.sleep_blocking(40)
+        }
+        if told {
+            if const ev = self.events {
+                ev.send(SubEvent { id: self.id, kind: "resumed" })
+            }
+        }
+        return true
+    }
+
+    @blocking
+    pub fn look(mut self): Result<Screen> {
+        if !self.wait_turn() {
+            return error("stopped")
+        }
+        self.seen_moves = self.turns.moves.load()
+        return self.inner.look()
+    }
+
+    @blocking
+    pub fn act(mut self, act: Act, node: Node?): Result<void> {
+        if plan.draws(act) {
+            if self.id == PILOT {
+                return self.inner.act(act, node)
+            }
+            return
+        }
+        if self.id != PILOT {
+            if self.reads {
+                return error("I only read the screen, so I didn't {plan.write(act)}")
+            }
+            if !self.wait_turn() {
+                return error("stopped")
+            }
+            if self.turns.moves.load() != self.seen_moves {
+                self.seen_moves = self.turns.moves.load()
+                return error("the screen changed while I waited for my turn; I'll look again")
+            }
+        }
+        self.turns.acting.store(self.id)
+        const r = self.inner.act(act, node)
+        _ = self.turns.moves.fetch_add(1)
+        self.seen_moves = self.turns.moves.load()
+        self.turns.acting.store(0)
+        return r
+    }
+
+    @blocking
+    pub fn about(mut self): String {
+        return self.inner.about()
+    }
+
+    @blocking
+    pub fn installed(mut self): List<String> {
+        return self.inner.installed()
+    }
+
+    /// A command line: not from a subagent that only reads, and from one that acts, on its
+    /// turn, since a command can open apps and change the screen as a step does. The turn is
+    /// held until the command ends or is stopped.
+    @blocking
+    pub fn run_start(mut self, command: str): Result<void> {
+        if self.id != PILOT {
+            if self.reads {
+                return error("I only read the screen, so I didn't run {command}")
+            }
+            if !self.wait_turn() {
+                return error("stopped")
+            }
+        }
+        self.turns.acting.store(self.id)
+        match self.inner.run_start(command) {
+            Ok(_) => return
+            Err(e) => {
+                self.turns.acting.store(0)
+                return error(e.message.copy())
+            }
+        }
+    }
+
+    @blocking
+    pub fn run_poll(mut self, ms: i64): Result<Shell> {
+        const r = self.inner.run_poll(ms)
+        const ended = match r {
+            Ok(sh) => sh.ended
+            Err(_) => true
+        }
+        if ended {
+            self.ran_done()
+        }
+        return r
+    }
+
+    @blocking
+    pub fn run_stop(mut self) {
+        self.inner.run_stop()
+        self.ran_done()
+    }
+
+    /// The command line is over: the screen may have moved, and the turn is given back.
+    fn ran_done(mut self) {
+        _ = self.turns.moves.fetch_add(1)
+        self.seen_moves = self.turns.moves.load()
+        self.turns.acting.store(0)
+    }
+}
+
+/// The model as Pilot or a subagent uses it: Pilot's own requests mark themselves while they
+/// are written, and a subagent waits for them before it starts one.
+pub struct Lane implements Brain {
+    pub inner: Box<any Brain>
+    pub turns: Turns
+    pub pilot: bool = true
+    /// The longest a subagent waits for Pilot before asking anyway, in milliseconds.
+    pub most_wait_ms: i64 = 60000
+
+    @blocking
+    pub fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        if self.pilot {
+            self.turns.thinking.store(true)
+        } else {
+            var waited = 0
+            while self.turns.thinking.load() && waited < self.most_wait_ms {
+                time.sleep_blocking(25)
+                waited += 25
+            }
+        }
+        const r = self.inner.start(messages, quick)
+        if self.pilot && r.is_error() {
+            self.turns.thinking.store(false)
+        }
+        return r
+    }
+
+    @blocking
+    pub fn next(mut self): Result<String?> {
+        const r = self.inner.next()
+        if self.pilot {
+            match r {
+                Ok(piece) => if piece == None {
+                    self.turns.thinking.store(false)
+                }
+                Err(_) => self.turns.thinking.store(false)
+            }
+        }
+        return r
+    }
+
+    @blocking
+    pub fn stop(mut self) {
+        self.inner.stop()
+        if self.pilot {
+            self.turns.thinking.store(false)
+        }
+    }
+
+    @blocking
+    pub fn warm(mut self, messages: [Message]) {
+        self.inner.warm(messages)
+    }
+
+    pub fn prefetch(mut self, messages: [Message]) {
+        if self.pilot {
+            self.inner.prefetch(messages)
+        }
+    }
+
+    pub fn stats(self): String {
+        return self.inner.stats()
+    }
+
+    pub fn thought_so_far(self): String {
+        return self.inner.thought_so_far()
+    }
+}
+
+/// The person, as a subagent sees them: what it says and does goes to the window; its
+/// questions are answered there; Stop in the window stops it.
+pub struct Asker implements Person {
+    pub id: i64
+    pub events: Channel<SubEvent>
+    pub answers: Channel<bool>
+    pub stop: Atomic<bool>
+    /// What it said last, for its answer.
+    pub said: Mutex<String> = Mutex.new(String.new())
+    /// The longest it waits for an answer, in milliseconds; no answer is a no.
+    pub most_wait_ms: i64 = 600000
+
+    @blocking
+    pub fn say(mut self, text: str) {
+        self.said.lock() = text.copy()
+        self.events.send(SubEvent { id: self.id, kind: "said", text: text.copy() })
+    }
+
+    @blocking
+    pub fn say_part(mut self, part: str) {
+        self.events.send(SubEvent { id: self.id, kind: "saying", text: part.copy() })
+    }
+
+    @blocking
+    pub fn say_rest(mut self, text: str, rest: str) {
+        self.say(text)
+    }
+
+    @blocking
+    pub fn confirm(mut self, question: str): bool {
+        while self.answers.try_receive() != None {}
+        self.events.send(SubEvent { id: self.id, kind: "ask", text: question.copy() })
+        var waited = 0
+        while waited < self.most_wait_ms && !self.stop.load() {
+            if const yes = self.answers.try_receive() {
+                self.events.send(SubEvent { id: self.id, kind: "answered", ok: yes })
+                return yes
+            }
+            time.sleep_blocking(50)
+            waited += 50
+        }
+        self.events.send(SubEvent { id: self.id, kind: "answered", ok: false })
+        return false
+    }
+
+    @blocking
+    pub fn note(mut self, line: str) {
+        if line.starts_with("step: ") {
+            self.events.send(SubEvent { id: self.id, kind: "step", text: line[6..line.len].copy() })
+        }
+    }
+
+    @blocking
+    pub fn interrupted(mut self): String? {
+        return None
+    }
+
+    // A subagent's thinking isn't shown.
+    @blocking
+    pub fn thinking(mut self, text: str) {}
+
+    @blocking
+    pub fn took_over(mut self): String? {
+        if self.stop.load() {
+            return Some("you stopped it".copy())
+        }
+        return None
+    }
+}
+
+/// A subagent at work: each command in `inbox` (the task first, then what you write to it)
+/// is run by its agent, with its conversation before the screen, and what came of it is sent
+/// to the board. It ends when the inbox closes.
+@blocking
+pub fn run(mut a: Agent, own sub: Sub, inbox: Channel<String>, events: Channel<SubEvent>, turns: Turns, stop: Atomic<bool>, said: Mutex<String>) {
+    var mine = sub.copy()
+    while true {
+        const command = inbox.receive_blocking() ?? return
+        stop.store(false)
+        said.lock() = String.new()
+        events.send(SubEvent { id: mine.id, kind: "working", text: command.copy() })
+        a.earlier = context(mine)
+        const o = a.run(command)
+        give_back(turns, mine.id)
+        const words = said.lock().copy()
+        const e = entry_of(command, o, a.did, words, history.now())
+        mine.entries.push(e.copy())
+        const stopped = stop.load()
+        events.send(SubEvent { id: mine.id, kind: "done", text: if stopped { "stopped" } else { "" }, ok: e.ok, items: [e.to_json().to_json()] })
+    }
+}
+
+// ---- Tests: the screen in turns, and the model's lane.
+
+test "a subagent is kept and read back, and one working when Pilot quit is stopped" {
+    var b = Board {}
+    const s = b.add("Invoices for December", "Find last month's invoices in Downloads", true, 1000)
+    assert s.id == 1 && s.name == "Find last month's invoices in Downloads" && s.reads
+    assert b.apply(SubEvent { id: 1, kind: "working", text: "Find last month's invoices in Downloads" }, 1100) == false
+    _ = b.apply(SubEvent { id: 1, kind: "step", text: "Open Finder" }, 1200)
+    assert b.subs[0].state == "working" && b.subs[0].steps == ["Open Finder"]
+    const e = history.Entry { at_ms: 1300, said: "Find last month's invoices in Downloads", did: ["Open Finder"], answer: "Four invoices." }
+    assert b.apply(SubEvent { id: 1, kind: "done", ok: true, items: [e.to_json().to_json()] }, 1300)
+    assert b.subs[0].state == "done" && b.subs[0].result() == "Four invoices."
+    const back = sub_from(json.parse(b.lines()[0]).ok() ?? json.object()) ?? Sub {}
+    assert back.id == 1 && back.entries.len == 1 && back.entries[0].did == ["Open Finder"]
+    var w = b.subs[0].copy()
+    w.state = "waiting"
+    var c = sub_from(w.to_json()) ?? Sub {}
+    assert c.busy()
+}
+
+test "Pilot takes the screen from a subagent between its steps" {
+    const t = Turns {}
+    assert try_take(t, 3)
+    assert try_take(t, 3)
+    assert !try_take(t, 4)
+    take_for_pilot(t)
+    assert t.owner.load() == PILOT
+    assert !try_take(t, 3)
+    give_back_pilot(t)
+    assert try_take(t, 3)
+    give_back(t, 3)
+    assert try_take(t, 4)
+}
+
+test "a subagent that only reads does no steps, and draws nothing" {
+    var d = Steady { inner: Box.new(Desk {}), turns: Turns {}, id: 2, reads: true }
+    assert d.act(Act.Click("e1"), None).is_error()
+    assert d.act(Act.Show("e1", "here"), None).is_ok()
+    assert d.look().is_ok()
+}
+
+test "a subagent looks again when the screen changed while it waited" {
+    const t = Turns {}
+    var d = Steady { inner: Box.new(Desk {}), turns: t.copy(), id: 2 }
+    assert d.look().is_ok()
+    _ = t.moves.fetch_add(1)
+    assert d.act(Act.Key("cmd+n"), None).is_error()
+    assert d.act(Act.Key("cmd+n"), None).is_ok()
+    assert t.owner.load() == 2
+}
+
+test "a subagent's request waits while Pilot's own is written" {
+    const t = Turns {}
+    var mine = Lane { inner: Box.new(Script { plans: ["done\n"] }), turns: t.copy() }
+    var theirs = Lane { inner: Box.new(Script { plans: ["done\n"] }), turns: t.copy(), pilot: false, most_wait_ms: 200 }
+    assert mine.start([Message { role: "user", content: "Command: hi" }], false).is_ok()
+    assert t.thinking.load()
+    const before = time.now_ms()
+    assert theirs.start([Message { role: "user", content: "Command: hi" }], false).is_ok()
+    assert time.now_ms() - before >= 150
+    while const piece = mine.next().ok() ?? None {}
+    assert !t.thinking.load()
+}
+
+test "a subagent is told whose it is, its task and its conversation" {
+    const s = Sub { chat: "Trip to Lisbon", task: "Compare hotels near the river", reads: true, entries: [history.Entry { said: "Compare hotels near the river", did: ["Open Safari"], answer: "Two fit." }] }
+    const c = context(s)
+    assert c.contains("subagent of the chat “Trip to Lisbon”")
+    assert c.contains("You only read")
+    assert c.contains("“Compare hotels near the river” → Open Safari → said: Two fit.")
+}
+
+test "a subagent works through its task on its own thread, and its result comes back" {
+    const t = Turns {}
+    const events = Channel<SubEvent>.new()
+    const inbox = Channel<String>.new()
+    const stop = Atomic.new(false)
+    const said = Mutex.new(String.new())
+    const answers = Channel<bool>.new()
+    const sub = Sub { id: 7, chat: "Main", name: "Open a new draft", task: "Open a new draft in Mail" }
+    const tt = t.copy()
+    var worker = spawn(() => sub_on_desk(sub.copy(), inbox, events, tt.copy(), stop, said, answers))
+    inbox.send("Open a new draft in Mail")
+    var kinds: List<String> = []
+    var done: SubEvent? = None
+    while done == None {
+        const ev = events.receive_blocking() ?? break
+        kinds.push(ev.kind.copy())
+        if ev.kind == "done" {
+            done = ev.copy()
+        }
+    }
+    inbox.close()
+    worker.wait()
+    assert kinds[0] == "working" && kinds.contains("step") && kinds.contains("said")
+    const d = done ?? SubEvent {}
+    assert d.ok
+    const e = history.entry_from(d.items[0]) ?? history.Entry {}
+    assert e.said == "Open a new draft in Mail" && e.answer == "The draft is open." && e.did.len == 2
+    // It gave the screen back.
+    assert t.owner.load() == 0
+}
+
+/// A subagent on the made-up desktop, with a scripted model, for the test above.
+@blocking
+fn sub_on_desk(sub: Sub, inbox: Channel<String>, events: Channel<SubEvent>, t: Turns, stop: Atomic<bool>, said: Mutex<String>, answers: Channel<bool>) {
+    var a = Agent { desktop: Box.new(Steady { inner: Box.new(Desk {}), turns: t.copy(), id: sub.id, events: events, stop: stop }), brain: Box.new(Lane { inner: Box.new(Script { plans: ["open \"Mail\"\nkey cmd+n\nsay \"The draft is open.\"\ndone\n"] }), turns: t.copy(), pilot: false }), person: Box.new(Asker { id: sub.id, events: events, answers: answers, stop: stop, said: said }) }
+    a.settings.use_macros = false
+    a.settings.settle_ms = 0
+    run(mut a, sub.copy(), inbox, events, t.copy(), stop, said)
+}

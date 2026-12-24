@@ -1,0 +1,613 @@
+// Providers: where the model that plans comes from. The models on this Mac (Pilot's own server,
+// oMLX, LM Studio, Splash: `servers`) are one; the frontier models are others, reached through
+// the agent programs already installed and signed in on this Mac, so that your own
+// subscription is used, as T3 Code does:
+//
+// - Claude: the installed Claude Code (`claude`), signed in with its own `claude auth login`
+//   and checked with `claude auth status`. Pilot never reads or keeps its credentials. A
+//   second account lives in another config folder (`CLAUDE_CONFIG_DIR`), picked in Settings.
+//   An Anthropic API key kept in Pilot's keychain is given to it as `ANTHROPIC_API_KEY`.
+// - Codex: the installed Codex CLI, run as `codex app-server` (JSON-RPC on its standard input
+//   and output). The CLI owns its sign-in (`codex login`, `auth.json` in `CODEX_HOME`).
+//
+// Status checks are passive: they never open a session, start an MCP server or a login. Claude
+// is asked `auth status`; Codex's app-server is asked who is signed in (`account/read`) and
+// what models there are (`model/list`), and nothing more.
+//
+// The planner gets no tools of the agent's own: Claude Code runs with none (`--tools ""`), no
+// MCP servers and no settings; Codex with its shell, code mode, browser, computer use, apps,
+// plugins, hooks and every MCP server off, and any approval it asks for declined. What is done
+// on the Mac is done by Pilot, through its plan and its confirm policy (`guard`), as with the
+// models on this Mac.
+import fs
+import json
+import os
+import process
+import time
+import pilot.secrets
+
+pub const LOCAL = "local"
+pub const CLAUDE = "claude"
+pub const CODEX = "codex"
+
+/// The keychain item of an Anthropic API key given to Claude Code.
+pub const CLAUDE_KEY = "provider:claude:api_key"
+
+/// A model a provider offers, and what it takes: pictures, and the reasoning levels it has.
+pub struct Model {
+    pub provider: String = ""
+    pub id: String = ""
+    pub label: String = ""
+    pub images: bool = true
+    pub efforts: List<String> = []
+}
+
+/// What a provider is on this Mac: whether its program is installed (where, which version),
+/// whether it is signed in and how, what to do when it isn't, and its models.
+pub struct Status {
+    pub provider: String = ""
+    pub label: String = ""
+    pub installed: bool = false
+    pub path: String = ""
+    pub version: String = ""
+    pub signed_in: bool = false
+    pub how: String = ""
+    pub note: String = ""
+    pub models: List<Model> = []
+}
+
+/// Where the programs are and which accounts they use, as Settings has them; empty for the
+/// usual.
+pub struct Setup {
+    pub claude_path: String = ""
+    pub claude_config_dir: String = ""
+    pub codex_path: String = ""
+    pub codex_home: String = ""
+}
+
+pub fn label(provider: str): String {
+    return if provider == CLAUDE { "Claude Code".copy() } else if provider == CODEX { "Codex".copy() } else { "On this Mac".copy() }
+}
+
+/// Claude's models, by the names Claude Code takes for the newest of each family.
+pub fn claude_models(): List<Model> {
+    const efforts = ["low", "medium", "high", "xhigh", "max"]
+    var out: List<Model> = []
+    for (id, name) in [("opus", "Claude Opus"), ("sonnet", "Claude Sonnet"), ("haiku", "Claude Haiku")] {
+        var m = Model { provider: CLAUDE.copy(), id: id.copy(), label: name.copy() }
+        for e in efforts {
+            m.efforts.push(e.copy())
+        }
+        out.push(m)
+    }
+    return out
+}
+
+/// The account's own home folder, as macOS has it for the user (`dscl`), whatever `HOME` Pilot
+/// was started with: a program's sign-in is in the login keychain, which macOS finds through
+/// the home folder (Claude Code read as signed out under another `HOME`).
+@blocking
+pub fn account_home(): String {
+    const user = os.env("USER") ?? ""
+    if user.len > 0 {
+        if const o = process.command("/usr/bin/dscl", [".", "-read", "/Users/{user}", "NFSHomeDirectory"]).timeout_ms(5000).output_blocking().ok() {
+            const t = o.text().trim()
+            if const at = t.find(":") {
+                const dir = t[at + 1..t.len].trim()
+                if dir.starts_with("/") && fs.is_dir(dir) {
+                    return dir.copy()
+                }
+            }
+        }
+    }
+    return (os.home() ?? "/").copy()
+}
+
+/// A program by its name: the path Settings gives, else where installers put it. None when
+/// it isn't on this Mac.
+@blocking
+pub fn find(name: str, given: str): String? {
+    const home = account_home()
+    if given.len > 0 {
+        const p = expand(given)
+        return if fs.exists(p) { Some(p) } else { None }
+    }
+    var places: List<String> = ["{home}/.local/bin/{name}", "/opt/homebrew/bin/{name}", "/usr/local/bin/{name}", "{home}/.bun/bin/{name}", "{home}/.npm-global/bin/{name}", "{home}/.{name}/local/{name}"]
+    // nvm's Node versions, the newest first.
+    var versions = fs.list_dir("{home}/.nvm/versions/node") ?? []
+    versions.sort()
+    var k = versions.len - 1
+    while k >= 0 {
+        places.push("{home}/.nvm/versions/node/{versions[k]}/bin/{name}")
+        k -= 1
+    }
+    for p in places {
+        if fs.exists(p) {
+            return Some(p.copy())
+        }
+    }
+    return None
+}
+
+/// `~/x` as a path from the account's home folder.
+@blocking
+pub fn expand(path: str): String {
+    const p = path.trim()
+    if p.starts_with("~/") {
+        return "{account_home()}{p[1..p.len]}"
+    }
+    return p.copy()
+}
+
+/// A command for a provider's program with an environment of its own: the home folder, the
+/// user and the paths a program needs (its own folder first, where Node is for a program
+/// installed with npm), and nothing else of Pilot's, so that an account or a session of the
+/// program Pilot itself was started from doesn't leak into it.
+@blocking
+pub fn command(program: str, args: [String], extra: Map<String, String>): process.Command {
+    const home = account_home()
+    const user = os.env("USER") ?? (home.split("/").to_list().last() ?? "").copy()
+    var dir = "/usr/bin".copy()
+    var at = program.len - 1
+    while at > 0 && program[at..at + 1] != "/" {
+        at -= 1
+    }
+    if at > 0 {
+        dir = program[0..at].copy()
+    }
+    var c = process.command(program, args).clear_env()
+        .env("HOME", home).env("USER", user).env("LOGNAME", os.env("LOGNAME") ?? user)
+        .env("PATH", "{dir}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", os.env("LANG") ?? "en_US.UTF-8")
+    if const tmp = os.env("TMPDIR") {
+        c = c.env("TMPDIR", tmp)
+    }
+    for k in extra.keys().to_list() {
+        c = c.env(k, extra[k])
+    }
+    return c
+}
+
+/// What Claude Code is given besides: the config folder of the account picked, and the API key
+/// kept in Pilot's keychain, when there is one.
+@blocking
+pub fn claude_env(config_dir: str): Map<String, String> {
+    var env = Map<String, String>.new()
+    if config_dir.trim().len > 0 {
+        env["CLAUDE_CONFIG_DIR"] = expand(config_dir)
+    }
+    if const key = secrets.get(CLAUDE_KEY) {
+        if key.len > 0 {
+            env["ANTHROPIC_API_KEY"] = key
+        }
+    }
+    return env
+}
+
+@blocking
+pub fn codex_env(home: str): Map<String, String> {
+    var env = Map<String, String>.new()
+    if home.trim().len > 0 {
+        env["CODEX_HOME"] = expand(home)
+    }
+    return env
+}
+
+/// Claude Code's config folders on this Mac, for Settings to offer: `~/.claude` (Claude's own,
+/// listed as empty) and any `~/.claude-…` or `~/.claude_…` beside it with a sign-in's
+/// settings in it.
+@blocking
+pub fn claude_folders(): List<String> {
+    const home = account_home()
+    var out: List<String> = [String.new()]
+    var names = fs.list_dir(home) ?? []
+    names.sort()
+    for n in names {
+        if (n.starts_with(".claude-") || n.starts_with(".claude_")) && fs.is_dir("{home}/{n}") && (fs.exists("{home}/{n}/.claude.json") || fs.exists("{home}/{n}/settings.json")) {
+            out.push("~/{n}")
+        }
+    }
+    return out
+}
+
+/// Claude Code's status: installed, its version, and `claude auth status`, which only reads.
+@blocking
+pub fn claude_status(setup: Setup): Status {
+    var st = Status { provider: CLAUDE.copy(), label: label(CLAUDE), models: claude_models() }
+    const found = find("claude", setup.claude_path)
+    if found == None {
+        st.note = "Claude Code isn't installed. Install it (curl -fsSL https://claude.ai/install.sh | bash), then sign in with claude auth login.".copy()
+        return st
+    }
+    const path = found ?? ""
+    st.installed = true
+    st.path = path.copy()
+    const env = claude_env(setup.claude_config_dir)
+    if const o = command(path, ["--version"], env).timeout_ms(15000).output_blocking().ok() {
+        st.version = o.text().trim().split(" ").to_list()[0].copy()
+    }
+    // Its own sign-in, asked without the key, which it would report as its sign-in.
+    var bare = env.copy()
+    _ = bare.remove("ANTHROPIC_API_KEY")
+    const o = command(path, ["auth", "status", "--json"], bare).timeout_ms(20000).output_blocking().ok()
+    const v = if const out = o { json.parse(out.text()).ok() } else { None }
+    const keyed = env.get("ANTHROPIC_API_KEY") != None
+    if const j = v {
+        if j.get("loggedIn").as_bool() ?? false {
+            st.signed_in = true
+            st.how = claude_how(j.get("authMethod").as_text() ?? "", j.get("subscriptionType").as_text() ?? "")
+        }
+    }
+    // A key given to Claude Code is what it uses, ahead of its own sign-in (and is billed to
+    // the key's account): said so.
+    if keyed {
+        if st.signed_in {
+            st.note = "Claude Code uses the API key below, not its sign-in ({st.how}). Remove the key to use the sign-in.".copy()
+        }
+        st.signed_in = true
+        st.how = "Anthropic API key in Pilot's keychain".copy()
+    }
+    if !st.signed_in {
+        const folder = if setup.claude_config_dir.trim().len > 0 { "CLAUDE_CONFIG_DIR={setup.claude_config_dir.trim()} " } else { "" }
+        st.note = "Not signed in{if folder.len > 0 { " in {setup.claude_config_dir.trim()}" } else { "" }}. Sign in in Terminal with {folder}claude auth login, or give Pilot an Anthropic API key below.".copy()
+    }
+    return st
+}
+
+/// How Claude Code is signed in, in words: "Claude Max subscription", "Anthropic Console".
+pub fn claude_how(method: str, plan: str): String {
+    if method == "claude.ai" {
+        return if plan.len > 0 { "Claude {title(plan)} subscription" } else { "Claude subscription".copy() }
+    }
+    if method == "console" || method.contains("console") {
+        return "Anthropic Console".copy()
+    }
+    if method.to_lower().contains("key") {
+        return "API key".copy()
+    }
+    return if method.len > 0 { method.copy() } else { "signed in".copy() }
+}
+
+fn title(w: str): String {
+    if w.len == 0 {
+        return String.new()
+    }
+    return "{w[0..1].to_upper()}{w[1..w.len]}"
+}
+
+/// Codex's status: installed, its version, and from its app-server who is signed in and its
+/// models. Neither opens a session.
+@blocking
+pub fn codex_status(setup: Setup): Status {
+    var st = Status { provider: CODEX.copy(), label: label(CODEX) }
+    const found = find("codex", setup.codex_path)
+    if found == None {
+        st.note = "Codex isn't installed. Install it (npm install -g @openai/codex), then sign in with codex login.".copy()
+        return st
+    }
+    const path = found ?? ""
+    st.installed = true
+    st.path = path.copy()
+    const env = codex_env(setup.codex_home)
+    if const o = command(path, ["--version"], env).timeout_ms(15000).output_blocking().ok() {
+        st.version = o.text().trim().split(" ").to_list().last()?.copy() ?? ""
+    }
+    var server = match Codex.start(path, setup.codex_home) {
+        Ok(c) => c
+        Err(e) => {
+            st.note = "Codex's app-server didn't start: {e.message}".copy()
+            return st
+        }
+    }
+    if const r = server.request("account/read", json.object(), 20000).ok() {
+        const acct = r.get("account")
+        const kind = acct.get("type").as_text() ?? ""
+        if kind.len > 0 {
+            st.signed_in = true
+            const plan = acct.get("planType").as_text() ?? ""
+            st.how = if kind == "chatgpt" { "ChatGPT{if plan.len > 0 { " ({plan})" } else { "" }}" } else if kind.to_lower().contains("key") { "OpenAI API key".copy() } else { kind.copy() }
+        }
+    }
+    if st.signed_in {
+        var cursor = String.new()
+        var pages = 0
+        while pages < 5 {
+            pages += 1
+            var params = json.object()
+            if cursor.len > 0 {
+                params.set("cursor", json.text(cursor))
+            }
+            const r = server.request("model/list", params, 20000).ok() ?? break
+            for m in r.items_of("data") {
+                if m.get("hidden").as_bool() ?? false {
+                    continue
+                }
+                const id = m.get("id").as_text() ?? continue
+                const shown = m.get("displayName").as_text() ?? id.copy()
+                var model = Model { provider: CODEX.copy(), id: id, label: shown, images: false }
+                for kind in m.items_of("inputModalities") {
+                    if kind.as_text() == Some("image") {
+                        model.images = true
+                    }
+                }
+                for e in m.items_of("supportedReasoningEfforts") {
+                    model.efforts.push(e.get("reasoningEffort").as_text() ?? continue)
+                }
+                st.models.push(model)
+            }
+            cursor = r.get("nextCursor").as_text() ?? ""
+            if cursor.len == 0 {
+                break
+            }
+        }
+    } else {
+        const home = if setup.codex_home.trim().len > 0 { "CODEX_HOME={setup.codex_home.trim()} " } else { "" }
+        st.note = "Not signed in. Sign in in Terminal with {home}codex login (or codex login --with-api-key for an OpenAI API key).".copy()
+    }
+    server.close()
+    return st
+}
+
+/// A status as a line for the window: the provider, its name, installed, its path and
+/// version, signed in, how, and what to do, between tabs.
+pub fn line(st: Status): String {
+    return "{st.provider}\t{st.label}\t{if st.installed { "1" } else { "0" }}\t{flat(st.path)}\t{flat(st.version)}\t{if st.signed_in { "1" } else { "0" }}\t{flat(st.how)}\t{flat(st.note)}"
+}
+
+/// A model as a line for the window: its provider, id, name, whether it takes pictures, and
+/// its reasoning levels.
+pub fn model_line(m: Model): String {
+    return "{m.provider}\t{flat(m.id)}\t{flat(m.label)}\t{if m.images { "1" } else { "0" }}\t{m.efforts.join(",")}"
+}
+
+fn flat(text: str): String {
+    return text.replace("\t", " ").replace("\n", " ").trim().copy()
+}
+
+/// The reasoning level to ask a frontier model for, from Pilot's (off, low, medium, high): the
+/// nearest it has, and off as its least.
+pub fn effort_for(reasoning: str, efforts: [String]): String {
+    if efforts.len == 0 {
+        return String.new()
+    }
+    const want = if reasoning == "off" || reasoning.len == 0 { "" } else { reasoning }
+    if want.len > 0 && efforts.contains(want.copy()) {
+        return want.copy()
+    }
+    // Off, or a level it hasn't: its least ("minimal", "low"), or for high its most but one.
+    if want == "high" {
+        for e in ["high", "xhigh"] {
+            if efforts.contains(e.copy()) {
+                return e.copy()
+            }
+        }
+    }
+    for e in ["none", "minimal", "low"] {
+        if efforts.contains(e.copy()) {
+            return e.copy()
+        }
+    }
+    return efforts[0].copy()
+}
+
+/// Codex's features Pilot turns off: the planner runs nothing itself.
+pub const CODEX_OFF = ["shell_tool", "unified_exec", "code_mode", "code_mode_host", "apps", "browser_use", "browser_use_external", "computer_use", "in_app_browser", "image_generation", "multi_agent", "multi_agent_v2", "collaboration_modes", "plugins", "remote_plugin", "skill_search", "tool_suggest", "view_image", "sleep_tool", "hooks", "memories", "goals", "shell_snapshot", "guardian_approval", "tool_call_mcp_elicitation", "auth_elicitation"]
+
+/// The MCP servers in Codex's config, by name, each to be turned off: `-c mcp_servers={}` leaves
+/// them on.
+@blocking
+pub fn codex_mcp_servers(home: str): List<String> {
+    const dir = if home.trim().len > 0 { expand(home) } else { "{account_home()}/.codex" }
+    const text = fs.read_text("{dir}/config.toml").ok() ?? return []
+    return mcp_names(text)
+}
+
+pub fn mcp_names(config: str): List<String> {
+    var out: List<String> = []
+    for raw in config.split("\n") {
+        const l = raw.trim()
+        if !l.starts_with("[mcp_servers.") || !l.ends_with("]") {
+            continue
+        }
+        var name = l["[mcp_servers.".len..l.len - 1].copy()
+        // `[mcp_servers.aws.env]` is the same server's table.
+        if name.starts_with("\"") {
+            const end = name[1..name.len].find("\"") ?? continue
+            name = name[0..end + 2].copy()
+        } else if const dot = name.find(".") {
+            name = name[0..dot].copy()
+        }
+        if name.len > 0 && !out.contains(name.copy()) {
+            out.push(name)
+        }
+    }
+    return out
+}
+
+/// Codex's app-server, started by Pilot: one JSON-RPC message a line on its standard input and
+/// output, with every tool of its own off.
+pub struct Codex {
+    child: process.Child? = None
+    pending: String = ""
+    next_id: i64 = 1
+    /// Notifications read while waiting for an answer, for the turn's reader.
+    pub events: List<json.Value> = []
+
+    @blocking
+    pub fn start(path: str, home: str): Result<Codex> {
+        var args: List<String> = ["app-server"]
+        for name in codex_mcp_servers(home) {
+            args.push("-c")
+            args.push("mcp_servers.{name}.enabled=false")
+        }
+        for f in CODEX_OFF {
+            args.push("--disable")
+            args.push(f.copy())
+        }
+        args.push("-c")
+        args.push("web_search=\"disabled\"")
+        const run = run_folder("codex-run")
+        const child = command(path, args, codex_env(home)).cwd(run).stdin(process.Stdio.Piped).stdout(process.Stdio.Piped).stderr(process.Stdio.Null).new_process_group().spawn()?
+        var c = Codex { child: Some(child) }
+        var info = json.object()
+        var client = json.object()
+        client.set("name", json.text("pilot"))
+        client.set("title", json.text("Pilot"))
+        client.set("version", json.text("1"))
+        info.set("clientInfo", client)
+        _ = c.request("initialize", info, 20000)?
+        var note = json.object()
+        note.set("jsonrpc", json.text("2.0"))
+        note.set("method", json.text("initialized"))
+        c.write(note)?
+        return c
+    }
+
+    /// Asks `method` and waits up to `ms` for its answer's result; notifications that come
+    /// meanwhile are kept in `events`, and the server's own requests are declined.
+    @blocking
+    pub fn request(mut self, method: str, params: json.Value, ms: i64): Result<json.Value> {
+        const id = self.next_id
+        self.next_id += 1
+        var m = json.object()
+        m.set("jsonrpc", json.text("2.0"))
+        m.set("id", json.int(id))
+        m.set("method", json.text(method))
+        m.set("params", params.copy())
+        self.write(m)?
+        const until = time.now_ms() + ms
+        while true {
+            const msg = self.read(until - time.now_ms())? ?? return error("Codex didn't answer {method} in {ms / 1000} seconds")
+            if msg.has("method") {
+                self.events.push(msg)
+                continue
+            }
+            if msg.get("id").as_int() == Some(id) {
+                if msg.has("error") {
+                    return error("Codex: {msg.get("error").get("message").as_text() ?? "an error"}")
+                }
+                return msg.get("result")
+            }
+        }
+        return error("unreachable")
+    }
+
+    /// The next message, waiting up to `ms`; `None` when none came in time. A request of the
+    /// server's (an approval, a question) is answered no at once and not given back: the
+    /// planner does nothing on the Mac itself.
+    @blocking
+    pub fn read(mut self, ms: i64): Result<json.Value?> {
+        const until = time.now_ms() + (if ms < 0 { 0 } else { ms })
+        while true {
+            while const nl = self.pending.find("\n") {
+                const line = self.pending[0..nl].trim().copy()
+                self.pending = self.pending[nl + 1..self.pending.len].copy()
+                if line.len == 0 {
+                    continue
+                }
+                const msg = json.parse(line).ok() ?? continue
+                if msg.has("method") && msg.has("id") {
+                    self.decline(msg)
+                    continue
+                }
+                return Some(msg)
+            }
+            const left = until - time.now_ms()
+            if left <= 0 {
+                return None
+            }
+            const c = self.child ?? return error("Codex's app-server isn't running")
+            const got = c.stdout.with_timeout(left).read_blocking() ?? return None
+            if got.len == 0 {
+                return error("Codex's app-server ended")
+            }
+            self.pending.push(String.from_utf8_lossy(got))
+        }
+        return None
+    }
+
+    /// Sends a notification-less answer to a request of the server's: declined.
+    @blocking
+    fn decline(mut self, req: json.Value) {
+        var result = json.object()
+        result.set("decision", json.text("decline"))
+        var m = json.object()
+        m.set("jsonrpc", json.text("2.0"))
+        m.set("id", req.get("id"))
+        const method = req.get("method").as_text() ?? ""
+        if method.contains("requestApproval") || method.contains("Approval") {
+            m.set("result", result)
+        } else {
+            var err = json.object()
+            err.set("code", json.int(-32601))
+            err.set("message", json.text("Pilot's planner doesn't do this itself"))
+            m.set("error", err)
+        }
+        _ = self.write(m)
+    }
+
+    /// Writes one message, a line.
+    @blocking
+    fn write(self, m: json.Value): Result<void> {
+        const c = self.child ?? return error("Codex's app-server isn't running")
+        return c.stdin.write_blocking("{m.to_json()}\n")
+    }
+
+    /// Sends a notification.
+    @blocking
+    pub fn notify(mut self, method: str, params: json.Value) {
+        var m = json.object()
+        m.set("jsonrpc", json.text("2.0"))
+        m.set("method", json.text(method))
+        m.set("params", params.copy())
+        _ = self.write(m)
+    }
+
+    pub fn running(self): bool {
+        const c = self.child ?? return false
+        return match c.try_wait() {
+            Ok(s) => s == None
+            Err(_) => false
+        }
+    }
+
+    @blocking
+    pub fn close(mut self) {
+        if const c = self.child {
+            _ = c.terminate_blocking(grace_ms: 1500)
+        }
+        self.child = None
+        self.pending.clear()
+        self.events.clear()
+    }
+}
+
+/// A folder of Pilot's own for a provider's program to run in, with nothing in it (no
+/// CLAUDE.md, no project): made if it is missing.
+@blocking
+pub fn run_folder(name: str): String {
+    const dir = "{os.home() ?? "/tmp"}/.pilot/{name}"
+    _ = fs.create_dir("{os.home() ?? "/tmp"}/.pilot")
+    _ = fs.create_dir(dir)
+    return dir
+}
+
+test "Codex's MCP servers are found by name in its config, each once" {
+    const config = "model = \"gpt\"\n[mcp_servers.railway]\ncommand = \"x\"\n[mcp_servers.aws-mcp]\n[mcp_servers.aws-mcp.env]\nA = \"1\"\n[mcp_servers.\"my.server\"]\n[projects.\"/x\"]\n"
+    assert mcp_names(config) == ["railway", "aws-mcp", "\"my.server\""]
+    assert mcp_names("") == []
+}
+
+test "Pilot's reasoning level is the nearest a model has" {
+    const codex: List<String> = ["low", "medium", "high", "xhigh", "max"]
+    assert effort_for("off", codex) == "low" && effort_for("medium", codex) == "medium" && effort_for("high", codex) == "high"
+    assert effort_for("off", ["minimal", "low", "high"]) == "minimal" && effort_for("high", ["low", "xhigh"]) == "xhigh"
+    assert effort_for("medium", []) == ""
+}
+
+test "Claude Code's sign-in in words, and the lines for the window" {
+    assert claude_how("claude.ai", "max") == "Claude Max subscription" && claude_how("console", "") == "Anthropic Console"
+    const st = Status { provider: CLAUDE.copy(), label: "Claude Code", installed: true, path: "/opt/homebrew/bin/claude", version: "2.1.311", signed_in: true, how: "Claude Max subscription" }
+    assert line(st) == "claude\tClaude Code\t1\t/opt/homebrew/bin/claude\t2.1.311\t1\tClaude Max subscription\t"
+    assert model_line(claude_models()[0]) == "claude\topus\tClaude Opus\t1\tlow,medium,high,xhigh,max"
+}

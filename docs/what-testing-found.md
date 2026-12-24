@@ -1,0 +1,64 @@
+# What testing found
+
+Notes from the first week of building Pilot (December 2026), on an Apple silicon Mac with 64 GB of memory unless a line
+says Linux. They explain choices in the code that look odd without them. The numbers are from single runs on one
+machine: good for comparing two versions, not as a benchmark.
+
+## Reading the screen
+
+- **An outline beats a screenshot for a small model**, but a long one hides what matters. The first outline stopped at 300
+  elements in window order, and a chat app's sidebar used them all. Now elements outside the window, and text that only
+  repeats its row's name, are left out; when there is still too much, the sidebar keeps its first rows and the rest of the
+  room goes to the chat.
+- **Electron and Chromium apps** don't give their whole Accessibility tree until asked, and leave "which app is in front?"
+  unanswered for two seconds. Pilot asks the app itself: opening one went from 2.2 s to 0.25 s.
+- **Some pages say they are loading forever.** The first look of a command no longer waits, and a page that is busy but
+  unchanged for 1.5 s counts as loaded. "Scroll down" on a live page went from 4.8 s to 0.8 s.
+- **Windows numbered front first** swapped numbers each time one was brought forward, so Pilot went back and forth. The
+  numbers now stay put while it works.
+
+## Doing things
+
+- **Saved commands need proof.** A command is saved only when the screen showed that it worked. Text that Pilot typed itself
+  doesn't count: that is how a misheard name was once saved as a working search.
+- **Steps that work shouldn't count as tries.** Long tasks used to stop after six model calls, however well they went. A
+  task now goes on while it gets somewhere, and stops after three tries in a row that don't.
+- **A command that printed something and exited 1 may have worked.** `du` does this when it can't read one folder.
+- **Reading takes time.** Commands that only read have a longer limit than ones that change things, and one that is stopped
+  keeps what it printed.
+
+## Hearing
+
+- **Give the speech model few names.** Told up to 100 names to expect, Qwen3-ASR ran out of room and lost the end of the
+  command: on 110 recorded commands in 15 synthetic accents, 41% came back wrong. With 12 short names and the language set,
+  14.5% did (Linux).
+- **450 ms of silence is too short** to end a command: "open… Brave" became two. It is 700 ms, and 1.6 s after a word that
+  plainly goes on ("open", "to", "and").
+- **Keep half a second from before speech starts**, or the first syllable of "hey" is lost.
+- **On very short sounds** the model sometimes answers with its own list of names. Three or more of them back in the same
+  order are thrown away, and the quick model's words used.
+- **Talking over Pilot must run once.** Speech over a quick command once stopped it, became the next command, and stopped
+  that one too, until Pilot died.
+- **The int8 Kokoro voice** is a third of the size and sounds like a different speaker; Pilot uses the full one.
+- **Knowing your voice:** on real recordings the same speaker scored 0.55 to 0.89 and different speakers 0.12 to 0.21. A turn
+  passes at 0.35, or 0.45 while another app plays sound.
+
+## Speed on a local model
+
+- One plan with many actions, so a command is usually one call to the model.
+- A system prompt that never changes and a conversation that only grows, so the server's prompt cache is used again.
+- After an action, only what changed on the screen is sent.
+- The first action runs while the rest of the plan is still being written.
+- Simple commands ("open Safari") don't use the model at all.
+
+On nine typed commands replayed on made-up pages and files, the mean time from typed to done was about 1 s with
+Qwen4-35B-A3B on the Mac, 3.1 s with Claude Sonnet and 5.4 s with a Codex model.
+
+## Still open
+
+- A watch looks only while Pilot is open, and reads only through connectors. The watches have been tested with a made-up
+  mailbox, not with a real one.
+- Pilot can't restart itself after a crash. Started again, it brings back the chat and offers the command that was cut short.
+- The marks it draws cover the main screen only.
+- Subagents don't stop when you move the mouse; Stop in the window stops them.
+- There is no cancelling of the Mac's own sound from other apps, so a loud video can still confuse it.

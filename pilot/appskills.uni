@@ -1,0 +1,880 @@
+// App skills: what Pilot learns about each app as it works in it, kept in ~/.pilot/apps, a
+// file an app, so that a later command starts from it rather than from nothing (a symbolic
+// world model: the agent writes down what it found out about the software).
+//
+// - The app's map: where its controls are and which shortcuts worked, written from the steps
+//   of commands that went well ("⌘K worked for “open a DM with Ana”", "“Search” field at
+//   window/toolbar/field:Search"). The model is told the app's map when that app is in front.
+// - Saved skills: a command that went well, its steps kept under the app and what was asked
+//   (the intent), with the words it typed that came from the command as blanks: "open a DM
+//   with {1} in Slack" is done again for Sam with "Sam" typed. A skill is replayed with a
+//   quick look before each step (the app in front, and one of the names that were on the
+//   screen then), and handed to the model the moment the screen doesn't match.
+// - Rules: when a step failed and the command still went well another way, what went wrong
+//   and what worked, for the model to go the right way first next time.
+//
+// Every entry can be read and deleted in Settings, App skills, and the switch there turns all
+// of it off. Nothing here answers a macOS prompt or skips asking first: a replayed step is done
+// as any step is (`Agent.step`), and asks before it sends, deletes, posts or pays.
+import fs
+import json
+import pilot.screen
+import pilot.screen.{Screen}
+
+/// The most notes, skills and rules kept for an app (the oldest go first), and how many of
+/// its notes and rules the model is told.
+pub const MOST_NOTES: i64 = 40
+pub const MOST_SKILLS: i64 = 40
+pub const MOST_RULES: i64 = 12
+pub const NOTES_TOLD: i64 = 8
+pub const RULES_TOLD: i64 = 6
+/// A skill that didn't fit the screen this many times in a row is forgotten.
+pub const MOST_MISFITS: i64 = 3
+/// The most words a blank in a skill's intent takes.
+const SLOT_WORDS: i64 = 6
+
+/// A step of a skill: its plan line (`key cmd+k`, `type @window/field:Search "{1}"`), the app
+/// that was in front before it, and names that were on the screen then (`marks`), one of which
+/// must be there again for the step to be done. No app or marks: not checked.
+pub struct Step {
+    pub line: String = ""
+    pub app: String = ""
+    pub marks: List<String> = []
+}
+
+/// A command that went well, kept to be done again without the model.
+pub struct Skill {
+    /// What was asked, as words with blanks (`open a dm with {1} in slack`).
+    pub intent: String = ""
+    /// The command as it was said the time it was kept.
+    pub said: String = ""
+    pub steps: List<Step> = []
+    /// Whether the command asked for an answer: the steps are done, then the model answers
+    /// from what they show (the answer itself isn't kept, since it changes).
+    pub answers: bool = false
+    pub uses: i64 = 0
+    /// Times in a row it didn't fit the screen.
+    pub misfits: i64 = 0
+    pub at_ms: i64 = 0
+}
+
+/// A line of an app's map, and what it is about (`key` the chord or the element's path), so
+/// that the same control is one note.
+pub struct Note {
+    pub text: String = ""
+    pub key: String = ""
+    pub times: i64 = 1
+    pub at_ms: i64 = 0
+}
+
+/// What went wrong in an app once, and what worked instead.
+pub struct Rule {
+    pub text: String = ""
+    pub at_ms: i64 = 0
+}
+
+/// What Pilot knows of one app.
+pub struct App {
+    pub name: String = ""
+    pub notes: List<Note> = []
+    pub skills: List<Skill> = []
+    pub rules: List<Rule> = []
+
+    pub fn is_empty(self): bool {
+        return self.notes.len == 0 && self.skills.len == 0 && self.rules.len == 0
+    }
+}
+
+/// A skill found for a command: the app it is kept under, its place there, and what fills its
+/// blanks.
+pub struct Found {
+    pub app: String = ""
+    pub index: i64 = 0
+    pub skill: Skill = Skill {}
+    pub values: List<String> = []
+}
+
+/// A step that failed, and the step that worked after it (`then`, empty until one did), for a
+/// rule when the command goes well.
+pub struct Slip {
+    pub app: String = ""
+    pub tried: String = ""
+    pub why: String = ""
+    pub then: String = ""
+}
+
+pub struct Book {
+    /// The folder the apps are kept in; none in the tests and the tour, which keep them in
+    /// memory.
+    pub folder: String = ""
+    pub apps: List<App> = []
+
+    /// The apps in `folder`, made if it is missing.
+    @blocking
+    pub fn load(folder: str): Book {
+        var b = Book { folder: folder.copy() }
+        if folder.len == 0 {
+            return b
+        }
+        _ = fs.create_dir(folder)
+        var names = fs.list_dir(folder) ?? []
+        names.sort()
+        for name in names {
+            if !name.ends_with(".json") {
+                continue
+            }
+            const v = json.parse(fs.read_text("{folder}/{name}").ok() ?? "").ok() ?? continue
+            if const app = from_json(v) {
+                b.apps.push(app)
+            }
+        }
+        return b
+    }
+
+    /// The app's place in the book, when it has one.
+    pub fn index_of(self, app: str): i64 {
+        for i, a in self.apps {
+            if a.name == app {
+                return i
+            }
+        }
+        return -1
+    }
+
+    pub fn app(self, name: str): App? {
+        const i = self.index_of(name)
+        return if i >= 0 { Some(self.apps[i].copy()) } else { None }
+    }
+
+    /// The app's place, added when it is new.
+    fn place(mut self, app: str): i64 {
+        const i = self.index_of(app)
+        if i >= 0 {
+            return i
+        }
+        self.apps.push(App { name: app.copy() })
+        return self.apps.len - 1
+    }
+
+    @blocking
+    fn save(self, i: i64) {
+        if self.folder.len == 0 || i < 0 || i >= self.apps.len {
+            return
+        }
+        const app = self.apps[i]
+        const file = "{self.folder}/{file_name(app.name)}"
+        if app.is_empty() {
+            _ = fs.remove(file)
+            return
+        }
+        _ = fs.create_dir(self.folder)
+        _ = fs.write_text(file, to_json(app).pretty())
+    }
+
+    /// The skill for a command: one kept under the app in front whose intent fits the words,
+    /// or one kept under another app that starts by opening it (so it doesn't matter what is in
+    /// front). The newest first.
+    pub fn find(self, front: str, command: str): Found? {
+        const words = tokens(command)
+        if words.len == 0 {
+            return None
+        }
+        for pass in 0..2 {
+            for i, a in self.apps {
+                if (pass == 0) != (a.name == front) {
+                    continue
+                }
+                var k = a.skills.len - 1
+                while k >= 0 {
+                    const s = a.skills[k]
+                    if pass == 1 && !starts_by_opening(s) {
+                        k -= 1
+                        continue
+                    }
+                    if const values = fit(s.intent, words) {
+                        return Some(Found { app: a.name.copy(), index: k, skill: s.copy(), values: values })
+                    }
+                    k -= 1
+                }
+            }
+        }
+        return None
+    }
+
+    /// Keeps a skill under `app`: a command that went well, its steps and their checks. The
+    /// words it typed that came from the command become blanks. The same intent again replaces
+    /// the steps and keeps the count. False when there is nothing new to keep.
+    @blocking
+    pub fn keep_skill(mut self, app: str, command: str, steps: [Step], answers: bool, at_ms: i64): bool {
+        if app.len == 0 || steps.len == 0 || tokens(command).len == 0 {
+            return false
+        }
+        const (intent, lines) = generalize(command, steps)
+        const i = self.place(app)
+        var uses = 0
+        for s in self.apps[i].skills {
+            if s.intent == intent {
+                uses = s.uses
+                // Done the same way again: nothing new to keep.
+                if same_lines(s.steps, lines) && s.answers == answers {
+                    return false
+                }
+            }
+        }
+        self.apps[i].skills.retain((s) => s.intent != intent)
+        self.apps[i].skills.push(Skill { intent: intent, said: command.trim().copy(), steps: lines, answers: answers, uses: uses, at_ms: at_ms })
+        while self.apps[i].skills.len > MOST_SKILLS {
+            _ = self.apps[i].skills.remove(0)
+        }
+        self.save(i)
+        return true
+    }
+
+    /// A skill was done again: all of it fitted (it is counted), or a step didn't (it is
+    /// forgotten after `MOST_MISFITS` times in a row).
+    @blocking
+    pub fn used(mut self, app: str, intent: str, fitted: bool) {
+        const i = self.index_of(app)
+        if i < 0 {
+            return
+        }
+        var gone = false
+        for k in 0..self.apps[i].skills.len {
+            if self.apps[i].skills[k].intent == intent {
+                if fitted {
+                    self.apps[i].skills[k].uses += 1
+                    self.apps[i].skills[k].misfits = 0
+                } else {
+                    self.apps[i].skills[k].misfits += 1
+                    gone = self.apps[i].skills[k].misfits >= MOST_MISFITS
+                }
+            }
+        }
+        if gone {
+            self.apps[i].skills.retain((s) => s.intent != intent)
+        }
+        self.save(i)
+    }
+
+    /// Adds lines to an app's map; one about the same control or key replaces the old one and
+    /// counts. The number of new lines.
+    @blocking
+    pub fn note(mut self, app: str, notes: [Note]): i64 {
+        if app.len == 0 || notes.len == 0 {
+            return 0
+        }
+        const i = self.place(app)
+        var added = 0
+        for n in notes {
+            var times = 1
+            for old in self.apps[i].notes {
+                if old.key == n.key {
+                    times = old.times + 1
+                }
+            }
+            if times == 1 {
+                added += 1
+            }
+            self.apps[i].notes.retain((o) => o.key != n.key)
+            self.apps[i].notes.push(Note { text: n.text.copy(), key: n.key.copy(), times: times, at_ms: n.at_ms })
+        }
+        while self.apps[i].notes.len > MOST_NOTES {
+            _ = self.apps[i].notes.remove(0)
+        }
+        self.save(i)
+        return added
+    }
+
+    /// Keeps a rule for an app; false when it is kept already.
+    @blocking
+    pub fn add_rule(mut self, app: str, text: str, at_ms: i64): bool {
+        const t = text.trim()
+        if app.len == 0 || t.len == 0 {
+            return false
+        }
+        const i = self.place(app)
+        for r in self.apps[i].rules {
+            if r.text == t {
+                return false
+            }
+        }
+        self.apps[i].rules.push(Rule { text: t.copy(), at_ms: at_ms })
+        while self.apps[i].rules.len > MOST_RULES {
+            _ = self.apps[i].rules.remove(0)
+        }
+        self.save(i)
+        return true
+    }
+
+    /// Forgets one entry of an app (`kind` "note", "skill" or "rule", by its text, key or
+    /// intent), or the whole app with no kind. False when there was nothing to forget.
+    @blocking
+    pub fn forget(mut self, app: str, kind: str = "", what: str = ""): bool {
+        const i = self.index_of(app)
+        if i < 0 {
+            return false
+        }
+        var before = 0
+        var after = 0
+        if kind == "note" {
+            before = self.apps[i].notes.len
+            self.apps[i].notes.retain((n) => n.key != what && n.text != what)
+            after = self.apps[i].notes.len
+        } else if kind == "skill" {
+            before = self.apps[i].skills.len
+            self.apps[i].skills.retain((s) => s.intent != what)
+            after = self.apps[i].skills.len
+        } else if kind == "rule" {
+            before = self.apps[i].rules.len
+            self.apps[i].rules.retain((r) => r.text != what)
+            after = self.apps[i].rules.len
+        } else {
+            self.apps[i].notes.clear()
+            self.apps[i].skills.clear()
+            self.apps[i].rules.clear()
+            self.save(i)
+            _ = self.apps.remove(i)
+            return true
+        }
+        if before == after {
+            return false
+        }
+        self.save(i)
+        if self.apps[i].is_empty() {
+            _ = self.apps.remove(i)
+        }
+        return true
+    }
+
+    /// What the model is told of the app in front: its map, the most used lines first, and its
+    /// rules. Empty when nothing is known of it.
+    pub fn told(self, app: str): String {
+        const a = self.app(app) ?? return String.new()
+        var out = String.new()
+        if a.notes.len > 0 {
+            var notes = a.notes.copy()
+            // The most used first, and of those the newest.
+            notes.sort_by((x, y) => x.times > y.times || (x.times == y.times && x.at_ms > y.at_ms))
+            out.push("What Pilot found out about {app} before (where its controls are, which keys work):\n")
+            for k, n in notes {
+                if k >= NOTES_TOLD {
+                    break
+                }
+                out.push("- {n.text}\n")
+            }
+        }
+        if a.rules.len > 0 {
+            out.push("What went wrong in {app} before, so do it the way that worked:\n")
+            var k = a.rules.len - 1
+            var told = 0
+            while k >= 0 && told < RULES_TOLD {
+                out.push("- {a.rules[k].text}\n")
+                told += 1
+                k -= 1
+            }
+        }
+        return out.trim().copy()
+    }
+
+    /// Every app's entries, a line each, for Settings: "app", its name and how many of each;
+    /// then its "note", "skill" and "rule" lines (the app, the words shown, what forgets it,
+    /// and a detail), separated by tabs.
+    pub fn lines(self): List<String> {
+        var out: List<String> = []
+        for a in self.apps {
+            if a.is_empty() {
+                continue
+            }
+            out.push("app\t{flat(a.name)}\t{a.notes.len}\t{a.skills.len}\t{a.rules.len}")
+            var k = a.skills.len - 1
+            while k >= 0 {
+                const s = a.skills[k]
+                out.push("skill\t{flat(a.name)}\t{flat(shown_intent(s.intent))}\t{flat(s.intent)}\t{s.steps.len}\t{s.uses}")
+                k -= 1
+            }
+            for n in a.notes {
+                out.push("note\t{flat(a.name)}\t{flat(n.text)}\t{flat(n.key)}\t{n.times}")
+            }
+            for r in a.rules {
+                out.push("rule\t{flat(a.name)}\t{flat(r.text)}\t{flat(r.text)}")
+            }
+        }
+        return out
+    }
+}
+
+/// The roles whose names a screen is known by again: its controls, not what they show.
+const MARK_ROLES = ["button", "menu button", "field", "search field", "tab", "checkbox", "popup", "radio", "toolbar", "menu item", "slider"]
+
+/// Names to know a screen by again, for a step of a skill to check before it is done: the
+/// first three controls with a short name of words alone (numbers change), not the ones with
+/// `skip` in them (what was typed, which changes with the command).
+pub fn marks_of(s: Screen, skip: [String]): List<String> {
+    var out: List<String> = []
+    // The toolbar's first: a banner or a page's buttons come and go.
+    var nodes: List<screen.Node> = []
+    for n in s.nodes {
+        if n.path.contains("toolbar") {
+            nodes.push(n.copy())
+        }
+    }
+    for n in s.nodes {
+        if !n.path.contains("toolbar") {
+            nodes.push(n.copy())
+        }
+    }
+    for n in nodes {
+        if out.len >= 3 {
+            break
+        }
+        const t = n.title.trim()
+        // A control that is off now may be on later (TextEdit's "document actions" once the
+        // document is edited): not one to know the screen by.
+        if !MARK_ROLES.contains(n.role) || !n.enabled || t.len < 2 || t.len > 30 || out.contains(t.copy()) {
+            continue
+        }
+        var digits = false
+        for c in t.bytes() {
+            if c >= 48 && c <= 57 {
+                digits = true
+            }
+        }
+        var skipped = false
+        for k in skip {
+            if k.len > 0 && t.to_lower().contains(k.to_lower()) {
+                skipped = true
+            }
+        }
+        if !digits && !skipped {
+            out.push(t.copy())
+        }
+    }
+    return out
+}
+
+/// Whether a screen shows one of a step's marks (any, when it has none).
+pub fn shows_mark(s: Screen, marks: [String]): bool {
+    if marks.len == 0 {
+        return true
+    }
+    for n in s.nodes {
+        if marks.contains(n.title.trim().copy()) {
+            return true
+        }
+    }
+    return false
+}
+
+fn same_lines(a: [Step], b: [Step]): bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i].line != b[i].line {
+            return false
+        }
+    }
+    return true
+}
+
+/// An intent as Settings shows it: its blanks as "…".
+pub fn shown_intent(intent: str): String {
+    var out: List<String> = []
+    for w in intent.split(" ") {
+        out.push(if w.starts_with("\{") && w.ends_with("\}") { "…" } else { w.copy() })
+    }
+    return out.join(" ")
+}
+
+/// A step line with its blanks filled (`{1}` is the first value).
+pub fn fill(line: str, values: [String]): String {
+    var out = line.copy()
+    for i, v in values {
+        out = out.replace("\{{i + 1}\}", v)
+    }
+    return out
+}
+
+/// Whether a skill starts by opening or switching to its app, so that it can start anywhere.
+fn starts_by_opening(s: Skill): bool {
+    if s.steps.len == 0 {
+        return false
+    }
+    const first = s.steps[0].line
+    return first.starts_with("open ") || first.starts_with("switch ")
+}
+
+/// A command's words, as skills are matched: each word with its first and last marks taken off,
+/// in lower case and as it was said, without "please", "pilot" and the like.
+fn tokens(command: str): List<(String, String)> {
+    var out: List<(String, String)> = []
+    for raw in command.trim().split(" ") {
+        const w = trim_marks(raw)
+        if w.len == 0 {
+            continue
+        }
+        const low = w.to_lower()
+        if ["please", "hey", "pilot", "can", "could", "you", "would", "kindly"].contains(low) && out.len == 0 {
+            continue
+        }
+        if low == "please" {
+            continue
+        }
+        out.push((low, w.copy()))
+    }
+    return out
+}
+
+/// A word without the punctuation around it: "“Ana,”" is "Ana".
+fn trim_marks(w: str): String {
+    var start = 0
+    var end = w.len
+    const b = w.bytes().to_list()
+    while start < end && is_mark(b[start]) {
+        start += 1
+    }
+    while end > start && is_mark(b[end - 1]) {
+        end -= 1
+    }
+    var out = w[start..end].copy()
+    for q in ["“", "”", "‘", "’"] {
+        while out.starts_with(q) {
+            out = out[q.len..out.len].copy()
+        }
+        while out.ends_with(q) {
+            out = out[0..out.len - q.len].copy()
+        }
+    }
+    return out
+}
+
+fn is_mark(c: u8): bool {
+    return c == 44 || c == 46 || c == 33 || c == 63 || c == 58 || c == 59 || c == 34 || c == 39 || c == 40 || c == 41
+}
+
+/// The intent of a command and its steps with blanks: the text a step typed (or said) that is
+/// a run of the command's words, shorter than the whole, becomes `{1}`, `{2}`... in both.
+fn generalize(command: str, steps: [Step]): (String, List<Step>) {
+    const words = tokens(command)
+    var marks: List<String> = []
+    for _ in words {
+        marks.push(String.new())
+    }
+    var values: List<String> = []
+    var out: List<Step> = []
+    for s in steps {
+        var step = s.copy()
+        if const text = quoted(s.line) {
+            const t = tokens(text)
+            if t.len > 0 && t.len < words.len {
+                if const at = run_at(words, t) {
+                    // The words as they were said, which fill the blank next time.
+                    var said: List<String> = []
+                    for k in 0..t.len {
+                        said.push(words[at + k].1.copy())
+                    }
+                    const value = said.join(" ")
+                    var n = -1
+                    for i, v in values {
+                        if v.to_lower() == value.to_lower() {
+                            n = i
+                        }
+                    }
+                    if n < 0 {
+                        values.push(value.copy())
+                        n = values.len - 1
+                    }
+                    for k in 0..t.len {
+                        marks[at + k] = "\{{n + 1}\}"
+                    }
+                    step.line = s.line.replace("\"{text}\"", "\"\{{n + 1}\}\"")
+                    // Marks with the blank's words in them change with it.
+                    step.marks.retain((m) => !m.to_lower().contains(value.to_lower()))
+                }
+            }
+        }
+        out.push(step)
+    }
+    // What the screen was checked for, and what was said, with the blank's words in them:
+    // "uni - Search" is "{1} - Search".
+    for k in 0..out.len {
+        const line = out[k].line.copy()
+        if line.starts_with("expect ") || line.starts_with("say ") {
+            var filled = line.copy()
+            for n, v in values {
+                if v.len >= 2 {
+                    filled = filled.replace(v, "\{{n + 1}\}")
+                }
+            }
+            out[k].line = filled
+        }
+    }
+    var intent: List<String> = []
+    for i, w in words {
+        if marks[i].len == 0 {
+            intent.push(w.0.copy())
+        } else if intent.len == 0 || intent[intent.len - 1] != marks[i] {
+            intent.push(marks[i].copy())
+        }
+    }
+    return (intent.join(" "), out)
+}
+
+/// Where a run of words is in a command's, by their lower case.
+fn run_at(words: [(String, String)], run: [(String, String)]): i64? {
+    var i = 0
+    while i + run.len <= words.len {
+        var all = true
+        for k in 0..run.len {
+            if words[i + k].0 != run[k].0 {
+                all = false
+                break
+            }
+        }
+        if all {
+            return Some(i)
+        }
+        i += 1
+    }
+    return None
+}
+
+/// The text in a `type` or `say` line, when it is one: the last quoted words (a `type` line's
+/// element may be quoted before them, `type "@window/scroll area:x/field:To" "Ana"`).
+fn quoted(line: str): String? {
+    if !(line.starts_with("type ") || line.starts_with("say ")) || !line.ends_with("\"") || line.len < 3 {
+        return None
+    }
+    const b = line.bytes().to_list()
+    var open = line.len - 2
+    while open > 0 && b[open] != 34 {
+        open -= 1
+    }
+    if b[open] != 34 || b[open - 1] == 92 {
+        return None
+    }
+    return Some(line[open + 1..line.len - 1].copy())
+}
+
+/// Whether a command's words fit an intent, and what fills its blanks: a blank takes one to
+/// `SLOT_WORDS` words, and the other words are the same.
+fn fit(intent: str, words: [(String, String)]): List<String>? {
+    var parts: List<String> = []
+    for p in intent.split(" ") {
+        if p.len > 0 {
+            parts.push(p.copy())
+        }
+    }
+    var values: List<String> = []
+    if fit_from(parts, 0, words, 0, mut values) {
+        return Some(values)
+    }
+    return None
+}
+
+fn fit_from(parts: [String], p: i64, words: [(String, String)], w: i64, mut values: List<String>): bool {
+    if p == parts.len {
+        return w == words.len
+    }
+    const part = parts[p]
+    if part.starts_with("\{") && part.ends_with("\}") {
+        const n = i64.parse(part[1..part.len - 1]) ?? return false
+        var take = 1
+        while take <= SLOT_WORDS && w + take <= words.len {
+            var said: List<String> = []
+            for k in 0..take {
+                said.push(words[w + k].1.copy())
+            }
+            const value = said.join(" ")
+            // A blank used twice is the same words both times.
+            if n <= values.len {
+                if values[n - 1].to_lower() == value.to_lower() && fit_from(parts, p + 1, words, w + take, mut values) {
+                    return true
+                }
+            } else if n == values.len + 1 {
+                values.push(value)
+                if fit_from(parts, p + 1, words, w + take, mut values) {
+                    return true
+                }
+                _ = values.pop()
+            }
+            take += 1
+        }
+        return false
+    }
+    if w < words.len && words[w].0 == part {
+        return fit_from(parts, p + 1, words, w + 1, mut values)
+    }
+    return false
+}
+
+/// An app's file name: its name in letters, digits, dashes and spaces.
+fn file_name(app: str): String {
+    var out = String.new()
+    for c in app.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == ' ' || c == '.' {
+            out.push_char(c)
+        } else {
+            out.push_char('_')
+        }
+    }
+    return "{if out.len == 0 { "app" } else { out.trim() }}.json"
+}
+
+fn flat(text: str): String {
+    return text.replace("\t", " ").replace("\n", " ").trim().copy()
+}
+
+fn to_json(a: App): json.Value {
+    var notes = json.array()
+    for n in a.notes {
+        var o = json.object()
+        o.set("text", json.text(n.text))
+        o.set("key", json.text(n.key))
+        o.set("times", json.int(n.times))
+        o.set("at_ms", json.int(n.at_ms))
+        notes.push(o)
+    }
+    var skills = json.array()
+    for s in a.skills {
+        var steps = json.array()
+        for st in s.steps {
+            var o = json.object()
+            o.set("line", json.text(st.line))
+            o.set("app", json.text(st.app))
+            var marks = json.array()
+            for m in st.marks {
+                marks.push(json.text(m))
+            }
+            o.set("marks", marks)
+            steps.push(o)
+        }
+        var o = json.object()
+        o.set("intent", json.text(s.intent))
+        o.set("said", json.text(s.said))
+        o.set("answers", json.boolean(s.answers))
+        o.set("uses", json.int(s.uses))
+        o.set("misfits", json.int(s.misfits))
+        o.set("at_ms", json.int(s.at_ms))
+        o.set("steps", steps)
+        skills.push(o)
+    }
+    var rules = json.array()
+    for r in a.rules {
+        var o = json.object()
+        o.set("text", json.text(r.text))
+        o.set("at_ms", json.int(r.at_ms))
+        rules.push(o)
+    }
+    var o = json.object()
+    o.set("app", json.text(a.name))
+    o.set("map", notes)
+    o.set("skills", skills)
+    o.set("rules", rules)
+    return o
+}
+
+fn from_json(v: json.Value): App? {
+    const name = v.get("app").as_text() ?? return None
+    var a = App { name: name }
+    for n in v.items_of("map") {
+        const text = n.get("text").as_text() ?? continue
+        a.notes.push(Note { text: text, key: n.get("key").as_text() ?? "", times: n.get("times").as_int() ?? 1, at_ms: n.get("at_ms").as_int() ?? 0 })
+    }
+    for s in v.items_of("skills") {
+        const intent = s.get("intent").as_text() ?? continue
+        var steps: List<Step> = []
+        for st in s.items_of("steps") {
+            const line = st.get("line").as_text() ?? continue
+            var marks: List<String> = []
+            for m in st.items_of("marks") {
+                marks.push(m.as_text() ?? continue)
+            }
+            steps.push(Step { line: line, app: st.get("app").as_text() ?? "", marks: marks })
+        }
+        if steps.len > 0 {
+            a.skills.push(Skill { intent: intent, said: s.get("said").as_text() ?? "", steps: steps, answers: s.get("answers").as_bool() ?? false, uses: s.get("uses").as_int() ?? 0, misfits: s.get("misfits").as_int() ?? 0, at_ms: s.get("at_ms").as_int() ?? 0 })
+        }
+    }
+    for r in v.items_of("rules") {
+        const text = r.get("text").as_text() ?? continue
+        a.rules.push(Rule { text: text, at_ms: r.get("at_ms").as_int() ?? 0 })
+    }
+    return Some(a)
+}
+
+test "a skill is kept with blanks for the words it typed, and fits a command like it" {
+    var b = Book {}
+    const steps: List<Step> = [
+        Step { line: "key cmd+k", app: "Slack", marks: ["Search", "Home"] },
+        Step { line: "type @window/sheet/field:Jump to \"Ana\"", app: "Slack", marks: ["Jump to…", "Ana Lima"] },
+        Step { line: "key return", app: "Slack" },
+    ]
+    assert b.keep_skill("Slack", "Open a DM with Ana in Slack", steps, false, 100)
+    const s = b.apps[0].skills[0]
+    assert s.intent == "open a dm with \{1\} in slack"
+    assert s.steps[1].line == "type @window/sheet/field:Jump to \"\{1\}\""
+    // A mark with the typed name in it changes with the name, so it isn't checked.
+    assert s.steps[1].marks == ["Jump to…"]
+    const found = b.find("Slack", "please open a DM with Sam Reed in Slack!") ?? panic("no skill")
+    assert found.values == ["Sam Reed"] && fill(found.skill.steps[1].line, found.values) == "type @window/sheet/field:Jump to \"Sam Reed\""
+    // Not for other words, nor from another app (it doesn't start by opening Slack).
+    assert b.find("Slack", "open a channel with Sam in Slack") == None
+    assert b.find("Safari", "open a DM with Sam in Slack") == None
+    assert shown_intent(s.intent) == "open a dm with … in slack"
+    // An element whose path has a space in it is quoted before the text.
+    assert b.keep_skill("Slack", "message Ana", [Step { line: "type \"@window/scroll area:x/field:Message\" \"Ana\"", app: "Slack" }], false, 2)
+    const m = b.find("Slack", "message Sam") ?? panic("not found")
+    assert fill(m.skill.steps[0].line, m.values) == "type \"@window/scroll area:x/field:Message\" \"Sam\""
+}
+
+test "a skill with no typed words fits only the same words, and one that opens its app fits anywhere" {
+    var b = Book {}
+    assert b.keep_skill("Safari", "go back", [Step { line: "key cmd+[", app: "Safari" }], false, 1)
+    assert b.find("Safari", "Go back.") != None && b.find("Safari", "go back two pages") == None
+    assert b.keep_skill("Notes", "make a new note", [Step { line: "open \"Notes\"" }, Step { line: "key cmd+n", app: "Notes" }], false, 2)
+    const f = b.find("Finder", "make a new note") ?? panic("not found from Finder")
+    assert f.app == "Notes" && f.values.len == 0
+    // Kept again, the steps are the new ones and the count stays.
+    b.used("Safari", "go back", true)
+    assert b.keep_skill("Safari", "go back", [Step { line: "key cmd+left", app: "Safari" }], false, 3)
+    const again = b.app("Safari") ?? panic("no Safari")
+    assert again.skills.len == 1 && again.skills[0].uses == 1 && again.skills[0].steps[0].line == "key cmd+left"
+}
+
+test "a skill that keeps not fitting is forgotten" {
+    var b = Book {}
+    assert b.keep_skill("Mail", "archive this", [Step { line: "key ctrl+cmd+a", app: "Mail" }], false, 1)
+    b.used("Mail", "archive this", false)
+    b.used("Mail", "archive this", false)
+    assert b.find("Mail", "archive this") != None
+    b.used("Mail", "archive this", false)
+    assert b.find("Mail", "archive this") == None
+}
+
+test "an app's map and rules are told, kept once a control, and forgotten" {
+    const dir = "/tmp/pilot-appskills-test"
+    _ = fs.remove("{dir}/Slack.json")
+    var b = Book.load(dir)
+    assert b.told("Slack") == ""
+    assert b.note("Slack", [Note { text: "⌘K worked for “open a DM with Ana”", key: "cmd+k", at_ms: 1 }, Note { text: "“Search” field: @window/toolbar/field:Search", key: "@window/toolbar/field:Search", at_ms: 1 }]) == 2
+    assert b.note("Slack", [Note { text: "⌘K worked for “open a DM with Sam”", key: "cmd+k", at_ms: 2 }]) == 0
+    assert b.add_rule("Slack", "“click Send” didn't work (nothing on the screen says Send); “key return” did.", 3)
+    assert !b.add_rule("Slack", "“click Send” didn't work (nothing on the screen says Send); “key return” did.", 4)
+    assert b.keep_skill("Slack", "open a DM with Ana", [Step { line: "key cmd+k", app: "Slack" }, Step { line: "type \"Ana\"", app: "Slack" }], false, 5)
+    const told = b.told("Slack")
+    assert told.starts_with("What Pilot found out about Slack before (where its controls are, which keys work):\n- ⌘K worked for “open a DM with Sam”\n")
+    assert told.ends_with("What went wrong in Slack before, so do it the way that worked:\n- “click Send” didn't work (nothing on the screen says Send); “key return” did.")
+    // Kept on disk, a file an app, and read back.
+    assert fs.exists("{dir}/Slack.json")
+    const again = Book.load(dir)
+    const slack = again.app("Slack") ?? panic("not read back")
+    assert slack.notes.len == 2 && slack.rules.len == 1 && slack.skills[0].intent == "open a dm with \{1\}" && slack.notes[1].times == 2
+    assert again.lines()[0] == "app\tSlack\t2\t1\t1"
+    // Forgotten one at a time, then the whole app, and its file with it.
+    assert b.forget("Slack", "note", "cmd+k") && !b.forget("Slack", "note", "cmd+k")
+    assert b.forget("Slack", "skill", "open a dm with \{1\}") && b.find("Slack", "open a DM with Ana") == None
+    assert b.forget("Slack")
+    assert b.app("Slack") == None && !fs.exists("{dir}/Slack.json")
+    _ = fs.remove(dir)
+}

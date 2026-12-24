@@ -1,0 +1,373 @@
+// The workspace: a folder Pilot works in, seen through git. What changed in it, each file's
+// diff to review, staging and committing, and checkpoints: before each command Pilot keeps
+// the folder as it is (a commit under refs/pilot/checkpoints, made with an index of its own,
+// so that neither your index nor your branch is touched), and "undo" puts the files back as
+// a checkpoint has them. Undoing keeps the state it leaves as a checkpoint too, so an undo
+// can itself be undone.
+
+import file
+import fs
+import process
+
+/// A file that differs from the last commit: its path, what happened to it (`M` changed,
+/// `A` added, `D` deleted, `R` renamed, `?` new and untracked), and whether that is staged.
+pub struct Change {
+    pub path: String
+    pub state: String = "M"
+    pub staged: bool = false
+}
+
+/// One line of a diff: `+` added, `-` removed, ` ` unchanged, `@` a hunk's place, `h` the
+/// header lines.
+pub struct DiffLine {
+    pub kind: String
+    pub text: String = ""
+}
+
+/// A checkpoint: its ref, when it was made (milliseconds since 1970), and what it was made
+/// before.
+pub struct Checkpoint {
+    pub name: String
+    pub at_ms: i64 = 0
+    pub label: String = ""
+    pub commit: String = ""
+}
+
+@blocking
+fn git(dir: str, args: [String], index: str = ""): Result<String> {
+    var list: List<String> = []
+    for a in args {
+        list.push(a.copy())
+    }
+    var c = process.command("git", list).cwd(dir).env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0").timeout_ms(30000)
+    if index.len > 0 {
+        c = c.env("GIT_INDEX_FILE", index)
+    }
+    // A checkpoint is Pilot's, whoever git thinks is committing.
+    c = c.env("GIT_AUTHOR_NAME", "Pilot").env("GIT_AUTHOR_EMAIL", "pilot@localhost").env("GIT_COMMITTER_NAME", "Pilot").env("GIT_COMMITTER_EMAIL", "pilot@localhost")
+    const o = c.output_blocking()?
+    if !o.status.is_success() {
+        const why = o.error_text().trim()
+        return error(if why.len > 0 { why.copy() } else { "git {args[0]} failed" })
+    }
+    return o.text()
+}
+
+/// The same, as you: for a commit you make, which is yours.
+@blocking
+fn git_as_user(dir: str, args: [String]): Result<String> {
+    var list: List<String> = []
+    for a in args {
+        list.push(a.copy())
+    }
+    const o = process.command("git", list).cwd(dir).env("GIT_TERMINAL_PROMPT", "0").timeout_ms(30000).output_blocking()?
+    if !o.status.is_success() {
+        const why = o.error_text().trim()
+        return error(if why.len > 0 { why.copy() } else { o.text().trim().copy() })
+    }
+    return o.text()
+}
+
+@blocking
+pub fn is_repo(dir: str): bool {
+    return dir.len > 0 && fs.is_dir(dir) && git(dir, ["rev-parse".copy(), "--is-inside-work-tree".copy()]).is_ok()
+}
+
+/// Starts tracking a folder that isn't a repository.
+@blocking
+pub fn init(dir: str): Result<void> {
+    _ = git(dir, ["init".copy(), "-q".copy()])?
+    return
+}
+
+/// The branch checked out; a short commit id when none is.
+@blocking
+pub fn branch(dir: str): String {
+    const b = (git(dir, ["branch".copy(), "--show-current".copy()]).ok() ?? "").trim().copy()
+    if b.len > 0 {
+        return b
+    }
+    return (git(dir, ["rev-parse".copy(), "--short".copy(), "HEAD".copy()]).ok() ?? "").trim().copy()
+}
+
+/// What `git status --porcelain` says, as changes: a file both staged and changed again is
+/// listed twice.
+pub fn parse_status(text: str): List<Change> {
+    var out: List<Change> = []
+    for line in text.split("\n") {
+        if line.len < 4 {
+            continue
+        }
+        const x = line[0..1].copy()
+        const y = line[1..2].copy()
+        var path = line[3..line.len].copy()
+        // A rename is written "old -> new".
+        if const at = path.find(" -> ") {
+            path = path[at + 4..path.len].copy()
+        }
+        if path.starts_with("\"") && path.ends_with("\"") && path.len > 1 {
+            path = path[1..path.len - 1].copy()
+        }
+        if x == "?" {
+            out.push(Change { path: path, state: "?" })
+            continue
+        }
+        if x != " " {
+            out.push(Change { path: path.copy(), state: x, staged: true })
+        }
+        if y != " " {
+            out.push(Change { path: path, state: y })
+        }
+    }
+    return out
+}
+
+@blocking
+pub fn changes(dir: str): List<Change> {
+    return parse_status(git(dir, ["status".copy(), "--porcelain".copy(), "--untracked-files=all".copy()]).ok() ?? "")
+}
+
+/// A file's diff: what is staged, or what isn't yet. A new file is shown as all added.
+@blocking
+pub fn diff(dir: str, c: Change): String {
+    if c.state == "?" {
+        const text = fs.read_text("{dir}/{c.path}").ok() ?? return "(not text)".copy()
+        var out = "new file: {c.path}\n@@ new @@".copy()
+        for line in text.split("\n") {
+            out.push("\n+{line}")
+        }
+        return out
+    }
+    var args: List<String> = ["diff".copy(), "--no-color".copy()]
+    if c.staged {
+        args.push("--cached".copy())
+    }
+    args.push("--".copy())
+    args.push(c.path.copy())
+    return git(dir, args).ok() ?? ""
+}
+
+/// A diff's lines, each with what it is, for the view to colour.
+pub fn diff_lines(text: str, most: i64 = 800): List<DiffLine> {
+    var out: List<DiffLine> = []
+    for line in text.split("\n") {
+        if out.len >= most {
+            out.push(DiffLine { kind: "h", text: "… the rest is not shown" })
+            break
+        }
+        if line.starts_with("@@") {
+            out.push(DiffLine { kind: "@", text: line.copy() })
+        } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("index ") || line.starts_with("new file") || line.starts_with("deleted file") || line.starts_with("similarity ") || line.starts_with("rename ") {
+            out.push(DiffLine { kind: "h", text: line.copy() })
+        } else if line.starts_with("+") {
+            out.push(DiffLine { kind: "+", text: line[1..line.len].copy() })
+        } else if line.starts_with("-") {
+            out.push(DiffLine { kind: "-", text: line[1..line.len].copy() })
+        } else if line.starts_with(" ") {
+            out.push(DiffLine { kind: " ", text: line[1..line.len].copy() })
+        } else if line.len > 0 {
+            out.push(DiffLine { kind: "h", text: line.copy() })
+        }
+    }
+    return out
+}
+
+/// How many lines a diff adds and removes.
+pub fn counts(lines: [DiffLine]): (i64, i64) {
+    var added = 0
+    var removed = 0
+    for l in lines {
+        if l.kind == "+" {
+            added += 1
+        } else if l.kind == "-" {
+            removed += 1
+        }
+    }
+    return (added, removed)
+}
+
+@blocking
+pub fn stage(dir: str, path: str): Result<void> {
+    _ = git(dir, ["add".copy(), "--".copy(), path.copy()])?
+    return
+}
+
+@blocking
+pub fn unstage(dir: str, path: str): Result<void> {
+    _ = git(dir, ["reset".copy(), "-q".copy(), "--".copy(), path.copy()])?
+    return
+}
+
+@blocking
+pub fn stage_all(dir: str): Result<void> {
+    _ = git(dir, ["add".copy(), "-A".copy()])?
+    return
+}
+
+/// Commits what is staged, as you; what git said.
+@blocking
+pub fn commit(dir: str, message: str): Result<String> {
+    if message.trim().len == 0 {
+        return error("write what the commit does first")
+    }
+    return git_as_user(dir, ["commit".copy(), "-m".copy(), message.trim().copy()])
+}
+
+/// Keeps the folder as it is now, every file tracked or not (but not what .gitignore leaves
+/// out), under a ref of its own; the commit's id. Nothing of yours moves: not the index, not
+/// the branch, not a file.
+@blocking
+pub fn checkpoint(dir: str, label: str, now_ms: i64): Result<String> {
+    const tmp = file.temp_dir("pilot-index-")?
+    const index = "{tmp}/index"
+    const has_head = git(dir, ["rev-parse".copy(), "--verify".copy(), "-q".copy(), "HEAD".copy()]).is_ok()
+    if has_head {
+        _ = git(dir, ["read-tree".copy(), "HEAD".copy()], index: index)?
+    }
+    _ = git(dir, ["add".copy(), "-A".copy()], index: index)?
+    const tree = git(dir, ["write-tree".copy()], index: index)?.trim().copy()
+    _ = file.remove_all(tmp)
+    // Nothing changed since the newest checkpoint: that one stands for now too.
+    const newest = checkpoints(dir, most: 1)
+    if newest.len > 0 && !label.starts_with("before undo") {
+        const its = git(dir, ["rev-parse".copy(), "{newest[0].commit}^\{tree\}"]).ok() ?? ""
+        if its.trim() == tree {
+            return newest[0].commit.copy()
+        }
+    }
+    var args: List<String> = ["commit-tree".copy(), tree, "-m".copy(), "{label.trim()}"]
+    if has_head {
+        args.push("-p".copy())
+        args.push("HEAD".copy())
+    }
+    const made = git(dir, args)?.trim().copy()
+    _ = git(dir, ["update-ref".copy(), "refs/pilot/checkpoints/{now_ms}", made.copy()])?
+    return made
+}
+
+/// The checkpoints kept, the newest first.
+@blocking
+pub fn checkpoints(dir: str, most: i64 = 30): List<Checkpoint> {
+    const text = git(dir, ["for-each-ref".copy(), "--sort=-refname".copy(), "--format=%(refname)%09%(objectname)%09%(subject)".copy(), "refs/pilot/checkpoints".copy()]).ok() ?? ""
+    var out: List<Checkpoint> = []
+    for line in text.split("\n") {
+        const f = line.split("\t").to_list()
+        if f.len < 3 || out.len >= most {
+            continue
+        }
+        const parts = f[0].split("/").to_list()
+        out.push(Checkpoint { name: f[0].copy(), at_ms: i64.parse(parts[parts.len - 1]) ?? 0, commit: f[1].copy(), label: f[2..f.len].join("\t") })
+    }
+    return out
+}
+
+/// Puts every file back as the checkpoint has it: files changed since are changed back,
+/// files deleted since come back, and files made since are removed. The state it leaves is
+/// kept as a checkpoint first ("before undo"), so this can be undone. How many files it
+/// touched.
+@blocking
+pub fn restore(dir: str, commit: str, now_ms: i64): Result<i64> {
+    const before = checkpoint(dir, "before undo", now_ms)?
+    const differ = git(dir, ["diff".copy(), "--name-status".copy(), "--no-renames".copy(), commit.copy(), before])?
+    var touched = 0
+    var made_since: List<String> = []
+    for line in differ.split("\n") {
+        const f = line.split("\t").to_list()
+        if f.len < 2 {
+            continue
+        }
+        touched += 1
+        if f[0] == "A" {
+            made_since.push(f[1].copy())
+        }
+    }
+    if touched == 0 {
+        return 0
+    }
+    for p in made_since {
+        _ = fs.remove("{dir}/{p}")
+    }
+    if touched > made_since.len {
+        _ = git(dir, ["restore".copy(), "--source={commit}", "--worktree".copy(), "--".copy(), ".".copy()])?
+    }
+    return touched
+}
+
+/// Drops the checkpoints older than the newest `keep`.
+@blocking
+pub fn prune(dir: str, keep: i64 = 30) {
+    const all = checkpoints(dir, most: 100000)
+    for i in keep..all.len {
+        _ = git(dir, ["update-ref".copy(), "-d".copy(), all[i].name.copy()])
+    }
+}
+
+test "git's status is read as changes" {
+    const c = parse_status(" M pilot/a.uni\nA  new.txt\nMM both.txt\n?? notes/x.md\nR  old.txt -> moved.txt\n D \"gone file.txt\"\n")
+    assert c.len == 7
+    assert c[0].path == "pilot/a.uni" && c[0].state == "M" && !c[0].staged
+    assert c[1].state == "A" && c[1].staged
+    assert c[2].path == "both.txt" && c[2].staged && c[3].path == "both.txt" && !c[3].staged
+    assert c[4].state == "?" && c[4].path == "notes/x.md"
+    assert c[5].path == "moved.txt" && c[5].state == "R"
+    assert c[6].path == "gone file.txt" && c[6].state == "D"
+}
+
+test "a diff's lines are told apart" {
+    const l = diff_lines("diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n+more\n")
+    assert l.len == 9
+    assert l[0].kind == "h" && l[4].kind == "@" && l[5].kind == " " && l[5].text == "same"
+    assert l[6].kind == "-" && l[6].text == "old" && l[7].kind == "+" && l[8].text == "more"
+    assert counts(l) == (2, 1)
+    assert diff_lines("+a\n+b\n+c\n", most: 2).len == 3
+}
+
+test "a checkpoint keeps the folder, and undo puts it back without touching the index" {
+    const dir = file.temp_dir("pilot-work-").ok() ?? return
+    if !init(dir).is_ok() {
+        // No git on this machine: nothing to check.
+        return
+    }
+    assert is_repo(dir)
+    _ = fs.write_text("{dir}/kept.txt", "one\n")
+    _ = fs.write_text("{dir}/gone.txt", "here\n")
+    _ = stage_all(dir)
+    // A commit is made as the user, and the machine the tests run on may have no name for one.
+    _ = git(dir, ["config".copy(), "user.name".copy(), "Sam".copy()])
+    _ = git(dir, ["config".copy(), "user.email".copy(), "sam@example.com".copy()])
+    assert commit(dir, "start").is_ok()
+    _ = fs.write_text("{dir}/untracked.txt", "mine\n")
+    const first = checkpoint(dir, "before: tidy the folder", 1000).ok() ?? return
+    assert first.len >= 7
+    // Nothing changed: no second checkpoint of the same files.
+    assert checkpoint(dir, "before: another", 1500).ok() == Some(first.copy()) && checkpoints(dir).len == 1
+    // What a command might do: change a file, delete one, make one.
+    _ = fs.write_text("{dir}/kept.txt", "two\n")
+    _ = fs.remove("{dir}/gone.txt")
+    _ = fs.write_text("{dir}/made.txt", "new\n")
+    _ = fs.remove("{dir}/untracked.txt")
+    assert restore(dir, first, 2000).ok() == Some(4)
+    assert fs.read_text("{dir}/kept.txt").ok() == Some("one\n".copy())
+    assert fs.read_text("{dir}/gone.txt").ok() == Some("here\n".copy())
+    assert fs.read_text("{dir}/untracked.txt").ok() == Some("mine\n".copy())
+    assert !fs.exists("{dir}/made.txt")
+    const all = checkpoints(dir)
+    assert all.len == 2 && all[0].label == "before undo" && all[0].at_ms == 2000 && all[1].label == "before: tidy the folder"
+    // The undo undone: the folder as the command left it.
+    assert restore(dir, all[0].commit, 3000).is_ok()
+    assert fs.read_text("{dir}/kept.txt").ok() == Some("two\n".copy()) && fs.exists("{dir}/made.txt") && !fs.exists("{dir}/gone.txt")
+    // Nothing to put back: nothing touched.
+    assert restore(dir, all[0].commit, 4000).ok() == Some(0)
+    prune(dir, keep: 1)
+    assert checkpoints(dir).len == 1
+    // A change shows in the status, and its diff has its lines.
+    var saw = false
+    for c in changes(dir) {
+        if c.path == "kept.txt" {
+            saw = true
+            assert diff(dir, c).contains("+two")
+        }
+    }
+    assert saw
+    _ = file.remove_all(dir)
+}

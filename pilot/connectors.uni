@@ -1,0 +1,726 @@
+// Connectors: the MCP servers Pilot has, kept in ~/.pilot/connectors.json with the version each
+// was installed at, and their secrets (sign-in tokens, keys) in the keychain (`secrets`). The
+// `Hub` starts or reaches each one, keeps its tools, and is what the agent calls them through;
+// it also holds the skills in ~/.pilot/skills.
+import file
+import fs
+import json
+import os
+import process
+import time
+import url
+import pilot.agent
+import pilot.agent.{ToolAnswer, ToolFacts}
+import pilot.mcp
+import pilot.mcp.{Session, Tool}
+import pilot.oauth
+import pilot.registry
+import pilot.secrets
+import pilot.skills
+import pilot.skills.{Skill}
+
+/// A connector as Pilot keeps it.
+pub struct Connector {
+    /// The short name the model writes before its tools' names (`slack`), unique.
+    pub id: String
+    /// Its name in the registry (`com.slack/mcp`), its title, and the version installed.
+    pub name: String = ""
+    pub title: String = ""
+    pub version: String = ""
+    /// How it is reached: `remote` (an address on the web), `npm`, `pypi`, `oci` (a package
+    /// whose program runs on this Mac), or `command` (a program the user named).
+    pub kind: String = "remote"
+    /// The address, the package, or the program.
+    pub target: String = ""
+    pub args: List<String> = []
+    /// The values it needs from the user, by name: environment variables for a program, and
+    /// headers for a server on the web (with their templates, `Bearer {key}`). The values are in
+    /// the keychain.
+    pub inputs: List<String> = []
+    pub templates: List<String> = []
+    /// The client ID of a client the user made for a sign-in that doesn't let apps register
+    /// themselves (Slack's, Google's); its secret is in the keychain.
+    pub client_id: String = ""
+    /// The scopes its sign-in asks for, when not all it supports.
+    pub scope: String = ""
+    pub trusted: bool = false
+    pub why: String = ""
+    pub enabled: bool = true
+
+    /// Its name as people say it.
+    pub fn label(self): String {
+        return if self.title.len > 0 { self.title.copy() } else { self.id.copy() }
+    }
+
+    /// What it runs or reaches, in words, for the user to see before it is installed.
+    pub fn how(self): String {
+        return match self.kind {
+            "remote" => "Connects to {self.target}"
+            "npm" => "Runs {self.target}@{self.version} from npm on this Mac (npx)"
+            "pypi" => "Runs {self.target}=={self.version} from PyPI on this Mac (uvx)"
+            "oci" => "Runs the container {self.target} on this Mac (docker)"
+            _ => "Runs {self.target} on this Mac"
+        }
+    }
+}
+
+/// Where connectors and skills are kept.
+pub fn file_path(): String {
+    return "{os.home() ?? "/tmp"}/.pilot/connectors.json"
+}
+
+pub fn skills_dir(): String {
+    return "{os.home() ?? "/tmp"}/.pilot/skills"
+}
+
+/// The connectors in `file`.
+@blocking
+pub fn load(file: str): List<Connector> {
+    var out: List<Connector> = []
+    const text = fs.read_text(file).ok() ?? return out
+    const v = json.parse(text).ok() ?? return out
+    for c in v.items_of("connectors") {
+        out.push(Connector {
+            id: c.get("id").as_text() ?? "",
+            name: c.get("name").as_text() ?? "",
+            title: c.get("title").as_text() ?? "",
+            version: c.get("version").as_text() ?? "",
+            kind: c.get("kind").as_text() ?? "remote",
+            target: c.get("target").as_text() ?? "",
+            args: texts(c.get("args")),
+            inputs: texts(c.get("inputs")),
+            templates: texts(c.get("templates")),
+            client_id: c.get("client_id").as_text() ?? "",
+            scope: c.get("scope").as_text() ?? "",
+            trusted: c.get("trusted").as_bool() ?? false,
+            why: c.get("why").as_text() ?? "",
+            enabled: c.get("enabled").as_bool() ?? true,
+        })
+    }
+    return out
+}
+
+fn texts(v: json.Value): List<String> {
+    var out: List<String> = []
+    for x in v.items() {
+        out.push(x.as_text() ?? "")
+    }
+    return out
+}
+
+fn text_array(items: [String]): json.Value {
+    var a = json.array()
+    for x in items {
+        a.push(json.text(x))
+    }
+    return a
+}
+
+/// Keeps `list` in `file`. No secret is in it.
+@blocking
+pub fn save(file: str, list: [Connector]): Result<void> {
+    var arr = json.array()
+    for c in list {
+        var o = json.object()
+        o.set("id", json.text(c.id))
+        o.set("name", json.text(c.name))
+        o.set("title", json.text(c.title))
+        o.set("version", json.text(c.version))
+        o.set("kind", json.text(c.kind))
+        o.set("target", json.text(c.target))
+        o.set("args", text_array(c.args))
+        o.set("inputs", text_array(c.inputs))
+        o.set("templates", text_array(c.templates))
+        o.set("client_id", json.text(c.client_id))
+        o.set("scope", json.text(c.scope))
+        o.set("trusted", json.boolean(c.trusted))
+        o.set("why", json.text(c.why))
+        o.set("enabled", json.boolean(c.enabled))
+        arr.push(o)
+    }
+    var root = json.object()
+    root.set("connectors", arr)
+    return fs.write_text(file, root.pretty())
+}
+
+/// A connector made from a registry listing, reached the way `way` says, with an id not
+/// already in `taken`.
+pub fn from_listing(l: registry.Listing, way: registry.Way, taken: [String]): Connector {
+    var c = Connector { id: free_id(id_from(l.label()), taken), name: l.name.copy(), title: l.label(), version: if way.version.len > 0 { way.version.copy() } else { l.version.copy() }, kind: way.kind.copy(), target: way.target.copy(), args: way.args.copy(), scope: l.scope.copy(), trusted: l.trusted, why: l.why.copy() }
+    for i in way.inputs {
+        c.inputs.push(i.name.copy())
+        c.templates.push(i.template.copy())
+    }
+    return c
+}
+
+/// A short name for the model: lower case letters and digits, from the connector's title.
+pub fn id_from(title: str): String {
+    var out = String.new()
+    for ch in title.to_lower().chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+            out.push_char(ch)
+        } else if out.len > 0 && !out.ends_with("_") {
+            out.push_char('_')
+        }
+    }
+    while out.ends_with("_") {
+        out = out[0..out.len - 1].copy()
+    }
+    // A title like "Slack MCP Server" is just Slack to the model.
+    for tail in ["_mcp_server", "_mcp", "_server"] {
+        if out.ends_with(tail) && out.len > tail.len {
+            out = out[0..out.len - tail.len].copy()
+        }
+    }
+    return if out.len > 0 { out } else { "connector".copy() }
+}
+
+fn free_id(base: str, taken: [String]): String {
+    if !taken.contains(base.copy()) {
+        return base.copy()
+    }
+    var n = 2
+    while taken.contains("{base}{n}") {
+        n += 1
+    }
+    return "{base}{n}"
+}
+
+/// A secret of a connector's, by its name in the keychain.
+fn key(id: str, what: str): String {
+    return "{id}:{what}"
+}
+
+/// The names of the secrets a connector may have, for forgetting them all.
+fn secret_names(c: Connector): List<String> {
+    var names: List<String> = ["tokens", "client", "auth", "client_secret"]
+    for i in c.inputs {
+        names.push("input:{i}")
+    }
+    return names
+}
+
+/// The PATH of the user's login shell, where `npx` and `uvx` are (nvm and Homebrew put them
+/// in theirs), for the programs Pilot starts; asked once.
+@blocking
+fn login_path(): String {
+    const o = process.command("/bin/zsh", ["-lc", "printf %s \"$PATH\""]).timeout_ms(15000).output_blocking().ok()
+    if const out = o {
+        const p = out.text().trim()
+        if p.len > 0 {
+            return p.copy()
+        }
+    }
+    return "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+}
+
+/// `name` found on `path`, as its full path.
+@blocking
+fn which(name: str, path: str): String? {
+    for dir in path.split(":") {
+        const full = "{dir}/{name}"
+        if dir.len > 0 && fs.exists(full) {
+            return full
+        }
+    }
+    return None
+}
+
+/// A connector as it runs: its session once reached, its tools, and how it stands.
+pub struct Live {
+    pub c: Connector
+    pub tools: List<Tool> = []
+    /// `ready`, `off`, `sign in`, `needs <input>`, or what went wrong.
+    pub state: String = "off"
+    session: Session = Session { wire: Box.new(mcp.Closed {}) }
+}
+
+/// The connectors and skills, for the agent.
+pub struct Hub implements agent.Tools {
+    pub file: String = ""
+    /// The keychain's service for the secrets (another in tests).
+    pub service: String = secrets.SERVICE.copy()
+    pub lives: List<Live> = []
+    pub skills: List<Skill> = []
+    /// When not empty, the only connectors `reload` reaches, by their short names: a watch
+    /// reaches those it reads and leaves the rest alone.
+    pub only: List<String> = []
+    path: String = ""
+
+    /// Reads the connectors and skills again, and reaches each connector that is on; those
+    /// already reached are let go first.
+    @blocking
+    pub fn reload(mut self) {
+        self.close_all()
+        if self.file.len == 0 {
+            self.file = file_path()
+        }
+        if self.path.len == 0 {
+            self.path = login_path()
+        }
+        self.lives = []
+        for c in load(self.file) {
+            self.lives.push(Live { c: c.copy() })
+        }
+        self.skills = skills.load_all(skills_dir())
+        for i in 0..self.lives.len {
+            if self.lives[i].c.enabled && (self.only.len == 0 || self.only.contains(self.lives[i].c.id)) {
+                self.start(i)
+            }
+        }
+    }
+
+    /// Reads the connectors without reaching them: for signing in to one, or changing one.
+    @blocking
+    pub fn load_only(mut self) {
+        if self.file.len == 0 {
+            self.file = file_path()
+        }
+        if self.path.len == 0 {
+            self.path = login_path()
+        }
+        self.lives = []
+        for c in load(self.file) {
+            self.lives.push(Live { c: c.copy() })
+        }
+    }
+
+    /// The index of the connector `id`; -1 for none.
+    pub fn index(self, id: str): i64 {
+        for i in 0..self.lives.len {
+            if self.lives[i].c.id == id {
+                return i
+            }
+        }
+        return -1
+    }
+
+    /// How each connector stands, for Settings, a line each with its parts after tabs: `c`, id,
+    /// title, state, number of tools, trusted (1 or 0), why, how it runs, on (1 or 0), the
+    /// client ID, the values it needs (by name, `+` before those given), and its tools' names.
+    /// Then `s`, a skill's name and description, a line each.
+    pub fn states(self): List<String> {
+        var out: List<String> = []
+        for l in self.lives {
+            var inputs: List<String> = []
+            for n in l.c.inputs {
+                inputs.push(n.copy())
+            }
+            var names: List<String> = []
+            for t in l.tools {
+                names.push(t.name.copy())
+            }
+            out.push(["c", l.c.id, l.c.label(), if l.c.enabled { l.state.copy() } else { "off" }, "{l.tools.len}", if l.c.trusted { "1" } else { "0" }, l.c.why, l.c.how(), if l.c.enabled { "1" } else { "0" }, l.c.client_id, inputs.join(","), names.join(", ")].join("\t"))
+        }
+        for sk in self.skills {
+            out.push("s\t{sk.name}\t{sk.description}")
+        }
+        return out
+    }
+
+    /// Reaches connector `i`, and learns its tools.
+    @blocking
+    pub fn start(mut self, i: i64) {
+        self.lives[i].session.close()
+        self.lives[i].tools = []
+        const c = self.lives[i].c.copy()
+        match self.open(c.copy()) {
+            Ok(s) => {
+                var session = s
+                match session.tools() {
+                    Ok(tools) => {
+                        self.lives[i].tools = tools
+                        self.lives[i].state = "ready".copy()
+                        self.lives[i].session = session
+                        // A server that lists its tools to anyone but does nothing without a
+                        // sign-in: not ready until signed in.
+                        if c.kind == "remote" && secrets.get(key(c.id, "tokens"), service: self.service) == None && oauth.protected(c.target) {
+                            self.lives[i].state = "sign in".copy()
+                        }
+                    }
+                    Err(e) => {
+                        session.close()
+                        self.lives[i].state = state_of(e)
+                    }
+                }
+            }
+            Err(e) => self.lives[i].state = state_of(e)
+        }
+    }
+
+    /// A session with `c`, introduced.
+    @blocking
+    fn open(mut self, c: Connector): Result<Session> {
+        // A value it needs that the user hasn't given yet.
+        var given = Map<String, String>.new()
+        for n in c.inputs {
+            if const v = secrets.get(key(c.id, "input:{n}"), service: self.service) {
+                given[n.copy()] = v
+            }
+        }
+        if c.kind == "remote" {
+            var wire = mcp.Http { url: c.target.copy() }
+            for k in 0..c.inputs.len {
+                const n = c.inputs[k].copy()
+                const v = given.get(n) ?? return error("needs {n}")
+                const t = if k < c.templates.len { c.templates[k].copy() } else { String.new() }
+                wire.headers[n.to_lower()] = filled(t, v)
+            }
+            if const t = self.fresh_tokens(c) {
+                wire.auth = "Bearer {t.access}"
+            }
+            var s = Session { wire: Box.new(wire) }
+            _ = s.start()?
+            return s
+        }
+        var env = Map<String, String>.new()
+        env["PATH"] = self.path.copy()
+        for n in c.inputs {
+            env[n.copy()] = (given.get(n) ?? return error("needs {n}")).copy()
+        }
+        var program = String.new()
+        var args: List<String> = []
+        match c.kind {
+            "npm" => {
+                program = which("npx", self.path) ?? return error("npx isn't installed (Node.js)")
+                args = ["-y", "{c.target}@{c.version}"]
+            }
+            "pypi" => {
+                program = which("uvx", self.path) ?? return error("uvx isn't installed (uv)")
+                args = ["{c.target}=={c.version}"]
+            }
+            "oci" => {
+                program = which("docker", self.path) ?? return error("docker isn't installed")
+                args = ["run", "-i", "--rm"]
+                for n in c.inputs {
+                    args.push("-e")
+                    args.push(n.copy())
+                }
+                args.push(c.target.copy())
+            }
+            _ => {
+                program = if c.target.starts_with("/") { c.target.copy() } else { which(c.target, self.path) ?? return error("there is no program {c.target}") }
+            }
+        }
+        args.extend(c.args)
+        const wire = mcp.Stdio.start(program, args, env, dir: os.home() ?? "/")?
+        var s = Session { wire: Box.new(wire) }
+        // A package may take a while to download the first time.
+        _ = s.start()?
+        return s
+    }
+
+    /// The tokens of a connector signed in to, refreshed when they have run out.
+    @blocking
+    fn fresh_tokens(mut self, c: Connector): oauth.Tokens? {
+        const t = oauth.tokens_of(secrets.get(key(c.id, "tokens"), service: self.service)?)?
+        if !t.stale(time.now_ms()) || t.refresh.len == 0 {
+            return t
+        }
+        const auth = json.parse(secrets.get(key(c.id, "auth"), service: self.service) ?? "").ok() ?? return t
+        const server = oauth.Server { token: auth.get("token").as_text() ?? "", auth_methods: texts(auth.get("methods")) }
+        const client = self.client_of(c) ?? return t
+        const fresh = oauth.refresh(server, client, t.refresh, auth.get("resource").as_text() ?? "").ok() ?? return t
+        _ = secrets.set(key(c.id, "tokens"), fresh.to_json(), service: self.service)
+        return fresh
+    }
+
+    /// The client Pilot signs in as: the one the user made, or the one Pilot registered.
+    @blocking
+    fn client_of(self, c: Connector): oauth.Client? {
+        if c.client_id.len > 0 {
+            return oauth.Client { id: c.client_id.copy(), secret: secrets.get(key(c.id, "client_secret"), service: self.service) ?? "" }
+        }
+        const v = json.parse(secrets.get(key(c.id, "client"), service: self.service)?).ok()?
+        return oauth.Client { id: v.get("id").as_text() ?? "", secret: v.get("secret").as_text() ?? "" }
+    }
+
+    /// Signs in to connector `i` in the browser (`open` opens the page), and reaches it.
+    @blocking
+    pub fn sign_in(mut self, i: i64, open: fn(String)): Result<void> {
+        const c = self.lives[i].c.copy()
+        // What the server says when it turns Pilot away tells where to sign in.
+        var challenge = String.new()
+        var probe = Session { wire: Box.new(mcp.Http { url: c.target.copy() }) }
+        match probe.start() {
+            Ok(_) => {
+                probe.close()
+            }
+            Err(e) => challenge = mcp.needs_sign_in(e) ?? ""
+        }
+        var found = oauth.discover(c.target, challenge)?
+        if c.scope.len > 0 {
+            found.scope = c.scope.copy()
+        }
+        var client = match self.client_of(c) {
+            Some(cl) => cl
+            None => {
+                const made = oauth.register(found.server)?
+                var o = json.object()
+                o.set("id", json.text(made.id))
+                o.set("secret", json.text(made.secret))
+                secrets.set(key(c.id, "client"), o.to_json(), service: self.service)?
+                made
+            }
+        }
+        const (verifier, challenge_hash) = oauth.pkce()
+        const state = oauth.challenge_of(verifier)[0..16].copy()
+        const listener = oauth.listen()?
+        open(oauth.authorize_url(found.server, client, challenge_hash, state, found.scope, found.resource))
+        const code = oauth.wait_for_code(listener, state, 300000)?
+        const tokens = oauth.exchange(found.server, client, code, verifier, found.resource)?
+        var auth = json.object()
+        auth.set("token", json.text(found.server.token))
+        auth.set("methods", text_array(found.server.auth_methods))
+        auth.set("resource", json.text(found.resource))
+        secrets.set(key(c.id, "auth"), auth.to_json(), service: self.service)?
+        secrets.set(key(c.id, "tokens"), tokens.to_json(), service: self.service)?
+        self.start(i)
+        return
+    }
+
+    /// Keeps a value a connector needs (`input:NAME`, `client_secret`) in the keychain.
+    @blocking
+    pub fn set_secret(self, id: str, what: str, value: str): Result<void> {
+        return secrets.set(key(id, what), value, service: self.service)
+    }
+
+    /// Whether a connector has a value kept for `what`; the value itself is never shown.
+    @blocking
+    pub fn has_secret(self, id: str, what: str): bool {
+        return secrets.get(key(id, what), service: self.service) != None
+    }
+
+    /// Forgets every secret of `c`'s: its sign-in, its client, the values it needed.
+    @blocking
+    pub fn forget(self, c: Connector) {
+        for n in secret_names(c) {
+            secrets.remove(key(c.id, n), service: self.service)
+        }
+    }
+
+    /// Lets go of every connector reached.
+    @blocking
+    pub fn close_all(mut self) {
+        for i in 0..self.lives.len {
+            self.lives[i].session.close()
+            self.lives[i].session = Session { wire: Box.new(mcp.Closed {}) }
+        }
+    }
+
+    pub fn prompt(self): String {
+        var lines: List<String> = []
+        for l in self.lives {
+            if l.state != "ready" {
+                continue
+            }
+            for t in l.tools {
+                lines.push(mcp.signature(l.c.id, t))
+            }
+        }
+        var out = String.new()
+        if lines.len > 0 {
+            out.push("Connected tools (tool name \{json\}; * marks the arguments it needs):\n{lines.join("\n")}")
+        }
+        if self.skills.len > 0 {
+            if out.len > 0 {
+                out.push("\n\n")
+            }
+            out.push("Skills (read one with skill \"name\" when the command fits it):\n{skills.prompt(self.skills)}")
+        }
+        return out
+    }
+
+    pub fn reaches(self, command: str): String? {
+        const lower = command.to_lower()
+        if !lower.contains("curl") && !lower.contains("wget") && !lower.contains("http") {
+            return None
+        }
+        for l in self.lives {
+            if l.state != "ready" || l.c.kind != "remote" {
+                continue
+            }
+            const domain = base_domain((url.parse(l.c.target) ?? url.Url {}).host)
+            if domain.len > 0 && lower.contains(domain) {
+                return l.c.id.copy()
+            }
+        }
+        return None
+    }
+
+    pub fn facts(self, name: str): ToolFacts? {
+        const (i, t) = self.find(name)?
+        return ToolFacts { connector: self.lives[i].c.label(), title: t.title.copy(), read_only: t.read_only, destructive: t.destructive }
+    }
+
+    fn find(self, name: str): (i64, Tool)? {
+        const at = name.find(".")?
+        const id = name[0..at]
+        const tool = name[at + 1..name.len]
+        for i in 0..self.lives.len {
+            if self.lives[i].c.id == id && self.lives[i].state == "ready" {
+                for t in self.lives[i].tools {
+                    if t.name == tool {
+                        return (i, t.copy())
+                    }
+                }
+            }
+        }
+        return None
+    }
+
+    @blocking
+    pub fn call(mut self, name: str, args: str): Result<ToolAnswer> {
+        const (i, t) = self.find(name) ?? return error("there is no tool {name}")
+        const a = json.parse(args)?
+        const first = self.lives[i].session.call(t.name, a)
+        match first {
+            Ok(called) => return ToolAnswer { text: called.text.copy(), failed: called.failed }
+            Err(e) => {
+                if mcp.needs_sign_in(e) != None && !self.has_secret(self.lives[i].c.id, "tokens") {
+                    self.lives[i].state = "sign in".copy()
+                    return error("{self.lives[i].c.label()} needs the user to sign in, in Pilot's Settings, Connectors")
+                }
+            }
+        }
+        // A session the server forgot (it restarted), or a token that ran out: once more,
+        // from the start.
+        self.lives[i].session.close()
+        self.start(i)
+        if self.lives[i].state != "ready" {
+            return error("{self.lives[i].c.label()}: {self.lives[i].state}")
+        }
+        const called = self.lives[i].session.call(t.name, a)?
+        return ToolAnswer { text: called.text, failed: called.failed }
+    }
+
+    pub fn skill(self, name: str): String? {
+        for s in self.skills {
+            if s.name == name {
+                return "{s.body}\n\n(The skill's files are in {s.dir}.)"
+            }
+        }
+        return None
+    }
+}
+
+/// A host's registered domain, roughly: its last two labels (`learn.microsoft.com` is
+/// microsoft.com), or three for a country's (`x.co.uk`).
+pub fn base_domain(host: str): String {
+    const parts = host.split(".").to_list()
+    if parts.len < 2 {
+        return host.copy()
+    }
+    const n = if parts.len >= 3 && parts[parts.len - 2].len <= 3 && parts[parts.len - 1].len == 2 { 3 } else { 2 }
+    return parts[parts.len - n..parts.len].join(".")
+}
+
+/// How a connector that didn't start stands, in a few words.
+fn state_of(e: Error): String {
+    if mcp.needs_sign_in(e) != None {
+        return "sign in".copy()
+    }
+    return e.message.copy()
+}
+
+/// A header's template with the user's value in it: `Bearer {api_key}` and `sk-1` give
+/// `Bearer sk-1`; with no template, the value.
+pub fn filled(template: str, value: str): String {
+    const open = template.find("\{") ?? return value.copy()
+    const close = template.find("\}") ?? return value.copy()
+    if close < open {
+        return value.copy()
+    }
+    return "{template[0..open]}{value}{template[close + 1..template.len]}"
+}
+
+test "a command line that reaches a connected service is told apart" {
+    assert base_domain("learn.microsoft.com") == "microsoft.com"
+    assert base_domain("mcp.slack.com") == "slack.com"
+    assert base_domain("api.example.co.uk") == "example.co.uk"
+    var hub = Hub {}
+    hub.lives = [Live { c: Connector { id: "slack", kind: "remote", target: "https://mcp.slack.com/mcp" }, state: "ready" }]
+    assert hub.reaches("curl -s https://slack.com/api/conversations.list") == Some("slack")
+    assert hub.reaches("ls ~/Downloads") == None
+    assert hub.reaches("curl -s https://example.com") == None
+}
+
+test "a connector's short name comes from its title" {
+    assert id_from("Slack") == "slack"
+    assert id_from("Gmail MCP Server") == "gmail"
+    assert id_from("Google Calendar") == "google_calendar"
+    assert free_id("slack", ["slack".copy()]) == "slack2"
+    assert filled("Bearer \{api_key\}", "sk-1") == "Bearer sk-1"
+    assert filled("", "sk-1") == "sk-1"
+}
+
+test "connectors are kept and read back, with no secret in the file" {
+    const dir = file.temp_dir("pilot-connectors") ?? return
+    const f = "{dir}/connectors.json"
+    const list: List<Connector> = [Connector { id: "slack", name: "com.slack/mcp", title: "Slack", version: "1.0.0", target: "https://mcp.slack.com/mcp", client_id: "123.456", trusted: true, why: "Run by slack.com" }]
+    assert save(f, list).is_ok()
+    assert load(f) == list
+    assert !(fs.read_text(f) ?? "").contains("secret")
+}
+
+/// This repo's folder, where the tests' MCP server is.
+fn repo(): String {
+    return os.cwd() ?? "."
+}
+
+test "a connector that is a program on this Mac is started, and its tools listed and called" {
+    const dir = file.temp_dir("pilot-hub") ?? return
+    const f = "{dir}/connectors.json"
+    _ = save(f, [Connector { id: "test", title: "Test", kind: "command", target: "python3", args: ["{repo()}/tests/mcp_server.py", "stdio"] }])
+    var hub = Hub { file: f.copy(), service: "Pilot connectors test" }
+    hub.reload()
+    assert hub.lives[0].state == "ready"
+    assert hub.lives[0].tools.len == 3
+    assert hub.prompt().contains("test.echo(text*: string) Says the text back.")
+    assert hub.facts("test.echo")!.read_only
+    assert !hub.facts("test.send_note")!.read_only
+    assert hub.facts("test.nothing") == None
+    assert hub.call("test.add", "\{\"a\": 2, \"b\": 40\}").ok()!.text == "42"
+    assert hub.call("test.echo", "\{\"text\": \"hé && \\\"x\\\"\"\}").ok()!.text == "hé && \"x\""
+    hub.close_all()
+}
+
+test "a connector on the web is signed in to with OAuth, and called with its token" {
+    // Its token is kept in the keychain, which only a Mac has.
+    if !fs.exists("/usr/bin/security") {
+        return
+    }
+    const port: i64 = 33470
+    const server = process.command("python3", ["{repo()}/tests/mcp_server.py", "http", "{port}", "auth"]).stdout(process.Stdio.Null).stderr(process.Stdio.Null).spawn() ?? return
+    defer stop(server)
+    time.sleep_blocking(800)
+    const dir = file.temp_dir("pilot-hub-web") ?? return
+    const f = "{dir}/connectors.json"
+    _ = save(f, [Connector { id: "web", title: "Web", kind: "remote", target: "http://127.0.0.1:{port}/mcp" }])
+    var hub = Hub { file: f.copy(), service: "Pilot connectors test" }
+    hub.forget(load(f)[0])
+    hub.reload()
+    assert hub.lives[0].state == "sign in"
+    assert hub.prompt() == ""
+    // The browser: follows the sign-in page's redirect back to Pilot, as a person approving it.
+    const browser = (page: String) => {
+        _ = process.command("curl", ["-s", "-L", "-o", "/dev/null", page]).spawn()
+    }
+    const r = hub.sign_in(0, browser)
+    assert r.is_ok()
+    assert hub.lives[0].state == "ready"
+    assert hub.has_secret("web", "tokens") && hub.has_secret("web", "client")
+    assert hub.call("web.echo", "\{\"text\": \"signed in\"\}").ok()!.text == "signed in"
+    // Started again later, it reaches the server with the token kept.
+    hub.reload()
+    assert hub.lives[0].state == "ready"
+    hub.close_all()
+    hub.forget(load(f)[0])
+    assert !hub.has_secret("web", "tokens")
+}
+
+@blocking
+fn stop(server: process.Child) {
+    _ = server.terminate_blocking(grace_ms: 500)
+}

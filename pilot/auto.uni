@@ -1,0 +1,688 @@
+// What Pilot does on its own: scheduled tasks (a command every day at a time, on some days
+// of the week, once on a day, or every so many minutes), and hooks (a command line of yours run when Pilot starts a command, ends
+// one, fails one or asks you something). Both are kept in ~/.pilot/automation.json, which
+// Settings › Automation edits. A scheduled task is an ordinary command: the guard still asks
+// before it sends, deletes or pays, and it waits while Pilot is busy.
+
+import fs
+import json
+import process
+
+/// A command Pilot runs by itself: `when` is `09:00` (every day at that time), `every 30m`,
+/// `mon,wed,fri 09:00` (those days of the week) or `once 2026-12-24 09:00` (that day only).
+pub struct Scheduled {
+    pub id: i64 = 0
+    pub command: String = ""
+    pub when: String = ""
+    pub on: bool = true
+    /// When it last ran, in milliseconds since 1970; 0 for never.
+    pub last_ms: i64 = 0
+    /// The channel it was made in, which it posts in; none for Main.
+    pub chat: String = ""
+}
+
+/// A command line run when something happens: `on` is `start`, `done`, `failed` or `ask`.
+pub struct Hook {
+    pub on: String = "done"
+    pub run: String = ""
+    pub enabled: bool = true
+}
+
+pub const EVENTS: [str; 4] = ["start", "done", "failed", "ask"]
+
+pub fn event_words(e: str): String {
+    return match e {
+        "start" => "When a command starts".copy()
+        "done" => "When a command finishes".copy()
+        "failed" => "When a command fails".copy()
+        _ => "When Pilot asks you something".copy()
+    }
+}
+
+/// Everything in the file.
+pub struct Automation {
+    pub tasks: List<Scheduled> = []
+    pub hooks: List<Hook> = []
+
+    pub fn to_json(self): String {
+        var o = json.object()
+        var t = json.array()
+        for s in self.tasks {
+            var x = json.object()
+            x.set("id", json.int(s.id))
+            x.set("command", json.text(s.command))
+            x.set("when", json.text(s.when))
+            x.set("on", json.boolean(s.on))
+            x.set("last", json.int(s.last_ms))
+            if s.chat.len > 0 {
+                x.set("chat", json.text(s.chat))
+            }
+            t.push(x)
+        }
+        o.set("tasks", t)
+        var h = json.array()
+        for k in self.hooks {
+            var x = json.object()
+            x.set("on", json.text(k.on))
+            x.set("run", json.text(k.run))
+            x.set("enabled", json.boolean(k.enabled))
+            h.push(x)
+        }
+        o.set("hooks", h)
+        return o.to_json()
+    }
+
+    /// Adds a task, with the next free number; it posts in `chat`, the channel it was made in
+    /// (none for Main).
+    pub fn add(mut self, command: str, when: str, chat: str = ""): i64 {
+        var id = 1
+        for t in self.tasks {
+            if t.id >= id {
+                id = t.id + 1
+            }
+        }
+        self.tasks.push(Scheduled { id: id, command: command.trim().copy(), when: when.copy(), chat: chat.copy() })
+        return id
+    }
+
+    pub fn remove(mut self, id: i64) {
+        var kept: List<Scheduled> = []
+        for t in self.tasks {
+            if t.id != id {
+                kept.push(t.copy())
+            }
+        }
+        self.tasks = kept
+    }
+
+    pub fn toggle(mut self, id: i64) {
+        for i in 0..self.tasks.len {
+            if self.tasks[i].id == id {
+                self.tasks[i].on = !self.tasks[i].on
+            }
+        }
+    }
+
+    /// Marks a task as run at `now_ms`. One for a single day is done, and turned off.
+    pub fn ran(mut self, id: i64, now_ms: i64) {
+        for i in 0..self.tasks.len {
+            if self.tasks[i].id == id {
+                self.tasks[i].last_ms = now_ms
+                if self.tasks[i].when.starts_with("once ") {
+                    self.tasks[i].on = false
+                }
+            }
+        }
+    }
+
+    /// A channel renamed: its tasks post in it under its new name.
+    pub fn renamed(mut self, from: str, to: str) {
+        for i in 0..self.tasks.len {
+            if self.tasks[i].chat == from {
+                self.tasks[i].chat = to.copy()
+            }
+        }
+    }
+
+    /// The tasks to run now, the oldest run first.
+    pub fn due_now(self, now_ms: i64, offset_min: i64): List<Scheduled> {
+        var out: List<Scheduled> = []
+        for t in self.tasks {
+            if due(t, now_ms, offset_min) {
+                out.push(t.copy())
+            }
+        }
+        return out
+    }
+}
+
+pub fn from_json(text: str): Automation {
+    var a = Automation {}
+    const v = json.parse(text).ok() ?? return a
+    for x in v.items_of("tasks") {
+        const command = x.get("command").as_text() ?? continue
+        a.tasks.push(Scheduled { id: x.get("id").as_int() ?? 0, command: command, when: x.get("when").as_text() ?? "", on: x.get("on").as_bool() ?? true, last_ms: x.get("last").as_int() ?? 0, chat: x.get("chat").as_text() ?? "" })
+    }
+    for x in v.items_of("hooks") {
+        const run = x.get("run").as_text() ?? continue
+        a.hooks.push(Hook { on: x.get("on").as_text() ?? "done", run: run, enabled: x.get("enabled").as_bool() ?? true })
+    }
+    return a
+}
+
+@blocking
+pub fn load(path: str): Automation {
+    return from_json(fs.read_text(path).ok() ?? "")
+}
+
+@blocking
+pub fn save(path: str, a: Automation) {
+    _ = fs.write_text(path, a.to_json())
+}
+
+/// The minutes between runs of `every 30m` (or `every 2h`, `every 45 minutes`); none for a
+/// time of day.
+pub fn every_minutes(when: str): i64? {
+    const w = when.trim().to_lower()
+    if !w.starts_with("every ") {
+        return None
+    }
+    const rest = w[6..w.len].trim()
+    var digits = String.new()
+    var unit = String.new()
+    for ch in rest.chars() {
+        var t = String.new()
+        t.push_char(ch)
+        const b = t.bytes().to_list()
+        if b.len == 1 && b[0] >= 48 && b[0] <= 57 && unit.len == 0 {
+            digits.push(t)
+        } else if t != " " {
+            unit.push(t)
+        }
+    }
+    const n = i64.parse(digits) ?? return None
+    if n <= 0 {
+        return None
+    }
+    if unit.starts_with("h") {
+        return n * 60
+    }
+    if unit.starts_with("d") {
+        return n * 1440
+    }
+    return if unit.len == 0 || unit.starts_with("m") { Some(n) } else { None }
+}
+
+/// The minute of the day of `9:00`, `09:30`, `9am`, `5:15pm` or `17:15`; none for anything
+/// else.
+pub fn minute_of_day(when: str): i64? {
+    var w = when.trim().to_lower().replace(" ", "")
+    var add = 0
+    var twelve = false
+    if w.ends_with("am") || w.ends_with("pm") {
+        twelve = true
+        if w.ends_with("pm") {
+            add = 12
+        }
+        w = w[0..w.len - 2].copy()
+    }
+    const parts = w.split(":").to_list()
+    if parts.len > 2 || parts[0].len == 0 || parts[0].len > 2 {
+        return None
+    }
+    var h = i64.parse(parts[0]) ?? return None
+    const m = if parts.len == 2 { i64.parse(parts[1]) ?? return None } else { 0 }
+    if parts.len == 1 && !twelve {
+        return None
+    }
+    if twelve {
+        if h < 1 || h > 12 {
+            return None
+        }
+        if h == 12 {
+            h = 0
+        }
+        h += add
+    }
+    if h < 0 || h > 23 || m < 0 || m > 59 {
+        return None
+    }
+    return h * 60 + m
+}
+
+/// `when` as it is kept for a time of day or so many minutes: `09:00`, or `every 30m`; none
+/// when it is neither.
+pub fn normal_when(when: str): String? {
+    if const n = every_minutes(when) {
+        return if n % 60 == 0 { "every {n / 60}h" } else { "every {n}m" }
+    }
+    return clock(minute_of_day(when) ?? return None)
+}
+
+/// A minute of the day as `09:05`.
+fn clock(m: i64): String {
+    const h = m / 60
+    const mm = m % 60
+    return "{if h < 10 { "0" } else { "" }}{h}:{if mm < 10 { "0" } else { "" }}{mm}"
+}
+
+/// The days of the week as they are kept, Monday first, and as they are said.
+pub const DAYS: [str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+const DAY_NAMES: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// The days since 1970 of a date, and the date (year, month, day) of so many days since 1970.
+pub fn days_of(y: i64, m: i64, d: i64): i64 {
+    const yy = if m <= 2 { y - 1 } else { y }
+    const era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    const yoe = yy - era * 400
+    const doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+pub fn date_of(days: i64): (i64, i64, i64) {
+    const z = days + 719468
+    const era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    const doe = z - era * 146097
+    const yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    const doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    const mp = (5 * doy + 2) / 153
+    const m = if mp < 10 { mp + 3 } else { mp - 9 }
+    return (if m <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// The day of the week of so many days since 1970, Monday 0.
+pub fn weekday(days: i64): i64 {
+    return (((days + 3) % 7) + 7) % 7
+}
+
+/// The days since 1970 of `2026-12-24`; none for anything else.
+fn iso_day(text: str): i64? {
+    const p = text.split("-").to_list()
+    if p.len != 3 || p[0].len != 4 || p[1].len != 2 || p[2].len != 2 {
+        return None
+    }
+    const y = i64.parse(p[0]) ?? return None
+    const m = i64.parse(p[1]) ?? return None
+    const d = i64.parse(p[2]) ?? return None
+    if m < 1 || m > 12 || d < 1 || d > 31 {
+        return None
+    }
+    return days_of(y, m, d)
+}
+
+fn two(n: i64): String {
+    return "{if n < 10 { "0" } else { "" }}{n}"
+}
+
+/// A time as it is kept, read: `kind` is `every` (so many `minutes`), `daily` (at minute `at`
+/// of the day), `days` (at `at` on those `days` of the week, Monday 0) or `once` (at `at` on
+/// `day`, in days since 1970).
+pub struct When {
+    pub kind: String = ""
+    pub minutes: i64 = 0
+    pub at: i64 = 0
+    pub days: List<i64> = []
+    pub day: i64 = 0
+}
+
+pub fn read_when(when: str): When? {
+    if const n = every_minutes(when) {
+        return When { kind: "every", minutes: n }
+    }
+    const words = when.trim().to_lower().split(" ").to_list()
+    if words.len == 3 && words[0] == "once" {
+        return When { kind: "once", day: iso_day(words[1]) ?? return None, at: minute_of_day(words[2]) ?? return None }
+    }
+    if words.len == 2 {
+        var days: List<i64> = []
+        for name in words[0].split(",") {
+            var found = -1
+            for i, d in DAYS {
+                if d == name {
+                    found = i
+                }
+            }
+            if found < 0 {
+                return None
+            }
+            if !days.contains(found) {
+                days.push(found)
+            }
+        }
+        return When { kind: "days", days: days, at: minute_of_day(words[1]) ?? return None }
+    }
+    return When { kind: "daily", at: minute_of_day(when) ?? return None }
+}
+
+/// The days of the week a word names, Monday 0: `weekdays`, `weekend`, `monday`, `tues`,
+/// `fridays`, and `day` or `daily` for all of them; none for another word.
+fn days_named(word: str): List<i64>? {
+    return match word {
+        "day" | "daily" => Some([0, 1, 2, 3, 4, 5, 6])
+        "weekday" | "weekdays" => Some([0, 1, 2, 3, 4])
+        "weekend" | "weekends" => Some([5, 6])
+        "mon" | "monday" | "mondays" => Some([0])
+        "tue" | "tues" | "tuesday" | "tuesdays" => Some([1])
+        "wed" | "weds" | "wednesday" | "wednesdays" => Some([2])
+        "thu" | "thur" | "thurs" | "thursday" | "thursdays" => Some([3])
+        "fri" | "friday" | "fridays" => Some([4])
+        "sat" | "saturday" | "saturdays" => Some([5])
+        "sun" | "sunday" | "sundays" => Some([6])
+        _ => None
+    }
+}
+
+/// The minutes of `20m`, `20 minutes`, `2h`, `1 day` at the start of `words`, and how many
+/// words that took; none when no length of time leads them.
+fn span_of(words: [String]): (i64, i64)? {
+    if words.len == 0 {
+        return None
+    }
+    var digits = String.new()
+    var unit = String.new()
+    for c in words[0].to_lower().bytes() {
+        if c >= 48 && c <= 57 && unit.len == 0 {
+            digits.push_char(c as char)
+        } else {
+            unit.push_char(c as char)
+        }
+    }
+    const n = i64.parse(digits) ?? return None
+    var used = 1
+    if unit.len == 0 {
+        if words.len < 2 {
+            return None
+        }
+        unit = words[1].to_lower().copy()
+        used = 2
+    }
+    if n <= 0 {
+        return None
+    }
+    if ["m", "min", "mins", "minute", "minutes"].contains(unit) {
+        return (n, used)
+    }
+    if ["h", "hr", "hrs", "hour", "hours"].contains(unit) {
+        return (n * 60, used)
+    }
+    return if ["d", "day", "days"].contains(unit) { Some((n * 1440, used)) } else { None }
+}
+
+/// The time and the command of what follows `/schedule`: `9:00 check my mail`, `every 30m
+/// look at the build`, `at 5pm …`, `every day at 9 am …`, `weekdays at 9 …`, `every monday
+/// and thursday at 17:30 …`, and for once only `tomorrow at 9 am …`, `today at 5pm …`,
+/// `on 2026-12-24 at 9:00 …` and `in 20 minutes …` (these need the time now, and the minutes
+/// local time is ahead of UTC). None when no time leads it, or the time has passed.
+pub fn parse(text: str, now_ms: i64 = 0, offset_min: i64 = 0): (String, String)? {
+    var words: List<String> = []
+    for w in text.trim().split(" ") {
+        if w.len > 0 {
+            words.push(w.copy())
+        }
+    }
+    if words.len < 2 {
+        return None
+    }
+    // "every 30 minutes", "every 2h".
+    if words[0].to_lower() == "every" {
+        var n = if words.len < 3 { words.len } else { 3 }
+        while n >= 2 {
+            if const mins = every_minutes(words[0..n].join(" ")) {
+                const rest = words[n..words.len].join(" ").trim().copy()
+                return if rest.len > 0 { Some((normal_when("every {mins}m") ?? return None, rest)) } else { None }
+            }
+            n -= 1
+        }
+    }
+    const local = now_ms + offset_min * 60000
+    const today = local / 86400000
+    var i = 0
+    var days: List<i64> = []
+    var once: i64? = None
+    var at: i64? = None
+    if words[i].to_lower() == "on" {
+        i += 1
+    }
+    if i < words.len && ["every", "each"].contains(words[i].to_lower()) {
+        i += 1
+    }
+    // The days: "weekdays", "monday and thursday", "mon, wed, fri"; or one day: "tomorrow".
+    while i < words.len {
+        const w = words[i].to_lower().replace(",", "")
+        if const named = days_named(w) {
+            for d in named {
+                if !days.contains(d) {
+                    days.push(d)
+                }
+            }
+        } else if !(days.len > 0 && (w == "and" || w == "&" || w.len == 0)) {
+            break
+        }
+        i += 1
+    }
+    if days.len == 0 && i < words.len {
+        const w = words[i].to_lower()
+        if now_ms > 0 && (w == "today" || w == "tomorrow") {
+            once = Some(if w == "today" { today } else { today + 1 })
+            i += 1
+        } else if const day = iso_day(w) {
+            once = Some(day)
+            i += 1
+        } else if now_ms > 0 && w == "in" {
+            const (mins, used) = span_of(words[i + 1..words.len]) ?? return None
+            const then = local / 60000 + mins
+            once = Some(then / 1440)
+            at = Some(then % 1440)
+            i += 1 + used
+        }
+    }
+    if at == None {
+        var said_at = days.len > 0 || once != None
+        if i < words.len && words[i].to_lower() == "at" {
+            said_at = true
+            i += 1
+        }
+        // The longest start that is a time: "9 am", "9:00".
+        var n = if words.len - i < 2 { words.len - i } else { 2 }
+        while n >= 1 && at == None {
+            if const m = minute_of_day(words[i..i + n].join(" ")) {
+                at = Some(m)
+                i += n
+            }
+            n -= 1
+        }
+        // After "at" or a day, an hour alone: "weekdays at 9", "tomorrow at 17".
+        if at == None && said_at && i < words.len && words[i].len <= 2 {
+            if const h = i64.parse(words[i]).ok() {
+                if h >= 0 && h <= 23 {
+                    at = Some(h * 60)
+                    i += 1
+                }
+            }
+        }
+    }
+    const minute = at ?? return None
+    const rest = words[i..words.len].join(" ").trim().copy()
+    if rest.len == 0 {
+        return None
+    }
+    if const day = once {
+        if now_ms > 0 && day * 1440 + minute < local / 60000 {
+            return None
+        }
+        const (y, m, d) = date_of(day)
+        return ("once {y}-{two(m)}-{two(d)} {clock(minute)}", rest)
+    }
+    if days.len == 0 || days.len == 7 {
+        return (clock(minute), rest)
+    }
+    var names: List<String> = []
+    for k, name in DAYS {
+        if days.contains(k) {
+            names.push(name.copy())
+        }
+    }
+    return ("{names.join(",")} {clock(minute)}", rest)
+}
+
+/// Whether a task should run now: one of every so many minutes when that long has passed
+/// since its last run (or it never ran); a daily one once its time has come today and it
+/// hasn't run today, one for some days of the week the same on those days; and one for a
+/// single day once its time has come, if it never ran and that was less than a day ago (a
+/// task whose day went by while Pilot was closed is not run days late).
+pub fn due(t: Scheduled, now_ms: i64, offset_min: i64): bool {
+    if !t.on || t.command.len == 0 {
+        return false
+    }
+    const w = read_when(t.when) ?? return false
+    if w.kind == "every" {
+        return t.last_ms == 0 || now_ms - t.last_ms >= w.minutes * 60000
+    }
+    const local = now_ms + offset_min * 60000
+    const today = local / 86400000
+    const minute = (local % 86400000) / 60000
+    if w.kind == "once" {
+        const late = today * 1440 + minute - (w.day * 1440 + w.at)
+        return t.last_ms == 0 && late >= 0 && late < 1440
+    }
+    if w.kind == "days" && !w.days.contains(weekday(today)) {
+        return false
+    }
+    const last_day = if t.last_ms == 0 { -1 } else { (t.last_ms + offset_min * 60000) / 86400000 }
+    return minute >= w.at && last_day < today
+}
+
+/// How a task's time reads: "Every day at 09:00", "Every 30 minutes", "Every weekday at
+/// 09:00", "Every Monday and Thursday at 17:30", "Once, on 24 December 2026 at 09:00".
+pub fn when_words(when: str): String {
+    const w = read_when(when) ?? return "Every day at {when}"
+    if w.kind == "every" {
+        const n = w.minutes
+        if n % 60 == 0 {
+            return if n == 60 { "Every hour".copy() } else { "Every {n / 60} hours" }
+        }
+        return if n == 1 { "Every minute".copy() } else { "Every {n} minutes" }
+    }
+    if w.kind == "once" {
+        const (y, m, d) = date_of(w.day)
+        return "Once, on {d} {MONTHS[m - 1]} {y} at {clock(w.at)}"
+    }
+    if w.kind == "days" {
+        if w.days.len == 5 && !w.days.contains(5) && !w.days.contains(6) {
+            return "Every weekday at {clock(w.at)}"
+        }
+        var names: List<String> = []
+        for k, name in DAY_NAMES {
+            if w.days.contains(k) {
+                names.push(name.copy())
+            }
+        }
+        const last = names.pop() ?? String.new()
+        return "Every {if names.len > 0 { "{names.join(", ")} and {last}" } else { last }} at {clock(w.at)}"
+    }
+    return "Every day at {when}"
+}
+
+/// Runs the hooks for `event`, each with what happened in its environment (PILOT_EVENT,
+/// PILOT_COMMAND, PILOT_ANSWER, PILOT_CHAT) and ten seconds to finish; what each printed, or
+/// why it failed, for the log.
+@blocking
+pub fn run_hooks(hooks: [Hook], event: str, command: str, answer: str, chat: str, home: str): List<String> {
+    var out: List<String> = []
+    for h in hooks {
+        if !h.enabled || h.on != event || h.run.trim().len == 0 {
+            continue
+        }
+        const c = process.command("/bin/zsh", ["-lc", h.run]).cwd(home).env("PILOT_EVENT", event).env("PILOT_COMMAND", command).env("PILOT_ANSWER", answer).env("PILOT_CHAT", chat).new_process_group().timeout_ms(10000)
+        match c.output_blocking() {
+            Ok(o) => out.push("{h.run}: {if o.status.is_success() { o.text().trim().copy() } else { "failed ({o.status.code}): {o.error_text().trim()}" }}")
+            Err(e) => out.push("{h.run}: {if process.is_timeout(e) { "stopped after 10 seconds".copy() } else { e.message.copy() }}")
+        }
+    }
+    return out
+}
+
+test "times of day and intervals are read as people write them" {
+    assert minute_of_day("9:00") == Some(540) && minute_of_day("09:30") == Some(570)
+    assert minute_of_day("9am") == Some(540) && minute_of_day("5:15 pm") == Some(1035) && minute_of_day("12am") == Some(0)
+    assert minute_of_day("25:00") == None && minute_of_day("9") == None && minute_of_day("soon") == None
+    assert every_minutes("every 30m") == Some(30) && every_minutes("every 2 hours") == Some(120) && every_minutes("Every 45 minutes") == Some(45)
+    assert every_minutes("every day") == None && every_minutes("9:00") == None
+    assert normal_when("5pm") == Some("17:00".copy()) && normal_when("every 120m") == Some("every 2h".copy())
+    assert when_words("every 30m") == "Every 30 minutes" && when_words("09:00") == "Every day at 09:00" && when_words("every 1h") == "Every hour"
+}
+
+test "what follows /schedule is a time and a command" {
+    assert parse("9:00 check my mail") == Some(("09:00".copy(), "check my mail".copy()))
+    assert parse("every 30 minutes look at the build") == Some(("every 30m".copy(), "look at the build".copy()))
+    assert parse("every day at 9 am open my calendar") == Some(("09:00".copy(), "open my calendar".copy()))
+    assert parse("check my mail") == None && parse("9:00") == None
+}
+
+test "days of the week and single days are read, kept and said" {
+    // Thursday 24 December 2026, 08:00 UTC, in a zone an hour east: 09:00 there.
+    const day = days_of(2026, 12, 24)
+    assert date_of(day) == (2026, 12, 24) && weekday(day) == 3 && date_of(0) == (1970, 1, 1) && weekday(0) == 3
+    assert date_of(days_of(2028, 2, 29)) == (2028, 2, 29) && days_of(2027, 1, 1) - days_of(2026, 12, 31) == 1
+    const now = day * 86400000 + 8 * 3600000
+    assert parse("weekdays at 9 am check my mail") == Some(("mon,tue,wed,thu,fri 09:00".copy(), "check my mail".copy()))
+    assert parse("every monday and thursday at 17:30 write the report") == Some(("mon,thu 17:30".copy(), "write the report".copy()))
+    assert parse("on Fridays 5pm tidy my downloads") == Some(("fri 17:00".copy(), "tidy my downloads".copy()))
+    assert parse("mon, wed, fri 8:15 stand-up notes") == Some(("mon,wed,fri 08:15".copy(), "stand-up notes".copy()))
+    assert parse("weekdays at 9 summarize my inbox") == Some(("mon,tue,wed,thu,fri 09:00".copy(), "summarize my inbox".copy()))
+    assert parse("at 17 close the shop") == Some(("17:00".copy(), "close the shop".copy())) && parse("9 summarize my inbox") == None
+    assert parse("weekends at 10am water the plants") == Some(("sat,sun 10:00".copy(), "water the plants".copy()))
+    assert parse("tomorrow at 9 am call the bank", now, 60) == Some(("once 2026-12-25 09:00".copy(), "call the bank".copy()))
+    assert parse("today at 5pm send the invoice", now, 60) == Some(("once 2026-12-24 17:00".copy(), "send the invoice".copy()))
+    assert parse("on 2027-01-04 at 9:00 renew the domain", now, 60) == Some(("once 2027-01-04 09:00".copy(), "renew the domain".copy()))
+    assert parse("in 20 minutes check the oven", now, 60) == Some(("once 2026-12-24 09:20".copy(), "check the oven".copy()))
+    assert parse("in 16h look at the build", now, 60) == Some(("once 2026-12-25 01:00".copy(), "look at the build".copy()))
+    // A time that has passed, a day with no time, and a day that leads a command, are no time.
+    assert parse("today at 8am send the invoice", now, 60) == None
+    assert parse("tomorrow call the bank", now, 60) == None && parse("monday morning report") == None
+    assert parse("tomorrow at 9 am call the bank") == None && parse("in 20 minutes") == None
+    assert when_words("mon,tue,wed,thu,fri 09:00") == "Every weekday at 09:00"
+    assert when_words("mon,thu 17:30") == "Every Monday and Thursday at 17:30"
+    assert when_words("mon,wed,fri 08:15") == "Every Monday, Wednesday and Friday at 08:15"
+    assert when_words("once 2026-12-25 09:00") == "Once, on 25 December 2026 at 09:00"
+    // On its days only, once each.
+    var some = Scheduled { id: 1, command: "x", when: "mon,thu 08:30" }
+    assert due(some, now, 60) && !due(some, now + 86400000, 60) && due(some, now + 4 * 86400000, 60)
+    some.last_ms = now
+    assert !due(some, now + 3600000, 60)
+    // For one day: once its time has come, not a day late, and done after it ran.
+    var a = Automation {}
+    _ = a.add("call the bank", "once 2026-12-25 09:00")
+    assert a.due_now(now, 60).len == 0 && a.due_now(now + 86400000, 60).len == 1 && a.due_now(now + 2 * 86400000, 60).len == 0
+    a.ran(1, now + 86400000)
+    assert !a.tasks[0].on && a.due_now(now + 86400000 + 60000, 60).len == 0
+}
+
+test "a task runs once a day after its time, or every so many minutes" {
+    const day = 86400000
+    // 10:00 on some day, in a zone an hour east of UTC.
+    const now = 20000 * day + 9 * 3600000
+    var daily = Scheduled { id: 1, command: "check mail", when: "09:30" }
+    assert due(daily, now, 60)
+    assert !due(daily, now - 3600000, 60)
+    daily.last_ms = now - 60000
+    assert !due(daily, now, 60)
+    assert due(daily, now + day, 60)
+    var often = Scheduled { id: 2, command: "x", when: "every 30m", last_ms: now - 29 * 60000 }
+    assert !due(often, now, 0)
+    often.last_ms = now - 30 * 60000
+    assert due(often, now, 0)
+    often.on = false
+    assert !due(often, now, 0)
+}
+
+test "tasks and hooks are kept, and hooks run with what happened" {
+    var a = Automation {}
+    assert a.add("check mail", "09:00") == 1 && a.add("build", "every 30m") == 2
+    a.hooks.push(Hook { on: "done", run: "printf '%s|%s' \"$PILOT_EVENT\" \"$PILOT_COMMAND\"" })
+    a.hooks.push(Hook { on: "failed", run: "echo no" })
+    a.toggle(2)
+    a.ran(1, 77)
+    const b = from_json(a.to_json())
+    assert b.tasks.len == 2 && b.tasks[0].last_ms == 77 && !b.tasks[1].on && b.hooks.len == 2
+    // Hooks run in zsh, which every Mac has and a Linux machine may not.
+    if fs.exists("/bin/zsh") {
+        const said = run_hooks(b.hooks, "done", "open mail", "Done.", "Main", "/tmp")
+        assert said.len == 1 && said[0].ends_with(": done|open mail")
+    }
+    var c = b.copy()
+    c.remove(1)
+    assert c.tasks.len == 1 && c.add("z", "10:00") == 3
+    assert from_json("not json").tasks.len == 0
+}
+
+test "a scheduled task keeps the channel it was made in, renamed with it" {
+    var a = Automation {}
+    _ = a.add("check the build", "every 30m", "Work")
+    _ = a.add("summarize my inbox", "09:00")
+    var b = from_json(a.to_json())
+    assert b.tasks[0].chat == "Work" && b.tasks[1].chat == ""
+    b.renamed("Work", "Day job")
+    assert b.tasks[0].chat == "Day job" && b.tasks[1].chat == ""
+}

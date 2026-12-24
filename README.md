@@ -1,0 +1,182 @@
+# Pilot: a voice agent for your Mac, with a model on your Mac
+
+Say or type what you want done, and Pilot does it in the app in front: it reads the window, has a language model on your
+Mac write a short plan, and clicks, types and runs commands. It asks you first before it sends, deletes, posts or pays.
+
+It is written in [**uni**](https://github.com/michaelessiet/uni-lang), a small language that compiles to C: the agent,
+the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way to meet it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/chat-dark.png">
+  <img alt="Pilot's chat window: a channel about invoices, and the task panel with the steps Pilot took to draft a reminder in Mail" src="docs/images/chat-light.png">
+</picture>
+
+*The chat window with made-up data, drawn by Pilot's own tests.*
+
+<!-- Demo video: put its link or player here once it is published. -->
+
+> **Pilot is version 0.9 and it controls your Mac.** Its rules about asking first are a seat belt, not a sandbox, and
+> there are known ways past them. Read [what it may do and what it can get wrong](docs/safety.md) before you give it
+> Accessibility.
+
+## Try it without giving it anything
+
+On a Mac or on Linux, with [Rust](https://rustup.rs) 1.82 or later and a C compiler:
+
+```sh
+git clone https://github.com/michaelessiet/pilot && cd pilot
+scripts/uni run .
+```
+
+The first run builds the uni compiler that Pilot is pinned to, about a minute. Then the tour plays: the real agent, on a
+made-up Mac with a scripted model. It needs no model and no permission, and touches nothing.
+
+```
+> send my reply to Ana
+  · looking: reading Mail — Re: Lunch on Friday
+  · do: confirm "Send the reply to ana@example.com?"
+  pilot asks: Send the reply to ana@example.com?  -> no
+  pilot says: Okay, I won't.
+```
+
+## Run it on your Mac
+
+**You need**
+
+- a Mac with Apple silicon. Pilot is developed on one with 64 GB of memory, and the model needs most of the room: the one
+  it is developed with, Qwen4-35B-A3B in 4 bits, has taken up to 33 GB
+- Rust 1.82 or later, and Apple's command line tools (`xcode-select --install`). No Apple developer account
+- a model server: [LM Studio](https://lmstudio.ai), [oMLX](https://github.com/jundot/omlx), Pilot's own (Python with
+  `mlx-lm` and `mlx-vlm`), or anything that speaks OpenAI's chat API. Or, instead of a model on your Mac, Claude Code or
+  Codex, installed and signed in
+- about 1.8 GB of disk for the voice, downloaded the first time you use it
+
+**Then**
+
+```sh
+scripts/uni run . --check                              # what is missing, and your server's models
+scripts/uni run . --dry-run --once "open a new tab"    # reads the screen and plans, but does nothing
+scripts/uni build --release --app .                    # makes Pilot.app
+open Pilot.app
+```
+
+Pick the model in Settings › Model, and start in **Ask** or **Plan first**. [docs/running.md](docs/running.md) has the
+servers, every way to run Pilot, signing so that permissions survive a rebuild, and what to do when something fails.
+
+There is no ready-made download yet.
+
+### What macOS will ask, and why
+
+| Permission | Why | Without it |
+|---|---|---|
+| **Accessibility** | To read the front window's elements, and to click and type | Pilot can't work |
+| **Microphone** | To hear you, only during a call or one spoken command | Type instead |
+| **Screen & System Audio Recording** | To show the model a picture where the outline says little (a canvas, a game), and for the pictures in the task panel. Pilot never asks for it; you turn it on | Everything else works |
+
+You change these in System Settings › Privacy & Security. Pilot never answers a macOS prompt itself.
+
+## How it works
+
+1. It reads the front window through the Accessibility API, as an outline of numbered elements (`e12 button "Send"`).
+2. The model writes a plan, one action a line: `key cmd+l`, `type e4 "uni lang"`, `key return`, `expect "Search"`, `done`.
+3. Each line runs as soon as it has streamed in. The model is asked again only when the screen doesn't turn out as the plan
+   said, and then it gets only what changed.
+4. Anything that sends, deletes, posts or pays waits for your yes, whether or not the model remembered to ask.
+5. It can also use the command line, [connectors](docs/features.md#connectors-the-plugin-library-and-skills) (MCP servers
+   such as Slack's and Gmail's) and the web, where those are quicker than the screen.
+6. By voice it is a call: it shows your words as you say them, starts before you finish, answers aloud, and stops when you
+   talk over it. Hearing and speaking run on your Mac.
+
+It also keeps chats and channels, remembers what you tell it, learns how your apps work, hands work to subagents, runs
+things on a schedule and points things out on your screen. [docs/features.md](docs/features.md) goes through all of it.
+
+## The menu bar and the hotkey
+
+Pilot is a robot icon in the menu bar. Press ⌥Space in any app (the `hotkey` setting changes it), or the Talk button, and
+a call starts, which turns the microphone on. Say "that's all", "bye" or "hang up", or press ⌥Space again, to end it,
+which turns the microphone off. Esc twice stops whatever Pilot is doing.
+
+- **At once**: what you typed or said shows straight away, and the steps replace the grey lines as they run.
+- **A question** opens under its step; Return is yes, Escape no, or say it when the command was spoken.
+- **The dot** by Pilot's name breathes only while listening, and stops when the window is
+  behind another.
+
+Settings › General › Look picks one of three: the chat window, the text chat overlay (the
+default overlay), or the voice only overlay (`overlay = "text"` or `"voice"` in settings.toml).
+With the text chat overlay ⌥Space doesn't start a call: it opens the floating chat over the
+app you're in, ready to type, with the microphone off; what Pilot does and asks shows in it,
+never in the bar. Its Talk button starts and ends a call, and ⌥Space again (or Esc) puts it
+away, ending a call that is on. The voice only overlay and the window look keep ⌥Space for
+calls, as above.
+
+If another app already holds ⌥Space, Pilot says so on the terminal and the menu
+item still works; set another `hotkey`.
+
+## Asking first: Ask, Auto and Plan first
+
+| Mode | What happens before a send, a delete, a public post or a payment |
+|---|---|
+| **Ask** (default) | Pilot waits for your yes, every time |
+| **Auto** | A second, short question to the model lets the step run if your command plainly asked for it. Payments, permanent deletes, public posts and overwriting a file still wait for you |
+| **Plan first** | Pilot writes every step down and does nothing until you say yes; the plan then runs by Auto's rules |
+
+`sudo` and anything that changes macOS's permissions are refused in every mode.
+
+The rules go by names: of buttons, keys, tools and programs. They miss things. A script run by its name isn't
+looked into, a Send button drawn as an icon with no name isn't recognized, and a web page on your screen can try to steer the
+model. [docs/safety.md](docs/safety.md) says exactly what is covered, by which test, and what gets past.
+
+## Privacy
+
+With a model on your Mac, what you say and what is on your screen stay on your Mac, apart from what you ask Pilot to send,
+search or run. There is no account, no analytics, and no server of Pilot's.
+
+**What leaves your Mac, and when**
+
+| What | Where to | When |
+|---|---|---|
+| What you say, the window's outline, and its picture when the model gets one | Anthropic or OpenAI | Only if you pick Claude or Codex as the planner |
+| Search words, and the addresses of pages it reads | DuckDuckGo (or Brave, or your own SearXNG), and those sites | When a command needs the web. **On by default**; `web = false` turns it off |
+| What a connector's tool is called with | That service | When a command uses a connector, and on its own for connected mail, calendars and chats, which Pilot checks for news (`watch = false` turns that off) |
+| What you look for in the connector library | The MCP Registry and GitHub's | When you open it |
+| A request for the latest release | GitHub | Once a day; off in Settings › General |
+| Downloads: the voice, and models you choose | GitHub, Hugging Face | The first time, or when you ask |
+| Whatever a command line sends | Wherever it says | When Pilot runs one for you |
+
+**What is kept on your Mac**, unencrypted, in `~/.pilot` and `~/Library/Application Support/Pilot`: your chats, what Pilot
+remembers about you, small pictures of the screen for the newest 40 commands, a voiceprint, what it learned of your apps,
+and a log of the last 2 MB with what you said and what was on the screen. `history = false` stops the chats and pictures.
+Connector tokens are in the login keychain; an API key you type into `settings.toml` is plain text there.
+
+## Tests
+
+```sh
+scripts/test --all                # every test, the tour and the Python voice (needs numpy)
+scripts/test pilot/plan.uni       # a file, and every file that imports it
+scripts/test --changed            # what changed since main
+```
+
+They run on a Mac and on Linux, in under a minute once uni is built, with a made-up Mac, scripted models and windows drawn
+off screen. They can't show how well a real model does on real apps. There is no CI: each change says what was run and where.
+
+## Known limits
+
+- Apple silicon only for the voice. Developed and tried on one Mac.
+- Only as good as its model. Small models misread screens and long output.
+- Games and canvases work from the picture alone, which is slower and less sure. Notes are drawn on the main screen only.
+- The voice is set for English.
+- `Pilot.app` isn't notarized, so a copy sent to another Mac is stopped by Gatekeeper. Build it there instead.
+- Not tried with real accounts: watching mail and calendars, and sending through a replayed command.
+- uni is experimental too, so Pilot is pinned to [one commit of it](docs/uni-pin.md).
+
+[What testing found](docs/what-testing-found.md) has the measurements and the mistakes.
+
+## Taking part
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send a change; forks have a short section there.
+[SECURITY.md](SECURITY.md) says how to report a hole. New to uni? [Start with the tour](docs/uni-tour.md).
+
+## Licence
+
+Copyright 2026 The Pilot authors. Licensed under the [Apache License, Version 2.0](LICENSE).
+[THIRD_PARTY.md](THIRD_PARTY.md) lists what Pilot is built with and what it downloads.

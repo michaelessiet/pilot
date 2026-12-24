@@ -1,0 +1,169 @@
+// What to ask next: three short requests over the message box, written by the model from the
+// conversation so far (what you asked, what Pilot did, what it said), once a command has
+// finished. The model asked is the quick one when one is set, else the one that is loaded;
+// thinking off, a few words each, and little time: when it fails or is slow, the box keeps the
+// suggestions it had (your saved commands, or some to start with).
+import time
+import pilot.agent.{Message}
+import pilot.history
+import pilot.llm.{Lm}
+
+/// How long the model has to write them, in all.
+pub const BUDGET_MS: i64 = 6000
+
+/// How many, and how long each may be.
+pub const MOST: i64 = 3
+const LONGEST: i64 = 60
+
+/// How many of the latest commands the model reads, and how much of each part.
+const TURNS: i64 = 3
+const PART: i64 = 300
+
+const SYSTEM: str = "You suggest what the user might ask next. They talk to Pilot, an assistant that controls their Mac: it opens apps and pages, reads what is on the screen, clicks, types, runs commands and answers questions. From the conversation below, write three short things the user would plausibly ask Pilot to do next, following on from what just happened. Write each as the user would say it, a request or a question of at most seven words. One per line: no numbers, bullets, quotes or anything else."
+
+/// What the model is asked: the latest commands, each with what Pilot did and said.
+pub fn prompt(entries: [history.Entry]): List<Message> {
+    var convo = String.new()
+    const from = if entries.len > TURNS { entries.len - TURNS } else { 0 }
+    for e in entries[from..entries.len] {
+        if e.said.len == 0 {
+            continue
+        }
+        convo.push("User: {cut(e.said)}\n")
+        if e.did.len > 0 {
+            convo.push("Pilot did: {cut(e.did.join("; "))}\n")
+        }
+        if e.answer.len > 0 {
+            convo.push("Pilot said: {cut(e.answer)}\n")
+        }
+        convo.push("\n")
+    }
+    return [Message { role: "system", content: SYSTEM.copy() }, Message { role: "user", content: "{convo}Three things they might ask next:" }]
+}
+
+/// `s`, at most `PART` bytes, on one line.
+fn cut(s: str): String {
+    const flat = s.replace("\n", " ")
+    if flat.len <= PART {
+        return flat
+    }
+    const b = flat.bytes().to_list()
+    var end = PART
+    while end > 0 && (b[end] & 0xC0) == 0x80 {
+        end -= 1
+    }
+    return "{flat[0..end]}…"
+}
+
+/// The suggestions in what the model wrote: a line each, without the numbers, bullets and
+/// quotes it may add anyway; none that is empty, too long, a heading, said already or
+/// `last` (what was just asked); at most `MOST`.
+pub fn parse(text: str, last: str): List<String> {
+    var out: List<String> = []
+    for raw in text.split("\n") {
+        var l = raw.trim().copy()
+        // A number and its dot, or a bullet.
+        const b = l.bytes().to_list()
+        var i = 0
+        while i < b.len && b[i] >= 48 && b[i] <= 57 {
+            i += 1
+        }
+        if i > 0 && i < b.len && (b[i] == 46 || b[i] == 41) {
+            l = l[i + 1..l.len].trim().copy()
+        }
+        for bullet in ["- ", "* ", "• ", "– "] {
+            if l.starts_with(bullet) {
+                l = l[bullet.len..l.len].trim().copy()
+            }
+        }
+        l = unquoted(l)
+        if l.len == 0 || l.len > LONGEST || l.ends_with(":") || l.to_lower() == last.trim().to_lower() {
+            continue
+        }
+        var seen = false
+        for o in out {
+            if o.to_lower() == l.to_lower() {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(l)
+        }
+        if out.len >= MOST {
+            break
+        }
+    }
+    return out
+}
+
+/// `s` without the quotes, backticks and asterisks around it.
+fn unquoted(s: str): String {
+    var t = s.trim().copy()
+    var changed = true
+    while changed && t.len > 0 {
+        changed = false
+        for q in ["\"", "“", "”", "'", "`", "*"] {
+            if t.starts_with(q) {
+                t = t[q.len..t.len].trim().copy()
+                changed = true
+            }
+            if t.ends_with(q) {
+                t = t[0..t.len - q.len].trim().copy()
+                changed = true
+            }
+        }
+    }
+    return t
+}
+
+/// Asks the model for them: within `BUDGET_MS`, or none.
+@blocking
+pub fn ask(model: Lm, entries: [history.Entry]): List<String> {
+    if entries.len == 0 || entries[entries.len - 1].said.len == 0 {
+        return []
+    }
+    var lm = model.copy()
+    const started = time.now_ms()
+    lm.in_background(BUDGET_MS)
+    lm.reasoning = "off"
+    lm.max_tokens = 60
+    lm.temperature = 0.5
+    if !lm.start(prompt(entries), true).is_ok() {
+        return []
+    }
+    var text = String.new()
+    while true {
+        if time.now_ms() - started > BUDGET_MS {
+            lm.stop()
+            return []
+        }
+        match lm.next() {
+            Ok(Some(piece)) => text.push(piece)
+            Ok(None) => break
+            Err(_) => return []
+        }
+    }
+    return parse(text, entries[entries.len - 1].said)
+}
+
+test "the model reads the latest commands, what Pilot did and said" {
+    const es = [
+        history.Entry { said: "first", answer: "one" },
+        history.Entry { said: "open Safari", did: ["Open Safari"], answer: "Opened Safari." },
+        history.Entry { said: "how many tabs?", answer: "There are 4 tabs:\nA, B, C, D." },
+        history.Entry { said: "close the last one", did: ["Press Cmd-W"] },
+    ]
+    const m = prompt(es)
+    assert m.len == 2 && m[0].role == "system"
+    assert !m[1].content.contains("User: first")
+    assert m[1].content.contains("User: open Safari\nPilot did: Open Safari\nPilot said: Opened Safari.")
+    assert m[1].content.contains("Pilot said: There are 4 tabs: A, B, C, D.")
+    assert m[1].content.ends_with("Pilot did: Press Cmd-W\n\nThree things they might ask next:")
+}
+
+test "a line each, without numbers, bullets and quotes; none twice, too long, or just asked" {
+    const text = "Here are three:\n1. \"Close the other tabs\"\n- Read the first tab\n• close the other tabs\n2) Open my latest download\nAnd then something far too long to be a chip over the message box at all\n\nCount the tabs"
+    assert parse(text, "count the tabs") == ["Close the other tabs", "Read the first tab", "Open my latest download"]
+    assert parse("", "x").len == 0
+    assert parse("A\nB", "a") == ["B"]
+}

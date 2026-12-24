@@ -1,0 +1,425 @@
+// The plugin library: connectors (MCP servers) as the registries list them. The official MCP
+// Registry (registry.modelcontextprotocol.io) is the largest and the one with an open API, and
+// it checks one thing of a publisher: that a name like `com.stripe/mcp` was published by
+// whoever controls stripe.com (by DNS or HTTP), and `io.github.ana/…` by the GitHub user ana.
+// It doesn't review what a server does. GitHub's registry (api.mcp.github.com) is smaller and
+// chosen by GitHub. So a listing is marked trusted when GitHub lists it, or when it is a
+// company's own server: a checked domain name whose server runs on that same domain. The rest
+// are shown with who published them, as not reviewed.
+import http
+import json
+import url
+import fs
+import time
+
+pub const OFFICIAL = "https://registry.modelcontextprotocol.io/v0"
+pub const GITHUB = "https://api.mcp.github.com/v0.1"
+
+/// A value a server needs from the user: an environment variable, or a header for a server
+/// on the web.
+pub struct Input {
+    pub name: String
+    pub description: String = ""
+    pub required: bool = false
+    pub secret: bool = false
+    /// A header's value with `{placeholder}` where the user's value goes (`Bearer {api_key}`).
+    pub template: String = ""
+}
+
+/// How to reach a server: on the web (`remote`), or as a program from a package (`npm`, `pypi`,
+/// `oci`, `mcpb`) that runs on this Mac.
+pub struct Way {
+    pub kind: String
+    /// The address, for a server on the web; the package's name, for a program.
+    pub target: String
+    pub version: String = ""
+    pub inputs: List<Input> = []
+    /// The arguments the package's program needs, as listed.
+    pub args: List<String> = []
+}
+
+/// A connector as a registry lists it.
+pub struct Listing {
+    pub name: String
+    pub title: String = ""
+    pub description: String = ""
+    pub version: String = ""
+    pub website: String = ""
+    pub repository: String = ""
+    pub ways: List<Way> = []
+    pub trusted: bool = false
+    /// Why it is trusted, or who published it.
+    pub why: String = ""
+    /// Whether GitHub lists it.
+    pub github: bool = false
+    /// The scopes to ask for at its sign-in, when not all it supports (`vendors`).
+    pub scope: String = ""
+    /// What the user must do before signing in, when Pilot can't register itself there.
+    pub setup: String = ""
+
+    /// The name as people say it: its title, else the last part of its name.
+    pub fn label(self): String {
+        if self.title.len > 0 {
+            return self.title.copy()
+        }
+        const parts = self.name.split("/").to_list()
+        return parts[parts.len - 1].copy()
+    }
+
+    /// The first way it can be reached that Pilot can use: on the web first, since nothing is
+    /// installed for it, then npm and PyPI, then a container.
+    pub fn best_way(self): Way? {
+        for kind in ["remote", "npm", "pypi", "oci"] {
+            for w in self.ways {
+                if w.kind == kind {
+                    return w.copy()
+                }
+            }
+        }
+        return None
+    }
+}
+
+/// A listing from a registry's `server.json`.
+pub fn listing_of(server: json.Value): Listing {
+    var l = Listing {
+        name: server.get("name").as_text() ?? "",
+        title: server.get("title").as_text() ?? "",
+        description: server.get("description").as_text() ?? "",
+        version: server.get("version").as_text() ?? "",
+        website: server.get("websiteUrl").as_text() ?? "",
+        repository: server.get("repository").get("url").as_text() ?? "",
+    }
+    for r in server.items_of("remotes") {
+        const kind = r.get("type").as_text() ?? ""
+        // Only the current transport: the old one (`sse`) isn't spoken.
+        if kind != "streamable-http" {
+            continue
+        }
+        var w = Way { kind: "remote", target: r.get("url").as_text() ?? "" }
+        for h in r.items_of("headers") {
+            w.inputs.push(input_of(h))
+        }
+        l.ways.push(w)
+    }
+    for p in server.items_of("packages") {
+        if (p.get("transport").get("type").as_text() ?? "stdio") != "stdio" {
+            continue
+        }
+        var w = Way { kind: p.get("registryType").as_text() ?? "", target: p.get("identifier").as_text() ?? "", version: p.get("version").as_text() ?? "" }
+        for e in p.items_of("environmentVariables") {
+            w.inputs.push(input_of(e))
+        }
+        for a in p.items_of("packageArguments") {
+            const given = a.get("value").as_text()
+            if const v = if given != None { given } else { a.get("default").as_text() } {
+                if (a.get("type").as_text() ?? "") == "named" {
+                    w.args.push(a.get("name").as_text() ?? "")
+                }
+                w.args.push(v)
+            }
+        }
+        l.ways.push(w)
+    }
+    return l
+}
+
+fn input_of(v: json.Value): Input {
+    return Input {
+        name: v.get("name").as_text() ?? "",
+        description: v.get("description").as_text() ?? "",
+        required: v.get("isRequired").as_bool() ?? false,
+        secret: v.get("isSecret").as_bool() ?? false,
+        template: v.get("value").as_text() ?? "",
+    }
+}
+
+/// Companies' own servers that the registries don't list yet, from the companies' docs: Slack's
+/// (docs.slack.dev/ai/mcp-server) and Gmail's (developers.google.com/workspace/gmail). Neither
+/// lets an app register itself, so each needs a client the user makes; and each is asked only
+/// for what Pilot needs, not every scope it supports (Gmail's include deleting all mail).
+pub fn vendors(): List<Listing> {
+    return [
+        Listing {
+            name: "com.slack/mcp", title: "Slack",
+            description: "Slack's own MCP server: search messages and files, read channels and threads, send messages, and read and write canvases.",
+            website: "https://docs.slack.dev/ai/mcp-server/",
+            ways: [Way { kind: "remote", target: "https://mcp.slack.com/mcp" }],
+            trusted: true, why: "Slack's own server, from Slack's docs",
+            scope: "search:read.public search:read.private search:read.im search:read.mpim search:read.files channels:history groups:history im:history mpim:history channels:read groups:read im:read mpim:read users:read chat:write canvases:read",
+            setup: "Slack lets only apps it knows use its server: make a Slack app for Pilot (api.slack.com/apps) with these user scopes and the redirect address below, have your workspace approve it, and give Pilot its client ID and secret.",
+        },
+        Listing {
+            name: "com.googleapis.gmailmcp/mcp", title: "Gmail",
+            description: "Google's own Gmail MCP server: search and read threads, make drafts, and label messages.",
+            website: "https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server",
+            ways: [Way { kind: "remote", target: "https://gmailmcp.googleapis.com/mcp/v1" }],
+            trusted: true, why: "Google's own server, from Google's docs",
+            scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose https://www.googleapis.com/auth/gmail.labels",
+            setup: "Google lets only clients you make use it: in a Google Cloud project, turn on the Gmail API, set up the consent screen, make an OAuth client (Desktop app) marked for an AI-powered agent, and give Pilot its client ID and secret.",
+        },
+    ]
+}
+
+/// The publisher a name says, and whether the registry checked it by a domain: `com.stripe/mcp`
+/// is stripe.com's, `io.github.ana/x` the GitHub user ana's.
+pub fn publisher(name: str): (String, bool) {
+    const slash = name.find("/") ?? name.len
+    const ns = name[0..slash]
+    if ns.starts_with("io.github.") {
+        return ("GitHub user {ns["io.github.".len..ns.len]}", false)
+    }
+    if !ns.contains(".") {
+        return (ns.copy(), false)
+    }
+    var parts = ns.split(".").to_list()
+    parts.reverse()
+    return (parts.join("."), true)
+}
+
+/// Marks a listing trusted, or not, and says why: GitHub lists it; or a checked domain runs
+/// it on that same domain (stripe.com's server at mcp.stripe.com).
+pub fn judge(mut l: Listing, github: [Listing]) {
+    for g in github {
+        if same_server(l, g) {
+            l.trusted = true
+            l.github = true
+            l.why = "Listed by GitHub"
+            return
+        }
+    }
+    const (who, checked) = publisher(l.name)
+    if checked {
+        for w in l.ways {
+            if w.kind == "remote" {
+                const host = (url.parse(w.target) ?? url.Url {}).host
+                if host == who || host.ends_with(".{who}") {
+                    l.trusted = true
+                    l.why = "Run by {who}, who published it"
+                    return
+                }
+            }
+        }
+        l.why = "Published by {who} · not reviewed"
+        return
+    }
+    l.why = "Published by {who} · not reviewed"
+}
+
+/// Whether two listings are the same server: the same name, repository, address or package.
+fn same_server(a: Listing, b: Listing): bool {
+    if a.name == b.name {
+        return true
+    }
+    if a.repository.len > 0 && trim_git(a.repository) == trim_git(b.repository) {
+        return true
+    }
+    for x in a.ways {
+        for y in b.ways {
+            if x.kind == y.kind && x.target.len > 0 && x.target == y.target {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn trim_git(u: str): String {
+    var t = u.to_lower().trim().copy()
+    if t.ends_with(".git") {
+        t = t[0..t.len - 4].copy()
+    }
+    if t.ends_with("/") {
+        t = t[0..t.len - 1].copy()
+    }
+    return t
+}
+
+/// The trusted first, then by name.
+pub fn ranked(own items: List<Listing>): List<Listing> {
+    var trusted: List<Listing> = []
+    var rest: List<Listing> = []
+    for l in items {
+        if l.trusted {
+            trusted.push(l.copy())
+        } else {
+            rest.push(l.copy())
+        }
+    }
+    trusted.extend(rest)
+    return trusted
+}
+
+/// What a search finds in the official registry, the latest version of each, judged against
+/// GitHub's list.
+@blocking
+pub fn search(words: str, github: [Listing], most: i64 = 40): Result<List<Listing>> {
+    // The registry matches its search as one piece of a server's name: "microsoft learn" finds
+    // nothing. So it is asked for the longest word, and what it finds is kept when it has
+    // every word, in its name, title or description.
+    var all: List<String> = []
+    for w in words.trim().to_lower().split(" ") {
+        if w.len > 0 {
+            all.push(w.copy())
+        }
+    }
+    var longest = String.new()
+    for w in all {
+        if w.len > longest.len {
+            longest = w.copy()
+        }
+    }
+    const r = http.get_blocking("{OFFICIAL}/servers?search={url.encode(longest)}&version=latest&limit={if all.len > 1 { 100 } else { most }}")?
+    if !r.is_success() {
+        return error("the registry answered {r.status}")
+    }
+    const v = json.parse(r.text())?
+    var out: List<Listing> = []
+    for s in v.items_of("servers") {
+        var l = listing_of(s.get("server"))
+        if l.ways.len == 0 || !has_all(l, all) {
+            continue
+        }
+        judge(mut l, github)
+        out.push(l)
+    }
+    // GitHub's own that match, though the official search missed them, and the companies' own.
+    const w = words.trim().to_lower()
+    for own_server in vendors() {
+        if w.len > 0 && (own_server.title.to_lower().contains(w) || own_server.description.to_lower().contains(w) || w.contains(own_server.title.to_lower())) {
+            out.insert(0, own_server.copy())
+        }
+    }
+    for g in github {
+        if w.len > 0 && has_all(g, all) && !out.iter().any((o) => same_server(o, g)) {
+            out.push(g.copy())
+        }
+    }
+    return ranked(out)
+}
+
+/// Whether a listing has every word, in its name, title or description.
+fn has_all(l: Listing, words: [String]): bool {
+    const text = "{l.name} {l.title} {l.description}".to_lower()
+    return words.iter().all((w) => text.contains(w))
+}
+
+/// The versions of a server the official registry has, newest first.
+@blocking
+pub fn versions(name: str): List<String> {
+    const r = http.get_blocking("{OFFICIAL}/servers/{url.encode(name)}/versions").ok() ?? return []
+    const v = json.parse(r.text()).ok() ?? return []
+    var out: List<String> = []
+    for s in v.items_of("servers") {
+        out.push(s.get("server").get("version").as_text() ?? "")
+    }
+    out.reverse()
+    return out
+}
+
+/// A server at one version, as the official registry has it; `None` when it hasn't that one.
+@blocking
+pub fn at_version(name: str, version: str): Listing? {
+    const r = http.get_blocking("{OFFICIAL}/servers/{url.encode(name)}/versions/{url.encode(version)}").ok()?
+    if !r.is_success() {
+        return None
+    }
+    const v = json.parse(r.text()).ok()?
+    const server = if v.has("server") { v.get("server") } else { v }
+    return listing_of(server)
+}
+
+/// GitHub's list, every page, kept in `cache` for a day.
+@blocking
+pub fn github_list(cache: str): List<Listing> {
+    var text = String.new()
+    if const info = fs.read_text(cache).ok() {
+        const at = info.find("\n") ?? 0
+        const when = i64.parse(info[0..at]) ?? 0
+        if time.now_ms() - when < 86400000 {
+            text = info[at + 1..info.len].copy()
+        }
+    }
+    if text.len == 0 {
+        var all = json.array()
+        var cursor = String.new()
+        for _ in 0..40 {
+            const r = http.get_blocking("{GITHUB}/servers?limit=100{if cursor.len > 0 { "&cursor={url.encode(cursor)}" } else { "" }}").ok() ?? break
+            if !r.is_success() {
+                break
+            }
+            const v = json.parse(r.text()).ok() ?? break
+            for s in v.items_of("servers") {
+                all.push(slim(s.get("server")))
+            }
+            cursor = v.get("metadata").get("nextCursor").as_text() ?? ""
+            if cursor.len == 0 {
+                break
+            }
+        }
+        text = all.to_json()
+        if all.len() > 0 {
+            _ = fs.write_text(cache, "{time.now_ms()}\n{text}")
+        }
+    }
+    var out: List<Listing> = []
+    const v = json.parse(text) ?? json.array()
+    for s in v.items() {
+        var l = listing_of(s)
+        if l.ways.len == 0 {
+            continue
+        }
+        l.trusted = true
+        l.github = true
+        l.why = "Listed by GitHub"
+        out.push(l)
+    }
+    return out
+}
+
+/// A `server.json` with only what Pilot reads of it: GitHub's has each server's README, which
+/// made the cache 24 MB.
+fn slim(server: json.Value): json.Value {
+    var o = json.object()
+    for k in ["name", "title", "description", "version", "websiteUrl", "remotes", "packages"] {
+        if server.has(k) {
+            o.set(k, server.get(k))
+        }
+    }
+    var repo = json.object()
+    repo.set("url", server.get("repository").get("url"))
+    o.set("repository", repo)
+    return o
+}
+
+fn parsed(text: str): json.Value {
+    return json.parse(text) ?? json.Value.Null
+}
+
+test "a listing is read from the registry's server.json" {
+    const l = listing_of(parsed("\{\"name\":\"com.mcparmory/notion\",\"version\":\"1.0.2\",\"packages\":[\{\"registryType\":\"pypi\",\"identifier\":\"mcparmory-notion\",\"version\":\"1.0.2\",\"transport\":\{\"type\":\"stdio\"\},\"environmentVariables\":[\{\"name\":\"NOTION_TOKEN\",\"isRequired\":true,\"isSecret\":true\}]\}],\"remotes\":[\{\"type\":\"sse\",\"url\":\"https://x/sse\"\}]\}"))
+    assert l.ways.len == 1 && l.ways[0].kind == "pypi" && l.ways[0].target == "mcparmory-notion" && l.ways[0].version == "1.0.2"
+    assert l.ways[0].inputs[0].name == "NOTION_TOKEN" && l.ways[0].inputs[0].secret
+    assert l.label() == "notion"
+}
+
+test "a company's own server, and GitHub's picks, are trusted; the rest say who published them" {
+    const gh = [Listing { name: "makenotion/notion-mcp-server", repository: "https://github.com/makenotion/notion-mcp-server" }]
+    var stripe = Listing { name: "com.stripe/mcp", ways: [Way { kind: "remote", target: "https://mcp.stripe.com" }] }
+    judge(mut stripe, gh)
+    assert stripe.trusted && stripe.why == "Run by stripe.com, who published it"
+    var proxy = Listing { name: "ai.smithery/smithery-notion", ways: [Way { kind: "remote", target: "https://server.smithery.ai/@smithery/notion/mcp" }] }
+    judge(mut proxy, gh)
+    assert proxy.trusted && proxy.why == "Run by smithery.ai, who published it"
+    var other = Listing { name: "com.insightfulpipe/notion", ways: [Way { kind: "remote", target: "https://notion.example.com/" }] }
+    judge(mut other, gh)
+    assert !other.trusted && other.why == "Published by insightfulpipe.com · not reviewed"
+    var user = Listing { name: "io.github.someone/notion", repository: "https://github.com/makenotion/notion-mcp-server.git" }
+    judge(mut user, gh)
+    assert user.trusted && user.github
+    var anyone = Listing { name: "io.github.someone/slack" }
+    judge(mut anyone, gh)
+    assert !anyone.trusted && anyone.why == "Published by GitHub user someone · not reviewed"
+    const r = ranked([other.copy(), stripe.copy()])
+    assert r[0].name == "com.stripe/mcp"
+}

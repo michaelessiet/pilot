@@ -1,0 +1,453 @@
+// The Model Context Protocol, from the client's side: how Pilot talks to a connector's server
+// (Slack's, Gmail's, a program on this Mac) to learn its tools and call them. JSON-RPC 2.0 over
+// one of two wires: a program Pilot starts, one message a line on its standard input and output
+// (`Stdio`), or a server on the web, each message POSTed and answered with JSON or a stream of
+// events (`Http`, "Streamable HTTP"). Signing in to a server on the web is `oauth`'s; which
+// servers there are, and their settings, `connectors`'.
+import json
+import http
+import process
+import time
+
+/// The protocol's version Pilot speaks; a server may answer with an older one it knows.
+pub const VERSION = "2025-06-18"
+
+/// What a server's answer said went wrong: a JSON-RPC error, or the server's word that it needs
+/// a sign-in (`needs_sign_in`).
+pub const SIGN_IN = "sign-in needed"
+
+/// One tool of a server, as it describes itself.
+pub struct Tool {
+    pub name: String
+    pub title: String = ""
+    pub description: String = ""
+    /// The JSON Schema of its arguments.
+    pub schema: json.Value = json.object()
+    /// What the server says of it (`annotations`): only reads; may delete or overwrite; reaches
+    /// beyond the server (the web, other people). Hints, which a server may get wrong.
+    pub read_only: bool = false
+    pub destructive: bool = false
+    pub open_world: bool = true
+}
+
+/// What a tool call gave back: its text, and whether the tool said it failed.
+pub struct Called {
+    pub text: String = ""
+    pub failed: bool = false
+}
+
+/// How messages go to a server and come back.
+pub interface Wire {
+    /// Sends `msg`; with `wait` at 0 or more, waits up to `ms` for the answer whose id it is.
+    @blocking
+    fn send(mut self, msg: json.Value, wait: i64, ms: i64): Result<json.Value?>
+    /// Ends the conversation (and the program, for one Pilot started).
+    @blocking
+    fn close(mut self)
+}
+
+/// No server: a session not started, or ended.
+pub struct Closed implements Wire {
+    @blocking
+    pub fn send(mut self, msg: json.Value, wait: i64, ms: i64): Result<json.Value?> {
+        return error("not connected")
+    }
+
+    @blocking
+    pub fn close(mut self) {}
+}
+
+/// A server that is a program on this Mac, started by Pilot, one message a line.
+pub struct Stdio implements Wire {
+    child: process.Child
+    pending: String = ""
+
+    /// Starts `command` with `args` and `env` (added to Pilot's own), in a process group of its
+    /// own so that what it starts ends with it.
+    @blocking
+    pub fn start(command: str, args: [String], env: Map<String, String>, dir: str = ""): Result<Stdio> {
+        var c = process.command(command, args).stdin(process.Stdio.Piped).stdout(process.Stdio.Piped).stderr(process.Stdio.Null).new_process_group()
+        for k in env.keys().to_list() {
+            c = c.env(k, env[k])
+        }
+        if dir.len > 0 {
+            c = c.cwd(dir)
+        }
+        return Stdio { child: c.spawn()? }
+    }
+
+    @blocking
+    pub fn send(mut self, msg: json.Value, wait: i64, ms: i64): Result<json.Value?> {
+        self.child.stdin.write_blocking("{msg.to_json()}\n")?
+        if wait < 0 {
+            return None
+        }
+        const until = time.now_ms() + ms
+        while true {
+            while const nl = self.pending.find("\n") {
+                const line = self.pending[0..nl].trim().copy()
+                self.pending = self.pending[nl + 1..self.pending.len].copy()
+                if line.len == 0 {
+                    continue
+                }
+                const m = match json.parse(line) {
+                    Ok(v) => v
+                    // A program may write its own lines (a banner) among the messages.
+                    Err(_) => continue
+                }
+                if const reply = answer_request(m) {
+                    self.child.stdin.write_blocking("{reply.to_json()}\n")?
+                    continue
+                }
+                if m.get("id").as_int() == Some(wait) && !m.has("method") {
+                    return m
+                }
+            }
+            const left = until - time.now_ms()
+            if left <= 0 {
+                return error("the connector didn't answer in {ms / 1000} seconds")
+            }
+            const got = self.child.stdout.with_timeout(left).read_blocking()?
+            if got.len == 0 {
+                return error("the connector's program ended")
+            }
+            self.pending.push(String.from_utf8_lossy(got))
+        }
+        return None
+    }
+
+    @blocking
+    pub fn close(mut self) {
+        self.child.stdin.close()
+        _ = self.child.terminate_blocking(grace_ms: 1500)
+    }
+}
+
+/// A server on the web: each message POSTed to its one address, answered with JSON or with a
+/// stream of events that carries the answer.
+pub struct Http implements Wire {
+    pub url: String
+    /// `Bearer …` once signed in; empty before.
+    pub auth: String = ""
+    /// Headers the connector needs from the user (a key), by name in lower case.
+    pub headers: Map<String, String> = Map<String, String>.new()
+    /// The session the server gave at the start, sent back with every message after.
+    session: String = ""
+    /// The protocol's version agreed at the start.
+    pub version: String = ""
+    client: http.Client = http.Client { timeout_ms: 60000, total_timeout_ms: 180000 }
+
+    @blocking
+    pub fn send(mut self, msg: json.Value, wait: i64, ms: i64): Result<json.Value?> {
+        var headers = self.headers.copy()
+        headers["content-type"] = "application/json"
+        headers["accept"] = "application/json, text/event-stream"
+        if self.auth.len > 0 {
+            headers["authorization"] = self.auth.copy()
+        }
+        if self.session.len > 0 {
+            headers["mcp-session-id"] = self.session.copy()
+        }
+        if self.version.len > 0 {
+            headers["mcp-protocol-version"] = self.version.copy()
+        }
+        self.client.total_timeout_ms = ms
+        const r = self.client.send_streaming_blocking("POST", self.url, headers, msg.to_json().bytes().to_list())?
+        if r.status == 401 || r.status == 403 {
+            const why = r.header("www-authenticate") ?? ""
+            r.close()
+            // The header says where to sign in; it holds no secret.
+            return error("{SIGN_IN}: {why}")
+        }
+        if const s = r.header("mcp-session-id") {
+            self.session = s
+        }
+        if !r.is_success() {
+            const body = r.collect_blocking().ok()
+            const text = if const b = body { b.text() } else { String.new() }
+            return error("the connector answered {r.status}{if text.len > 0 { ": {cut(text, 200)}" } else { "" }}")
+        }
+        if wait < 0 {
+            r.close()
+            return None
+        }
+        const kind = r.header("content-type") ?? ""
+        if kind.contains("text/event-stream") {
+            while const ev = r.next_event_blocking()? {
+                const m = match ev.json() {
+                    Ok(v) => v
+                    Err(_) => continue
+                }
+                if const reply = answer_request(m) {
+                    _ = self.send(reply, -1, 10000)
+                    continue
+                }
+                if m.get("id").as_int() == Some(wait) && !m.has("method") {
+                    r.close()
+                    return m
+                }
+            }
+            return error("the connector's stream ended without an answer")
+        }
+        const body = r.collect_blocking()?
+        const v = body.json()?
+        // A batch: the answer is one of them.
+        for m in v.items() {
+            if m.get("id").as_int() == Some(wait) {
+                return m.copy()
+            }
+        }
+        return v
+    }
+
+    @blocking
+    pub fn close(mut self) {
+        if self.session.len > 0 {
+            var headers = Map<String, String>.new()
+            headers["mcp-session-id"] = self.session.copy()
+            if self.auth.len > 0 {
+                headers["authorization"] = self.auth.copy()
+            }
+            _ = self.client.send_blocking("DELETE", self.url, headers, [])
+        }
+    }
+}
+
+/// The answer to a request the server makes of Pilot while it works: `ping` is answered, and
+/// anything else (asking the model for text, the folders it may see) is declined. `None` for a
+/// message that is not a request.
+fn answer_request(m: json.Value): json.Value? {
+    if !m.has("method") || !m.has("id") {
+        return None
+    }
+    var r = json.object()
+    r.set("jsonrpc", json.text("2.0"))
+    r.set("id", m.get("id"))
+    if m.get("method").as_text() == Some("ping") {
+        r.set("result", json.object())
+    } else if m.get("method").as_text() == Some("roots/list") {
+        var res = json.object()
+        res.set("roots", json.array())
+        r.set("result", res)
+    } else {
+        var e = json.object()
+        e.set("code", json.int(-32601))
+        e.set("message", json.text("Pilot doesn't do that"))
+        r.set("error", e)
+    }
+    return r
+}
+
+/// A conversation with one server.
+pub struct Session {
+    pub wire: Box<any Wire>
+    next: i64 = 1
+    /// What the server calls itself, and what it tells its clients about using it.
+    pub server_name: String = ""
+    pub instructions: String = ""
+
+    /// Asks `method` with `params`, and gives the answer's result, or its error.
+    @blocking
+    pub fn ask(mut self, method: str, params: json.Value, ms: i64 = 30000): Result<json.Value> {
+        const id = self.next
+        self.next += 1
+        var m = json.object()
+        m.set("jsonrpc", json.text("2.0"))
+        m.set("id", json.int(id))
+        m.set("method", json.text(method))
+        m.set("params", params.copy())
+        const answer = self.wire.send(m, id, ms)? ?? return error("no answer")
+        if answer.has("error") {
+            const e = answer.get("error")
+            return error("{e.get("message").as_text() ?? "the connector failed"} ({e.get("code").as_int() ?? 0})")
+        }
+        return answer.get("result")
+    }
+
+    @blocking
+    fn tell(mut self, method: str) {
+        var m = json.object()
+        m.set("jsonrpc", json.text("2.0"))
+        m.set("method", json.text(method))
+        _ = self.wire.send(m, -1, 10000)
+    }
+
+    /// Introduces Pilot to the server, and gives the protocol's version agreed.
+    @blocking
+    pub fn start(mut self): Result<String> {
+        var params = json.object()
+        params.set("protocolVersion", json.text(VERSION))
+        params.set("capabilities", json.object())
+        var me = json.object()
+        me.set("name", json.text("Pilot"))
+        me.set("version", json.text("0.1"))
+        params.set("clientInfo", me)
+        const r = self.ask("initialize", params, ms: 30000)?
+        self.server_name = r.get("serverInfo").get("name").as_text() ?? ""
+        self.instructions = r.get("instructions").as_text() ?? ""
+        const version = r.get("protocolVersion").as_text() ?? VERSION.copy()
+        self.tell("notifications/initialized")
+        return version
+    }
+
+    /// The server's tools, every page of them.
+    @blocking
+    pub fn tools(mut self): Result<List<Tool>> {
+        var out: List<Tool> = []
+        var cursor = String.new()
+        for _ in 0..50 {
+            var params = json.object()
+            if cursor.len > 0 {
+                params.set("cursor", json.text(cursor))
+            }
+            const r = self.ask("tools/list", params)?
+            for t in r.items_of("tools") {
+                out.push(tool_of(t))
+            }
+            cursor = r.get("nextCursor").as_text() ?? ""
+            if cursor.len == 0 {
+                break
+            }
+        }
+        return out
+    }
+
+    /// Calls the tool `name` with `args`, for at most `ms`.
+    @blocking
+    pub fn call(mut self, name: str, args: json.Value, ms: i64 = 60000): Result<Called> {
+        var params = json.object()
+        params.set("name", json.text(name))
+        params.set("arguments", args.copy())
+        const r = self.ask("tools/call", params, ms: ms)?
+        return called_of(r)
+    }
+
+    @blocking
+    pub fn close(mut self) {
+        self.wire.close()
+    }
+}
+
+/// A tool as `tools/list` describes it.
+pub fn tool_of(t: json.Value): Tool {
+    const a = t.get("annotations")
+    return Tool {
+        name: t.get("name").as_text() ?? "",
+        title: t.get("title").as_text() ?? a.get("title").as_text() ?? "",
+        description: t.get("description").as_text() ?? "",
+        schema: t.get("inputSchema"),
+        read_only: a.get("readOnlyHint").as_bool() ?? false,
+        destructive: a.get("destructiveHint").as_bool() ?? false,
+        open_world: a.get("openWorldHint").as_bool() ?? true,
+    }
+}
+
+/// What `tools/call` gave: its text parts together, the rest named for what they are.
+pub fn called_of(r: json.Value): Called {
+    var parts: List<String> = []
+    for c in r.items_of("content") {
+        const kind = c.get("type").as_text() ?? ""
+        if kind == "text" {
+            parts.push(c.get("text").as_text() ?? "")
+        } else if kind == "resource" {
+            const res = c.get("resource")
+            parts.push(res.get("text").as_text() ?? "[{res.get("uri").as_text() ?? "a file"}]")
+        } else if kind == "resource_link" {
+            parts.push("[{c.get("name").as_text() ?? ""} {c.get("uri").as_text() ?? ""}]")
+        } else if kind.len > 0 {
+            parts.push("[{kind}]")
+        }
+    }
+    if parts.len == 0 && r.has("structuredContent") {
+        parts.push(r.get("structuredContent").to_json())
+    }
+    return Called { text: parts.join("\n"), failed: r.get("isError").as_bool() ?? false }
+}
+
+/// A tool as the model is told of it, one line: its name as the model writes it, its arguments
+/// (`*` for those it must give) and the first sentence of what it does.
+pub fn signature(prefix: str, t: Tool): String {
+    var args: List<String> = []
+    const required = t.schema.items_of("required")
+    const props = t.schema.get("properties")
+    match props {
+        Object(fields) => {
+            for k in fields.keys().to_list() {
+                const v = fields[k].copy()
+                var kind = v.get("type").as_text() ?? ""
+                if kind.len == 0 && v.has("enum") {
+                    kind = "one of"
+                }
+                if v.has("enum") {
+                    var opts: List<String> = []
+                    for o in v.items_of("enum") {
+                        opts.push(o.as_text() ?? o.to_json())
+                    }
+                    kind = opts.join("|")
+                }
+                const must = required.iter().any((r) => r.as_text() == Some(k.copy()))
+                args.push("{k}{if must { "*" } else { "" }}: {kind}")
+            }
+        }
+        _ => {}
+    }
+    return "{prefix}.{t.name}({args.join(", ")}) {first_sentence(t.description)}"
+}
+
+/// The first sentence of `text`, on one line, at most 160 characters.
+pub fn first_sentence(text: str): String {
+    var t = text.trim().replace("\n", " ")
+    for mark in [". ", "! ", "? "] {
+        if const at = t.find(mark) {
+            t = t[0..at + 1].copy()
+        }
+    }
+    return cut(t, 160)
+}
+
+fn cut(text: str, most: i64): String {
+    const chars = text.chars().to_list()
+    if chars.len <= most {
+        return text.copy()
+    }
+    var out = String.new()
+    for ch in chars[0..most - 1] {
+        out.push_char(ch)
+    }
+    out.push("…")
+    return out
+}
+
+/// Whether an error from `Session.ask` was the server asking for a sign-in; with what it said.
+pub fn needs_sign_in(e: Error): String? {
+    if e.message.starts_with(SIGN_IN) {
+        return e.message[SIGN_IN.len + 2..e.message.len].copy()
+    }
+    return None
+}
+
+/// `text` as JSON, for the tests; null when it isn't.
+fn parsed(text: str): json.Value {
+    return json.parse(text) ?? json.Value.Null
+}
+
+test "a tool's description becomes one line for the model" {
+    const t = tool_of(parsed("\{\"name\":\"send_message\",\"description\":\"Sends a message to a channel. Use it for posts.\",\"inputSchema\":\{\"type\":\"object\",\"properties\":\{\"channel\":\{\"type\":\"string\"\},\"text\":\{\"type\":\"string\"\},\"mode\":\{\"enum\":[\"now\",\"later\"]\}\},\"required\":[\"channel\",\"text\"]\},\"annotations\":\{\"destructiveHint\":false,\"openWorldHint\":true\}\}"))
+    assert signature("slack", t) == "slack.send_message(channel*: string, text*: string, mode: now|later) Sends a message to a channel."
+    assert !t.read_only && !t.destructive
+}
+
+test "a tool's answer is read for its text" {
+    const r = parsed("\{\"content\":[\{\"type\":\"text\",\"text\":\"3 unread\"\},\{\"type\":\"image\",\"data\":\"..\"\}],\"isError\":false\}")
+    const c = called_of(r)
+    assert c.text == "3 unread\n[image]" && !c.failed
+    assert called_of(parsed("\{\"content\":[\{\"type\":\"text\",\"text\":\"no such channel\"\}],\"isError\":true\}")).failed
+}
+
+test "requests from the server are answered: ping yes, the rest no" {
+    const ping = answer_request(parsed("\{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"\}"))!
+    assert ping.get("id").as_int() == Some(7) && ping.has("result")
+    const ask = answer_request(parsed("\{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sampling/createMessage\"\}"))!
+    assert ask.has("error")
+    assert answer_request(parsed("\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"\}")) == None
+}

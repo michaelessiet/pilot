@@ -1,0 +1,562 @@
+// pilot: a voice agent that runs this Mac for you, with a model on this Mac.
+//
+//   scripts/uni run . --once "open the downloads folder"   one typed command
+//   scripts/uni run . --listen                              talk at the terminal
+//   scripts/uni run . --menu-bar                            in the menu bar
+//   scripts/uni run . --bench                               every model server, timed
+//
+// Say what you want done; it reads the front window through the Accessibility API, has the
+// model (Qwen through LM Studio or oMLX, on this Mac) write a short plan of actions, runs them as they
+// stream in, and asks the model again only when the screen does not turn out as planned.
+// Anything that sends, deletes or pays waits for your yes. With no arguments it plays a tour
+// on a made-up Mac with a scripted model, which is what the tests check.
+import fs
+import io
+import os
+import process
+import time
+import pilot.agent
+import pilot.agent.{Agent, Message, Outcome}
+import pilot.speedtest
+import pilot.kit.{Progress}
+import pilot.llm.{Lm}
+import pilot.voice.{Voice}
+import pilot.demo.{Desk, Listener, Script}
+import pilot.mac.{Mac}
+import pilot.setup
+import pilot.talk.{Talk}
+import pilot.menubar
+import pilot.native
+import pilot.overlay
+import pilot.providers
+
+const USAGE = """
+    usage: pilot [--check] [--bench [servers]] [--once "command"] [--listen] [--menu-bar]
+                 [--dry-run] [--quiet] [--hear-yes] [--voice-check file.wav]
+                 [--barge-check voice.wav [--under sound]] [--look-check [n]]
+
+      --check          checks what Pilot needs on this Mac, and lists the server's models
+      --providers      Claude Code and Codex on this Mac: installed, signed in, their models
+      --bench [servers]  times each model server with Pilot's prompts: the first word,
+                       prefill and decode speed. servers: pilot,omlx,lmstudio,splash (all
+                       by default); --bench-model names the model (default: qwen4-35b-a3b)
+      --once "text"    does one typed command
+      --listen         at the terminal: press Return and speak, or type a command
+      --menu-bar       in the menu bar, with a small window to type or talk in
+      --dry-run        reads the screen and asks the model, but only prints the actions
+      --quiet          prints replies without speaking them
+      --hear-yes       with --once, listens for yes or no rather than reading it typed
+      --voice-check f  plays a recording to the built-in voice as if spoken, and times it
+      --hear-check f   says recording f into the open microphone at its own pace, as on a
+                       call, and times each partial transcript and the final one
+      --barge-check f  has Pilot speak, plays recording f out loud over it, and says whether
+                       and how soon Pilot stopped; with --under, plays another sound (music,
+                       a video's audio) all along; f "none" plays only that
+      --look-check [n] reads the screen n times (default 5), one a second, and times each read
+
+    Settings: ~/Library/Application Support/Pilot/settings.toml
+    """
+
+@blocking
+fn main(): Result<void> {
+    const args = os.args()
+    // Pilot draws on screen from a second copy of itself, started with this flag.
+    if args.len == 2 && args[1] == "--overlay" {
+        return overlay.serve()
+    }
+    if args.len == 1 {
+        tour()
+        return
+    }
+    var once = String.new()
+    var wav = String.new()
+    var under = String.new()
+    var mode = String.new()
+    var dry = false
+    var quiet = false
+    var hear = false
+    var bench_kinds: List<String> = []
+    var bench_model = "qwen4-35b-a3b".copy()
+    var looks = 5
+    var i = 1
+    while i < args.len {
+        const a = args[i]
+        if a == "--once" && i + 1 < args.len {
+            once = args[i + 1].copy()
+            mode = "once".copy()
+            i += 1
+        } else if a == "--voice-check" && i + 1 < args.len {
+            wav = args[i + 1].copy()
+            mode = "voice-check".copy()
+            i += 1
+        } else if a == "--hear-check" && i + 1 < args.len {
+            wav = args[i + 1].copy()
+            mode = "hear-check".copy()
+            i += 1
+        } else if a == "--barge-check" && i + 1 < args.len {
+            wav = args[i + 1].copy()
+            mode = "barge-check".copy()
+            i += 1
+        } else if a == "--under" && i + 1 < args.len {
+            under = args[i + 1].copy()
+            i += 1
+        } else if a == "--bench" {
+            mode = "bench".copy()
+            if i + 1 < args.len && !args[i + 1].starts_with("--") {
+                for k in args[i + 1].split(",") {
+                    bench_kinds.push(k.trim().copy())
+                }
+                i += 1
+            }
+        } else if a == "--look-check" {
+            mode = "look-check".copy()
+            if i + 1 < args.len && !args[i + 1].starts_with("--") {
+                looks = i64.parse(args[i + 1]) ?? 5
+                i += 1
+            }
+        } else if a == "--bench-model" && i + 1 < args.len {
+            bench_model = args[i + 1].copy()
+            i += 1
+        } else if a == "--providers" {
+            mode = "providers".copy()
+        } else if a == "--listen" || a == "--menu-bar" || a == "--check" {
+            mode = a[2..a.len].copy()
+        } else if a == "--dry-run" {
+            dry = true
+        } else if a == "--quiet" {
+            quiet = true
+        } else if a == "--hear-yes" {
+            hear = true
+        } else {
+            print(USAGE)
+            return error("unknown option: {a}")
+        }
+        i += 1
+    }
+    var s = setup.load()?
+    native.watch_user()
+    native.watch_screen()
+    if quiet {
+        s.speak = false
+    }
+    if mode == "check" {
+        _ = setup.check(s)
+        return
+    }
+    if mode == "providers" {
+        // Passive: nothing is signed in to, and no session is opened.
+        print("Planning with: {providers.label(s.provider)}{if s.frontier() && s.provider_model.len > 0 { " ({s.provider_model})" } else { "" }}")
+        for st in [providers.claude_status(s.providers_setup()), providers.codex_status(s.providers_setup())] {
+            print("{st.label}: {if st.installed { "installed {st.version} at {st.path}" } else { "not installed" }}; {if st.signed_in { "signed in ({st.how})" } else { "not signed in" }}")
+            if st.note.len > 0 {
+                print("  {st.note}")
+            }
+            for m in st.models {
+                print("  model {m.id}: {m.label}{if m.images { ", pictures" } else { "" }}{if m.efforts.len > 0 { ", reasoning {m.efforts.join("/")}" } else { "" }}")
+            }
+        }
+        return
+    }
+    if mode == "voice-check" {
+        return voice_check(s, wav)
+    }
+    if mode == "hear-check" {
+        return hear_check(s, wav)
+    }
+    if mode == "barge-check" {
+        return barge_check(s, wav, under)
+    }
+    if mode == "look-check" {
+        return look_check(looks, every: if looks > 10 { 200 } else { 1000 })
+    }
+    if mode == "bench" {
+        if bench_kinds.len == 0 {
+            bench_kinds = ["pilot", "omlx", "lmstudio", "splash"]
+        }
+        return speedtest.all(s, bench_kinds, bench_model)
+    }
+    if mode == "menu-bar" {
+        // macOS asks for Accessibility once; until it is allowed, each command says so in
+        // Pilot's window.
+        _ = Mac.allowed(ask: true)
+        return menubar.run(s)
+    }
+    if !Mac.allowed(ask: true) {
+        return error("Pilot isn't allowed to use Accessibility yet: System Settings > Privacy & Security > Accessibility, turn on this terminal, then quit and reopen it (run --check to see everything)")
+    }
+    // One voice, live when it can be: the agent speaks with it and the loop hears with it.
+    var v = s.voice()
+    if mode == "listen" && v.live {
+        print("Loading the live voice (the first time, its models download)...")
+        const shown = (pr: Progress) => {
+            io.write("\r  {pr.line()}     ")
+            io.flush()
+        }
+        match v.start_live(shown) {
+            Ok(_) => print("Live voice ready.")
+            Err(e) => print("  · {e.message}; using the slower voice")
+        }
+    }
+    var a = setup.agent(s, dry, Box.new(Talk { voice: v.copy(), hears: hear || mode == "listen" }))
+    if mode == "once" {
+        show(a.run(once))
+        return
+    }
+    if v.is_live() {
+        return converse(mut a, mut v)
+    }
+    // --listen, the slower way
+    print("Press Return and speak, or type a command and press Return. Ctrl-D ends.")
+    var ears = v
+    while true {
+        io.write("> ")
+        io.flush()
+        const typed = io.read_line() ?? break
+        var command = typed.trim().copy()
+        if command.len == 0 {
+            print("  listening...")
+            const began = time.now_ms()
+            command = match ears.listen() {
+                Ok(t) => t
+                Err(e) => {
+                    print("  {e.message}")
+                    continue
+                }
+            }
+            print("  heard: {command} ({time.now_ms() - began} ms of listening and transcribing)")
+            if command.len == 0 {
+                continue
+            }
+        }
+        const o = a.run(command)
+        // A reply the model spoke is already said; a failure is said here.
+        match o {
+            Failed(_) => ears.speak("Sorry, that didn't work.")
+            _ => {}
+        }
+        show(o)
+        print("  time: {a.stats()}")
+    }
+}
+
+/// Talking with Pilot, hands free: it hears each command as it is said, starts reading the
+/// screen to the model while you speak, and answers from its first sentence. Talking over it
+/// stops it and is the next command.
+@blocking
+fn converse(mut a: Agent, mut v: Voice): Result<void> {
+    print("Listening. Just talk; Ctrl-C ends.")
+    while true {
+        v.begin(600000)
+        var command = String.new()
+        var warmed = false
+        while true {
+            const h = v.heard(700000) ?? break
+            if h.kind == "start" || h.kind == "barge" {
+                io.write("\r  hearing...")
+                io.flush()
+            } else if h.kind == "partial" {
+                io.write("\r  hearing: {h.text}")
+                io.flush()
+                if !warmed {
+                    // While you speak, the model's server reads the screen.
+                    a.warm()
+                    warmed = true
+                }
+            } else if h.kind == "final" {
+                command = h.text.copy()
+                print("\r  heard: {command} (words ready {h.after_ms} ms after you stopped)")
+                break
+            } else if h.kind == "error" {
+                return error("the live voice stopped: {h.text}")
+            } else {
+                break
+            }
+        }
+        if command.len == 0 {
+            continue
+        }
+        const o = a.run(command)
+        match o {
+            Failed(_) => v.speak("Sorry, that didn't work.", cut: false)
+            _ => {}
+        }
+        show(o)
+        // How quick it was: from the end of your words to Pilot's first sound.
+        time.sleep_blocking(50)
+        const sound = v.answer_ms()
+        print("  time: {if sound > 0 { "first sound {sound} ms after you stopped; " } else { "" }}{a.stats()}")
+    }
+    return
+}
+
+/// The built-in voice on a recording: it is given to the microphone, then silence, and what is
+/// heard is said back. Each step is timed. On a Mac the microphone is open too, so keep quiet.
+@blocking
+fn voice_check(s: setup.Settings, wav: str): Result<void> {
+    var v = s.voice()
+    v.live = true
+    v.live_engine = "native"
+    // Recordings only: the room's sound stays out, and a recording in another voice than the
+    // one Pilot has learned (yours) is still heard, since it is the hearing being checked.
+    v.feed_only = true
+    v.speaker = false
+    const shown = (pr: Progress) => {
+        io.write("\r  {pr.line()}     ")
+        io.flush()
+    }
+    print("Loading the built-in voice (the first time, its models download)...")
+    const began = time.now_ms()
+    v.start_live(shown)?
+    print("  loaded in {time.now_ms() - began} ms{if v.live_note().len > 0 { ": {v.live_note()}" } else { "" }}")
+    // The names a call gives it: a few on the screen, then the common apps.
+    v.expect_words(["Slack", "iMessage", "Luis José", "Safari", "Brave Browser", "Finder", "Mail", "Messages", "Notes", "Visual Studio Code"])
+    if fs.is_dir(wav) {
+        return voice_check_folder(mut v, wav)
+    }
+    native.feed_silence(300)
+    const n = native.feed_wav(wav)?
+    native.feed_silence(1200)
+    const heard_at = time.now_ms()
+    const partial = (p: str) => print("  … {p}")
+    const text = v.hear(5000, partial)?
+    print("  heard \"{text}\" from {n / 16} ms of speech, in {time.now_ms() - heard_at} ms")
+    const said_at = time.now_ms()
+    v.speak("I heard: {text}", wait: true)
+    const first = v.turn_end() + v.answer_ms() - said_at
+    print("  said it back: first sound after {first} ms, all of it in {time.now_ms() - said_at} ms")
+    v.stop()
+    return
+}
+
+/// Says `wav` into the microphone at its own pace, as a call hears it (the room's sound too), and
+/// prints when each partial transcript came, from the start of the recording, and when the
+/// final one did, from its end: how early Pilot can act on what is being said.
+@blocking
+fn hear_check(s: setup.Settings, wav: str): Result<void> {
+    var v = s.voice()
+    v.live = true
+    v.live_engine = "native"
+    v.speaker = false
+    print("Loading the built-in voice...")
+    v.start_live((pr: Progress) => {})?
+    v.expect_words(["Slack", "iMessage", "Luis José", "Safari", "Brave Browser", "Finder", "Mail", "Messages", "Notes", "Visual Studio Code"])
+    v.begin(8000)
+    time.sleep_blocking(800)
+    const n = native.mix_wav(wav)?
+    const at = time.now_ms()
+    const length = n / 16
+    print("  +0 ms: saying {wav} ({length} ms)")
+    while time.now_ms() - at < length + 6000 {
+        const h = v.heard(50) ?? continue
+        const ms = time.now_ms() - at
+        if h.kind == "partial" {
+            print("  +{ms} ms: … {h.text}")
+        } else if h.kind == "final" {
+            print("  +{ms} ms: heard \"{h.text}\", {ms - length} ms after the speech ended")
+            break
+        } else if h.kind == "nothing" {
+            print("  +{ms} ms: nothing heard")
+            break
+        }
+    }
+    v.stop()
+    return
+}
+
+/// What Pilot says in `--barge-check`: long enough to be spoken over.
+const LONG_REPLY = "Here is what I found. The first result is the project's page on GitHub, with its readme, its issues and its pull requests. The second is a talk about how it compiles to C, and the third is a page of examples, from a small web server to a voice agent that runs a Mac. Tell me which one to open, or ask me to read one of them to you."
+
+/// Has Pilot speak with the built-in voice, the microphone open as in a call (with Voice
+/// Processing I/O on a Mac), plays `voice` out loud over it a moment in, while `under` (a song,
+/// a video's audio) plays all along, and prints what the voice heard and how soon after
+/// `voice` started Pilot stopped. `voice` "none" checks that `under` alone doesn't stop it.
+@blocking
+fn barge_check(s: setup.Settings, voice: str, under: str): Result<void> {
+    var v = s.voice()
+    v.live = true
+    v.live_engine = "native"
+    print("Loading the built-in voice...")
+    v.start_live((pr: Progress) => {})?
+    v.watch()
+    var background: process.Child? = None
+    if under.len > 0 {
+        background = process.command("afplay", [under]).stdout(process.Stdio.Null).spawn().ok()
+        print("  playing {under} all along")
+    }
+    time.sleep_blocking(1500)
+    print("  {if native.echo_cancelled() { "the microphone is heard through Voice Processing I/O" } else { "the microphone is heard plainly" }}")
+    v.speak(LONG_REPLY)
+    // The voice comes in once Pilot has been speaking for a moment, mid-sentence.
+    const asked = time.now_ms()
+    while native.speaking_ms() < 1500.0 && time.now_ms() - asked < 15000 {
+        time.sleep_blocking(20)
+    }
+    const at = time.now_ms()
+    var talker: process.Child? = None
+    if voice != "none" {
+        // A voice in the room: mixed into the microphone, as it is once Pilot's own voice and
+        // the Mac's sound are taken out (played on the speakers, it would be the Mac's sound).
+        _ = native.mix_wav(voice)?
+        print("  +0 ms: {voice} spoken over Pilot")
+    }
+    var stopped: i64 = -1
+    while time.now_ms() - at < 12000 {
+        const h = v.heard(100) ?? continue
+        const ms = time.now_ms() - at
+        if h.kind == "duck" {
+            print("  +{ms} ms: Pilot's voice lowered")
+        } else if h.kind == "barge" {
+            stopped = ms
+            print("  +{ms} ms: Pilot stopped speaking")
+        } else if h.kind == "final" {
+            print("  +{ms} ms: heard \"{h.text}\" (voice {h.voice})")
+        } else if h.kind == "ignored" {
+            print("  +{ms} ms: left out \"{h.text}\", not your voice ({h.voice})")
+        }
+    }
+    for c in [background, talker] {
+        if const child = c {
+            _ = child.kill()
+        }
+    }
+    v.stop()
+    print(if stopped >= 0 { "Stopped {stopped} ms after the voice began." } else if voice == "none" { "Not stopped: right, with no one speaking over it." } else { "Not stopped." })
+    return
+}
+
+/// Plays each recording in `dir` that has its words beside it (`name.wav` and `name.txt`) to
+/// the built-in voice, one after another as a call would hear them, and counts how many
+/// come back right: for trying the voice on your own voice, accent and room.
+@blocking
+fn voice_check_folder(mut v: Voice, dir: str): Result<void> {
+    var names = fs.list_dir(dir)?
+    names.sort()
+    var tried = 0
+    var right = 0
+    var slow: i64 = 0
+    for n in names {
+        if !n.ends_with(".wav") {
+            continue
+        }
+        const base = n[0..n.len - 4]
+        const want = (fs.read_text("{dir}/{base}.txt") ?? continue).trim().copy()
+        native.wait_quiet(5000)
+        // Listening first, then the recording: given before, it would be read and dropped
+        // while nothing listens, at computer speed.
+        v.begin(8000)
+        time.sleep_blocking(200)
+        native.feed_silence(300)
+        _ = native.feed_wav("{dir}/{n}")?
+        native.feed_silence(1500)
+        const at = time.now_ms()
+        var text = String.new()
+        while true {
+            const h = v.heard(60000) ?? break
+            if h.kind == "final" {
+                text = h.text.copy()
+                break
+            }
+            if h.kind == "nothing" || h.kind == "error" {
+                break
+            }
+        }
+        const ms = time.now_ms() - at
+        if ms > slow {
+            slow = ms
+        }
+        tried += 1
+        const ok = same_words(text, want)
+        if ok {
+            right += 1
+        }
+        print("  {if ok { "ok  " } else { "MISS" }} {base}: \"{text}\"{if ok { "" } else { " (said: \"{want}\")" }}")
+    }
+    v.stop()
+    if tried == 0 {
+        return error("{dir} has no recordings with their words beside them (name.wav and name.txt)")
+    }
+    print("\n{right} of {tried} heard right ({right * 100 / tried}%); the slowest took {slow} ms after the speech ended")
+    return
+}
+
+/// Whether two transcripts have the same words, without case or punctuation.
+fn same_words(a: str, b: str): bool {
+    return words_only(a) == words_only(b)
+}
+
+fn words_only(t: str): String {
+    var out = String.new()
+    for ch in t.to_lower().chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == ' ' {
+            out.push_char(ch)
+        }
+    }
+    return out.split(" ").filter((w) => w.len > 0).to_list().join(" ")
+}
+
+// ---- The tour: the agent on a made-up Mac, with plans written beforehand.
+
+fn show(o: Outcome) {
+    const text = match o {
+        Finished(said) => if said.len > 0 { "finished: {said}" } else { "finished" }
+        Asked(q) => "asked: {q}"
+        Declined(step) => "declined: {step}"
+        Failed(why) => "failed: {why}"
+        Ignored => "ignored: not said to Pilot"
+        Interrupted(said) => "interrupted: {said}"
+    }
+    print("  => {text}\n")
+}
+
+@blocking
+fn tour() {
+    print("Run `scripts/uni run . --listen` on a Mac to talk to it. A tour, on a made-up Mac:\n")
+    const plans: List<String> = [
+        // "search the web for uni lang": the model's whole plan, streamed; `expect` finds the
+        // page still loading and waits for it.
+        "<think>\nSafari is open.\n</think>\nkey cmd+l\ntype e4 \"uni lang\"\nkey return\nexpect \"uni lang - Search\"\nsay \"Here are the results.\"\ndone\n",
+        // "open the github one": a link by its text; the model guessed at the page, wrongly,
+        // so it is told what changed on the screen and asked again.
+        "click \"GitHub\"\nexpect \"Pull requests\"\n",
+        "say \"It's open.\"\ndone\n",
+        // "send my reply to Ana": the model asks first, as it is told to.
+        "confirm \"Send the reply to ana@example.com?\"\nclick e4\ndone\n",
+        // "send it": the model forgets to ask, and the guard asks instead.
+        "click e4\nexpect \"Inbox\"\nsay \"Sent.\"\ndone\n",
+        // "where is Ana's mail": the model shows it on screen rather than opening it.
+        "show e2 \"Ana\"\npoint e2 \"Here\"\nsay \"It's the top one, circled.\"\ndone\n",
+    ]
+    var a = Agent { desktop: Box.new(Desk {}), brain: Box.new(Script { plans: plans }), person: Box.new(Listener { answers: [false, true] }) }
+    for command in ["Open Safari", "search the web for uni lang", "open the github one", "Search the web for uni lang, please", "open mail", "send my reply to Ana", "send it", "where is Ana's mail"] {
+        print("> {command}")
+        const o = a.run(command)
+        show(o)
+    }
+    print("Saved commands:")
+    for command, steps in a.macros.saved {
+        print("  {command}: {steps.join("; ")}")
+    }
+}
+
+/// Reads the screen `n` times, one a second, and prints how long each read took and what it
+/// found: the cost every command pays for a look that isn't already live.
+@blocking
+fn look_check(n: i64, every: i64 = 1000): Result<void> {
+    if !Mac.allowed() {
+        return error("Pilot isn't allowed to use Accessibility yet")
+    }
+    var m = Mac {}
+    native.watch_screen()
+    for i in 0..n {
+        const start = time.now_ms()
+        const s = m.look()?
+        var busy: List<String> = []
+        for nd in s.nodes {
+            if nd.busy {
+                busy.push(nd.path.copy())
+            }
+        }
+        print("look {i + 1}: {time.now_ms() - start} ms, {s.app} / {s.window}, {s.nodes.len} elements, {native.screen_changes()} changes (quiet {native.screen_quiet_ms()} ms, {native.pages_loaded()} loaded){if busy.len > 0 { ", busy: {busy.join("; ")}" } else { "" }}")
+        time.sleep_blocking(every)
+    }
+}

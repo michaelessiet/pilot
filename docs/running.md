@@ -1,0 +1,106 @@
+# Running Pilot
+
+What the [README](../README.md)'s quick start leaves out: the model servers, each way to run Pilot, the
+voice, and what to look at when something goes wrong.
+
+## The model's server
+
+Pilot asks a model on your Mac for its plans, over OpenAI's chat API. Pick the server and the model in
+Settings › Model. Pilot lists the server's models and loads the one you pick.
+
+| Server | Address | Notes |
+|---|---|---|
+| Built-in | `127.0.0.1:8090` | Pilot's own MLX server ([`assets/pilot_mlx_server.py`](../assets/pilot_mlx_server.py)), started by Pilot. It needs a Python with `mlx-lm` and `mlx-vlm`; see below |
+| LM Studio | `127.0.0.1:1234` | The default in a new settings file. Open LM Studio once by hand and start its server (Developer tab) |
+| oMLX | `127.0.0.1:8000` | What Pilot is mostly tested with. Pilot reads its key from `~/.omlx/settings.json` |
+| Splash | `127.0.0.1:8001` | Pilot starts it (`splash serve`) with the model you pick |
+| Any other | your choice | `server_kind = "openai"` and `server = "http://…/v1"` in the settings file |
+
+A Python for the built-in server:
+
+```sh
+python3 -m venv ~/.pilot/mlx-venv
+~/.pilot/mlx-venv/bin/pip install -U mlx-lm mlx-vlm
+```
+
+What that server says while it loads is in `~/.pilot/mlx-server.log`.
+
+Pilot is developed with Qwen4-35B-A3B in 4 bits, on a Mac with 64 GB of memory. That model has taken up to
+33 GB there. A smaller model speaks the same plan language, but how well one plans has not been measured;
+Settings › Model library says whether a model fits your Mac's memory.
+
+Planning with Claude or Codex instead is described in
+[features.md](features.md#frontier-models-claude-and-codex).
+
+## Settings and permissions
+
+```sh
+scripts/uni run . --check
+```
+
+`--check` says what is missing, lists the server's models, and ends with `Ready.` or what to fix. The first
+run writes `~/Library/Application Support/Pilot/settings.toml`, with a comment on every setting; Settings in
+the app changes the same file.
+
+Run from a terminal, macOS gives the permissions to the terminal, so Accessibility is turned on for
+Terminal, iTerm or Ghostty, which then has to be quit and opened again. Pilot.app asks for itself.
+
+## Ways to run it
+
+| Command | What it does |
+|---|---|
+| `scripts/uni run .` | A tour on a made-up Mac with a scripted model. Needs no permission and no model, and runs on Linux |
+| `scripts/uni run . --menu-bar` | Pilot in the menu bar, as Pilot.app runs |
+| `scripts/uni run . --once "open the downloads folder"` | One typed command |
+| `scripts/uni run . --dry-run --once "open a new tab"` | Reads the screen and asks the model, but only prints what it would do |
+| `scripts/uni run . --listen` | Talk at the terminal |
+| `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in |
+| `scripts/uni run . --bench` | Times each model server with Pilot's prompts (`--bench pilot,omlx` for only those) |
+| `scripts/uni run . --look-check 5` | Reads the screen five times and times each read |
+| `scripts/uni run . --voice-check command.wav` | Plays a recording to the voice and says what it heard |
+
+Start with `--dry-run`. It is the safest way to see what a model makes of your screen.
+
+## The voice
+
+The first time it starts, the voice downloads
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)'s library and its models from that project's GitHub
+releases, about 1.8 GB, into `~/.pilot/voice` (`voice_dir` changes where). Nothing needs installing. Pilot.app
+and the voice kit are for Apple silicon: the kit has no library for Intel Macs.
+
+A recording makes a repeatable check, without a call:
+
+```sh
+say -o /tmp/command.wav --data-format=LEI16@16000 "Open Slack and go to my messages"
+scripts/uni run . --voice-check /tmp/command.wav
+```
+
+`--voice-check` takes a folder too: recordings, each with its words beside it (`command.wav` and
+`command.txt`), and it counts how many were heard right.
+
+Over the first commands of a call Pilot learns your voice, and then leaves other voices alone
+(`know_my_voice`). If it learned the wrong one, use Settings › Voice › Forget my voice.
+
+## Building the app
+
+```sh
+scripts/uni build --release --app .   # Pilot.app, signed ad hoc
+scripts/release                       # Pilot.app and Pilot.dmg, signed with one identity
+```
+
+An ad hoc signature is a hash of the build, so macOS takes each new build for a new app, and you grant
+Accessibility and Screen Recording again. `scripts/release` signs with an identity that stays the same: your
+own (`PILOT_SIGN` or a `.pilot-sign` file), the one Apple Development identity in your keychain, or, when you
+have none, a self-signed certificate that it makes in your login keychain. No paid Apple account is needed.
+macOS may ask for the keychain's password while it does this; that is yours to type.
+
+Neither build is notarized, so a copy sent to another Mac is stopped by Gatekeeper.
+
+## When something goes wrong
+
+`~/.pilot/pilot.log` has each command as heard, the model's whole answer, each step, what failed and why, and
+the timing. It keeps about 2 MB. **It holds what you said and what was on your screen**, so read it before
+you paste any of it into an issue.
+
+To start clean, quit Pilot and move `~/.pilot` and `~/Library/Application Support/Pilot` out of the way. The
+voice models are in `~/.pilot/voice`; keep that folder to avoid downloading them again.

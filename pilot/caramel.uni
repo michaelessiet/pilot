@@ -1,0 +1,285 @@
+// Caramel-2, Pilot's other voice (naklecha/caramel-2, MLX): `assets/pilot_caramel.py`, run with
+// the Python that Settings, Models set up for it, keeps the model loaded and makes each sentence
+// into sound a piece at a time; the pieces are played by the voice engine in Pilot (`pv_play`),
+// as Kokoro's sentences are, so that talking over Pilot and taking its voice back out of the
+// microphone work as they do for Kokoro. It speaks English only.
+//
+// A copy of a `Caramel` is the same process: its pipes and its round are shared.
+@experimental import assets
+import encoding
+import fs
+import json
+import os
+import process
+import time
+
+extern fn pv_play(samples: *f64, n: i64, rate: i32, id: i64, first: i32, last: i32)
+
+/// Where Settings, Models puts it, and the Python made for it there.
+@blocking
+pub fn home(): String {
+    return "{os.home() ?? "/tmp"}/.pilot/models/tts/caramel-2"
+}
+
+/// Whether its files, and the Python made for it, are in `dir`.
+@blocking
+pub fn downloaded(dir: str): bool {
+    for f in FILES {
+        if !fs.exists("{dir}/{f}") {
+            return false
+        }
+    }
+    return fs.exists(python_in(dir))
+}
+
+pub fn python_in(dir: str): String {
+    return "{dir}/.venv/bin/python"
+}
+
+/// Its two voices.
+pub const VOICES: [str; 2] = ["caramel-2-female", "caramel-2-male"]
+
+/// The files a download of it holds, which it can't run without.
+pub const FILES: [str; 6] = ["config.json", "tokenizer.json", "model.safetensors", "vocoder.safetensors", "voices.safetensors", "caramel.py"]
+
+pub struct Caramel {
+    /// The Python with its packages, and the folder with its files.
+    pub python: String
+    pub dir: String
+    child: process.Child? = None
+    /// Raised by each hush: what is still coming for an earlier round isn't played.
+    round: Atomic<i64> = Atomic.new(0)
+    alive: Atomic<bool> = Atomic.new(false)
+    ready: Atomic<bool> = Atomic.new(false)
+    /// How long it took to load, and why it stopped, when it did.
+    load_ms: Atomic<i64> = Atomic.new(0)
+    failed: Channel<String> = Channel<String>.new()
+    /// What goes to the process, written by a thread of its own, so a hush never waits.
+    outbox: Channel<String> = Channel<String>.new()
+    /// For the log: how long the latest sentence took to its first sound, in milliseconds.
+    pub first_ms: Atomic<i64> = Atomic.new(-1)
+
+    /// Starts the process and waits, up to `wait_ms`, until the model is loaded and warm.
+    @blocking
+    pub fn start(mut self, wait_ms: i64 = 120000): Result<void> {
+        if !fs.exists(self.python) {
+            return error("there is no Python for Caramel-2 at {self.python}")
+        }
+        for f in FILES {
+            if !fs.exists("{self.dir}/{f}") {
+                return error("Caramel-2 isn't downloaded: {self.dir}/{f} is missing")
+            }
+        }
+        const script = "{self.dir}/pilot_caramel.py"
+        fs.write_text(script, assets.text("pilot_caramel.py")?)?
+        var cmd = process.command(self.python, ["-I", script, self.dir])
+        cmd = cmd.stdin(Piped)
+        cmd = cmd.stdout(Piped)
+        cmd = cmd.stderr(Null)
+        const child = cmd.spawn()?
+        const out = child.stdout.copy()
+        const input = child.stdin.copy()
+        const outbox = self.outbox
+        _ = spawn(() => write_lines(input, outbox))
+        self.child = Some(child)
+        self.alive.store(true)
+        const round = self.round
+        const alive = self.alive
+        const ready = self.ready
+        const load_ms = self.load_ms
+        const failed = self.failed
+        const first_ms = self.first_ms
+        _ = spawn(() => read_sound(out, round, alive, ready, load_ms, failed, first_ms))
+        const until = time.now_ms() + wait_ms
+        while time.now_ms() < until {
+            if self.ready.load() {
+                return
+            }
+            if const why = self.failed.try_receive() {
+                self.stop()
+                return error(why)
+            }
+            if !self.alive.load() {
+                return error("Caramel-2 stopped while it loaded")
+            }
+            time.sleep_blocking(100)
+        }
+        self.stop()
+        return error("Caramel-2 took longer than {wait_ms / 1000} s to load")
+    }
+
+    /// How long it took to load, in milliseconds.
+    pub fn loaded_in(self): i64 {
+        return self.load_ms.load()
+    }
+
+    pub fn running(self): bool {
+        return self.alive.load() && self.ready.load()
+    }
+
+    /// Makes `text` into sound in `voice`, played as part of say `id`, after what was asked
+    /// before it.
+    @blocking
+    pub fn say(self, text: str, voice: str, id: i64, first: bool, last: bool): Result<void> {
+        if !self.running() {
+            return error("Caramel-2 isn't running")
+        }
+        var o = json.object()
+        o.set("say", json.text(text))
+        o.set("id", json.int(id))
+        o.set("round", json.int(self.round.load()))
+        o.set("voice", json.text(voice_of(voice)))
+        // How the say starts and ends travel in its id's pieces: the first piece of a first
+        // sentence starts it, the last piece of a last one ends it.
+        o.set("first", json.boolean(first))
+        o.set("last", json.boolean(last))
+        self.send(o)
+        return
+    }
+
+    /// Stops at once: what is being made, and what was asked, isn't played.
+    pub fn hush(self) {
+        const r = self.round.load() + 1
+        self.round.store(r)
+        var o = json.object()
+        o.set("hush", json.int(r))
+        self.send(o)
+    }
+
+    @blocking
+    pub fn stop(mut self) {
+        if const c = self.child {
+            var o = json.object()
+            o.set("quit", json.boolean(true))
+            self.send(o)
+            time.sleep_blocking(100)
+            self.outbox.close()
+            _ = c.terminate_blocking(grace_ms: 1500)
+        }
+        self.child = None
+        self.alive.store(false)
+        self.ready.store(false)
+    }
+
+    fn send(self, o: json.Value) {
+        if self.child != None {
+            self.outbox.send(o.to_json())
+        }
+    }
+}
+
+/// One of its voices: `voice` when it is one, else the first.
+pub fn voice_of(voice: str): String {
+    for v in VOICES {
+        if v == voice {
+            return v.copy()
+        }
+    }
+    return VOICES[0].copy()
+}
+
+/// 16-bit little-endian samples as numbers from -1 to 1.
+pub fn samples_of(pcm: [u8]): List<f64> {
+    var out: List<f64> = []
+    var i = 0
+    while i + 1 < pcm.len {
+        var v = (pcm[i] as i64) | ((pcm[i + 1] as i64) << 8)
+        if v >= 32768 {
+            v -= 65536
+        }
+        out.push(v as f64 / 32768.0)
+        i += 2
+    }
+    return out
+}
+
+/// Writes what is sent to the process, a line each, until the box is closed.
+@blocking
+fn write_lines(input: process.Pipe, outbox: Channel<String>) {
+    var pipe = input.copy()
+    while const line = outbox.receive_blocking() {
+        if !pipe.write_blocking("{line}\n").is_ok() {
+            break
+        }
+    }
+    pipe.close()
+}
+
+/// Reads the process's lines until it ends: `ready`, errors, and each sentence's pieces, played
+/// unless a hush came after it was asked for.
+@blocking
+fn read_sound(out: process.Pipe, round: Atomic<i64>, alive: Atomic<bool>, ready: Atomic<bool>, load_ms: Atomic<i64>, failed: Channel<String>, first_ms: Atomic<i64>) {
+    var pending = String.new()
+    var rate = 48000
+    // Per say: whether its first piece has been played (so the next isn't its first), and
+    // what the asked-for sentence said of its start and end. The process answers in order.
+    var started = false
+    while true {
+        const bytes = out.read_blocking() ?? break
+        if bytes.len == 0 {
+            break
+        }
+        pending.push(String.from_utf8_lossy(bytes))
+        while const nl = pending.find("\n") {
+            const line = pending[0..nl].copy()
+            pending = pending[nl + 1..pending.len].copy()
+            const v = json.parse(line).ok() ?? continue
+            if const why = v.get("error").as_text() {
+                if !ready.load() {
+                    failed.send(why.copy())
+                }
+                continue
+            }
+            if v.get("ready").as_bool() ?? false {
+                rate = v.get("rate").as_int() ?? 48000
+                load_ms.store(v.get("load_ms").as_int() ?? 0)
+                ready.store(true)
+                continue
+            }
+            const id = v.get("id").as_int() ?? continue
+            const r = v.get("round").as_int() ?? 0
+            const end = v.get("end").as_bool() ?? false
+            const first = v.get("first").as_bool() ?? true
+            const last = v.get("last").as_bool() ?? true
+            if end {
+                first_ms.store(v.get("first_ms").as_int() ?? -1)
+            }
+            if r < round.load() {
+                started = false
+                continue
+            }
+            var s: List<f64> = if end { [] } else { samples_of(encoding.base64_decode(v.get("pcm").as_text() ?? "").ok() ?? []) }
+            // An empty last piece still ends the say, so Pilot knows it was said.
+            if s.len == 0 && !end {
+                continue
+            }
+            const is_first = first && !started
+            const is_last = last && end
+            unsafe {
+                if s.len > 0 {
+                    pv_play(&s[0], s.len, rate as i32, id, if is_first { 1 } else { 0 }, if is_last { 1 } else { 0 })
+                } else {
+                    var none = [0.0]
+                    pv_play(&none[0], 0, rate as i32, id, if is_first { 1 } else { 0 }, if is_last { 1 } else { 0 })
+                }
+            }
+            started = !end
+        }
+    }
+    alive.store(false)
+    ready.store(false)
+}
+
+test "16-bit samples are read as numbers from -1 to 1" {
+    const s = samples_of([0, 0, 255, 127, 0, 128, 255, 255])
+    assert s.len == 4
+    assert s[0] == 0.0
+    assert s[1] > 0.999 && s[1] < 1.0
+    assert s[2] == -1.0
+    assert s[3] < 0.0 && s[3] > -0.0001
+}
+
+test "a voice that isn't Caramel's is its first" {
+    assert voice_of("caramel-2-male") == "caramel-2-male"
+    assert voice_of("af_heart") == "caramel-2-female"
+}

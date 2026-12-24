@@ -1,0 +1,213 @@
+// Pilot from your phone: a small page served on your own network that sends Pilot a command,
+// shows what it is doing and what it said, and stops it. Off until you switch it on in
+// Settings › Remote. The page's address carries a key made on this Mac, and nothing is
+// served without it; the connection is plain HTTP, so it is for a network you trust.
+// Questions Pilot asks before it sends, deletes or pays are still answered on the Mac: the
+// phone shows that one is waiting, and can't say yes.
+
+import crypto
+import encoding
+import http
+import json
+import process
+
+/// What the page shows: what Pilot is doing, the chat, its last messages (each a line of
+/// JSON, `history.Entry`'s), and what is waiting for an answer on the Mac.
+pub struct Shown {
+    pub phase: String = "Ready"
+    pub chat: String = ""
+    pub doing: String = ""
+    pub reply: String = ""
+    pub asking: String = ""
+    pub messages: List<String> = []
+}
+
+/// What the page asked for: `send` (a command, in `text`) or `stop`.
+pub struct Asked {
+    pub kind: String
+    pub text: String = ""
+}
+
+/// A new key for the page's address.
+pub fn new_key(): String {
+    return encoding.hex(crypto.random_bytes(12))
+}
+
+/// This Mac's address on the network, for the page's link; `localhost` when it has none.
+@blocking
+pub fn address(): String {
+    for port in ["en0", "en1"] {
+        if const o = process.command("ipconfig", ["getifaddr", port]).timeout_ms(3000).output_blocking().ok() {
+            const a = o.text().trim().copy()
+            if a.len > 0 {
+                return a
+            }
+        }
+    }
+    return "localhost".copy()
+}
+
+pub fn link(host: str, port: i64, key: str): String {
+    return "http://{host}:{port}/{key}/"
+}
+
+fn state_json(s: Shown): json.Value {
+    var o = json.object()
+    o.set("phase", json.text(s.phase))
+    o.set("chat", json.text(s.chat))
+    o.set("doing", json.text(s.doing))
+    o.set("reply", json.text(s.reply))
+    o.set("asking", json.text(s.asking))
+    var m = json.array()
+    for line in s.messages {
+        if const v = json.parse(line).ok() {
+            m.push(v)
+        }
+    }
+    o.set("messages", m)
+    return o
+}
+
+/// Answers one request: the page at `/<key>/`, what Pilot is doing at `/<key>/state`, and a
+/// command or a stop posted to `/<key>/send` and `/<key>/stop`. Anything without the key
+/// gets nothing.
+pub fn answer(req: http.Request, key: str, shown: Mutex<Shown>, asked: Channel<Asked>): http.Response {
+    const parts = req.path().split("/").to_list()
+    // "/key/what": an empty part first.
+    if parts.len < 2 || key.len == 0 || !crypto.equal(parts[1].bytes().to_list(), key.bytes().to_list()) {
+        return http.text(404, "Not found")
+    }
+    const what = if parts.len > 2 { parts[2].copy() } else { String.new() }
+    if req.method == "GET" && what.len == 0 {
+        var r = http.html(200, PAGE)
+        r.set_header("cache-control", "no-store")
+        return r
+    }
+    if req.method == "GET" && what == "state" {
+        var r = http.json(200, state_json(shown.lock().copy()))
+        r.set_header("cache-control", "no-store")
+        return r
+    }
+    if req.method == "POST" && what == "send" {
+        const text = (req.json().ok()?.get("text").as_text() ?? "").trim().copy()
+        if text.len == 0 || text.len > 4000 {
+            return http.text(400, "Nothing to send")
+        }
+        asked.send(Asked { kind: "send", text: text })
+        return http.text(200, "ok")
+    }
+    if req.method == "POST" && what == "stop" {
+        asked.send(Asked { kind: "stop" })
+        return http.text(200, "ok")
+    }
+    return http.text(404, "Not found")
+}
+
+/// Serves the page until `server` is stopped.
+@blocking
+pub fn serve(server: http.Server, key: str, shown: Mutex<Shown>, asked: Channel<Asked>) {
+    const k = key.copy()
+    _ = server.run_blocking((req) => answer(req, k, shown, asked))
+}
+
+/// Starts listening on `port` (0 for any free one).
+pub fn listen(port: i64): Result<http.Server> {
+    return http.listen(port, config: http.Config { max_body: 65536, max_connections: 16 })
+}
+
+const PAGE = """
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pilot</title>
+<style>
+:root \{ color-scheme: light dark; --bg:#f5f5f7; --card:#fff; --fg:#1d1d1f; --mute:#6e6e73; --acc:#c8643f; --line:#d2d2d7 \}
+@media (prefers-color-scheme: dark) \{ :root \{ --bg:#161618; --card:#232326; --fg:#f2f2f4; --mute:#9a9aa1; --line:#3a3a3f \} \}
+* \{ box-sizing: border-box \}
+body \{ margin:0; font:16px/1.45 -apple-system, system-ui, sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100dvh \}
+header \{ padding:14px 16px 10px; display:flex; align-items:center; gap:10px; border-bottom:1px solid var(--line) \}
+.orb \{ width:14px; height:14px; border-radius:50%; background:var(--acc) \}
+.busy .orb \{ animation:pulse 1s infinite alternate \}
+@keyframes pulse \{ to \{ opacity:.35 \} \}
+h1 \{ font-size:17px; margin:0; flex:1 \}
+#phase \{ color:var(--mute); font-size:13px \}
+main \{ flex:1; overflow:auto; padding:14px 14px 4px; display:flex; flex-direction:column; gap:10px \}
+.you \{ align-self:flex-end; background:var(--acc); color:#fff; padding:8px 12px; border-radius:16px; max-width:85% \}
+.pilot \{ align-self:flex-start; background:var(--card); padding:8px 12px; border-radius:16px; max-width:92%; white-space:pre-wrap; overflow-wrap:anywhere \}
+.bad \{ border:1px solid #e5484d \}
+.note \{ color:var(--mute); font-size:13px; align-self:center; text-align:center \}
+.ask \{ border:1px solid #f5a524; background:var(--card); padding:10px 12px; border-radius:14px \}
+form \{ display:flex; gap:8px; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); border-top:1px solid var(--line) \}
+input \{ flex:1; font:inherit; padding:10px 14px; border-radius:20px; border:1px solid var(--line); background:var(--card); color:var(--fg) \}
+button \{ font:inherit; border:0; border-radius:20px; padding:10px 16px; background:var(--acc); color:#fff \}
+button.stop \{ background:#e5484d \}
+</style></head>
+<body>
+<header><div class="orb"></div><h1 id="chat">Pilot</h1><span id="phase">Ready</span></header>
+<main id="log"></main>
+<form id="f"><input id="t" placeholder="Message Pilot" autocomplete="off" enterkeyhint="send"><button id="go">Send</button></form>
+<script>
+const log = document.getElementById('log'), t = document.getElementById('t'), go = document.getElementById('go');
+let last = '', busy = false;
+function el(cls, text) \{ const d = document.createElement('div'); d.className = cls; d.textContent = text; return d; \}
+async function load() \{
+  try \{
+    const s = await (await fetch('state', \{cache: 'no-store'\})).json();
+    busy = s.phase !== 'Ready' && s.phase !== 'Finished' && s.phase !== 'Failed';
+    document.body.className = busy ? 'busy' : '';
+    document.getElementById('chat').textContent = s.chat && s.chat !== 'Main' ? s.chat : 'Pilot';
+    document.getElementById('phase').textContent = s.phase;
+    go.textContent = busy ? 'Stop' : 'Send'; go.className = busy ? 'stop' : '';
+    const shape = JSON.stringify(s);
+    if (shape === last) return;
+    last = shape;
+    log.textContent = '';
+    for (const m of s.messages) \{
+      if (m.said) log.appendChild(el('you', m.said));
+      log.appendChild(el('pilot' + (m.ok === false ? ' bad' : ''), m.answer || 'Done.'));
+    \}
+    if (busy && s.doing) log.appendChild(el('you', s.doing));
+    if (busy && s.reply) log.appendChild(el('pilot', s.reply));
+    if (s.asking) log.appendChild(el('ask', s.asking + '\n\nAnswer this on your Mac.'));
+    if (!s.messages.length && !busy) log.appendChild(el('note', 'Send Pilot something to do on your Mac.'));
+    log.scrollTop = log.scrollHeight;
+  \} catch (e) \{ document.getElementById('phase').textContent = 'Not reachable'; \}
+\}
+document.getElementById('f').addEventListener('submit', async (e) => \{
+  e.preventDefault();
+  if (busy) \{ await fetch('stop', \{method: 'POST'\}); \}
+  else if (t.value.trim()) \{ await fetch('send', \{method: 'POST', headers: \{'content-type': 'application/json'\}, body: JSON.stringify(\{text: t.value\})\}); t.value = ''; \}
+  load();
+\});
+load(); setInterval(load, 1500);
+</script>
+</body></html>
+"""
+
+fn request(method: str, target: str, body: str = ""): http.Request {
+    return http.Request { method: method.copy(), target: target.copy(), body: body.bytes().to_list() }
+}
+
+test "the page is served only with its key, and takes a command and a stop" {
+    const shown = Mutex.new(Shown { phase: "Working", chat: "Trip", doing: "find flights", messages: ["\{\"said\": \"hi\", \"answer\": \"Hello.\", \"ok\": true\}".copy(), "not json".copy()] })
+    const asked = Channel<Asked>.new()
+    const key = new_key()
+    assert key.len == 24 && new_key() != key
+    assert answer(request("GET", "/"), key, shown, asked).status == 404
+    assert answer(request("GET", "/wrong/state"), key, shown, asked).status == 404
+    assert answer(request("GET", "//state"), "", shown, asked).status == 404
+    const page = answer(request("GET", "/{key}/"), key, shown, asked)
+    assert page.status == 200 && page.text().contains("Message Pilot")
+    const state = answer(request("GET", "/{key}/state?x=1"), key, shown, asked)
+    assert state.status == 200
+    const v = json.parse(state.text()).ok() ?? return
+    assert v.get("phase").as_text() == Some("Working".copy()) && v.items_of("messages").len == 1
+    assert answer(request("POST", "/{key}/send", "\{\"text\": \" open mail \"\}"), key, shown, asked).status == 200
+    assert answer(request("POST", "/{key}/send", "\{\"text\": \"\"\}"), key, shown, asked).status == 400
+    assert answer(request("POST", "/{key}/stop"), key, shown, asked).status == 200
+    assert answer(request("POST", "/{key}/answer"), key, shown, asked).status == 404
+    const first = asked.try_receive() ?? return
+    assert first.kind == "send" && first.text == "open mail"
+    assert (asked.try_receive() ?? return).kind == "stop"
+    assert link("10.0.0.5", 8765, "abc") == "http://10.0.0.5:8765/abc/"
+}

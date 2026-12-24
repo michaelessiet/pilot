@@ -1,0 +1,364 @@
+// A command line split into the commands the shell would run, for `guard`, which has to know
+// what is a program, what is only its text ("echo 'move it to the trash'") and what is run
+// inside something else (`$(...)`, a heredoc given to `sh`). It reads what people and models
+// write; it doesn't expand variables or files, and it isn't a whole shell.
+
+/// One command of a line.
+pub struct Command {
+    /// The program and its arguments, the quotes taken off: `rm "a b"` is `rm`, `a b`. A
+    /// `$(...)` stays in its word as it was written.
+    pub words: List<String> = []
+    /// The files it writes from the start (`> f`, `&> f`, `>| f`; not `>> f`).
+    pub writes: List<String> = []
+    /// The command lines run inside it: `$(...)`, `` `...` ``, `<(...)`.
+    pub inner: List<String> = []
+    /// The text it reads, when the line holds it: a heredoc or a here-string.
+    pub input: String? = None
+    /// Whether it reads what the command before it prints.
+    pub piped: bool = false
+}
+
+/// A heredoc whose text hasn't come yet: the command it is for (its place in the list), the
+/// word that ends it, and whether `$(...)` in its text is run.
+struct Waiting {
+    at: i64
+    word: String
+    runs: bool
+}
+
+/// The commands of `line`, in order; `None` when a quote or a bracket in it never closes.
+pub fn commands(line: str): List<Command>? {
+    const chars = line.chars().to_list()
+    var out: List<Command> = []
+    var cmd = Command {}
+    var word = String.new()
+    // Whether a word has begun (it may be empty: `""`), and whether any of it was quoted.
+    var begun = false
+    var quoted = false
+    // What the next word is, after a redirect: "write", "skip", "here" or "heredoc".
+    var next = String.new()
+    var waiting: List<Waiting> = []
+    var i = 0
+    while i < chars.len {
+        const c = chars[i]
+        const after = if i + 1 < chars.len { chars[i + 1] } else { '\n' }
+        if c == '\\' {
+            // A line that goes on, or the next character as it is.
+            if i + 1 < chars.len && after != '\n' {
+                word.push_char(after)
+                begun = true
+                quoted = true
+            }
+            i += 2
+            continue
+        }
+        if c == '\'' {
+            i += 1
+            while i < chars.len && chars[i] != '\'' {
+                word.push_char(chars[i])
+                i += 1
+            }
+            if i >= chars.len {
+                return None
+            }
+            begun = true
+            quoted = true
+            i += 1
+            continue
+        }
+        if c == '"' {
+            i += 1
+            while i < chars.len && chars[i] != '"' {
+                if chars[i] == '\\' && i + 1 < chars.len {
+                    const e = chars[i + 1]
+                    if e != '"' && e != '\\' && e != '$' && e != '`' {
+                        word.push_char('\\')
+                    }
+                    word.push_char(e)
+                    i += 2
+                    continue
+                }
+                if chars[i] == '`' || (chars[i] == '$' && i + 1 < chars.len && chars[i + 1] == '(') {
+                    const end = closing(chars, i)?
+                    keep_inner(chars, i, end, mut cmd, mut word)
+                    i = end + 1
+                    continue
+                }
+                word.push_char(chars[i])
+                i += 1
+            }
+            if i >= chars.len {
+                return None
+            }
+            begun = true
+            quoted = true
+            i += 1
+            continue
+        }
+        if c == '`' || ((c == '$' || c == '<' || c == '>') && after == '(') {
+            const end = closing(chars, i)?
+            keep_inner(chars, i, end, mut cmd, mut word)
+            begun = true
+            i = end + 1
+            continue
+        }
+        if c == '$' && after == '\'' {
+            i += 1
+            continue
+        }
+        if c == '#' && !begun {
+            while i < chars.len && chars[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            end_word(mut cmd, mut word, mut begun, mut quoted, mut next, mut waiting, out.len)
+            i += 1
+            continue
+        }
+        if c == '>' || c == '<' || (c == '&' && after == '>') {
+            // The number just before says which output goes (2>).
+            if begun && !quoted && is_number(word) {
+                word.clear()
+                begun = false
+            }
+            end_word(mut cmd, mut word, mut begun, mut quoted, mut next, mut waiting, out.len)
+            if c == '&' {
+                i += 1
+            }
+            var j = i + 1
+            if c == '<' {
+                if j + 1 < chars.len && chars[j] == '<' && chars[j + 1] == '<' {
+                    next = "here".copy()
+                    i = j + 2
+                } else if j < chars.len && chars[j] == '<' {
+                    next = "heredoc".copy()
+                    j += 1
+                    if j < chars.len && chars[j] == '-' {
+                        j += 1
+                    }
+                    i = j
+                } else {
+                    next = "skip".copy()
+                    i = j
+                }
+                continue
+            }
+            if j < chars.len && chars[j] == '>' {
+                next = "skip".copy()
+                i = j + 1
+            } else if j < chars.len && chars[j] == '&' {
+                // `2>&1` is an output, not a file.
+                next = "skip".copy()
+                i = j + 1
+            } else {
+                next = "write".copy()
+                i = if j < chars.len && chars[j] == '|' { j + 1 } else { j }
+            }
+            continue
+        }
+        if (c == '{' || c == '}') && !begun && (after == ' ' || after == '\n' || after == ';' || after == ')') {
+            // A group's bracket, a word of its own; `{}` and `{a,b}` are plain words.
+            i += 1
+            continue
+        }
+        if c == '\n' || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' {
+            end_word(mut cmd, mut word, mut begun, mut quoted, mut next, mut waiting, out.len)
+            const double = after == c && (c == '|' || c == '&')
+            end_command(mut out, mut cmd, c == '|' && !double)
+            i += if double || (c == '|' && after == '&') { 2 } else { 1 }
+            if c == '\n' && waiting.len > 0 {
+                i = read_heredocs(chars, i, mut out, waiting)
+                waiting.clear()
+            }
+            continue
+        }
+        word.push_char(c)
+        begun = true
+        i += 1
+    }
+    end_word(mut cmd, mut word, mut begun, mut quoted, mut next, mut waiting, out.len)
+    end_command(mut out, mut cmd, false)
+    return out
+}
+
+fn end_word(mut cmd: Command, mut word: String, mut begun: bool, mut quoted: bool, mut next: String, mut waiting: List<Waiting>, at: i64) {
+    if !begun {
+        return
+    }
+    if next == "write" {
+        cmd.writes.push(word.copy())
+    } else if next == "here" {
+        cmd.input = Some(word.copy())
+    } else if next == "heredoc" {
+        cmd.input = Some(String.new())
+        waiting.push(Waiting { at: at, word: word.copy(), runs: !quoted })
+    } else if next != "skip" {
+        cmd.words.push(word.copy())
+    }
+    next.clear()
+    word.clear()
+    begun = false
+    quoted = false
+}
+
+fn end_command(mut out: List<Command>, mut cmd: Command, pipes: bool) {
+    if cmd.words.len > 0 || cmd.writes.len > 0 || cmd.inner.len > 0 || cmd.input != None {
+        out.push(cmd.copy())
+    }
+    cmd = Command { piped: pipes }
+}
+
+/// Reads the texts of the heredocs waiting, from the line at `from`; where the line goes on.
+fn read_heredocs(chars: [char], from: i64, mut out: List<Command>, waiting: [Waiting]): i64 {
+    var i = from
+    for w in waiting {
+        var text = String.new()
+        while i < chars.len {
+            var line = String.new()
+            while i < chars.len && chars[i] != '\n' {
+                line.push_char(chars[i])
+                i += 1
+            }
+            i += 1
+            if line.trim() == w.word {
+                break
+            }
+            text.push(line)
+            text.push("\n")
+        }
+        if w.at < out.len {
+            if w.runs {
+                for t in substitutions(text) {
+                    out[w.at].inner.push(t.copy())
+                }
+            }
+            out[w.at].input = Some(text)
+        }
+    }
+    return if i < chars.len { i } else { chars.len }
+}
+
+/// The command lines in the `$(...)` and backquotes of a text.
+fn substitutions(text: str): List<String> {
+    const chars = text.chars().to_list()
+    var out: List<String> = []
+    var i = 0
+    while i < chars.len {
+        if chars[i] == '\\' {
+            i += 2
+            continue
+        }
+        if chars[i] == '`' || (chars[i] == '$' && i + 1 < chars.len && chars[i + 1] == '(') {
+            const end = closing(chars, i) ?? break
+            out.push(inside(chars, i, end))
+            i = end
+        }
+        i += 1
+    }
+    return out
+}
+
+/// Where what opens at `at` (a backquote, or the first character of `$(`, `<(` or `>(`)
+/// closes; `None` when it doesn't.
+fn closing(chars: [char], at: i64): i64? {
+    if chars[at] == '`' {
+        for i in at + 1..chars.len {
+            if chars[i] == '`' && chars[i - 1] != '\\' {
+                return i
+            }
+        }
+        return None
+    }
+    var depth = 0
+    var i = at + 1
+    while i < chars.len {
+        const c = chars[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '\'' || c == '"' {
+            var j = i + 1
+            while j < chars.len && chars[j] != c {
+                j += if c == '"' && chars[j] == '\\' { 2 } else { 1 }
+            }
+            i = j + 1
+            continue
+        }
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+fn inside(chars: [char], at: i64, end: i64): String {
+    var out = String.new()
+    const from = if chars[at] == '`' { at + 1 } else { at + 2 }
+    for i in from..end {
+        out.push_char(chars[i])
+    }
+    return out
+}
+
+fn keep_inner(chars: [char], at: i64, end: i64, mut cmd: Command, mut word: String) {
+    cmd.inner.push(inside(chars, at, end))
+    for i in at..end + 1 {
+        word.push_char(chars[i])
+    }
+}
+
+fn is_number(s: str): bool {
+    for b in s.bytes() {
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    return s.len > 0
+}
+
+/// The words of each command, for a test: "rm a | sort".
+fn shown(line: str): String {
+    const cs = commands(line) ?? return "None".copy()
+    var out: List<String> = []
+    for c in cs {
+        out.push("{if c.piped { "| " } else { "" }}{c.words.join("·")}")
+    }
+    return out.join(" ; ")
+}
+
+test "a command line is split as the shell splits it" {
+    assert shown("cd ~/x && rm -rf \"my build\"; ls") == "cd·~/x ; rm·-rf·my build ; ls"
+    assert shown("echo 'a; b | c' | sort -u") == "echo·a; b | c ; | sort·-u"
+    assert shown("r\\m a r''m") == "rm·a·rm"
+    assert shown("find . -name '*.x' -exec mv \{\} /tmp \\; # done") == "find·.·-name·*.x·-exec·mv·\{\}·/tmp·;"
+    assert shown("(cd a; \{ ls; \})") == "cd·a ; ls"
+    assert shown("a \\\n b\nc") == "a·b ; c"
+    assert shown("echo \"it's \\\"ok\\\"\"") == "echo·it's \"ok\""
+    assert shown("echo 'open") == "None" && shown("echo $(ls") == "None"
+}
+
+test "redirects aren't words, and the files written are told" {
+    const c = commands("make 2>&1 >out.txt 2>> log <in &")!
+    assert c.len == 1 && c[0].words == ["make"] && c[0].writes == ["out.txt"]
+    assert commands("ls &> all.txt")! [0].writes == ["all.txt"]
+    assert commands("sort 2>| f")! [0].words == ["sort"]
+}
+
+test "what is run inside a command, and the text given to it" {
+    const c = commands("echo \"$(rm a) `ls`\" '$(no)' <(cat b)")!
+    assert c[0].inner == ["rm a", "ls", "cat b"]
+    const h = commands("python3 - <<'PY' | sort\nprint(1)\nprint(2)\nPY\nls")!
+    assert h.len == 3 && h[0].input == Some("print(1)\nprint(2)\n".copy()) && h[1].piped && h[2].words == ["ls"]
+    assert commands("sh <<< 'rm a'")! [0].input == Some("rm a".copy())
+    assert commands("cat <<EOF\n$(rm b)\nEOF")! [0].inner == ["rm b"]
+    assert commands("cat <<'EOF'\n$(rm b)\nEOF")! [0].inner.len == 0
+}

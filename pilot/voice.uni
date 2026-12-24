@@ -1,0 +1,701 @@
+// Voice in and out, with programs that run on the Mac and send nothing anywhere.
+//
+// Live, the quick way: the voice engine in Pilot itself (`pilot/engine.uni`), on sherpa-onnx's
+// C library (`native/pilot_voice.c`), with its models downloaded the first time (`pilot/kit.uni`).
+// It keeps them loaded and the microphone open during a call, hears as the user speaks
+// (Parakeet, with Silero to tell when a turn ends, about half a second after the last word),
+// hears the whole turn again with Qwen3-ASR told the names to expect, and speaks with Kokoro a
+// sentence at a time, starting with the first; talking over it stops it. With
+// `voice_engine = "python"`, the same engine runs in Python with mlx-audio instead
+// (`pilot/speech.uni`), which needs `~/.pilot/venv` (see the README).
+//
+// Otherwise, the old way:
+//
+// - in: SoX's `rec` records from the microphone, starting when speech starts and stopping
+//   after a moment of silence; whisper.cpp turns it into text, either `whisper-cli` run on
+//   the recording, or, quicker since the model stays loaded, a `whisper-server` already
+//   running, which is sent the recording over HTTP on this Mac.
+// - out: Kokoro, a small, natural-sounding voice model, run with mlx-audio, which starts
+//   speaking while the rest of the reply is still being made; or, quicker still since the
+//   model stays loaded, an `mlx_audio.server` already running. When neither is there,
+//   macOS's own `say`.
+//
+// `brew install sox whisper-cpp` installs the first two programs; the whisper model is a
+// file of its own, and mlx-audio a Python package (see the README).
+import fs
+import http
+import json
+import process
+import time
+import pilot.engine
+import pilot.kit
+import pilot.kit.{Progress}
+import pilot.native
+import pilot.caramel
+import pilot.speech
+import pilot.speech.{Heard, Speech}
+
+pub struct Voice {
+    /// Who speaks: `kokoro`, falling back to `say` when mlx-audio isn't installed, or `say`.
+    pub speech: String = "kokoro"
+    /// mlx-audio's program, the Kokoro model, and its voice: the voice's first letter is its
+    /// accent (`a` American, `b` British).
+    pub kokoro: String = "mlx_audio.tts.generate"
+    pub kokoro_model: String = "mlx-community/Kokoro-82M-bf16"
+    pub kokoro_voice: String = "af_heart"
+    pub kokoro_speed: f64 = 1.0
+    /// Caramel-2's voice, for `speech = "caramel"` (the live voice only).
+    pub caramel_voice: String = "caramel-2-female"
+    /// A running `mlx_audio.server`, such as `http://127.0.0.1:8880`; when set, it is used
+    /// instead of starting mlx-audio for each reply.
+    pub kokoro_server: String = ""
+    /// Where a reply from the server goes before it is played.
+    pub reply_file: String = "/tmp/pilot-reply.wav"
+    /// `say -v`: a voice from System Settings, Spoken Content; empty for the system's.
+    pub voice: String = ""
+    /// `say -r`: words a minute; 0 for the system's.
+    pub rate: i64 = 0
+    /// Whether to speak at all; with false, replies are only shown.
+    pub speaks: bool = true
+    /// The recorder, and how long the silence is that ends a command, in seconds.
+    pub recorder: String = "rec"
+    pub silence: String = "1.0"
+    /// The longest command, in seconds.
+    pub longest: i64 = 20
+    /// whisper.cpp: the program, and its model file (`ggml-*.bin`).
+    pub whisper: String = "whisper-cli"
+    pub model: String = ""
+    /// A running `whisper-server`, such as `http://127.0.0.1:8178`; when set, it is used
+    /// instead of `whisper-cli`.
+    pub server: String = ""
+    pub language: String = "en"
+    /// Where the recording goes.
+    pub file: String = "/tmp/pilot-command.wav"
+    /// Live voice: whether to use it when it can be, the Python with mlx-audio (empty to look
+    /// in `~/.pilot/venv`), the hearing model, how much silence ends a turn, whether talking
+    /// over Pilot stops it, and whether a soft tick says a turn was heard.
+    pub live: bool = true
+    /// Which runs it: `native`, in Pilot with sherpa-onnx, falling back to `python` (mlx-audio)
+    /// when it can't start; and where the native voice's models are (empty: `~/.pilot/voice`).
+    pub live_engine: String = "auto"
+    pub voice_dir: String = ""
+    /// Which model writes the words as they are said: `parakeet` or `nemotron` (empty: the kit's
+    /// default, Parakeet).
+    pub live_words: String = ""
+    /// Whether the native voice learns the user's voice and ignores others.
+    pub speaker: bool = true
+    /// The built-in voice hears only recordings fed to it, not the microphone (`--voice-check`).
+    pub feed_only: bool = false
+    pub python: String = ""
+    pub stt_model: String = "mlx-community/parakeet-tdt-0.6b-v2"
+    pub final_stt_model: String = "mlx-community/Qwen3-ASR-1.7B-8bit"
+    /// The names to expect in what is said: apps, names on the screen. Given to the live
+    /// voice's careful model, and to whisper.cpp as its prompt.
+    pub words: List<String> = []
+    pub end_ms: i64 = 700
+    pub barge: bool = true
+    pub chime: bool = true
+    /// Where the voice process's script is written.
+    pub dir: String = "/tmp"
+    /// The live voice, once started; copies of this `Voice` share it.
+    engine: Speech? = None
+    /// Why the built-in voice wasn't used, when mlx-audio's was.
+    fallback: String = ""
+    speaking: process.Child? = None
+    /// Whether Kokoro can be used, once known.
+    kokoro_ok: bool? = None
+
+    /// Starts the live voice, when it is asked for: models load (the first time, the native
+    /// voice's download, and `progress` is told how it goes). An error says why not; the old
+    /// way is used then.
+    @blocking
+    pub fn start_live(mut self, progress: fn(Progress)): Result<void> {
+        if !self.live || self.engine != None {
+            return
+        }
+        // "auto": the mlx-audio voice when its Python is on this Mac, as it hears better
+        // (Qwen3-ASR 1.7B on the GPU, against the built-in voice's 0.6B on the CPU); the built-in
+        // one otherwise, or when that one won't start.
+        if self.live_engine == "auto" && speech.find_python(self.python).len > 0 {
+            match self.start_python() {
+                Ok(_) => return
+                Err(e) => {
+                    self.start_native(progress)?
+                    self.fallback = "mlx-audio's voice didn't start ({e.message}), so the built-in one is used"
+                    return
+                }
+            }
+        }
+        if self.live_engine != "python" {
+            match self.start_native(progress) {
+                Ok(_) => return
+                Err(e) => {
+                    const python = speech.find_python(self.python)
+                    if python.len == 0 {
+                        return e
+                    }
+                    self.start_python()?
+                    self.fallback = "the built-in voice didn't start ({e.message}), so mlx-audio's is used"
+                    return
+                }
+            }
+        }
+        return self.start_python()
+    }
+
+    /// The voice engine in Pilot, on its own thread, downloading what it needs first.
+    @blocking
+    fn start_native(mut self, progress: fn(Progress)): Result<void> {
+        const k = kit.kit(self.voice_dir, self.live_words)
+        if !k.ready() {
+            kit.fetch(k, progress)?
+        }
+        const cd = caramel.home()
+        const s = engine.Settings { end_ms: self.end_ms, barge: self.barge, chime: self.chime, voice: self.kokoro_voice.copy(), speed: self.kokoro_speed, speech: self.speech.copy(), caramel_dir: cd.copy(), caramel_python: caramel.python_in(cd), caramel_voice: self.caramel_voice.copy(), speaker: self.speaker, feed_only: self.feed_only, voiceprint: k.voiceprint() }
+        var sp = Speech { python: "", dir: self.dir.copy(), voice: self.kokoro_voice.copy(), speed: self.kokoro_speed, end_ms: self.end_ms, barge: self.barge, chime: self.chime }
+        const inbox = Channel<String>.new()
+        const sink = sp.sink()
+        const to_engine = inbox
+        _ = spawn(() => native.serve(k, s, sink, to_engine))
+        sp.attach(inbox, 120000)?
+        self.engine = Some(sp)
+        return
+    }
+
+    @blocking
+    fn start_python(mut self): Result<void> {
+        const python = speech.find_python(self.python)
+        if python.len == 0 {
+            return error("no Python with mlx-audio: make ~/.pilot/venv as the README says, or set voice_python")
+        }
+        var sp = Speech { python: python, dir: self.dir.copy(), stt: self.stt_model.copy(), final_stt: self.final_stt_model.copy(), language: self.language.copy(), tts: self.kokoro_model.copy(), voice: self.kokoro_voice.copy(), speed: self.kokoro_speed, end_ms: self.end_ms, barge: self.barge, chime: self.chime }
+        sp.start()?
+        self.engine = Some(sp)
+        return
+    }
+
+    /// The names to expect in what is said next.
+    @blocking
+    pub fn expect_words(mut self, words: [String]) {
+        self.words.clear()
+        for w in words {
+            self.words.push(w.copy())
+        }
+        if const sp = self.engine {
+            sp.expect_words(words)
+        }
+    }
+
+    /// What the live voice worked around while it loaded; `""` when nothing.
+    pub fn live_note(self): String {
+        if const sp = self.engine {
+            if self.fallback.len > 0 {
+                return if sp.loaded_note.len > 0 { "{self.fallback}; {sp.loaded_note}" } else { self.fallback.copy() }
+            }
+            return sp.loaded_note.copy()
+        }
+        return ""
+    }
+
+    /// Live only: stops hearing, as when a call ends.
+    @blocking
+    pub fn cancel(self) {
+        if const sp = self.engine {
+            sp.cancel()
+        }
+    }
+
+    /// Live only: the call ended, so hearing stops and the microphone closes until the next.
+    @blocking
+    pub fn end_call(self) {
+        if const sp = self.engine {
+            sp.cancel()
+            sp.close_mic()
+        }
+    }
+
+    /// Ends the live voice's process.
+    @blocking
+    pub fn stop(mut self) {
+        if const sp = self.engine {
+            var e = sp.copy()
+            e.stop()
+        }
+        self.engine = None
+    }
+
+    /// Starts the live voice again when it has stopped; true when it was started again.
+    @blocking
+    pub fn restart_live(mut self): bool {
+        if !self.live || self.is_live() {
+            return false
+        }
+        self.stop()
+        return self.start_live((p: Progress) => {}).is_ok()
+    }
+
+    /// Whether the live voice is running.
+    pub fn is_live(self): bool {
+        if const sp = self.engine {
+            return sp.running()
+        }
+        return false
+    }
+
+    /// Milliseconds from the end of the last command heard live to Pilot's first sound after
+    /// it; 0 when not known.
+    pub fn answer_ms(self): i64 {
+        if const sp = self.engine {
+            return sp.answer_ms()
+        }
+        return 0
+    }
+
+    /// When the last command heard live ended, by `time.now_ms`; 0 when not known.
+    pub fn turn_end(self): i64 {
+        if const sp = self.engine {
+            return sp.turn_end()
+        }
+        return 0
+    }
+
+    /// Says `text`. With `cut`, anything still being said stops first; without, it is said
+    /// after. With `wait`, returns once it is said (or the user talks over it).
+    @blocking
+    pub fn speak(mut self, text: str, wait: bool = false, cut: bool = true) {
+        if self.is_live() {
+            const sp = self.engine ?? return
+            if cut {
+                sp.hush()
+            }
+            if !self.speaks || text.trim().len == 0 {
+                return
+            }
+            const id = sp.say(text)
+            if wait {
+                const barges = sp.barges()
+                const until = time.now_ms() + 120000
+                while !sp.said(id) && sp.barges() == barges && sp.running() && time.now_ms() < until {
+                    time.sleep_blocking(20)
+                }
+            }
+            return
+        }
+        if cut {
+            self.hush()
+        } else if const c = self.speaking {
+            // Said after what is being said: wait for it.
+            var child = c.copy()
+            _ = child.wait_blocking()
+            self.speaking = None
+        }
+        if !self.speaks || text.trim().len == 0 {
+            return
+        }
+        if self.uses_kokoro() {
+            match self.kokoro_command(text) {
+                Ok(cmd) => {
+                    if self.run(cmd, wait) {
+                        return
+                    }
+                }
+                Err(_) => {}
+            }
+            // Kokoro failed: `say` from now on.
+            self.kokoro_ok = Some(false)
+        }
+        var cmd = process.command("say", [])
+        if self.voice.len > 0 {
+            cmd = cmd.arg("-v")
+            cmd = cmd.arg(self.voice)
+        }
+        if self.rate > 0 {
+            cmd = cmd.arg("-r")
+            cmd = cmd.arg("{self.rate}")
+        }
+        cmd = cmd.arg(text)
+        _ = self.run(cmd, wait)
+    }
+
+    /// Whether replies are spoken by Kokoro: asked for, and mlx-audio is installed or its
+    /// server set.
+    @blocking
+    pub fn uses_kokoro(mut self): bool {
+        if self.speech != "kokoro" {
+            return false
+        }
+        if const known = self.kokoro_ok {
+            return known
+        }
+        const ok = self.kokoro_server.len > 0 || installed(self.kokoro)
+        self.kokoro_ok = Some(ok)
+        return ok
+    }
+
+    /// The command that says `text` with Kokoro: mlx-audio, streaming, which plays as it
+    /// goes; or, with a server, `afplay` on what the server made.
+    @blocking
+    fn kokoro_command(self, text: str): Result<process.Command> {
+        if self.kokoro_server.len > 0 {
+            var body = json.object()
+            body.set("model", json.text(self.kokoro_model))
+            body.set("input", json.text(text))
+            body.set("voice", json.text(self.kokoro_voice))
+            body.set("speed", json.number(self.kokoro_speed))
+            body.set("lang_code", json.text(accent(self.kokoro_voice)))
+            body.set("response_format", json.text("wav"))
+            var h = Map<String, String>.new()
+            h["content-type"] = "application/json"
+            const r = http.send_blocking("POST", "{self.kokoro_server}/v1/audio/speech", h, body.to_json().bytes().to_list())?
+            if !r.is_success() {
+                return error("mlx-audio answered {r.status}")
+            }
+            fs.write_bytes(self.reply_file, r.body)?
+            return process.command("afplay", [self.reply_file])
+        }
+        var cmd = process.command(self.kokoro, ["--model"])
+        cmd = cmd.arg(self.kokoro_model)
+        cmd = cmd.arg("--voice")
+        cmd = cmd.arg(self.kokoro_voice)
+        cmd = cmd.arg("--lang_code")
+        cmd = cmd.arg(accent(self.kokoro_voice))
+        cmd = cmd.arg("--speed")
+        cmd = cmd.arg("{self.kokoro_speed}")
+        cmd = cmd.arg("--stream")
+        cmd = cmd.arg("--text")
+        cmd = cmd.arg(text)
+        return cmd
+    }
+
+    /// Starts `cmd` quietly, and waits for it with `wait`; whether it started (and, waited
+    /// for, worked).
+    @blocking
+    fn run(mut self, cmd: process.Command, wait: bool): bool {
+        var c = cmd.copy().stdout(Null)
+        c = c.stderr(Null)
+        match c.spawn() {
+            Ok(child) => {
+                if wait {
+                    var w = child
+                    match w.wait_blocking() {
+                        Ok(st) => return st.is_success()
+                        Err(_) => return false
+                    }
+                }
+                self.speaking = Some(child)
+                return true
+            }
+            Err(_) => return false
+        }
+    }
+
+    /// Stops what is being said.
+    @blocking
+    pub fn hush(mut self) {
+        if const sp = self.engine {
+            sp.hush()
+        }
+        if const c = self.speaking {
+            var child = c.copy()
+            _ = child.kill()
+            _ = child.wait_blocking()
+        }
+        self.speaking = None
+    }
+
+    /// Hears a command, from when speech starts to a moment of silence, and gives what was
+    /// said; `""` when nothing was.
+    @blocking
+    pub fn listen(mut self): Result<String> {
+        return self.hear(60000, (part) => {})
+    }
+
+    /// Live only: starts hearing a command, waiting up to `wait_ms` for speech to start; what
+    /// is heard comes from `heard`.
+    @blocking
+    pub fn begin(self, wait_ms: i64) {
+        if const sp = self.engine {
+            sp.listen(wait_ms)
+        }
+    }
+
+    /// Live only: listens while Pilot works, so that the user can speak over it.
+    @blocking
+    pub fn watch(self) {
+        if const sp = self.engine {
+            sp.watch()
+        }
+    }
+
+    /// Live only: what was heard, without waiting.
+    pub fn heard_now(self): Heard? {
+        if const sp = self.engine {
+            return sp.heard_now()
+        }
+        return None
+    }
+
+    /// Live only: the last turn was the user's, so the voice process learns their voice.
+    @blocking
+    pub fn mine(self) {
+        if const sp = self.engine {
+            sp.mine()
+        }
+    }
+
+    /// Speaks in Kokoro's voice `voice` from now on, live or not.
+    @blocking
+    pub fn set_voice(mut self, voice: str) {
+        self.kokoro_voice = voice.copy()
+        if const sp = self.engine {
+            sp.set_voice(voice)
+        }
+    }
+
+    /// Live only: forgets the user's voice.
+    @blocking
+    pub fn forget_voice(self) {
+        if const sp = self.engine {
+            sp.forget_voice()
+        }
+    }
+
+    /// Live only: the next thing heard (`start`, `partial`, `final`, `nothing`, `barge`,
+    /// `error`), waiting up to `wait_ms`.
+    @blocking
+    pub fn heard(self, wait_ms: i64): Heard? {
+        if const sp = self.engine {
+            return sp.next(wait_ms)
+        }
+        return None
+    }
+
+    /// `listen`, waiting up to `wait_ms` for speech to start, and giving the words so far to
+    /// `partial` as they are heard (live only).
+    @blocking
+    pub fn hear(mut self, wait_ms: i64, partial: fn(str)): Result<String> {
+        if self.is_live() {
+            const sp = self.engine ?? return ""
+            sp.listen(wait_ms)
+            // Waiting for speech to start, and for the turn to end once it has.
+            var started = false
+            while true {
+                const h = sp.next(if started { 35000 } else { wait_ms + 60000 }) ?? return ""
+                if h.kind == "final" {
+                    return h.text.copy()
+                }
+                if h.kind == "nothing" {
+                    return ""
+                }
+                if h.kind == "error" {
+                    return error("the live voice: {h.text}")
+                }
+                if h.kind == "start" || h.kind == "barge" {
+                    started = true
+                }
+                if h.kind == "partial" {
+                    partial(h.text)
+                }
+            }
+            return ""
+        }
+        self.hush()
+        _ = fs.remove(self.file)
+        var rec = process.command(self.recorder, [])
+        for a in ["-q", "-c", "1", "-r", "16000", "-b", "16"] {
+            rec = rec.arg(a)
+        }
+        rec = rec.arg(self.file)
+        for a in ["silence", "1", "0.1", "1%", "1"] {
+            rec = rec.arg(a)
+        }
+        rec = rec.arg(self.silence)
+        for a in ["1%", "trim", "0"] {
+            rec = rec.arg(a)
+        }
+        rec = rec.arg("{self.longest}")
+        rec = rec.timeout_ms((self.longest + 10) * 1000)
+        match rec.output_blocking() {
+            Ok(o) => {
+                if !o.status.is_success() {
+                    return error("{self.recorder} could not record: {o.error_text().trim()}")
+                }
+            }
+            Err(e) => {
+                if !process.is_timeout(e) {
+                    return error("{self.recorder} could not record ({e.message}); is SoX installed? brew install sox")
+                }
+            }
+        }
+        if !fs.exists(self.file) {
+            return ""
+        }
+        return self.transcribe(self.file)
+    }
+
+    /// The text of a recording.
+    @blocking
+    pub fn transcribe(self, file: str): Result<String> {
+        if self.server.len > 0 {
+            return clean(self.ask_server(file)?)
+        }
+        if self.model.len == 0 {
+            return error("no whisper.cpp model is set: put its path in the settings as whisper_model")
+        }
+        var cmd = process.command(self.whisper, ["-m"])
+        cmd = cmd.arg(self.model)
+        // Five beams, and the names to expect as the prompt: whisper spells names it was
+        // given the way they were given.
+        for a in ["-f", file, "-nt", "-np", "-bs", "5", "-l"] {
+            cmd = cmd.arg(a)
+        }
+        cmd = cmd.arg(self.language)
+        if self.words.len > 0 {
+            cmd = cmd.arg("--prompt")
+            cmd = cmd.arg(prompt(self.words))
+        }
+        cmd = cmd.timeout_ms(60000)
+        const o = cmd.output_blocking()?
+        if !o.status.is_success() {
+            return error("{self.whisper} failed: {o.error_text().trim()}")
+        }
+        return clean(o.text())
+    }
+
+    /// Sends a recording to `whisper-server`'s `/inference`, as a form with the file in it.
+    @blocking
+    fn ask_server(self, file: str): Result<String> {
+        const wav = fs.read_bytes(file)?
+        const boundary = "pilot-{time.now_ms()}"
+        var body: List<u8> = []
+        body.extend("--{boundary}\r\ncontent-disposition: form-data; name=\"file\"; filename=\"command.wav\"\r\ncontent-type: audio/wav\r\n\r\n".bytes().to_list())
+        body.extend(wav)
+        body.extend("\r\n--{boundary}\r\ncontent-disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{boundary}\r\ncontent-disposition: form-data; name=\"language\"\r\n\r\n{self.language}\r\n".bytes().to_list())
+        if self.words.len > 0 {
+            body.extend("--{boundary}\r\ncontent-disposition: form-data; name=\"prompt\"\r\n\r\n{prompt(self.words)}\r\n".bytes().to_list())
+        }
+        body.extend("--{boundary}--\r\n".bytes().to_list())
+        var h = Map<String, String>.new()
+        h["content-type"] = "multipart/form-data; boundary={boundary}"
+        const r = http.send_blocking("POST", "{self.server}/inference", h, body)?
+        if !r.is_success() {
+            return error("whisper-server answered {r.status}: {r.text()}")
+        }
+        return r.json()?.get("text").as_text() ?? ""
+    }
+}
+
+/// The names to expect, as a prompt for whisper: "Slack, Luis José, Messages." Whisper reads
+/// at most 224 tokens of prompt, so the first names, which matter most, are kept.
+pub fn prompt(words: [String]): String {
+    var out = String.new()
+    for w in words {
+        if out.len + w.len > 600 {
+            break
+        }
+        if out.len > 0 {
+            out.push(", ")
+        }
+        out.push(w)
+    }
+    if out.len > 0 {
+        out.push(".")
+    }
+    return out
+}
+
+/// Whether `program` is on the PATH.
+@blocking
+pub fn installed(program: str): bool {
+    match process.command("/bin/sh", ["-c", "command -v \"$0\" >/dev/null", program]).output_blocking() {
+        Ok(o) => return o.status.is_success()
+        Err(_) => return false
+    }
+}
+
+/// The accent of a Kokoro voice, its first letter: `a` for `af_heart`.
+pub fn accent(voice: str): String {
+    return if voice.len > 0 { voice[0..1].copy() } else { "a" }
+}
+
+/// A transcript without whisper's marks for what was not speech (`[BLANK_AUDIO]`,
+/// `(wind blowing)`), on one line.
+pub fn clean(text: str): String {
+    var out = String.new()
+    var depth = 0
+    for ch in text.chars() {
+        if ch == '[' || ch == '(' {
+            depth += 1
+        } else if (ch == ']' || ch == ')') && depth > 0 {
+            depth -= 1
+        } else if depth == 0 {
+            out.push_char(if ch == '\n' || ch == '\r' || ch == '\t' { ' ' } else { ch })
+        }
+    }
+    var words: List<String> = []
+    for w in out.split(" ") {
+        if w.len > 0 {
+            words.push(w.copy())
+        }
+    }
+    return words.join(" ")
+}
+
+/// Whether an answer is a yes: "yes", "yeah", "sure", "go ahead", "do it", "okay", "confirm".
+pub fn is_yes(answer: str): bool {
+    const a = clean(answer).to_lower()
+    for no in ["no", "nope", "don't", "do not", "stop", "cancel", "wait"] {
+        if a == no || a.starts_with("{no} ") || a.starts_with("{no},") || a.starts_with("{no}.") {
+            return false
+        }
+    }
+    for yes in ["yes", "yeah", "yep", "yup", "sure", "go ahead", "do it", "okay", "ok", "confirm", "please do", "send it", "correct"] {
+        if a == yes || a.starts_with("{yes} ") || a.starts_with("{yes},") || a.starts_with("{yes}.") || a.starts_with("{yes}!") {
+            return true
+        }
+    }
+    return false
+}
+
+test "whisper's marks for silence and noise are left out" {
+    assert clean(" [BLANK_AUDIO]\n") == ""
+    assert clean(" Open Safari. (keyboard clicking)\n") == "Open Safari."
+}
+
+test "a Kokoro voice's first letter is its accent" {
+    assert accent("af_heart") == "a"
+    assert accent("bm_george") == "b"
+    assert accent("") == "a"
+}
+
+test "with say asked for, Kokoro is not used" {
+    var v = Voice { speech: "say" }
+    assert !v.uses_kokoro()
+    var k = Voice { kokoro: "pilot-no-such-program" }
+    assert !k.uses_kokoro()
+    var s = Voice { kokoro_server: "http://127.0.0.1:8880" }
+    assert s.uses_kokoro()
+}
+
+test "only a clear yes is a yes" {
+    assert is_yes("Yes.")
+    assert is_yes("yeah, send it")
+    assert is_yes("Go ahead")
+    assert !is_yes("No, wait")
+    assert !is_yes("")
+    assert !is_yes("yesterday's file")
+    assert !is_yes("what?")
+}
+
+test "whisper's prompt is the names, the first ones kept" {
+    const few: List<String> = ["Slack", "Luis José", "Messages"]
+    assert prompt(few) == "Slack, Luis José, Messages."
+    const none: List<String> = []
+    assert prompt(none) == ""
+    var many: List<String> = []
+    for i in 0..400 {
+        many.push("Name {i}")
+    }
+    const p = prompt(many)
+    assert p.starts_with("Name 0, Name 1") && p.len < 620
+}

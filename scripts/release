@@ -1,0 +1,90 @@
+#!/bin/sh
+# Builds Pilot.app for release and its disk image, Pilot.dmg, signed with one identity that stays
+# the same from build to build:
+#   scripts/release              Pilot.app and Pilot.dmg in the project folder
+#   UNI=path/to/uni scripts/release   with another uni compiler than the pinned one
+#
+# macOS keeps Accessibility and Screen Recording for an app by its signature's designated
+# requirement. An ad-hoc signature is a hash of that build, so each build was a new app to it
+# and lost both; a certificate's requirement (its bundle ID and the certificate's name) is the
+# same every build, so they stay.
+#
+# The identity, the first of:
+#   PILOT_SIGN                   a code-signing identity's name or SHA-1, as `security
+#                                find-identity -v -p codesigning` lists them
+#   .pilot-sign                  the same, on one line, in the project folder (not checked in)
+#   an Apple Development one     when the keychain has exactly one
+#   "Pilot Local Signing"        a self-signed certificate, made in the login keychain the first
+#                                time when there is none of the above (macOS may ask for the
+#                                keychain's password; that's yours to answer)
+#
+# The hardened runtime stays off: Pilot loads sherpa-onnx, downloaded on first use, which it
+# would refuse, and a development certificate can't be notarized anyway.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+local_name="Pilot Local Signing"
+
+identities() {
+    security find-identity -v -p codesigning | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"$/\1/p'
+}
+
+# A self-signed certificate for code signing, its key kept in the login keychain.
+make_local() {
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    cat > "$tmp/cert.cnf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $local_name
+[ext]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+EOF
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$tmp/cert.cnf" \
+        -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2> /dev/null
+    pass=$(openssl rand -hex 16)
+    openssl pkcs12 -export -legacy -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$local_name" \
+        -out "$tmp/cert.p12" -passout "pass:$pass" 2> /dev/null \
+        || openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$local_name" \
+            -out "$tmp/cert.p12" -passout "pass:$pass"
+    security import "$tmp/cert.p12" -k "$HOME/Library/Keychains/login.keychain-db" -P "$pass" -T /usr/bin/codesign
+    echo "scripts/release: made \"$local_name\" in the login keychain" >&2
+}
+
+pick() {
+    if [ -n "${PILOT_SIGN:-}" ]; then
+        echo "$PILOT_SIGN"
+        return
+    fi
+    if [ -s "$root/.pilot-sign" ]; then
+        head -n 1 "$root/.pilot-sign"
+        return
+    fi
+    dev=$(identities | grep '^Apple Development: ' || true)
+    if [ -n "$dev" ] && [ "$(echo "$dev" | wc -l)" -eq 1 ]; then
+        echo "$dev"
+        return
+    fi
+    if [ -n "$dev" ]; then
+        echo "scripts/release: the keychain has more than one Apple Development identity; put the one to use in .pilot-sign (or PILOT_SIGN):" >&2
+        echo "$dev" | sed 's/^/  /' >&2
+        exit 1
+    fi
+    # Asked for by name, not among the valid identities: `find-identity -v` leaves out a
+    # self-signed certificate nobody has marked as trusted, and each build would make another.
+    security find-certificate -c "$local_name" "$HOME/Library/Keychains/login.keychain-db" > /dev/null 2>&1 || make_local
+    echo "$local_name"
+}
+
+id=$(pick)
+echo "scripts/release: signing with \"$id\"" >&2
+cd "$root"
+rm -rf Pilot.app Pilot.dmg
+# The hardened runtime is off through `uni.toml` ([app.macos] hardened_runtime = false).
+"${UNI:-$root/scripts/uni}" build --release --app --dmg --sign "$id" .
+codesign --verify --strict Pilot.app
+codesign -d -r- Pilot.app 2>&1 | sed -n 's/^designated => /scripts\/release: designated requirement: /p' >&2

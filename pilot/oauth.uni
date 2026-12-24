@@ -1,0 +1,414 @@
+// Signing in to a connector on the web, as the Model Context Protocol asks (OAuth 2.1): the
+// server says where its sign-in is (protected resource metadata), Pilot finds that sign-in's
+// addresses (authorization server metadata), registers itself there when it may
+// (dynamic client registration) or uses the client the user made for it (Slack and Google
+// don't let apps register themselves), and opens the sign-in in the browser with PKCE. The
+// browser comes back to Pilot on this Mac (`REDIRECT`), and the code it brings is traded for
+// tokens, which `connectors` keeps in the keychain and refreshes.
+import crypto
+import encoding
+import http
+import json
+import net
+import time
+import url
+
+/// Where the browser comes back to after a sign-in: a port on this Mac only Pilot listens on,
+/// the same every time, since sign-ins check it against the address registered. A client the
+/// user makes (Slack's, Google's) needs this address added to it.
+pub const PORT: i64 = 33418
+pub const REDIRECT = "http://127.0.0.1:33418/callback"
+
+/// A sign-in's addresses, from its metadata.
+pub struct Server {
+    pub issuer: String = ""
+    pub authorize: String = ""
+    pub token: String = ""
+    pub register: String = ""
+    /// How the token address wants a client to prove itself: `none`, `client_secret_post`,
+    /// `client_secret_basic`.
+    pub auth_methods: List<String> = []
+}
+
+/// Pilot as the sign-in knows it: registered there by itself, or made by the user.
+pub struct Client {
+    pub id: String
+    pub secret: String = ""
+}
+
+/// What a sign-in gives: the token sent with each message, and the one that gets a new token
+/// when it runs out.
+pub struct Tokens {
+    pub access: String = ""
+    pub refresh: String = ""
+    /// When `access` runs out, in milliseconds since 1970; 0 for never said.
+    pub expires_ms: i64 = 0
+
+    pub fn to_json(self): String {
+        var o = json.object()
+        o.set("access", json.text(self.access))
+        o.set("refresh", json.text(self.refresh))
+        o.set("expires_ms", json.int(self.expires_ms))
+        return o.to_json()
+    }
+
+    /// Whether `access` has run out, or will within a minute.
+    pub fn stale(self, now_ms: i64): bool {
+        return self.expires_ms > 0 && now_ms > self.expires_ms - 60000
+    }
+}
+
+pub fn tokens_of(text: str): Tokens? {
+    const o = json.parse(text).ok()?
+    return Tokens { access: o.get("access").as_text() ?? "", refresh: o.get("refresh").as_text() ?? "", expires_ms: o.get("expires_ms").as_int() ?? 0 }
+}
+
+/// Where a server signs in, found from the server's address and what it said when it turned
+/// Pilot away (`challenge`, its `WWW-Authenticate` header): its sign-in's addresses, the
+/// scopes to ask for, and the server as the sign-in names it (`resource`).
+pub struct Found {
+    pub server: Server
+    pub scope: String = ""
+    pub resource: String = ""
+}
+
+@blocking
+pub fn discover(resource: str, challenge: str): Result<Found> {
+    const u = url.parse(resource)?
+    const origin = origin_of(u)
+    var found = Found { server: Server {}, resource: canonical(resource) }
+    found.scope = param(challenge, "scope") ?? ""
+    // Where the sign-in is: the header says, or the well-known place does.
+    var meta: json.Value? = None
+    var tries: List<String> = []
+    if const m = param(challenge, "resource_metadata") {
+        tries.push(m)
+    }
+    if u.path.len > 1 {
+        tries.push("{origin}/.well-known/oauth-protected-resource{u.path}")
+    }
+    tries.push("{origin}/.well-known/oauth-protected-resource")
+    for t in tries {
+        if const m = get_json(t) {
+            meta = Some(m)
+            break
+        }
+    }
+    var issuer = origin.copy()
+    if const m = meta {
+        issuer = m.get("authorization_servers").at(0).as_text() ?? origin.copy()
+        if found.scope.len == 0 {
+            var scopes: List<String> = []
+            for s in m.items_of("scopes_supported") {
+                scopes.push(s.as_text() ?? "")
+            }
+            found.scope = scopes.join(" ")
+        }
+        if const r = m.get("resource").as_text() {
+            found.resource = r
+        }
+    }
+    found.server = server_meta(issuer)?
+    return found
+}
+
+/// Whether a server says it is behind a sign-in: it publishes protected resource metadata
+/// naming one (Gmail's lists its tools to anyone, and answers nothing else without it).
+@blocking
+pub fn protected(resource: str): bool {
+    const u = url.parse(resource) ?? return false
+    const origin = origin_of(u)
+    var tries: List<String> = []
+    if u.path.len > 1 {
+        tries.push("{origin}/.well-known/oauth-protected-resource{u.path}")
+    }
+    tries.push("{origin}/.well-known/oauth-protected-resource")
+    for t in tries {
+        if const m = get_json(t) {
+            if m.get("authorization_servers").len() > 0 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// A sign-in's addresses, from its metadata (RFC 8414, or OpenID's); a server that publishes
+/// none is taken to have them at the usual paths, as the protocol's first version said.
+@blocking
+pub fn server_meta(issuer: str): Result<Server> {
+    const u = url.parse(issuer)?
+    const origin = origin_of(u)
+    const path = if u.path == "/" { "" } else { u.path.copy() }
+    var tries: List<String> = []
+    if path.len > 0 {
+        tries.push("{origin}/.well-known/oauth-authorization-server{path}")
+        tries.push("{origin}/.well-known/openid-configuration{path}")
+        tries.push("{origin}{path}/.well-known/openid-configuration")
+    } else {
+        tries.push("{origin}/.well-known/oauth-authorization-server")
+        tries.push("{origin}/.well-known/openid-configuration")
+    }
+    for t in tries {
+        if const m = get_json(t) {
+            var methods: List<String> = []
+            for x in m.items_of("token_endpoint_auth_methods_supported") {
+                methods.push(x.as_text() ?? "")
+            }
+            return Server {
+                issuer: m.get("issuer").as_text() ?? issuer.copy(),
+                authorize: m.get("authorization_endpoint").as_text() ?? "",
+                token: m.get("token_endpoint").as_text() ?? "",
+                register: m.get("registration_endpoint").as_text() ?? "",
+                auth_methods: methods,
+            }
+        }
+    }
+    return Server { issuer: issuer.copy(), authorize: "{origin}/authorize", token: "{origin}/token", register: "{origin}/register" }
+}
+
+/// Registers Pilot with a sign-in that lets apps register themselves, as an app on this Mac
+/// that keeps no secret.
+@blocking
+pub fn register(s: Server): Result<Client> {
+    if s.register.len == 0 {
+        return error("this connector's sign-in needs a client made for Pilot: add its client ID in Settings")
+    }
+    var body = json.object()
+    body.set("client_name", json.text("Pilot"))
+    var uris = json.array()
+    uris.push(json.text(REDIRECT))
+    body.set("redirect_uris", uris)
+    var grants = json.array()
+    grants.push(json.text("authorization_code"))
+    grants.push(json.text("refresh_token"))
+    body.set("grant_types", grants)
+    var kinds = json.array()
+    kinds.push(json.text("code"))
+    body.set("response_types", kinds)
+    body.set("token_endpoint_auth_method", json.text("none"))
+    const r = http.post_blocking(s.register, body.to_json())?
+    if !r.is_success() {
+        return error("the sign-in didn't let Pilot register ({r.status})")
+    }
+    const v = r.json()?
+    return Client { id: v.get("client_id").as_text() ?? "", secret: v.get("client_secret").as_text() ?? "" }
+}
+
+/// A PKCE pair: the secret kept here, and its hash sent with the sign-in.
+pub fn pkce(): (String, String) {
+    const verifier = unpadded(encoding.base64url(crypto.random_bytes(32)))
+    return (verifier.copy(), challenge_of(verifier))
+}
+
+pub fn challenge_of(verifier: str): String {
+    return unpadded(encoding.base64url(crypto.sha256(verifier.bytes().to_list())))
+}
+
+/// Base64url without its `=` padding, as PKCE writes it.
+fn unpadded(t: str): String {
+    return t.replace("=", "")
+}
+
+/// The sign-in page's address.
+pub fn authorize_url(s: Server, c: Client, challenge: str, state: str, scope: str, resource: str): String {
+    var q = url.Query.new()
+    q.add("response_type", "code")
+    q.add("client_id", c.id)
+    q.add("redirect_uri", REDIRECT)
+    q.add("code_challenge", challenge)
+    q.add("code_challenge_method", "S256")
+    q.add("state", state)
+    if scope.len > 0 {
+        q.add("scope", scope)
+    }
+    if resource.len > 0 {
+        q.add("resource", resource)
+    }
+    // Google gives a refresh token only when asked for one, and asked again.
+    if s.authorize.contains("accounts.google.com") {
+        q.add("access_type", "offline")
+        q.add("prompt", "consent")
+    }
+    const sep = if s.authorize.contains("?") { "&" } else { "?" }
+    return "{s.authorize}{sep}{q.encode()}"
+}
+
+/// Listens where the browser comes back to: before the sign-in page opens, so that a sign-in
+/// that is quick doesn't come back to nothing.
+pub fn listen(): Result<net.Listener> {
+    return net.listen("127.0.0.1", PORT)
+}
+
+/// Waits up to `ms` for the browser to come back from the sign-in with its code, on `l`, and
+/// tells the person in the browser that they can go back to Pilot.
+@blocking
+pub fn wait_for_code(own l: net.Listener, state: str, ms: i64): Result<String> {
+    defer l.close()
+    const until = time.now_ms() + ms
+    while time.now_ms() < until {
+        const conn = match l.accept_plain_blocking(until - time.now_ms()) {
+            Ok(c) => c
+            Err(e) => return error("the sign-in wasn't finished: {e.message}")
+        }
+        const c = conn.with_timeout(5000)
+        var head = String.new()
+        while !head.contains("\r\n\r\n") && head.len < 16384 {
+            const got = c.read_blocking() ?? []
+            if got.len == 0 {
+                break
+            }
+            head.push(String.from_utf8_lossy(got))
+        }
+        const line = if const at = head.find("\r\n") { head[0..at].copy() } else { head.copy() }
+        const parts = line.split(" ").to_list()
+        const target = if parts.len >= 2 { parts[1].copy() } else { String.new() }
+        if !target.starts_with("/callback") {
+            _ = c.write_blocking("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            c.close()
+            continue
+        }
+        const q = url.parse_query(if const at = target.find("?") { target[at + 1..target.len] } else { "" }) ?? url.Query.new()
+        const ok = q.get("state") == Some(state.copy()) && q.get("code") != None
+        const page = if ok { "<h2>You're signed in.</h2><p>You can close this tab and go back to Pilot.</p>" } else { "<h2>That sign-in didn't work.</h2><p>{html(q.get("error_description") ?? q.get("error") ?? "Try again from Pilot's Settings.")}</p>" }
+        const body = "<!doctype html><meta charset=utf-8><title>Pilot</title><body style=\"font: 15px -apple-system; margin: 48px\">{page}</body>"
+        _ = c.write_blocking("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {body.len}\r\nConnection: close\r\n\r\n{body}")
+        c.close()
+        if ok {
+            return q.get("code")!
+        }
+        return error("the sign-in said: {q.get("error_description") ?? q.get("error") ?? "no"}")
+    }
+    return error("the sign-in wasn't finished in time")
+}
+
+/// Trades the code the browser brought for tokens.
+@blocking
+pub fn exchange(s: Server, c: Client, code: str, verifier: str, resource: str): Result<Tokens> {
+    var form = url.Query.new()
+    form.add("grant_type", "authorization_code")
+    form.add("code", code)
+    form.add("redirect_uri", REDIRECT)
+    form.add("code_verifier", verifier)
+    if resource.len > 0 {
+        form.add("resource", resource)
+    }
+    return token_call(s, c, form)
+}
+
+/// A new access token for the refresh token, when the old one runs out.
+@blocking
+pub fn refresh(s: Server, c: Client, refresh_token: str, resource: str): Result<Tokens> {
+    var form = url.Query.new()
+    form.add("grant_type", "refresh_token")
+    form.add("refresh_token", refresh_token)
+    if resource.len > 0 {
+        form.add("resource", resource)
+    }
+    var t = token_call(s, c, form)?
+    // A sign-in may keep the refresh token the same and not send it again.
+    if t.refresh.len == 0 {
+        t.refresh = refresh_token.copy()
+    }
+    return t
+}
+
+@blocking
+fn token_call(s: Server, c: Client, own form: url.Query): Result<Tokens> {
+    var headers = Map<String, String>.new()
+    headers["content-type"] = "application/x-www-form-urlencoded"
+    headers["accept"] = "application/json"
+    var f = form
+    if c.secret.len > 0 && s.auth_methods.contains("client_secret_basic".copy()) && !s.auth_methods.contains("client_secret_post".copy()) {
+        headers["authorization"] = "Basic {encoding.base64("{url.encode_form(c.id)}:{url.encode_form(c.secret)}".bytes().to_list())}"
+    } else {
+        f.add("client_id", c.id)
+        if c.secret.len > 0 {
+            f.add("client_secret", c.secret)
+        }
+    }
+    const r = http.send_blocking("POST", s.token, headers, f.encode().bytes().to_list())?
+    const v = r.json() ?? json.object()
+    if !r.is_success() {
+        // The error's name and words, never the request, which holds the code or secret.
+        return error("the sign-in turned the token request down: {v.get("error").as_text() ?? "{r.status}"}")
+    }
+    // Slack answers 200 with `"ok": false` when it turns the request down, and may give the
+    // user's token under `authed_user`.
+    const t = if v.has("access_token") { v.copy() } else { v.get("authed_user") }
+    const access = t.get("access_token").as_text() ?? return error("the sign-in gave no token: {v.get("error").as_text() ?? "no reason given"}")
+    const life = t.get("expires_in").as_int() ?? 0
+    return Tokens { access: access, refresh: t.get("refresh_token").as_text() ?? "", expires_ms: if life > 0 { time.now_ms() + life * 1000 } else { 0 } }
+}
+
+/// A server's address as a sign-in names it: without a fragment, and without a lone `/` path.
+pub fn canonical(resource: str): String {
+    var r = resource.trim().copy()
+    if const at = r.find("#") {
+        r = r[0..at].copy()
+    }
+    const u = url.parse(r) ?? return r
+    if u.path == "/" && u.query.len == 0 {
+        return origin_of(u)
+    }
+    return r
+}
+
+fn origin_of(u: url.Url): String {
+    const port = if const p = u.port { ":{p}" } else { "" }
+    return "{u.scheme}://{u.host}{port}"
+}
+
+/// A parameter of a `WWW-Authenticate` header: `scope="a b"` gives `a b`.
+pub fn param(header: str, name: str): String? {
+    const key = "{name}=\""
+    const at = header.find(key)?
+    const rest = header[at + key.len..header.len]
+    const end = rest.find("\"")?
+    return rest[0..end].copy()
+}
+
+@blocking
+fn get_json(address: str): json.Value? {
+    var headers = Map<String, String>.new()
+    headers["accept"] = "application/json"
+    headers["mcp-protocol-version"] = "2025-06-18"
+    const r = http.send_blocking("GET", address, headers, []).ok()?
+    if !r.is_success() {
+        return None
+    }
+    return r.json().ok()
+}
+
+fn html(t: str): String {
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+test "the header's parameters are read" {
+    const h = "Bearer resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource\", scope=\"read write\""
+    assert param(h, "resource_metadata") == Some("https://mcp.example.com/.well-known/oauth-protected-resource")
+    assert param(h, "scope") == Some("read write")
+    assert param(h, "error") == None
+}
+
+test "PKCE's challenge is the verifier's hash, unpadded" {
+    // Checked against Python's hashlib and base64.urlsafe_b64encode.
+    assert challenge_of("dBjftJeZ4CVP-mJ92Xh8Wb2Lp4QaILIW-2v4HvAvzpU") == "dskistRsPlVowHFNGDuZ5oRVQBB-QZYLaoSK1ksSg-I"
+    const (v, c) = pkce()
+    assert v.len >= 43 && c == challenge_of(v)
+}
+
+test "the sign-in page's address has what the sign-in needs" {
+    const s = Server { authorize: "https://slack.com/oauth/v2_user/authorize" }
+    const a = authorize_url(s, Client { id: "123.456" }, "CH", "ST", "search:read chat:write", "https://mcp.slack.com/mcp")
+    assert a.starts_with("https://slack.com/oauth/v2_user/authorize?response_type=code&client_id=123.456&redirect_uri=http%3A%2F%2F127.0.0.1%3A33418%2Fcallback")
+    assert a.contains("code_challenge_method=S256") && a.contains("state=ST") && a.contains("resource=https%3A%2F%2Fmcp.slack.com%2Fmcp")
+    assert canonical("https://mcp.example.com/") == "https://mcp.example.com"
+    assert canonical("https://mcp.slack.com/mcp#x") == "https://mcp.slack.com/mcp"
+}
+
+test "tokens are kept as JSON and read back" {
+    const t = Tokens { access: "a", refresh: "r", expires_ms: 5 }
+    assert tokens_of(t.to_json()) == Some(t.copy())
+    assert t.stale(10) && !Tokens { access: "a" }.stale(10)
+}

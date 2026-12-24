@@ -1,0 +1,510 @@
+// The model library (Settings, Model library): the models Pilot can use, by what they do, kept
+// apart: text to speech (Kokoro, Caramel-2), speech to text (Parakeet, Nemotron, and Qwen3-ASR
+// for the whole turn) and reasoning and computer control (the models oMLX serves). For each:
+// whether it is on this Mac, how big it is, a download, and which one does the job.
+//
+// Kokoro and the hearing models come with the voice kit (`kit.uni`); Caramel-2 and the
+// reasoning models come from Hugging Face, a file at a time with curl, each to a `.part` that a
+// cut-off download goes on from. Caramel-2 then gets a Python of its own (uv, its packages
+// pinned); a reasoning model goes in oMLX's folder, and oMLX is asked to look again.
+import file
+import fs
+import http
+import json
+import os
+import process
+import time
+import url
+import pilot.caramel
+import pilot.kit
+import pilot.kit.{Kit}
+import pilot.servers
+
+/// What a model does.
+pub const TTS: str = "tts"
+pub const STT: str = "stt"
+pub const REASONING: str = "reasoning"
+
+/// Reasoning models offered to download, besides any repository named in the field: Hugging
+/// Face's id, a name, what it is, and about how big.
+pub const OFFERED: [(str, str, str, i64); 1] = [
+    ("mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit", "Muse Glimmer 1.5 (MLX, 4-bit)", "Meta's 30B model that sees pictures, converted for MLX. Runs in oMLX.", 19530000000),
+]
+
+/// Caramel-2's packages, pinned as its own requirements.txt pins them.
+pub const CARAMEL_PACKAGES: [str; 7] = ["mlx==0.32.5", "tokenizers==0.22.2", "numpy==2.2.6", "scipy==1.15.3", "soundfile==0.13.1", "pyloudnorm==0.2.0", "huggingface-hub==0.36.2"]
+const CARAMEL_REPO: str = "naklecha/caramel-2"
+/// Caramel-2's files, its licence, and its Python, about.
+const CARAMEL_SIZE: i64 = 2780000000
+
+/// A model in the library.
+pub struct Entry {
+    /// `kokoro`, `caramel`, `parakeet`, `nemotron`, `careful`, or a reasoning model's id as oMLX
+    /// lists it (its folder's name).
+    pub id: String
+    pub kind: String
+    pub name: String
+    pub about: String
+    /// Its size on disk when it is there, else about how big the download is.
+    pub size: i64 = 0
+    pub installed: bool = false
+    /// Whether it does its job now.
+    pub active: bool = false
+    /// Hugging Face's id, for one that downloads from there.
+    pub repo: String = ""
+    /// Whether it does its job always, with no other to pick (Qwen3-ASR, for the whole turn).
+    pub fixed: bool = false
+
+    pub fn to_json(self): json.Value {
+        var o = json.object()
+        o.set("id", json.text(self.id))
+        o.set("kind", json.text(self.kind))
+        o.set("name", json.text(self.name))
+        o.set("about", json.text(self.about))
+        o.set("size", json.int(self.size))
+        o.set("installed", json.boolean(self.installed))
+        o.set("active", json.boolean(self.active))
+        o.set("repo", json.text(self.repo))
+        o.set("fixed", json.boolean(self.fixed))
+        return o
+    }
+}
+
+pub fn entry_from(line: str): Entry? {
+    const v = json.parse(line).ok() ?? return None
+    return Some(Entry {
+        id: v.get("id").as_text() ?? return None,
+        kind: v.get("kind").as_text() ?? "",
+        name: v.get("name").as_text() ?? "",
+        about: v.get("about").as_text() ?? "",
+        size: v.get("size").as_int() ?? 0,
+        installed: v.get("installed").as_bool() ?? false,
+        active: v.get("active").as_bool() ?? false,
+        repo: v.get("repo").as_text() ?? "",
+        fixed: v.get("fixed").as_bool() ?? false,
+    })
+}
+
+/// What Pilot uses now, as the library reads it: who speaks, which model writes your words as
+/// you speak, and the reasoning model.
+pub struct Using {
+    pub speech: String = "kokoro"
+    pub live_words: String = "parakeet"
+    pub model: String = ""
+}
+
+/// The library as it is on this Mac.
+@blocking
+pub fn library(k: Kit, using: Using): List<Entry> {
+    var out: List<Entry> = []
+    const caramel_dir = caramel.home()
+    out.push(Entry { id: "kokoro", kind: TTS.copy(), name: "Kokoro", about: "Quick and light, on the processor; many voices, several languages.", size: on_disk(k.tts(), 349886476), installed: fs.is_dir(k.tts()), active: using.speech != "caramel" })
+    out.push(Entry { id: "caramel", kind: TTS.copy(), name: "Caramel-2", about: "Sounds like a person: it laughs and hesitates. English only, two voices, on the GPU.", size: on_disk(caramel_dir, CARAMEL_SIZE), installed: caramel.downloaded(caramel_dir), active: using.speech == "caramel", repo: CARAMEL_REPO.copy() })
+    const nemo = Kit { dir: k.dir.copy(), mac: k.mac, words: "nemotron" }
+    out.push(Entry { id: "parakeet", kind: STT.copy(), name: "Parakeet", about: "Shows your words soonest as you speak.", size: on_disk(k.fast(), 482440461), installed: fs.is_dir(k.fast()), active: using.live_words != "nemotron" })
+    out.push(Entry { id: "nemotron", kind: STT.copy(), name: "Nemotron", about: "Streams your words about half a second behind you; better over noise.", size: on_disk(nemo.live(), 463945051), installed: fs.is_dir(nemo.live()), active: using.live_words == "nemotron" })
+    out.push(Entry { id: "careful", kind: STT.copy(), name: "Qwen3-ASR", about: "Writes down the whole turn once you stop, knowing the names on your screen.", size: on_disk(k.careful(), 878702423), installed: fs.is_dir(k.careful()), active: true, fixed: true })
+    var seen: List<String> = []
+    for d in reasoning_dirs() {
+        const id = last_part(d)
+        seen.push(id.copy())
+        const whole = complete(d)
+        const offered = offered_name(repo_of(d))
+        out.push(Entry {
+            id: id.copy(),
+            kind: REASONING.copy(),
+            name: if offered.len > 0 { offered } else { id.copy() },
+            about: if whole { "In oMLX's folder.".copy() } else { "Partly downloaded: the download goes on from where it stopped.".copy() },
+            size: if whole { on_disk(d, 0) } else { offered_size(repo_of(d)) },
+            installed: whole,
+            active: whole && id == using.model,
+            repo: repo_of(d),
+        })
+    }
+    for o in OFFERED {
+        const (repo, name, about, size) = o
+        const id = last_part(repo)
+        if !seen.contains(id) {
+            out.push(Entry { id: id.copy(), kind: REASONING.copy(), name: name.copy(), about: about.copy(), size: size, repo: repo.copy() })
+        }
+    }
+    return out
+}
+
+/// Whether the model in `dir` is all there: no file of it still downloading (`.part`), and
+/// every file of its weights that its index names.
+@blocking
+pub fn complete(dir: str): bool {
+    for f in fs.list_dir(dir) ?? [] {
+        if f.ends_with(".part") {
+            return false
+        }
+    }
+    const index = fs.read_text("{dir}/model.safetensors.index.json") ?? return fs.exists("{dir}/config.json")
+    const v = json.parse(index).ok() ?? return false
+    match v.get("weight_map") {
+        Object(fields) => {
+            for _key, w in fields {
+                const name = w.as_text() ?? continue
+                if !fs.exists("{dir}/{name}") {
+                    return false
+                }
+            }
+        }
+        _ => return false
+    }
+    return true
+}
+
+/// The name and size an offered model has, for its folder; empty and 0 for one not offered.
+fn offered_name(repo: str): String {
+    for o in OFFERED {
+        const (r, name, _about, _size) = o
+        if r == repo {
+            return name.copy()
+        }
+    }
+    return String.new()
+}
+
+fn offered_size(repo: str): i64 {
+    for o in OFFERED {
+        const (r, _name, _about, size) = o
+        if r == repo {
+            return size
+        }
+    }
+    return 0
+}
+
+/// oMLX's model folders (`model.model_dirs` in its settings), or its default.
+@blocking
+pub fn omlx_dirs(): List<String> {
+    const home = os.home() ?? "/tmp"
+    var out: List<String> = []
+    if const text = fs.read_text("{home}/.omlx/settings.json").ok() {
+        if const v = json.parse(text).ok() {
+            for d in v.get("model").get("model_dirs").items() {
+                if const p = d.as_text() {
+                    out.push(p.copy())
+                }
+            }
+        }
+    }
+    if out.len == 0 {
+        out.push("{home}/.omlx/models")
+    }
+    return out
+}
+
+/// The reasoning models in oMLX's folders: each folder with a `config.json`, there or a level
+/// down (`unsloth/Qwen4-…`, `mlx-community/Muse-…`).
+@blocking
+pub fn reasoning_dirs(): List<String> {
+    var out: List<String> = []
+    for root in omlx_dirs() {
+        for a in fs.list_dir(root) ?? [] {
+            const p = "{root}/{a}"
+            if a.starts_with(".") || !fs.is_dir(p) {
+                continue
+            }
+            if fs.exists("{p}/config.json") {
+                out.push(p)
+                continue
+            }
+            for b in fs.list_dir(p) ?? [] {
+                const q = "{p}/{b}"
+                if !b.starts_with(".") && fs.is_dir(q) && fs.exists("{q}/config.json") {
+                    out.push(q)
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// Where a reasoning model from `repo` goes: oMLX's first folder, then its owner and name, as
+/// the folders already there are.
+@blocking
+pub fn reasoning_home(repo: str): String {
+    return "{omlx_dirs()[0]}/{repo}"
+}
+
+/// Hugging Face's id of a model in oMLX's folder, from its owner's folder; empty when it is at
+/// the top.
+fn repo_of(dir: str): String {
+    const parts = dir.split("/").to_list()
+    return if parts.len >= 2 { "{parts[parts.len - 2]}/{parts[parts.len - 1]}" } else { String.new() }
+}
+
+/// How much `path` holds, following links, in bytes; `otherwise` when it isn't there.
+@blocking
+pub fn on_disk(path: str, otherwise: i64): i64 {
+    if !fs.exists(path) {
+        return otherwise
+    }
+    const o = process.command("du", ["-skL", path]).output_blocking().ok() ?? return otherwise
+    const first = String.from_utf8_lossy(o.stdout).split("\t").to_list()[0].trim().copy()
+    return (i64.parse(first) ?? 0) * 1024
+}
+
+/// A size as the page shows it: "2.4 GB", "350 MB".
+pub fn size_label(bytes: i64): String {
+    if bytes <= 0 {
+        return String.new()
+    }
+    if bytes >= 1000000000 {
+        const tenths = (bytes + 50000000) / 100000000
+        return "{tenths / 10}.{tenths % 10} GB"
+    }
+    return "{(bytes + 500000) / 1000000} MB"
+}
+
+/// Whether `s` reads as Hugging Face's id of a repository: `owner/name`, of letters, digits,
+/// dots, dashes and underscores.
+pub fn is_repo(s: str): bool {
+    const parts = s.trim().split("/").to_list()
+    if parts.len != 2 || parts[0].len == 0 || parts[1].len == 0 {
+        return false
+    }
+    for p in parts {
+        for c in p.bytes() {
+            const ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 45 || c == 95
+            if !ok {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// How a download is going.
+pub struct Progress {
+    pub id: String = ""
+    pub done: i64 = 0
+    pub total: i64 = 0
+    /// `downloading`, `setting up` (Caramel-2's Python), `done`, or `failed`.
+    pub stage: String = "downloading"
+    pub note: String = ""
+}
+
+/// A file of a repository, and its size.
+pub struct RepoFile {
+    pub path: String
+    pub size: i64
+}
+
+/// The files of `repo` on Hugging Face, and their sizes.
+@blocking
+pub fn repo_files(repo: str): Result<List<RepoFile>> {
+    const r = http.get_blocking("https://huggingface.co/api/models/{repo}/tree/main?recursive=true")?
+    if !r.is_success() {
+        return error("Hugging Face has no model {repo} ({r.status})")
+    }
+    const v = json.parse(r.text())?
+    var out: List<RepoFile> = []
+    for f in v.items() {
+        if (f.get("type").as_text() ?? "") != "file" {
+            continue
+        }
+        const p = f.get("path").as_text() ?? continue
+        out.push(RepoFile { path: p.copy(), size: f.get("size").as_int() ?? 0 })
+    }
+    return out
+}
+
+/// Downloads `e`, telling `report` how it goes about four times a second, until it is there or
+/// `cancel` is set.
+@blocking
+pub fn download(e: Entry, k: Kit, cancel: Atomic<bool>, report: fn(Progress)): Result<void> {
+    if e.id == "kokoro" || e.id == "parakeet" || e.id == "nemotron" || e.id == "careful" {
+        // From the voice kit, with its parts: the one asked for, and what else it lacks.
+        const kk = Kit { dir: k.dir.copy(), mac: k.mac, words: if e.id == "nemotron" { "nemotron" } else { "parakeet" } }
+        const id = e.id.copy()
+        kit.fetch(kk, (p) => report(Progress { id: id.copy(), done: p.done, total: p.total, stage: if p.stage == "done" { "done" } else { "downloading" } }))?
+        return
+    }
+    if e.id == "caramel" {
+        const dir = caramel.home()
+        var keep: List<RepoFile> = []
+        for f in repo_files(CARAMEL_REPO)? {
+            if is_caramel_file(f.path) {
+                keep.push(f.copy())
+            }
+        }
+        fetch_files(CARAMEL_REPO, keep, dir, e.id, cancel, report)?
+        report(Progress { id: e.id.copy(), stage: "setting up", note: "Making Caramel-2's Python" })
+        python_for_caramel(dir)?
+        report(Progress { id: e.id.copy(), stage: "done" })
+        return
+    }
+    if !is_repo(e.repo) {
+        return error("\"{e.repo}\" isn't a Hugging Face model's id (owner/name)")
+    }
+    const dir = reasoning_home(e.repo)
+    fetch_files(e.repo, repo_files(e.repo)?, dir, e.id, cancel, report)?
+    report(Progress { id: e.id.copy(), stage: "done" })
+    return
+}
+
+fn is_caramel_file(path: str): bool {
+    for f in caramel.FILES {
+        if f == path {
+            return true
+        }
+    }
+    return path == "LICENSE" || path == "NOTICE"
+}
+
+/// Fetches `files` of `repo` into `dir`, each to a `.part` first (a cut-off one goes on from
+/// where it stopped), skipping those there already at their size.
+@blocking
+fn fetch_files(repo: str, files: [RepoFile], dir: str, id: str, cancel: Atomic<bool>, report: fn(Progress)): Result<void> {
+    fs.create_dir(dir)?
+    var total: i64 = 0
+    for f in files {
+        total += f.size
+    }
+    var before: i64 = 0
+    for f in files {
+        const dest = "{dir}/{f.path}"
+        if bytes_in(dest) == f.size && f.size > 0 {
+            before += f.size
+            continue
+        }
+        const at = dest.split("/").to_list()
+        if at.len > 1 {
+            fs.create_dir(at[0..at.len - 1].join("/"))?
+        }
+        const part = "{dest}.part"
+        const address = "https://huggingface.co/{repo}/resolve/main/{url.encode_path(f.path)}"
+        var cmd = process.command("curl", ["-L", "--fail", "-sS", "--retry", "3", "-C", "-", "-o", part, address])
+        cmd = cmd.stdout(process.Stdio.Null)
+        cmd = cmd.stderr(process.Stdio.Piped)
+        var child = cmd.spawn()?
+        while (child.try_wait()?) == None {
+            if cancel.load() {
+                _ = child.terminate_blocking(grace_ms: 500)
+                return error("cancelled")
+            }
+            report(Progress { id: id.copy(), done: before + bytes_in(part), total: total })
+            time.sleep_blocking(250)
+        }
+        const status = child.wait_blocking()?
+        if !status.is_success() {
+            return error("couldn't download {f.path} from {repo}")
+        }
+        fs.rename(part, dest)?
+        before += f.size
+        report(Progress { id: id.copy(), done: before, total: total })
+    }
+    return
+}
+
+@blocking
+fn bytes_in(path: str): i64 {
+    return match file.info(path) {
+        Ok(i) => i.size,
+        Err(_) => -1,
+    }
+}
+
+/// uv, which makes Caramel-2's Python: on the PATH, or where Homebrew puts it.
+@blocking
+pub fn uv(): String? {
+    for p in ["/opt/homebrew/bin/uv", "/usr/local/bin/uv", "{os.home() ?? ""}/.local/bin/uv", "{os.home() ?? ""}/.cargo/bin/uv"] {
+        if fs.exists(p) {
+            return Some(p.copy())
+        }
+    }
+    return None
+}
+
+/// Caramel-2's own Python in `dir`/.venv, with its packages pinned.
+@blocking
+fn python_for_caramel(dir: str): Result<void> {
+    const u = uv() ?? return error("Caramel-2's Python is made with uv, which isn't installed (brew install uv)")
+    if !fs.exists(caramel.python_in(dir)) {
+        const made = process.command(u, ["venv", "-q", "--python", "3.12", "{dir}/.venv"]).output_blocking()?
+        if !made.status.is_success() {
+            return error("uv couldn't make Caramel-2's Python: {String.from_utf8_lossy(made.stderr).trim()}")
+        }
+    }
+    var args: List<String> = ["pip".copy(), "install".copy(), "-q".copy(), "--python".copy(), caramel.python_in(dir)]
+    for p in CARAMEL_PACKAGES {
+        args.push(p.copy())
+    }
+    const got = process.command(u, args).output_blocking()?
+    if !got.status.is_success() {
+        return error("uv couldn't install Caramel-2's packages: {String.from_utf8_lossy(got.stderr).trim()}")
+    }
+    return
+}
+
+/// Asks oMLX to look in its folders again, so a model just downloaded is listed. It lets go of
+/// the models it had loaded; the next request loads Pilot's again.
+@blocking
+pub fn omlx_rescan(): Result<void> {
+    var headers = Map<String, String>.new()
+    const key = servers.omlx_key()
+    if key.len > 0 {
+        headers["Authorization"] = "Bearer {key}"
+    }
+    const r = http.send_blocking("POST", "http://127.0.0.1:8000/admin/api/reload", headers, [])?
+    if !r.is_success() {
+        return error("oMLX didn't look again ({r.status})")
+    }
+    return
+}
+
+fn last_part(path: str): String {
+    var last = ""
+    for piece in path.split("/") {
+        if piece.len > 0 {
+            last = piece
+        }
+    }
+    return last.copy()
+}
+
+test "sizes read as the page shows them" {
+    assert size_label(2201743416) == "2.2 GB"
+    assert size_label(19530000000) == "19.5 GB"
+    assert size_label(349886476) == "350 MB"
+    assert size_label(0) == ""
+}
+
+test "a repository's id is owner/name, and nothing else" {
+    assert is_repo("mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit")
+    assert is_repo(" naklecha/caramel-2 ")
+    assert !is_repo("caramel-2")
+    assert !is_repo("a/b/c")
+    assert !is_repo("https://huggingface.co/x/y")
+    assert !is_repo("x/y;rm")
+}
+
+test "a model in oMLX's folder is known by its owner and name" {
+    assert repo_of("/Users/m/.omlx/models/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit") == "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"
+    assert last_part("mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit") == "Muse-Glimmer-1.5-30B-MLX-4bit"
+}
+
+test "an entry goes to the page and back as it was" {
+    const e = Entry { id: "caramel", kind: TTS.copy(), name: "Caramel-2", about: "x", size: 5, installed: true, active: false, repo: "naklecha/caramel-2" }
+    const back = entry_from(e.to_json().to_json())!
+    assert back.id == "caramel" && back.kind == TTS && back.size == 5 && back.installed && !back.active && back.repo == "naklecha/caramel-2"
+}
+
+test "a model still downloading isn't there yet" {
+    const dir = "/tmp/pilot-models-test-{time.now_ms()}"
+    _ = fs.create_dir(dir)
+    _ = fs.write_text("{dir}/config.json", "\{\}")
+    _ = fs.write_text("{dir}/model.safetensors.index.json", "\{\"weight_map\": \{\"a\": \"model-00001-of-00002.safetensors\", \"b\": \"model-00002-of-00002.safetensors\"\}\}")
+    _ = fs.write_text("{dir}/model-00001-of-00002.safetensors", "x")
+    _ = fs.write_text("{dir}/model-00002-of-00002.safetensors.part", "x")
+    assert !complete(dir)
+    _ = fs.rename("{dir}/model-00002-of-00002.safetensors.part", "{dir}/model-00002-of-00002.safetensors")
+    assert complete(dir)
+    _ = fs.remove("{dir}/model-00001-of-00002.safetensors")
+    assert !complete(dir)
+    assert offered_name("mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit") == "Muse Glimmer 1.5 (MLX, 4-bit)"
+}

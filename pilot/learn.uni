@@ -1,0 +1,386 @@
+// What Pilot learns from use, in ~/.pilot/learned.json, which you can read and edit:
+//
+// - How a command was done (a way): the steps of a command that went well. When a later
+//   command is like it, the model is shown them as a guide, so that it does again what
+//   worked rather than work it out anew. A saved command (`macros`) is replayed without the
+//   model, but only for the same words on the same screen; a way is for the model, and so
+//   fits "send the build log to Ana" when "send the report to Sam" was done before.
+// - What you corrected (a rule): a line on what to do from now on ("When opening work links,
+//   use Brave"), written by the model from your correction (`notice.rule`) and given to it
+//   with every conversation's instructions. The command you corrected is no longer a way,
+//   nor a saved command.
+//
+// Both are listed in Settings, Memory, each with a button to forget it.
+import fs
+import json
+
+/// The most ways and rules kept (the oldest go first), the most steps of a way, and the
+/// longest a step or a rule may be.
+const MOST_WAYS: i64 = 80
+pub const MOST_RULES: i64 = 30
+const MOST_STEPS: i64 = 14
+const LONGEST_STEP: i64 = 140
+pub const LONGEST_RULE: i64 = 160
+/// How long after a command what you say next can be a correction of it.
+pub const SOON_MS: i64 = 600000
+
+/// A command that went well, and the steps it took.
+pub struct Way {
+    pub command: String = ""
+    pub steps: List<String> = []
+    pub at_ms: i64 = 0
+    /// How often it went well this way.
+    pub times: i64 = 1
+}
+
+/// What you corrected, as a rule, and the words you corrected it with.
+pub struct Rule {
+    pub text: String = ""
+    pub from: String = ""
+    pub at_ms: i64 = 0
+}
+
+pub struct Learned {
+    /// Where it is kept; none in the tests, which keep it in memory.
+    pub file: String = ""
+    pub ways: List<Way> = []
+    pub rules: List<Rule> = []
+
+    @blocking
+    pub fn load(file: str): Learned {
+        var l = Learned { file: file.copy() }
+        const v = json.parse(fs.read_text(file).ok() ?? "").ok() ?? return l
+        for w in v.items_of("ways") {
+            const command = w.get("command").as_text() ?? continue
+            var steps: List<String> = []
+            for s in w.items_of("steps") {
+                steps.push(s.as_text() ?? continue)
+            }
+            if steps.len > 0 {
+                l.ways.push(Way { command: command, steps: steps, at_ms: w.get("at_ms").as_int() ?? 0, times: w.get("times").as_int() ?? 1 })
+            }
+        }
+        for r in v.items_of("rules") {
+            const text = r.get("text").as_text() ?? continue
+            if text.trim().len > 0 {
+                l.rules.push(Rule { text: text, from: r.get("from").as_text() ?? "", at_ms: r.get("at_ms").as_int() ?? 0 })
+            }
+        }
+        return l
+    }
+
+    @blocking
+    fn write(self) {
+        if self.file.len == 0 {
+            return
+        }
+        var ways = json.array()
+        for w in self.ways {
+            var steps = json.array()
+            for s in w.steps {
+                steps.push(json.text(s))
+            }
+            var o = json.object()
+            o.set("command", json.text(w.command))
+            o.set("steps", steps)
+            o.set("at_ms", json.int(w.at_ms))
+            o.set("times", json.int(w.times))
+            ways.push(o)
+        }
+        var rules = json.array()
+        for r in self.rules {
+            var o = json.object()
+            o.set("text", json.text(r.text))
+            o.set("from", json.text(r.from))
+            o.set("at_ms", json.int(r.at_ms))
+            rules.push(o)
+        }
+        var o = json.object()
+        o.set("rules", rules)
+        o.set("ways", ways)
+        _ = fs.write_text(self.file, o.to_json())
+    }
+
+    /// Keeps how `command` was done; false when it isn't worth keeping (`worth`). The same
+    /// command done again replaces its steps, and counts.
+    @blocking
+    pub fn learn_way(mut self, command: str, steps: [String], at_ms: i64): bool {
+        if !worth(command, steps) {
+            return false
+        }
+        var kept: List<String> = []
+        for s in steps {
+            if kept.len < MOST_STEPS {
+                kept.push(if s.len > LONGEST_STEP { "{clip(s, LONGEST_STEP)}…" } else { s.copy() })
+            }
+        }
+        const k = key(command)
+        var times = 1
+        for w in self.ways {
+            if key(w.command) == k {
+                times = w.times + 1
+            }
+        }
+        self.ways.retain((w) => key(w.command) != k)
+        self.ways.push(Way { command: command.trim().copy(), steps: kept, at_ms: at_ms, times: times })
+        while self.ways.len > MOST_WAYS {
+            _ = self.ways.remove(0)
+        }
+        self.write()
+        return true
+    }
+
+    /// Forgets how `command` was done: you corrected it, or deleted it in Settings.
+    @blocking
+    pub fn forget_way(mut self, command: str): bool {
+        const k = key(command)
+        const before = self.ways.len
+        self.ways.retain((w) => key(w.command) != k)
+        if self.ways.len == before {
+            return false
+        }
+        self.write()
+        return true
+    }
+
+    /// Keeps a rule; false when it says nothing, or is kept already.
+    @blocking
+    pub fn add_rule(mut self, text: str, from: str, at_ms: i64): bool {
+        const t = text.trim()
+        if t.len == 0 || t.len > LONGEST_RULE {
+            return false
+        }
+        const k = key(t)
+        for r in self.rules {
+            if key(r.text) == k {
+                return false
+            }
+        }
+        self.rules.push(Rule { text: t.copy(), from: from.trim().copy(), at_ms: at_ms })
+        while self.rules.len > MOST_RULES {
+            _ = self.rules.remove(0)
+        }
+        self.write()
+        return true
+    }
+
+    @blocking
+    pub fn forget_rule(mut self, text: str): bool {
+        const k = key(text)
+        const before = self.rules.len
+        self.rules.retain((r) => key(r.text) != k)
+        if self.rules.len == before {
+            return false
+        }
+        self.write()
+        return true
+    }
+
+    /// The rules as the model is told them with its instructions; empty when there are none.
+    pub fn rules_text(self): String {
+        if self.rules.len == 0 {
+            return String.new()
+        }
+        var out = "What the user corrected before. Follow each of these from the start, unless this command says otherwise:\n".copy()
+        for r in self.rules {
+            out.push("- {r.text}\n")
+        }
+        return out
+    }
+
+    /// The rules' lines alone.
+    pub fn rule_lines(self): List<String> {
+        var out: List<String> = []
+        for r in self.rules {
+            out.push(r.text.copy())
+        }
+        return out
+    }
+}
+
+/// Whether how a command was done is worth keeping: it took two steps or more that did
+/// something, and its words say what it was (a follow-up's "the second one" doesn't).
+pub fn worth(command: str, steps: [String]): bool {
+    var doing = 0
+    for s in steps {
+        const verb = s.trim().split(" ").to_list()[0].copy()
+        if !["say", "done", "wait", "look", "expect", "remember", "ask"].contains(verb) {
+            doing += 1
+        }
+    }
+    return doing >= 2 && words(command).len >= 2 && !is_correction(command)
+}
+
+/// The way most like `command`, as the model is told it; empty when none is like it: two of
+/// subject words at least are shared, and half or more of the shorter command's.
+pub fn hint(ways: [Way], command: str): String {
+    const mine = words(command)
+    if mine.len < 2 {
+        return String.new()
+    }
+    var best = -1
+    var most = 0
+    for i, w in ways {
+        const theirs = words(w.command)
+        var both = 0
+        for m in mine {
+            if theirs.contains(m) {
+                both += 1
+            }
+        }
+        // The newer of two as alike.
+        const fewer = if theirs.len < mine.len { theirs.len } else { mine.len }
+        if both >= 2 && both * 2 >= fewer && (both > most || (both == most && best >= 0 && w.at_ms > ways[best].at_ms)) {
+            best = i
+            most = both
+        }
+    }
+    if best < 0 {
+        return String.new()
+    }
+    const w = ways[best]
+    var out = "A command like this went well before. “{w.command}” took these steps:\n".copy()
+    for s in w.steps {
+        out.push("  {s}\n")
+    }
+    out.push("Go the same way where it fits what is asked and what is on the screen now; the names and the details may differ.")
+    return out
+}
+
+/// Whether what was said corrects what Pilot just did, or says how to do things from now on:
+/// the words that begin or mark a correction. The model then says whether there is a rule
+/// in it (`notice.rule`); this only decides whether to ask.
+pub fn is_correction(said: str): bool {
+    const s = " {plain(said)} "
+    for lead in [" no ", " nope ", " not ", " wrong ", " thats wrong ", " thats not ", " that isnt ", " that wasnt ", " i said ", " i meant ", " i asked ", " i told you ", " dont ", " do not ", " stop ", " never ", " always ", " actually ", " you should ", " you shouldnt ", " why did you ", " i didnt "] {
+        if s.starts_with(lead) {
+            return true
+        }
+    }
+    for mark in [" instead ", " not what i ", " next time ", " from now on ", " in future ", " i told you ", " every time ", " whenever i ", " should have ", " shouldnt have ", " rather than ", " dont ever ", " stop doing ", " stop using "] {
+        if s.contains(mark) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether a correction says how to do things from now on by itself, without the command it
+/// follows ("from now on use Brave", "never close Slack").
+pub fn is_standing(said: str): bool {
+    const s = " {plain(said)} "
+    for mark in [" from now on ", " next time ", " in future ", " always ", " never ", " every time ", " whenever i ", " dont ever "] {
+        if s.contains(mark) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Lower case letters, digits and single spaces: "No — I said Brave!" is "no i said brave".
+fn plain(said: str): String {
+    var out = String.new()
+    var space = false
+    for c in said.to_lower().replace("’", "").replace("'", "").bytes() {
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 128 {
+            if space && out.len > 0 {
+                out.push(" ")
+            }
+            space = false
+            out.push_char(c as char)
+        } else {
+            space = true
+        }
+    }
+    return out
+}
+
+/// A command or a rule as it is matched: its plain words.
+pub fn key(text: str): String {
+    return plain(text)
+}
+
+/// Words that say nothing of what a command is about.
+const SMALL = ["the", "and", "for", "you", "your", "with", "this", "that", "from", "have", "has", "was", "are", "can", "could", "would", "please", "about", "into", "onto", "them", "they", "then", "there", "here", "when", "where", "which", "who", "how", "why", "what", "whats", "all", "any", "some", "its", "just", "now", "again", "also", "too", "let", "lets", "want", "need", "like", "pilot", "hey", "thanks", "one", "out", "not", "did", "does", "will", "been"]
+
+/// What a command is about: its words of three letters or more that aren't small ones, once
+/// each. The verb counts ("send", "open"): two commands that do the same to different things
+/// are alike.
+pub fn words(command: str): List<String> {
+    var out: List<String> = []
+    for w in plain(command).split(" ") {
+        const word = w.copy()
+        if word.len >= 3 && !SMALL.contains(w) && !out.contains(word) {
+            out.push(word)
+        }
+    }
+    return out
+}
+
+fn clip(s: str, most: i64): String {
+    const b = s.bytes().to_list()
+    var end = most
+    while end > 0 && (b[end] & 0xC0) == 0x80 {
+        end -= 1
+    }
+    return s[0..end].copy()
+}
+
+test "a command that went well is kept with its steps, and one like it is shown them" {
+    var l = Learned {}
+    const steps: List<String> = ["open \"Slack\"", "click @window/sidebar/row:Sam", "type \"Here is the report\"", "key return", "say \"Sent.\""]
+    assert l.learn_way("Send the report to Sam on Slack", steps, 100)
+    assert l.ways.len == 1 && l.ways[0].steps.len == 5 && l.ways[0].times == 1
+    // The same words again count, and stay one.
+    assert l.learn_way("send the report to Sam on Slack!", steps, 200) && l.ways.len == 1 && l.ways[0].times == 2
+    // A command like it is shown how; one about something else isn't.
+    const h = hint(l.ways, "send the build log to Ana on Slack")
+    assert h.starts_with("A command like this went well before. “send the report to Sam on Slack!” took these steps:\n  open \"Slack\"\n")
+    assert h.ends_with("the names and the details may differ.")
+    assert hint(l.ways, "what's the weather in Lisbon") == "" && hint(l.ways, "send it") == ""
+    // One step, an answer alone, a follow-up's few words and a correction teach nothing.
+    assert !l.learn_way("open my downloads folder", ["open \"Downloads\""], 300)
+    assert !l.learn_way("what's on my calendar today", ["say \"Nothing.\"", "done"], 300)
+    assert !l.learn_way("yes", steps, 300) && !l.learn_way("no, send it to Ana instead", steps, 300)
+    assert l.forget_way("SEND the report to sam on slack") && l.ways.len == 0 && !l.forget_way("nothing")
+}
+
+test "of two ways as alike the newer is shown, and long ones are cut" {
+    var l = Learned {}
+    assert l.learn_way("export the invoice as a PDF", ["key cmd+p", "click @sheet/button:PDF"], 100)
+    assert l.learn_way("export the notes as a PDF", ["key cmd+shift+e", "click @sheet/button:Export"], 200)
+    assert hint(l.ways, "export the slides as a PDF").contains("key cmd+shift+e")
+    var many: List<String> = []
+    for i in 0..30 {
+        many.push("type \"{"x".repeat(300)}\"")
+    }
+    assert l.learn_way("fill in the long form", many, 300)
+    assert l.ways[2].steps.len == MOST_STEPS && l.ways[2].steps[0].len < 160
+}
+
+test "a correction is told from a command, and a standing one from one about now" {
+    assert is_correction("No, use Brave") && is_correction("not that one, the second window")
+    assert is_correction("I said the build log") && is_correction("Use Brave instead")
+    assert is_correction("From now on answer in one sentence") && is_correction("don't close Slack")
+    assert is_correction("That's not what I asked for") && is_correction("never do that again")
+    assert !is_correction("open my notes") && !is_correction("what's in my notifications")
+    assert !is_correction("send the note to Ana") && !is_correction("is there nothing new?")
+    assert is_standing("from now on use Brave for work links") && is_standing("Never close Slack")
+    assert !is_standing("no, the other window")
+}
+
+test "rules are kept once, told to the model, and forgotten" {
+    const file = "/tmp/pilot-learned-test.json"
+    _ = fs.remove(file)
+    var l = Learned.load(file)
+    assert l.rules_text() == ""
+    assert l.add_rule("When opening work links, use Brave", "no, use Brave", 100)
+    assert !l.add_rule("when opening work links use brave.", "", 200) && !l.add_rule("  ", "", 200)
+    assert l.add_rule("Always answer in one sentence unless asked for more", "shorter", 300)
+    assert l.learn_way("send the report to Sam", ["open \"Slack\"", "key return"], 400)
+    const again = Learned.load(file)
+    assert again.rules.len == 2 && again.rules[0].from == "no, use Brave" && again.ways.len == 1 && again.ways[0].steps.len == 2
+    assert again.rules_text() == "What the user corrected before. Follow each of these from the start, unless this command says otherwise:\n- When opening work links, use Brave\n- Always answer in one sentence unless asked for more\n"
+    assert l.forget_rule("when opening work links, use Brave") && l.rule_lines() == ["Always answer in one sentence unless asked for more"]
+    _ = fs.remove(file)
+}
