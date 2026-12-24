@@ -34,7 +34,9 @@ import pilot.inbox.{Inbox}
 import pilot.phone
 
 extern fn pr_owner_kind(): i32
-extern fn pr_owner_ask(reason: *u8, wait_ms: i64): i32
+extern fn pr_owner_ask(reason: *u8): i32
+extern fn pr_owner_answer(): i32
+extern fn pr_owner_done()
 
 /// The largest request: a piece of a file, sealed, with its name.
 const MOST_BODY: i64 = 1100000
@@ -105,9 +107,8 @@ pub enum Call {
     Made(n: i64, ok: bool, text: String, data: List<u8>)
     /// Where the page is reached now; empty when remote access is off.
     Site(address: String)
-    /// Someone pressed Add a Phone; what Touch ID said; the code is taken down.
+    /// Someone pressed Add a Phone; the code is taken down.
     Add
-    Owner(answer: i64)
     Hide
     Remove(id: String)
     Rename(id: String, name: String)
@@ -240,12 +241,14 @@ struct Keeper {
     tries: Tries = Tries {}
     waiting: List<Waiting> = []
     tickets: i64 = 0
+    /// Until when Touch ID's prompt is up; 0 when it isn't.
+    owner_until: i64 = 0
     asked: List<Asked> = []
     /// Where the chats are kept; empty when they aren't.
     chats: String = ""
     inbox: Inbox = Inbox {}
-    /// Where this thread is told what others made.
-    calls: Channel<Call> = Channel<Call>.new()
+    /// Asks for small pictures of files (`make_small`).
+    looks: Channel<Look> = Channel<Look>.new()
 
     fn sealed(self, m: Opened, status: str, data: str, own blob: List<u8> = []): http.Response {
         // The JSON's length, the JSON, and the bytes after it.
@@ -379,15 +382,8 @@ struct Keeper {
                             // Read elsewhere: a large picture takes a moment, and others wait here.
                             self.tickets += 1
                             const n = self.tickets
-                            const to = self.calls
-                            const of = path.copy()
                             self.waiting.push(Waiting { m: Opened { device: m.device.copy(), visit: m.visit.copy(), n: m.n }, back: back, ticket: n, until_ms: now + LOOK_MS })
-                            spawn(() => {
-                                const made = attach.small_picture(of)
-                                if !to.is_closed() {
-                                    to.send(if const e = made.err() { Call.Made(n, false, e.message.copy(), []) } else { Call.Made(n, true, "null", made.ok() ?? []) })
-                                }
-                            }).detach()
+                            self.looks.send(Look { n: n, path: path.copy() })
                             return true
                         }
                         match phone.piece(path, v.get("from").as_int() ?? 0, PIECE) {
@@ -495,15 +491,57 @@ struct Keeper {
         self.waiting = left
     }
 
+    /// The code, for whom the Mac recognized.
+    fn show_code(mut self, now: i64, tell: fn(Told)) {
+        const text = self.door.show_code(now)
+        tell(Told { kind: "code", text: text, at: self.door.code_until(now) })
+    }
+
+    /// Looks whether Touch ID's prompt was answered: the code for a yes that came in time and
+    /// while the page is still reached.
+    fn owner(mut self, said: bool?, now: i64, tell: fn(Told)) {
+        if said == None && now < self.owner_until {
+            return
+        }
+        self.owner_until = 0
+        owner_done()
+        if said == Some(true) && self.door.site.origin.len > 0 {
+            self.show_code(now, tell)
+        } else {
+            tell(Told { kind: "code" })
+            tell(Told { kind: "note", text: "Not added: this Mac didn't recognize you." })
+        }
+    }
+
     /// How long until one of those that wait has waited long enough.
     fn patience(self, now: i64): i64 {
-        var least: i64 = 60000
+        // While Touch ID's prompt is up, its answer is looked for often.
+        var least: i64 = if self.owner_until > 0 { 60 } else { 60000 }
         for w in self.waiting {
             if w.until_ms - now < least {
                 least = w.until_ms - now
             }
         }
         return if least < 1 { 1 } else { least }
+    }
+}
+
+/// A small picture wanted of a file, for ticket `n`.
+struct Look {
+    n: i64
+    path: String
+}
+
+/// Makes the small pictures, in a thread of its own: a large picture takes a moment, and
+/// whoever else asks something of Pilot shouldn't wait for it.
+@blocking
+fn make_small(looks: Channel<Look>, calls: Channel<Call>) {
+    while const l = looks.receive_blocking() {
+        const made = attach.small_picture(l.path)
+        if calls.is_closed() {
+            return
+        }
+        calls.send(if const e = made.err() { Call.Made(l.n, false, e.message.copy(), []) } else { Call.Made(l.n, true, "null", made.ok() ?? []) })
     }
 }
 
@@ -570,12 +608,29 @@ pub fn owner_check(): i64 {
     }
 }
 
-/// Has macOS ask for Touch ID (`owner_check`): 1 for yes, 0 for no, -1 when it can't.
-@blocking
-fn ask_owner(): i64 {
+/// How long Touch ID's prompt stays up.
+const OWNER_MS: i64 = 120000
+
+/// Has macOS ask for Touch ID (`owner_check`); false when it can't. It answers later
+/// (`owner_said`): the thread that asks has others to answer meanwhile.
+fn ask_owner(): bool {
     const why = "let a phone control this Mac through Pilot".to_c()
     unsafe {
-        return pr_owner_ask(why.ptr, 120000) as i64
+        return pr_owner_ask(why.ptr) == 1
+    }
+}
+
+/// Whether the prompt that is up was answered: yes or no; None while it waits.
+fn owner_said(): bool? {
+    unsafe {
+        const a = pr_owner_answer()
+        return if a == -2 { None } else { Some(a == 1) }
+    }
+}
+
+fn owner_done() {
+    unsafe {
+        pr_owner_done()
     }
 }
 
@@ -599,7 +654,11 @@ pub fn host_of(address: str): String {
 /// in Touch ID's place, for tests and the page's own server (tests/page_server.uni).
 @blocking
 pub fn keep_door(own door: Door, board: Mutex<Board>, calls: Channel<Call>, tell: fn(Told), clock: fn(): i64, chats: str = "", files: str = "", made_up_owner: bool = false) {
-    var k = Keeper { door: door, board: board, chats: chats.copy(), inbox: inbox.open_inbox(files), calls: calls }
+    var k = Keeper { door: door, board: board, chats: chats.copy(), inbox: inbox.open_inbox(files) }
+    // There from the start: one started only when it is needed could wait long for a thread.
+    const looks = k.looks
+    spawn(() => make_small(looks, calls)).detach()
+    defer looks.close()
     tell(Told { kind: "devices", items: k.door.lines() })
     while true {
         const next = calls.receive_timeout_blocking(k.patience(clock()))
@@ -621,29 +680,13 @@ pub fn keep_door(own door: Door, board: Mutex<Board>, calls: Channel<Call>, tell
                     Add => {
                         if k.door.site.origin.len == 0 {
                             tell(Told { kind: "note", text: "Switch it on first." })
-                        } else {
+                        } else if made_up_owner {
+                            k.show_code(now, tell)
+                        } else if ask_owner() {
+                            k.owner_until = now + OWNER_MS
                             tell(Told { kind: "asking" })
-                            // macOS's prompt waits for a finger: not here, where others wait.
-                            const to = calls
-                            if made_up_owner {
-                                to.send(Call.Owner(1))
-                            } else {
-                                spawn(() => {
-                                    const answer = ask_owner()
-                                    if !to.is_closed() {
-                                        to.send(Call.Owner(answer))
-                                    }
-                                }).detach()
-                            }
-                        }
-                    }
-                    Owner(answer) => {
-                        if answer == 1 && k.door.site.origin.len > 0 {
-                            const text = k.door.show_code(now)
-                            tell(Told { kind: "code", text: text, at: k.door.code_until(now) })
                         } else {
-                            tell(Told { kind: "code" })
-                            tell(Told { kind: "note", text: if answer < 0 { "This Mac can't check that it's you: it has no Touch ID and no password. Set a password in System Settings › Users & Groups first." } else { "Not added: this Mac didn't recognize you." } })
+                            tell(Told { kind: "note", text: "This Mac can't check that it's you: it has no Touch ID and no password. Set a password in System Settings › Users & Groups first." })
                         }
                     }
                     Hide => {
@@ -661,6 +704,9 @@ pub fn keep_door(own door: Door, board: Mutex<Board>, calls: Channel<Call>, tell
                 }
             }
             Err(_) => {}
+        }
+        if k.owner_until > 0 {
+            k.owner(owner_said(), now, tell)
         }
         k.tend(now)
     }
@@ -746,4 +792,32 @@ test "a message is its JSON and the bytes after it" {
     assert v.get("a").as_int() == Some(1) && rest == [7, 8]
     assert split([0, 0, 0, 9, 123]).1.len == 0 && split([255, 255, 255, 255, 1]).1.len == 0 && split([]).1.len == 0
     assert host_of("https://mac.ts.net:8443") == "mac.ts.net" && host_of("https://a.example/x") == "a.example"
+}
+
+test "the code shows only once the Mac recognized its owner, in time" {
+    var k = test_keeper()
+    const codes = Channel<String>.new()
+    const tell = (t: Told) => {
+        if t.kind == "code" {
+            codes.send(t.text.copy())
+        }
+    }
+    const next = () => codes.receive_timeout_blocking(0).ok() ?? None
+    k.owner_until = 5000
+    k.owner(None, 1000, tell)
+    assert next() == None && k.owner_until == 5000
+    k.owner(Some(false), 1000, tell)
+    assert next() == Some(String.new()) && k.owner_until == 0 && k.door.code_until(1000) == 0
+    k.owner_until = 5000
+    k.owner(None, 5000, tell)
+    assert next() == Some(String.new()) && k.door.code_until(5000) == 0
+    k.owner_until = 5000
+    k.owner(Some(true), 1000, tell)
+    assert (next() ?? "").contains("/#pair=") && k.door.code_until(1000) > 1000
+    // Switched off while the prompt was up: a yes comes too late.
+    k.door.hide_code()
+    k.door.site.origin = String.new()
+    k.owner_until = 5000
+    k.owner(Some(true), 1000, tell)
+    assert next() == Some(String.new()) && k.door.code_until(1000) == 0
 }
