@@ -6,6 +6,7 @@ import file
 import fs
 import json
 import process
+import pilot.attach
 import pilot.history
 
 /// The longest message a phone may send, in characters.
@@ -116,6 +117,22 @@ pub fn list_json(items: [json.Value]): String {
 /// worker, which only adds lines to the file or writes it anew.
 @blocking
 pub fn messages(dir: str, chat: str, before: i64, most: i64 = MOST_MESSAGES): Result<String> {
+    var all: List<String> = []
+    for line in lines_of(dir, chat)? {
+        // Each is read and written anew, so that half a line being written now isn't sent.
+        if const e = history.entry_from(line) {
+            if before == 0 || e.at_ms < before {
+                all.push(e.to_json().to_json())
+            }
+        }
+    }
+    const from = if all.len > most { all.len - most } else { 0 }
+    return "\{\"messages\":[{all[from..all.len].join(",")}],\"more\":{from > 0}\}"
+}
+
+/// The lines of a chat's file.
+@blocking
+fn lines_of(dir: str, chat: str): Result<List<String>> {
     if dir.len == 0 {
         return error("Chats aren't kept on this Mac (Settings › Memory).")
     }
@@ -129,17 +146,53 @@ pub fn messages(dir: str, chat: str, before: i64, most: i64 = MOST_MESSAGES): Re
     if name.len == 0 || name.contains("/") {
         return error("“{chat}” is no longer there.")
     }
-    var all: List<String> = []
+    var out: List<String> = []
     for line in (fs.read_text("{dir}/{name}").ok() ?? "").split("\n") {
-        // Each is read and written anew, so that half a line being written now isn't sent.
+        out.push(line.copy())
+    }
+    return out
+}
+
+/// The path of file number `k` of the message sent at `at` in a chat: only a file a message
+/// names is given out.
+@blocking
+pub fn file_of(dir: str, chat: str, at: i64, k: i64): Result<String> {
+    for line in lines_of(dir, chat)? {
         if const e = history.entry_from(line) {
-            if before == 0 || e.at_ms < before {
-                all.push(e.to_json().to_json())
+            if e.at_ms == at {
+                if k >= 0 && k < e.files.len {
+                    return e.files[k].copy()
+                }
+                break
             }
         }
     }
-    const from = if all.len > most { all.len - most } else { 0 }
-    return "\{\"messages\":[{all[from..all.len].join(",")}],\"more\":{from > 0}\}"
+    return error("That file is no longer there.")
+}
+
+/// A piece of a file from byte `from`, `most` at a time, and what it is as JSON.
+@blocking
+pub fn piece(path: str, from: i64, most: i64): Result<(String, List<u8>)> {
+    const p = attach.expand(path)
+    if !fs.exists(p) || fs.is_dir(p) {
+        return error("{attach.name_of(p)} isn't on your Mac any more.")
+    }
+    const f = file.open(p)?
+    const size = f.info()?.size
+    _ = f.seek(if from > 0 { from } else { 0 })?
+    var data: List<u8> = []
+    while data.len < most {
+        const got = f.read(most - data.len)?
+        if got.len == 0 {
+            break
+        }
+        data.extend(got)
+    }
+    f.close()
+    var o = json.object()
+    o.set("name", json.text(attach.name_of(p)))
+    o.set("size", json.int(size))
+    return (o.to_json(), data)
 }
 
 /// This Mac's name, as its owner gave it.
@@ -184,4 +237,21 @@ test "what Pilot is doing is told with its steps, and long output by its end" {
     assert v.get("asking").as_text() == Some("Send it?") && v.get("busy").as_bool() == Some(true)
     assert chat_json(history.Listed { name: "Trip", pinned: true }, "#ff0000").get("color").as_text() == Some("#ff0000")
     assert list_json([json.int(1), json.int(2)]) == "[1,2]" && list_json([]) == "[]"
+}
+
+test "a phone gets the files of messages, in pieces, and no others" {
+    const dir = file.temp_dir("pilot-phone-") ?? panic("no folder")
+    assert fs.write_text("{dir}/conversations.json", "\{\"current\":\"Main\",\"conversations\":[\{\"name\":\"Main\",\"file\":\"main.jsonl\"\}]\}").is_ok()
+    assert fs.write_text("{dir}/notes.txt", "0123456789").is_ok()
+    assert fs.write_text("{dir}/main.jsonl", "\{\"at\":5,\"said\":\"read this\",\"files\":[\"{dir}/notes.txt\",\"{dir}/gone.txt\"]\}\n\{\"at\":6,\"said\":\"hi\"\}\n").is_ok()
+    const path = file_of(dir, "Main", 5, 0) ?? panic("no path")
+    assert path == "{dir}/notes.txt"
+    for (at, k) in [(5, 2), (5, -1), (6, 0), (7, 0)] {
+        assert file_of(dir, "Main", at, k).is_error()
+    }
+    const (head, data) = piece(path, 4, 3) ?? panic("no piece")
+    assert String.from_utf8_lossy(data) == "456" && head.contains("\"size\":10") && head.contains("\"name\":\"notes.txt\"")
+    assert (piece(path, 10, 3) ?? panic("no end")).1.len == 0
+    assert piece("{dir}/gone.txt", 0, 3).is_error() && piece(dir, 0, 3).is_error()
+    _ = file.remove_all(dir)
 }

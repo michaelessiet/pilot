@@ -117,7 +117,9 @@ beside them (`61 tok/s`). Maths written as LaTeX reads as text. A page or pictur
 
 - `+` attaches files and pictures (also ⌘O, a drop on the window, or ⇧⌘V for what is on the
   clipboard). Text files are given to the model whole when short; from a long one, the
-  passages that answer the message. Pictures go to models that see.
+  passages that answer the message. Pictures go to models that see. A video goes to
+  the model as eight pictures spread over its length, as no model here takes video; its sound
+  isn't heard.
 - `@` names more to read: `@chat:"Trip to Lisbon"`, `@clipboard`, `@screen`, `@memory`, or a
   path (`@~/Documents/plan.md`), completed as you type.
 - `/` lists Pilot's own commands, done at once without the model: `/plan`, `/attach`,
@@ -154,8 +156,8 @@ a yes. `/undo` goes back to before the last command.
   your own shell commands run when a command starts, finishes, fails or needs an answer.
 - *Phone*: Pilot's chat on your phone, at home or away (off by default). It goes through
   Tailscale, sealed end to end, and only for phones you add with a QR code, Touch ID on the
-  Mac and Face ID on the phone. Questions before sending, deleting or paying can be answered
-  there. [phone.md](phone.md) says how to set it up and how it is kept safe.
+  Mac and Face ID on the phone. It can send photos, videos and files. Questions before
+  sending, deleting or paying can be answered there. [phone.md](phone.md) says how to set it up and how it is kept safe.
 
 **After a crash** Pilot opens the chat you were in with what you had typed and attached, and
 offers to run again the command that was cut short.
