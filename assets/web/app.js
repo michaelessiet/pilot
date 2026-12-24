@@ -398,9 +398,11 @@ function drawLive() {
   const list = S.msgs.get(S.chat)?.list || [], newest = list[list.length - 1];
   // Done, and in the list: the message there says it all.
   const over = !l.busy && (!l.said || (newest && newest.said === l.said.slice(0, 1000)) || !['Done', "Didn't work"].includes(l.phase));
-  if (!here || over) { box.replaceChildren(); if (S.waiting && !l.busy && !here) S.waiting = null; if (!S.waiting) return; }
-  const words = l.busy || !S.waiting ? l.said : S.waiting;
-  const mine = S.sent && (S.waiting !== null || S.sent.words === l.said) ? S.sent.files : [];
+  // On its way from here, to this chat: not yet what Pilot is doing.
+  const mineNow = S.waiting !== null && S.sent.chat === S.chat;
+  if ((!here || over) && !mineNow) { box.replaceChildren(); return; }
+  const words = l.busy && here || !mineNow ? l.said : S.waiting;
+  const mine = S.sent && (mineNow || S.sent.words === l.said) ? S.sent.files : [];
   const kids = [mine.length ? h('ul', { class: 'given' }, mine.map((o) => h('li', {}, o.preview ? h('span', { class: 'tile' }, h('img', { src: o.preview, alt: o.name })) : h('span', { class: 'doc' }, icon('file', 18), h('span', {}, o.name))))) : null, h('div', { class: 'you' }, words)];
   if (here && l.steps.length) kids.push(steps(l.steps));
   if (here && l.reply) kids.push(h('div', { class: 'pilot' }, markdown(l.reply, copy)));
@@ -526,7 +528,7 @@ async function send() {
   if (!text && !files.length) return;
   if (files.some((o) => o.error)) { toast('Take off the file that couldn\u2019t be sent first.', true); return; }
   S.waiting = text || (files.length === 1 ? 'Look at this.' : 'Look at these.');
-  S.sent = { words: S.waiting, files };
+  S.sent = { words: S.waiting, files, chat };
   atEnd = true;
   drawLive();
   drawBox();
