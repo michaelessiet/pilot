@@ -9,7 +9,7 @@ For whoever publishes a release. **M** marks a step that needs the Mac that buil
 4. **M** `scripts/release --public`. It checks steps 1 and 2, builds for macOS 26 and later (only 27 has been tried), leaves the
    voice kit out, puts the licences in, and prints the disk image's SHA-256. `scripts/release --try` makes the same from a commit
    that isn't on `main` yet, to test before merging.
-5. **M** [Try that `Pilot.dmg` as a stranger gets it](#trying-the-download).
+5. **M** [Try that `Pilot.dmg` as a stranger gets it](#trying-the-download), and [the build from source](#trying-the-build-from-source).
 6. Tag and publish. This is public, and every Pilot that is installed hears of it within a day:
 
    ```sh
@@ -125,6 +125,35 @@ permissions on again.
 
 What this can't show: another Mac, macOS 26, and a Mac with less memory. If there is a second Mac, do C to E there with
 the file from the draft release.
+
+## Trying the build from source
+
+For [building.md](building.md), as someone new meets it: an empty home folder, an empty Cargo cache, and Apple's command line tools
+without Xcode. It leaves `/Applications` and the permissions alone. Do it after the download's test, not during it.
+
+1. Quit Pilot when no command runs; `pgrep -x Pilot` must print nothing.
+2. If `/Library/Developer/CommandLineTools/usr/bin/clang` isn't there, leave `DEVELOPER_DIR` out and say so.
+
+```sh
+mkdir /tmp/pilot-build-test && cd /tmp/pilot-build-test && mkdir home
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" PATH="$HOME/.cargo/bin:$PATH"
+export HOME="$PWD/home" CARGO_HOME="$PWD/cargo" DEVELOPER_DIR=/Library/Developer/CommandLineTools
+git clone https://github.com/michaelessiet/pilot && cd pilot             # -b BRANCH before it is merged
+time scripts/uni run . > ../tour.txt; diff tests/tour.out ../tour.txt && echo "tour: same"
+time scripts/uni build --release --app .
+```
+
+3. In a **new** Terminal window, which has your own home folder again:
+
+```sh
+cd /tmp/pilot-build-test/pilot
+xattr -lr Pilot.app | grep quarantine || echo "no download mark"
+open Pilot.app
+```
+
+It must open with no "Not Opened". Take a picture, and one of Settings › Permissions, which must have Open System Settings beside
+Accessibility unless it already says Allowed. Turn nothing on. Then quit it, open the one in Applications, and check that its
+permissions still say Allowed. Every warning and both times belong in building.md if they aren't what it says.
 
 ## With an Apple Developer ID
 
