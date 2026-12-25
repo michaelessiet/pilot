@@ -80,7 +80,9 @@ import pilot.mathtext
 import pilot.md
 import pilot.phone
 import pilot.qr
+import pilot.relay
 import pilot.remote
+import pilot.seal
 import pilot.session
 import pilot.slash
 import pilot.tunnel
@@ -4473,6 +4475,8 @@ pub struct Pilot implements ui.Component {
     pub told_phones: Mutex<remote.Board> = Mutex.new(remote.Board {})
     pub calls: Channel<remote.Call> = Channel<remote.Call>.new()
     pub ways: Channel<Job> = Channel<Job>.new()
+    /// This Mac's key at a tunnel end, for `open_tunnel`.
+    pub tunnel_keys: Channel<seal.Pair> = Channel<seal.Pair>.new()
     /// The files and pictures to go with the next message; the dialogs that add them (each
     /// counted, so that it opens once); and a picture being kept from the clipboard.
     @state pub files: List<String> = []
@@ -4548,13 +4552,18 @@ pub struct Pilot implements ui.Component {
     @state pub update_dmg: String = ""
     @state pub update_note: String = ""
     @state pub update_busy: bool = false
-    /// Phones (Settings › Phone): whether the page is served, who reaches it (`private`, the
-    /// user's own Tailscale devices, `public`, any browser, or `own`, an address of the user's),
+    /// Phones (Settings › Phone): whether the page is served, how it is reached (`relay`, the
+    /// tunnel Pilot opens itself, `private`, the user's own Tailscale devices, `public`, any
+    /// browser over Tailscale, or `own`, an address of the user's),
     /// the address once it is reached there, what stands in the way, and Tailscale's page to
     /// turn something on.
     @state pub remote_on: bool = false
     @state pub remote_way: String = "private"
     @state pub remote_own: String = ""
+    /// A tunnel end of the user's own, as saved and as typed, and this Mac's code there.
+    @state pub remote_relay: String = ""
+    @state pub relay_draft: String = ""
+    @state pub relay_name: String = ""
     @state pub remote_port: i64 = 8765
     @state pub remote_address: String = ""
     @state pub remote_note: String = ""
@@ -4629,6 +4638,8 @@ pub struct Pilot implements ui.Component {
         const lent = self.lent
         const port = self.remote_port
         const calls = self.calls
+        const tunnel_keys = self.tunnel_keys
+        const relay_end = self.relay_end()
         return App(stays_open: !self.quitting, menus: self.app_menus()) {
             if !self.quitting && self.chat_open {
                 self.chat_window()
@@ -4673,6 +4684,9 @@ pub struct Pilot implements ui.Component {
                         // The phones' page, for as long as it is switched on.
                         if self.remote_on {
                             Stream(key: "remote", run: (out) => serve_phones(port, calls, out), each: (mut me, n: Note) => me.got(n))
+                            if self.remote_way == "relay" && relay_end.len > 0 {
+                                Stream(key: "tunnel {relay_end}", run: (out) => open_tunnel(relay_end, tunnel_keys, calls, out), each: (mut me, n: Note) => me.got(n))
+                            }
                         }
                         // The clock is here, not in the chat window, so that it runs for a
                         // subagent's window too.
@@ -10248,12 +10262,25 @@ pub struct Pilot implements ui.Component {
             }
             "remote_port" => {
                 // The page is served on this Mac: now the way to it from outside.
-                if n.ok {
-                    self.ways.send(Job { action: self.remote_way.copy(), at: i64.parse(n.text) ?? 0, value: self.remote_own.copy() })
+                if n.ok || self.remote_way == "relay" {
+                    // The tunnel needs no port of this Mac.
+                    self.open_way(i64.parse(n.text) ?? 0)
                 } else {
                     self.remote_note = n.text
                 }
             }
+            "tunnel" => if self.remote_on && self.remote_way == "relay" && n.items.len > 0 {
+                match n.items[0] {
+                    "up" => self.ways.send(Job { action: "tunnel_up", value: n.text.copy() })
+                    "closed" => {
+                        self.ways.send(Job { action: "tunnel_shut" })
+                        self.remote_address = String.new()
+                        self.remote_note = n.text
+                    }
+                    _ => self.remote_note = n.text
+                }
+            }
+            "tunnel_name" => self.relay_name = n.text
             "remote" => {
                 self.remote_address = n.text
                 self.remote_note = if n.items.len > 0 { n.items[0].copy() } else { String.new() }
@@ -11044,6 +11071,9 @@ pub struct Pilot implements ui.Component {
         self.phone_code = None
         self.set("remote", if on { "true" } else { "false" })
         if on {
+            // The way it is reached stays, whatever a later Pilot would begin with.
+            const way = self.remote_way.copy()
+            self.set("remote_way", way)
             self.publish()
         } else {
             self.ways.send(Job { action: "off" })
@@ -11061,7 +11091,38 @@ pub struct Pilot implements ui.Component {
         self.remote_consent = String.new()
         self.set("remote_way", way)
         if self.remote_on {
-            self.ways.send(Job { action: way.copy(), value: self.remote_own.copy() })
+            self.open_way(0)
+        }
+    }
+
+    /// Has the way the page is reached opened, to `port` of this Mac (0: the one it had).
+    fn open_way(mut self, port: i64) {
+        if self.remote_way == "relay" && self.relay_end().len == 0 {
+            self.remote_note = "Give the address of your tunnel first.".copy()
+        }
+        self.ways.send(Job { action: self.remote_way.copy(), at: port, value: self.remote_own.copy() })
+    }
+
+    /// The tunnel end in use: the user's own, or the one Pilot comes with.
+    fn relay_end(self): String {
+        return if self.remote_relay.len > 0 { self.remote_relay.copy() } else { setup.TUNNEL.copy() }
+    }
+
+    pub fn save_relay(mut self) {
+        const typed = self.relay_draft.trim().copy()
+        if typed == self.remote_relay {
+            return
+        }
+        if typed.len > 0 && relay.place(typed, "x") == None {
+            self.remote_note = "That isn't a tunnel's address. It starts with https:// and ends after the name.".copy()
+            return
+        }
+        self.remote_relay = typed.copy()
+        self.remote_address = String.new()
+        self.remote_note = String.new()
+        self.set("remote_relay", typed)
+        if self.remote_on && self.remote_way == "relay" {
+            self.open_way(0)
         }
     }
 
@@ -12713,12 +12774,25 @@ pub struct Pilot implements ui.Component {
                 }
             }
             settings_card(8810) {
-                setting_row("Use Pilot from your phone", "Off until you turn it on. It needs Tailscale, a free app that leads your phone to this Mac.") {
+                setting_row("Use Pilot from your phone", "Off until you turn it on. The phone opens a page in its browser, and needs no app.") {
                     self.switch(self.remote_on, "Use Pilot from your phone", "remote", false, 8811)
                 }
                 Divider()
-                setting_stack("Who can reach it", if self.remote_way == "public" { "Any browser can open the page, with nothing installed on the phone. Only phones you added get past it." } else if self.remote_way == "own" { "Your own address leads to this Mac. Whoever runs it could change the page on its way." } else { "Only your own devices with Tailscale on them can open the page. The safest." }) {
-                    self.segmented(if self.remote_own.len > 0 { ["private", "public", "own"] } else { ["private", "public"] }, if self.remote_own.len > 0 { ["My Tailscale devices", "Any browser", "My own address"] } else { ["My Tailscale devices", "Any browser"] }, self.remote_way, 8812, "remote_way")
+                setting_stack("How it is reached", if self.remote_way == "relay" { "Through a tunnel Pilot opens itself: nothing else to install, here or on the phone. What you say in it is sealed, and only phones you added get in." } else if self.remote_way == "public" { "Through Tailscale on this Mac, from any browser. Only phones you added get past the page." } else if self.remote_way == "own" { "Your own address leads to this Mac. Whoever runs it could change the page on its way." } else { "Through Tailscale, a free app on this Mac and on the phone. Only your own devices can open the page." }) {
+                    self.segmented(if self.remote_own.len > 0 { ["relay", "private", "public", "own"] } else { ["relay", "private", "public"] }, if self.remote_own.len > 0 { ["Pilot's tunnel", "Tailscale", "Tailscale, any browser", "My own address"] } else { ["Pilot's tunnel", "Tailscale", "Tailscale, any browser"] }, self.remote_way, 8812, "remote_way")
+                }
+                // Only for a tunnel end of one's own; Pilot's needs nothing said.
+                if self.remote_way == "relay" && (setup.TUNNEL.len == 0 || self.remote_relay.len > 0) {
+                    Divider()
+                    setting_row("Your tunnel's address", "The tunnel end on your own Cloudflare account.") {
+                        TextField(self.relay_draft, on_change: (mut me, t) => me.relay_draft = t, label: "Your tunnel's address", placeholder: "https://pilot.you.workers.dev", on_submit: (mut me) => me.save_relay(), on_blur: (mut me) => me.save_relay(), width: 260, key: 8831)
+                    }
+                    if self.relay_name.len > 0 {
+                        Divider()
+                        setting_row("This Mac's code", "{self.relay_name}. Your tunnel lets in the Macs whose codes you give it.") {
+                            Button("Copy", on_click: (mut me) => me.copy_text(me.relay_name.copy()), size: Small, height: 28, key: 8832)
+                        }
+                    }
                 }
                 Divider()
                 setting_row("Show this Mac's screen", if native.screen_permission() || !self.remote_screen { "A phone you added can watch the screen live, everything on it. While one does, the menu bar says so. It can't click or type there." } else { "A phone you added can watch the screen live, everything on it. First allow Pilot under Screen & System Audio Recording (Settings › Permissions)." }) {
@@ -13266,6 +13340,26 @@ async fn serve_phones(port: i64, calls: Channel<remote.Call>, out: ui.Outlet<Not
     }
 }
 
+/// Keeps this Mac reachable at a tunnel end (`pilot/relay.uni`), until it is cancelled. The key
+/// comes from the thread that opens the ways, which reads it from the keychain.
+async fn open_tunnel(address: String, keys: Channel<seal.Pair>, calls: Channel<remote.Call>, out: ui.Outlet<Note>) {
+    const me = await keys.receive() ?? return
+    if const at = relay.place(address, relay.name_of(me.open)) {
+        const told = Channel<relay.Told>.new()
+        defer told.close()
+        pump_tunnel(told, out).detach()
+        await relay.keep(at.copy(), me, calls, told)
+    } else {
+        out.send(Note { kind: "tunnel", items: ["down".copy()], text: "That isn't a tunnel's address." })
+    }
+}
+
+async fn pump_tunnel(told: Channel<relay.Told>, out: ui.Outlet<Note>) {
+    while const t = await told.receive() {
+        out.send(Note { kind: "tunnel", items: [t.kind.copy()], text: t.text.copy() })
+    }
+}
+
 /// What the thread with the phones' keys says, as the window takes it.
 fn phone_told(t: remote.Told, events: Channel<Note>) {
     if events.is_closed() {
@@ -13290,11 +13384,12 @@ fn keep_phones(board: Mutex<remote.Board>, calls: Channel<remote.Call>, events: 
     remote.keep_door(door, board, calls, (t) => phone_told(t, events), history.now, chats: chats, files: "{pilot_home()}/attachments", screens: "{pilot_home()}/screens")
 }
 
-/// Opens and closes the way from outside to the page on this Mac: Tailscale's, or an address
-/// of the user's own that already leads here. A way that couldn't be opened is tried again now
+/// Opens and closes the way from outside to the page on this Mac: Pilot's own tunnel (which runs
+/// with the window's streams, `open_tunnel`; here is its key and whether it is up), Tailscale's,
+/// or an address of the user's own that already leads here. A way that couldn't be opened is tried again now
 /// and then (Tailscale may start after Pilot does). And keeps the Mac awake for it, if asked.
 @blocking
-fn keep_way(ways: Channel<Job>, calls: Channel<remote.Call>, events: Channel<Note>, own awake_first: bool) {
+fn keep_way(ways: Channel<Job>, tunnel_keys: Channel<seal.Pair>, calls: Channel<remote.Call>, events: Channel<Note>, own awake_first: bool) {
     var want = "off".copy()
     var own_address = String.new()
     var port: i64 = 0
@@ -13303,8 +13398,9 @@ fn keep_way(ways: Channel<Job>, calls: Channel<remote.Call>, events: Channel<Not
     var holding: process.Child? = None
     var open = false
     while true {
-        const next = ways.receive_timeout_blocking(if want == "off" || open { 3600000 } else { 30000 })
+        const next = ways.receive_timeout_blocking(if want == "off" || want == "relay" || open { 3600000 } else { 30000 })
         var again = false
+        var fresh = false
         match next {
             Ok(got) => {
                 if got == None {
@@ -13320,7 +13416,23 @@ fn keep_way(ways: Channel<Job>, calls: Channel<remote.Call>, events: Channel<Not
                 const job = got ?? Job {}
                 if job.action == "awake" {
                     awake = job.on
+                } else if job.action == "tunnel_up" {
+                    // Up again after a moment without: the visits go on.
+                    if want == "relay" && (!open || own_address != job.value) {
+                        open = true
+                        own_address = job.value.copy()
+                        calls.send(remote.Call.Tunnel(own_address.copy()))
+                    }
+                    if want == "relay" {
+                        events.send(Note { kind: "remote", text: own_address.copy() })
+                    }
+                } else if job.action == "tunnel_shut" {
+                    if want == "relay" && open {
+                        open = false
+                        calls.send(remote.Call.Site(""))
+                    }
                 } else {
+                    fresh = true
                     want = job.action.copy()
                     own_address = job.value.copy()
                     if job.at > 0 {
@@ -13338,7 +13450,13 @@ fn keep_way(ways: Channel<Job>, calls: Channel<remote.Call>, events: Channel<Not
             }
             Err(_) => again = true
         }
-        if want != "off" && !open && port > 0 {
+        if want == "relay" {
+            if fresh {
+                const me = devices.tunnel_key(pilot_home())
+                events.send(Note { kind: "tunnel_name", text: relay.name_of(me.open) })
+                tunnel_keys.send(me)
+            }
+        } else if want != "off" && !open && port > 0 {
             if want == "own" {
                 open = true
                 calls.send(remote.Call.Site(own_address.copy()))
@@ -13978,6 +14096,8 @@ pub fn run(s: setup.Settings): Result<void> {
     p.remote_on = s.remote
     p.remote_way = s.remote_way.copy()
     p.remote_own = s.remote_address.copy()
+    p.remote_relay = s.remote_relay.copy()
+    p.relay_draft = s.remote_relay.copy()
     p.remote_port = s.remote_port
     p.remote_awake = s.remote_awake
     p.remote_screen = s.remote_screen
@@ -14038,7 +14158,8 @@ pub fn run(s: setup.Settings): Result<void> {
     var phones = spawn(() => keep_phones(board_now, calls, events, chats_at))
     const ways = p.ways
     const awake = s.remote_awake
-    var way = spawn(() => keep_way(ways, calls, events, awake))
+    const tunnel_keys = p.tunnel_keys
+    var way = spawn(() => keep_way(ways, tunnel_keys, calls, events, awake))
     const for_tick = jobs
     var ticker = spawn(() => tick(common, for_tick, side, events, over))
     const watch_asks = p.watching
@@ -17249,7 +17370,7 @@ test "Settings, Phone: the way there, a QR code to add a phone after Touch ID, a
     t.refresh()
     t.use_window("settings")
     t.resize(SETTINGS_WIDTH, 760)
-    t.expect_text("Off until you turn it on. It needs Tailscale, a free app that leads your phone to this Mac.")
+    t.expect_text("Off until you turn it on. The phone opens a page in its browser, and needs no app.")
     // Off, nothing can be added.
     t.click(text: "Add a Phone")
     assert t.root.calls.try_receive() == None
@@ -17303,10 +17424,56 @@ test "Settings, Phone: the way there, a QR code to add a phone after Touch ID, a
         _ => panic("nothing was removed")
     }
     // Another way there: opened anew.
-    t.click(text: "Any browser")
+    t.click(text: "Tailscale, any browser")
     assert t.root.remote_address.len == 0 && (t.root.ways.try_receive() ?? Job {}).action == "public"
     t.click(label: "Use Pilot from your phone")
     assert !t.root.remote_on && (t.root.ways.try_receive() ?? Job {}).action == "off"
+}
+
+test "Settings, Phone: Pilot's own tunnel needs an address and nothing else, and says how it stands" {
+    var t = chat_tester()
+    const dir = os.env("PILOT_SHOTS") ?? ""
+    t.root.open_settings("remote")
+    t.refresh()
+    t.use_window("settings")
+    t.resize(SETTINGS_WIDTH, 820)
+    t.click(text: "Pilot's tunnel")
+    t.click(label: "Use Pilot from your phone")
+    assert t.root.remote_way == "relay" && t.root.remote_on
+    t.root.got(Note { kind: "remote_port", text: "8765" })
+    assert (t.root.ways.try_receive() ?? Job {}).action == "relay"
+    t.root.got(Note { kind: "tunnel_name", text: "0123456789abcdef0123456789abcdef" })
+    t.refresh()
+    t.expect_text("Give the address of your tunnel first.")
+    // An address that can't be one is said, and not kept.
+    t.root.relay_draft = "pilot.example.com".copy()
+    t.root.save_relay()
+    assert t.root.remote_relay.len == 0 && t.root.remote_note.starts_with("That isn't a tunnel's address")
+    while t.root.side.try_receive() != None {}
+    t.root.relay_draft = "https://*.example.com ".copy()
+    t.root.save_relay()
+    const kept = side_job(mut t, "setting")
+    assert kept.value == "remote_relay" && kept.text == "https://*.example.com" && (t.root.ways.try_receive() ?? Job {}).action == "relay"
+    const at = "https://0123456789abcdef0123456789abcdef.example.com"
+    const told = (kind: str, text: str) => Note { kind: "tunnel", items: [kind.copy()], text: text.copy() }
+    t.root.got(told("up", at))
+    const up = t.root.ways.try_receive() ?? Job {}
+    assert up.action == "tunnel_up" && up.value == at
+    t.root.got(Note { kind: "remote", text: at.copy() })
+    t.refresh()
+    t.expect_text("Ready at 0123456789abcdef0123456789abcdef.example.com")
+    if dir.len > 0 {
+        t.settle()
+        shot(mut t, dir, "phone-tunnel")
+    }
+    // Cut for a moment: said, and a phone can still be added once it is back.
+    t.root.got(told("down", "The tunnel was cut. Pilot is connecting again."))
+    t.refresh()
+    t.expect_text("The tunnel was cut. Pilot is connecting again.")
+    assert t.root.remote_address == at
+    // Another page out there: closed.
+    t.root.got(told("closed", "What a phone gets isn't Pilot's."))
+    assert t.root.remote_address.len == 0 && (t.root.ways.try_receive() ?? Job {}).action == "tunnel_shut"
 }
 
 test "what a phone asks is done here as if by hand, in the chat it names, and why not is said" {

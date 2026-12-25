@@ -1,20 +1,16 @@
 # Pilot from your phone
 
 A chat page your own Mac serves, for a phone, a tablet or another computer you let in, at home or away. It is
-off until you switch it on, and nothing of it runs on a server of Pilot's: there is none.
+off until you switch it on. Your Mac is the server: Pilot opens a tunnel from it to a small end on the web, so nothing
+has to be installed besides Pilot, on the Mac or on the phone.
 
 ## Set it up
 
-1. Install [Tailscale](https://tailscale.com/download) on the Mac, open it and sign in. A free account does.
-2. In Pilot, **Settings › Phone**, switch on *Use Pilot from your phone*, and choose who can reach the page:
-   - **My Tailscale devices** (the default): only what is signed in to your Tailscale network. The phone needs
-     Tailscale's app too, switched on when you use the page.
-   - **Any browser**: the page has a public address, so the phone needs no app. A stranger who finds the address
-     gets the empty page and nothing else. Tailscale calls this Funnel and it is in beta.
-
-   The first time, Tailscale may ask you to allow HTTPS or Funnel for your account. Pilot shows the link.
-3. Press **Add a Phone** and confirm with Touch ID. A QR code shows for five minutes.
-4. Point the phone's camera at it, open the page and confirm with Face ID (or a fingerprint, or the phone's
+1. In Pilot, **Settings › Phone**, switch on *Use Pilot from your phone*. *How it is reached* stays on **Pilot's tunnel**.
+   Pilot doesn't come with a tunnel end yet: put one on your own Cloudflare account, which is free
+   ([`relay/README.md`](../relay/README.md)), and give Pilot its address there.
+2. Press **Add a Phone** and confirm with Touch ID. A QR code shows for five minutes.
+3. Point the phone's camera at it, open the page and confirm with Face ID (or a fingerprint, or the phone's
    passcode). On an iPhone, *Share › Add to Home Screen* then makes it an app.
 
 Settings › Phone lists the devices, each with when it was last used and **Remove**. Switching it off closes the
@@ -23,6 +19,19 @@ way in at once and keeps the list.
 The Mac has to be awake, with Pilot running. *Keep this Mac awake* stops it from going to sleep by itself, on
 battery too; closing the lid still puts it to sleep. While the Mac is locked Pilot can answer and run
 command lines, but can't click or read the screen.
+
+**Over Tailscale instead.** Nothing between you and the Mac can then change the page, and nothing can be used up. Install
+[Tailscale](https://tailscale.com/download) on the Mac and sign in (a free account does), then choose:
+
+- **Tailscale**: only what is signed in to your Tailscale network reaches the page. The phone needs Tailscale's app too,
+  switched on when you use the page.
+- **Tailscale, any browser**: the page has a public address, so the phone needs no app. Tailscale calls this Funnel and it
+  is in beta.
+
+The first time, Tailscale may ask you to allow HTTPS or Funnel for your account. Pilot shows the link.
+
+**Another address means adding each phone again.** A phone's keys, its passkey and its cookie belong to the address it was
+added at. So does going from one way to another, or from a `workers.dev` address to a domain.
 
 **A way of your own.** With a tunnel or a proxy you run, set `remote_way = "own"` and
 `remote_address = "https://…"` in the settings file, and lead that address to `http://127.0.0.1:8765`
@@ -33,11 +42,18 @@ for another, so use one you trust.
 
 Two locks, one inside the other:
 
-- **The way in.** Pilot listens on this Mac alone (`127.0.0.1`). Tailscale leads an https address there; the
-  connection is decrypted on the Mac, not at Tailscale.
+- **The way in.** No port of the Mac is opened. Pilot dials out to the tunnel end over https and keeps that connection.
+  At the end the Mac has a name made from a key only it has, and it proves that on each connection, so nobody can
+  answer in its place. The https connections end at Cloudflare, which is why the second lock matters. Over Tailscale,
+  Pilot listens on this Mac alone (`127.0.0.1`), and the connection is decrypted on the Mac, not at Tailscale.
 - **Its own end-to-end encryption.** Everything said is sealed again between the phone's browser and Pilot, with
   keys that come from the QR code. Someone who could read the https connection would still see only sealed
   messages, and could not change one, send one again or answer in the Mac's place.
+
+**What the tunnel end sees:** the page's files, which are public; the public halves of keys; the page's cookie, which is no
+use without the passkey; how much is sent, and when; and the phone's IP address. Not what you type, what Pilot answers, a
+file, its name, or the screen. It keeps nothing. It passes on only Pilot's own requests, up to 1.2 MB each, and as many in a
+day as whoever runs it allows.
 
 What happens when a phone is added ([`devices.uni`](../pilot/devices.uni) has the steps in full):
 
@@ -101,9 +117,21 @@ minutes, and no answer is a no. *Always Allow* is offered on the Mac only.
   only shows after Touch ID, is what keeps strangers out.
 - **An unlocked phone.** Once added, the page opens without Face ID each time, like a mail app. Whoever holds
   it can also answer yes and watch the screen. Remove a lost phone in Settings › Phone.
-- **The page itself comes from the way in.** Tailscale owns the `ts.net` names. In theory it could get a certificate
-  for yours and serve another page; that would show in the public certificate logs. With a proxy of your own it is
-  whoever runs that.
+- **The page itself comes through the way in.** Whoever controls the tunnel end, or Cloudflare, could hand a phone another
+  page, and a page that isn't Pilot's could read what you type and see, and answer for you. This is the limit of any web
+  page: encryption that the page does can't guard against the page. What limits it: Pilot fetches its own page from outside,
+  like any phone would, when the tunnel opens and about every six hours, and closes the way if a byte differs; a tunnel
+  open to everyone lets through only pages of Pilots it knows; and the code of the tunnel end is in this repository. What
+  remains is one changed page handed to one phone and not to Pilot's check. Only an app on the phone would end that. Turn
+  on two-factor sign-in for the Cloudflare account, and use your own tunnel end or Tailscale if you don't want to trust
+  someone else's.
+
+  Passing the https connection on still locked, to end on the Mac, was looked into. Cloudflare does that only on a paid plan,
+  each Mac would need a certificate of its own, and whoever controls the domain could still get another one: seen
+  afterwards in the public logs, not prevented.
+
+  Tailscale owns the `ts.net` names. In theory it could get a certificate for yours and serve another page; that too would
+  show in those logs. With a proxy of your own it is whoever runs that.
 - **Someone at your unlocked Mac**, or a program that runs as you, can already do all this and more.
 
 ## Working on the page
@@ -115,4 +143,8 @@ scripts/uni run tests/page_server.uni /tmp/page
 ```
 
 serves it with a made-up Pilot behind it, on this computer only, and prints an address that adds the browser you open
-it in.
+it in. `scripts/uni run tests/page_server.uni /tmp/page 8799 tunnel http://localhost:8787` has it reached through a tunnel
+end that runs on this computer ([`relay/README.md`](../relay/README.md)).
+
+When you change a file of the page, run `python3 relay/pages.py`: a tunnel end open to everyone lets through only the pages
+in its list.

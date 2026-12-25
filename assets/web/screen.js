@@ -6,7 +6,7 @@ import { h, icon } from './words.js';
 /** How many asks wait on the Mac at once: enough that the next picture never waits for the
  *  network's way there. The older kind of connection has six in all, some of them the chat's. */
 const LEAST = 3, MOST = 8;
-const many = () => ['h2', 'h3'].includes(performance.getEntriesByType('navigation')[0]?.nextHopProtocol);
+const many = (link) => link?.lined || ['h2', 'h3'].includes(performance.getEntriesByType('navigation')[0]?.nextHopProtocol);
 const HEAD = 48;
 const rest = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -191,7 +191,7 @@ export class Screen {
       } catch { return; }
       await rest(150);
     }
-    if (many()) this.#ahead(Math.min(MOST, LEAST + Math.ceil(best / 20)));
+    if (many(this.link())) this.#ahead(Math.min(MOST, LEAST + Math.ceil(best / 20)));
   }
 
   #count() {
