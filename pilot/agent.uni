@@ -71,7 +71,9 @@ pub struct Shell {
 }
 
 /// How much of what a command printed the model is given, and the chat shows, in characters.
-const OUTPUT_TOLD: i64 = 4000
+/// A list of 98 tabs is about 5,500: cut at 4,000, the model ran it again into a file to page
+/// through, which asked to write over that file, and gave the list in parts, the last kept.
+const OUTPUT_TOLD: i64 = 12000
 const OUTPUT_SHOWN: i64 = 1500
 
 /// A message of the conversation with the model.
@@ -412,10 +414,23 @@ pub const SYSTEM = """
       command line a run; it times out after 30 seconds, so nothing that waits for input
       or runs on (no top, no tail -f, no editors). Never sudo, and never anything that
       changes macOS's permissions (tccutil and the like): say the user has to do it.
-    - By AppleScript, a tab of Brave, Chrome or Edge has only id, title, URL and loading:
-      nothing says it is pinned or when it was opened. Ids grow in the order the tabs were
-      opened since the browser started, so sort by id for oldest first. A pinned tab's
-      name in the outline ends with " - Pinned". Say what you can't tell; never guess it.
+    - The tabs of Brave, Chrome or Edge: run this as it is, with the browser's name, and
+      nothing else (it prints a line a tab: its window, its id, its title, oldest first):
+      run "osascript <<'EOF' | sort -k2,2n
+      tell application "Brave Browser"
+      set out to ""
+      repeat with i from 1 to count of windows
+      repeat with t in tabs of window i
+      set out to out & i & tab & (id of t) & tab & (title of t) & linefeed
+      end repeat
+      end repeat
+      return out
+      end tell
+      EOF"
+      Ids grow in the order the tabs were opened since the browser started; nothing in it
+      says a tab is pinned, or when it was opened before that. Asked to list them, write
+      every tab, numbered, as words (not say), and say what you couldn't tell rather than
+      leave tabs out or guess. Never search the web for a tab's title.
     - Do what the user asks yourself, all the way to the end. Never stop at a step for the
       user to finish, and never open a tool for them to use: "take a screenshot" is
       screenshot, not the screenshot keys; "make a note that says X" is a note with X in it;
@@ -547,6 +562,13 @@ pub struct Agent {
     ran_unread: bool = false
     /// The model was told this command to answer from what it read, rather than only `done`.
     answer_nudged: bool = false
+    /// A reply of words cut at its length limit, up to its last whole line: the rest the model
+    /// writes next is joined to it (`whole_answer`). A list of 98 tabs came back as its last
+    /// part alone.
+    answer_head: String = ""
+    /// What command lines and connected tools printed in this command: words a search mustn't
+    /// carry to the web (`web_search`).
+    local_read: String = ""
     /// The user said yes to the model's own `confirm` just before: the next command it runs
     /// that would ask is not asked again.
     yes_given: bool = false
@@ -1103,6 +1125,8 @@ pub struct Agent {
         // the list of Brave's tabs it printed unsaid ("Done.").
         self.ran_unread = false
         self.answer_nudged = false
+        self.answer_head.clear()
+        self.local_read.clear()
         // The words as they were when the plan was asked for ahead (`speculate`), when they are
         // the same words: so that the request is the same, and the plan is there already.
         const ahead = self.speculated.len > 0 && bare(self.speculated) == bare(command)
@@ -1176,6 +1200,10 @@ pub struct Agent {
             // plan, and the work was done again instead).
             var steps_read = 0
             var words_written: List<String> = []
+            // Whether this reply was cut at its length limit, and what a say it was writing
+            // then had said so far.
+            var was_cut = false
+            var cut_saying = String.new()
             while true {
                 const piece = match self.brain.next() {
                     Ok(p) => p
@@ -1203,7 +1231,9 @@ pub struct Agent {
                 } else if self.brain.stats().contains(CUT_AT_LIMIT) {
                     // Cut at the length limit: the line being written is dropped, unfinished,
                     // and the model is asked for the rest (with more room).
+                    cut_saying = (reader.saying() ?? "").replace("\\n", "\n").replace("\\\"", "\"").copy()
                     reader.drop_rest()
+                    was_cut = true
                     if off.len == 0 && ended == None && !finished {
                         off = "your reply was cut off at its length limit, so its last line wasn't done. Write the rest; a long file in one run with its whole heredoc".copy()
                     }
@@ -1312,10 +1342,21 @@ pub struct Agent {
             if const o = ended {
                 return o.copy()
             }
+            // Only words, cut at the length limit: kept to its last whole line, and the model
+            // writes only what comes after, which is joined to it. Not a step that went wrong.
+            const words_cut = was_cut && steps_read == 0 && (words_written.len > 0 || cut_saying.len > 0) && !self.plan_only
+            if words_cut {
+                // Words, or a say cut before its closing quote.
+                const text = if words_written.len > 0 { plan.answer_text(written) } else { cut_saying.copy() }
+                const whole = if const nl = last_break(text) { text[0..nl].trim().copy() } else { String.new() }
+                self.answer_head = join_lines(self.answer_head, whole)
+                const last = if const nl = last_break(whole) { whole[nl + 1..whole.len].trim().copy() } else { whole.copy() }
+                off = if last.len > 0 { "your reply was cut off at its length limit. It is kept up to its last whole line, “{cut(last, 100)}”: write only what comes after that line, as words, and nothing before it again".copy() } else { "your reply was cut off at its length limit before its first line ended: write it again, as words".copy() }
+            }
             // Only words, no action: that is the reply. Said whole, and the task ends: nothing
             // is done again.
             if steps_read == 0 && words_written.len > 0 && off.len == 0 && !again && !self.plan_only {
-                const answer = plan.answer_text(written)
+                const answer = whole_answer(self.answer_head, plan.answer_text(written))
                 self.person.say(answer)
                 self.said = answer.copy()
                 return Finished(answer)
@@ -1361,12 +1402,15 @@ pub struct Agent {
             if finished {
                 if self.said.len == 0 && words_written.len > 0 && steps_read == 0 {
                     // Words, then done: the words are the answer, all of them.
-                    const answer = plan.answer_text(written)
+                    const answer = whole_answer(self.answer_head, plan.answer_text(written))
                     self.person.say(answer)
                     self.said = answer.copy()
                 } else if self.said.len == 0 && self.prose.len > 0 && self.done_steps.len == 0 {
                     self.person.say(self.prose)
                     self.said = self.prose.copy()
+                } else if self.answer_head.len > 0 && self.said.len > 0 {
+                    // The rest of a cut list, written as say: joined to what was kept of it.
+                    self.said = whole_answer(self.answer_head, self.said)
                 }
                 return Finished(self.said.copy())
             }
@@ -1395,11 +1439,11 @@ pub struct Agent {
             // does (`max_stalls`, `max_misses`, `max_rounds`, `task_ms`). A look again counts as
             // neither.
             if !again {
-                if off.len > 0 {
+                if off.len > 0 && !words_cut {
                     self.misses += 1
                     self.last_miss = cut(off, 200)
                 }
-                const progress = new_work || self.printed || (acted && off.len == 0 && (d.changes > 0 || d.is_big))
+                const progress = words_cut || new_work || self.printed || (acted && off.len == 0 && (d.changes > 0 || d.is_big))
                 self.stalls = if progress { 0 } else { self.stalls + 1 }
                 if const why = self.stop_reason() {
                     return Failed(self.wrap_up(why))
@@ -2795,6 +2839,7 @@ pub struct Agent {
             return Off("{plan.write(act)} failed (exit status {r.code}). It printed:\n{printed}")
         }
         self.done_steps.push(plan.write(act))
+        self.local_read.push(printed)
         self.read_in("{plan.write(act)} printed:\n{printed}\n{if r.code != 0 { "(It exited with status {r.code}: some of what it was given, such as folders it may not read, was left out.)\n" } else { "" }}")
         if out.len > 0 {
             self.ran_unread = true
@@ -2909,6 +2954,7 @@ pub struct Agent {
             return Off("{name} failed. It said:\n{answered}")
         }
         self.done_steps.push(plan.write(act))
+        self.local_read.push(answered)
         self.read_in("{name} answered:\n{answered}\n")
         // A tool that only reads was asked something, which the model must read before it is
         // done; what a tool that does something answers ("sent") needn't hold it up.
@@ -2924,6 +2970,13 @@ pub struct Agent {
         const act = Act.Search(q.copy())
         if !self.web.enabled() {
             return Off("the web is off in Settings: answer from what you know, and say you didn't look it up")
+        }
+        // Words a command or a tool on this Mac printed, and the request didn't have: a tab's
+        // title, a file's or a mail's name isn't sent to a search engine (a list of tabs had
+        // one with an email address in it, which was searched twice).
+        if from_this_mac(q, self.local_read, self.request) {
+            self.person.note("not searched: words from what this Mac printed")
+            return Off("“{cut(q, 80)}” is words from what a command or a tool on this Mac printed, not from the user's request: don't send them to a search engine. Answer from what you have")
         }
         self.person.note("step: {words(act, None)}")
         if self.settings.dry {
@@ -3329,6 +3382,50 @@ fn fold(turn: [Message]): String {
 /// writing is unfinished, and isn't done (`cat > /path/to/fi` ran, cut there).
 pub const CUT_AT_LIMIT = "the reply was cut at its length limit"
 
+/// Where the last line break in `text` is; None for none.
+fn last_break(text: str): i64? {
+    var at: i64? = None
+    var from = 0
+    while const i = text[from..text.len].find("\n") {
+        at = Some(from + i)
+        from = from + i + 1
+    }
+    return at
+}
+
+/// Two parts of a text, a line apart; either alone when the other is empty.
+fn join_lines(a: str, b: str): String {
+    return if a.len == 0 { b.copy() } else if b.len == 0 { a.copy() } else { "{a}\n{b}" }
+}
+
+/// The answer of a reply cut at its length limit (`head`, to its last whole line) and the rest
+/// the model wrote after: joined, unless the rest starts over from the head's first line.
+fn whole_answer(head: str, rest: str): String {
+    if head.len == 0 {
+        return rest.copy()
+    }
+    const first = if const nl = head.find("\n") { head[0..nl].trim() } else { head.trim() }
+    if first.len > 0 && rest.trim().starts_with(first) {
+        return rest.copy()
+    }
+    // Without a line that only says it goes on ("…continuing where it cut off").
+    var more = rest.trim().copy()
+    if more.starts_with("…") || more.starts_with("...") {
+        const nl = more.find("\n") ?? more.len
+        if nl < 80 && nl < more.len {
+            more = more[nl..more.len].trim().copy()
+        }
+    }
+    return join_lines(head, more)
+}
+
+/// Whether a web search's words came from what this Mac printed and not from the request:
+/// twelve characters or more, found in `printed`, and not in `request`.
+fn from_this_mac(query: str, printed: str, request: str): bool {
+    const q = query.trim().to_lower()
+    return q.len >= 12 && printed.to_lower().contains(q) && !request.to_lower().contains(q)
+}
+
 /// Why the last step went wrong, in plain words for the user: what the reader of the plan
 /// said is the model's matter, not theirs.
 fn plain_miss(why: str): String {
@@ -3461,6 +3558,18 @@ pub fn system_prompt_words(app: str, window: str): String {
         return "macOS is asking whether to open something.".copy()
     }
     return "macOS is asking you something.".copy()
+}
+
+test "a cut reply's rest joins it, and a search of words this Mac printed is told apart" {
+    assert whole_answer("**Tabs**\n1. a", "2. b") == "**Tabs**\n1. a\n2. b"
+    // Written again whole, it is the answer once.
+    assert whole_answer("**Tabs**\n1. a", "**Tabs**\n1. a\n2. b") == "**Tabs**\n1. a\n2. b" && whole_answer("", "x") == "x"
+    assert whole_answer("**Tabs**\n1. a", "…continuing where it cut off\n2. b") == "**Tabs**\n1. a\n2. b"
+    assert last_break("a\nb\nc") == Some(3) && last_break("abc") == None
+    assert from_this_mac("Search results - someone@example.com", "1\t2\tSearch results - someone@example.com - Mail", "list my tabs")
+    // Words from the request are searched as ever, and a few words are no title.
+    assert !from_this_mac("cacilhas ferry times", "cacilhas ferry times", "what are the cacilhas ferry times")
+    assert !from_this_mac("ferry", "ferry", "list my tabs")
 }
 
 test "a system prompt is told in plain words" {
