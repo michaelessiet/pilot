@@ -217,6 +217,8 @@ function news(parts) {
   }
   if ((!S.chat || !chatOf(S.chat)) && !(S.expecting && S.chat)) { S.chat = S.parts.here || 'Main'; swapDraft(S.chat); drawLog(true); }
   if (parts.chats) { drawChats(); refresh(); }
+  // What came of what was asked for here.
+  if (parts.word?.n && S.asked) { S.asked--; toast(parts.word.text, !parts.word.ok); }
   if (parts.subs || parts.tasks) drawWays();
   if (parts.setup || parts.next) { drawOver(); drawLog(); }
   if (parts.live) {
@@ -248,6 +250,10 @@ function shell() {
       h('main', { class: 'log', tabIndex: -1, onscroll: scrolled }, h('div', { class: 'older' }), h('div', { class: 'msgs' }), h('div', { class: 'live' })),
       composer()));
   swipeChats($('.head'));
+  // Read back a little while writing, the keyboard goes.
+  let from = 0;
+  $('.log').addEventListener('touchstart', (e) => { from = e.touches[0].clientY; }, { passive: true });
+  $('.log').addEventListener('touchmove', (e) => { if (e.touches[0].clientY - from > 40) $('.box textarea').blur(); }, { passive: true });
   // The list pushed back to the left goes, as it came.
   const list = $('.side');
   follow(list, true, 80, (way) => way < 0 && !wide.matches, (d) => { list.style.transition = 'none'; list.style.transform = `translateX(${Math.min(0, d)}px)`; }, (d, through) => { list.style.transition = list.style.transform = ''; if (through && d < 0) side(false); });
@@ -786,8 +792,8 @@ const COMMANDS = [['new', '', 'Start a new channel', () => newChat()], ['search'
   ['fork', '', 'Branch this channel into a new one', () => { expect(); act({ kind: 'fork', chat: S.chat, at: 0 }); }], ['pin', '', 'Pin this channel, or unpin it', () => act({ kind: 'pin', chat: S.chat, on: !chatOf(S.chat).pinned })],
   ['folder', 'name', 'Put this channel in a folder (no name takes it out)', (t) => act({ kind: 'folder', chat: S.chat, text: t })], ['export', '', 'Save this channel as Markdown', () => exported(S.chat, false)],
   ['share', '', 'Copy this channel as Markdown', () => exported(S.chat, true)], ['channel', '', 'This channel’s settings, archive and delete', () => chatMenu(S.chat)], ['stop', '', 'Stop what Pilot is doing', () => act({ kind: 'stop' })],
-  ['tasks', '', 'What Pilot and its subagents do and did', () => tasks()], ['schedule', '9:00 what to do', 'Do something at a time every day, on some days (“weekdays at 9 …”), once (“tomorrow at 5pm …”) or every N minutes', async (t) => { if (await act({ kind: 'schedule', chat: S.chat, text: t })) toast('Added to Settings › Automation on your Mac'); }],
-  ['watch', 'what to look out for', 'Keep an eye on your mail, calendar or a chat and tell you what is new (“every 30m mail from Ana”)', async (t) => { if (await act({ kind: 'watch', text: t })) toast('Added to Settings › Automation on your Mac'); }],
+  ['tasks', '', 'What Pilot and its subagents do and did', () => tasks()], ['schedule', '9:00 what to do', 'Do something at a time every day, on some days (“weekdays at 9 …”), once (“tomorrow at 5pm …”) or every N minutes', (t) => { S.asked = (S.asked || 0) + 1; act({ kind: 'schedule', chat: S.chat, text: t }); }],
+  ['watch', 'what to look out for', 'Keep an eye on your mail, calendar or a chat and tell you what is new (“every 30m mail from Ana”)', (t) => { S.asked = (S.asked || 0) + 1; act({ kind: 'watch', text: t }); }],
   ['memory', '', 'What Pilot remembers about you', () => memory()], ['saved', '', 'Your saved commands', () => saved()], ['screen', '', 'Watch your Mac’s screen', () => watch()]];
 const newestOwn = () => (S.msgs.get(S.chat)?.list || []).findLast((e) => !e.from);
 const commands = () => [...COMMANDS, ...(setup().skills || []).filter((s) => !COMMANDS.some((c) => c[0] === s)).map((s) => [s, 'what to do', `Use the ${s} skill`, (t) => say(`Use the ${s} skill${t ? `: ${t}` : '.'}`)])];
