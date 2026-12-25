@@ -3,6 +3,10 @@
 Say or type what you want done, and Pilot does it in the app in front: it reads the window, has a language model on your
 Mac write a short plan, and clicks, types and runs commands. It asks you first before it sends, deletes, posts or pays.
 
+Pilot runs without internet access once its model and voice are on your Mac. It goes online only for what needs it: a web
+search, a connector such as Slack's, a daily look for a new version, or Claude or Codex if you pick one of them as the
+model. [Privacy](#privacy) lists every case.
+
 It is written in [**uni**](https://github.com/michaelessiet/uni-lang), a small language that compiles to C: the agent,
 the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way to meet it.
 
@@ -18,6 +22,14 @@ the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way 
 > **Pilot is version 0.9 and it controls your Mac.** Its rules about asking first are a seat belt, not a sandbox, and
 > there are known ways past them. Read [what it may do and what it can get wrong](docs/safety.md) before you give it
 > Accessibility.
+>
+> **Leave it in Ask mode for now.** In testing, Auto mode deleted a folder for good without asking first, which it must
+> never do. A fix is being worked on. Ask is what Pilot starts in.
+
+## Get it
+
+There is no download yet: you build Pilot on your Mac, with three commands and [what is listed below](#run-it-on-your-mac).
+To see what it does first, play the tour, which can't touch anything.
 
 ## Try it without giving it anything
 
@@ -43,27 +55,39 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
 
 **You need**
 
-- a Mac with Apple silicon. Pilot is developed on one with 64 GB of memory, and the model needs most of the room: the one
-  it is developed with, Qwen4-35B-A3B in 4 bits, has taken up to 33 GB
-- Rust 1.82 or later, and Apple's command line tools (`xcode-select --install`). No Apple developer account
-- a model server: [LM Studio](https://lmstudio.ai), [oMLX](https://github.com/jundot/omlx), Pilot's own (Python with
-  `mlx-lm` and `mlx-vlm`), or anything that speaks OpenAI's chat API. Or, instead of a model on your Mac, Claude Code or
-  Codex, installed and signed in
+- a Mac with Apple silicon. It has been tried on one Mac, with 64 GB of memory and macOS 26 or later
+- [Rust](https://rustup.rs) 1.82 or later, and Apple's command line tools (`xcode-select --install`). No Apple developer
+  account
+- one of these to do the thinking:
+  - **a model on your Mac**, in [LM Studio](https://lmstudio.ai), [oMLX](https://github.com/jundot/omlx), Pilot's own
+    server (Python with `mlx-lm` and `mlx-vlm`), or anything that speaks OpenAI's chat API. The one Pilot is developed
+    with, Qwen4-35B-A3B in 4 bits, has taken up to 33 GB of memory. Smaller models run too, but how well they do hasn't
+    been measured
+  - **Claude Code or Codex**, installed and signed in. What you say and what is on your screen then goes to Anthropic or
+    OpenAI
 - about 1.8 GB of disk for the voice, downloaded the first time you use it
 
-**Then**
+**Build it and open it**
 
 ```sh
-scripts/uni run . --check                              # what is missing, and your server's models
-scripts/uni run . --dry-run --once "open a new tab"    # reads the screen and plans, but does nothing
+git clone https://github.com/michaelessiet/pilot && cd pilot    # unless you have it from the tour
 scripts/uni build --release --app .                    # makes Pilot.app
 open Pilot.app
 ```
 
-Pick the model in Settings › Model, and start in **Ask** or **Plan first**. [docs/running.md](docs/running.md) has the
-servers, every way to run Pilot, signing so that permissions survive a rebuild, and what to do when something fails.
+Turn on Accessibility when macOS asks, pick the model in Settings › Model, and stay in **Ask** or **Plan first**. macOS
+takes each new build for a new app and asks again; [`scripts/release`](docs/running.md#building-the-app) builds one that
+keeps its permissions.
 
-There is no ready-made download yet.
+**Or look before it leaps**, from the terminal:
+
+```sh
+scripts/uni run . --check                              # what is missing, and your server's models
+scripts/uni run . --dry-run --once "open a new tab"    # reads the screen and plans, but does nothing
+```
+
+[docs/running.md](docs/running.md) has the servers, every way to run Pilot, signing so that permissions survive a rebuild,
+and what to do when something fails.
 
 ### What macOS will ask, and why
 
@@ -117,7 +141,7 @@ item still works; set another `hotkey`.
 | Mode | What happens before a send, a delete, a public post or a payment |
 |---|---|
 | **Ask** (default) | Pilot waits for your yes, every time |
-| **Auto** | A second, short question to the model lets the step run if your command plainly asked for it. Payments, permanent deletes, public posts and overwriting a file still wait for you |
+| **Auto** | A second, short question to the model lets the step run if your command plainly asked for it. Payments, permanent deletes, public posts and overwriting a file are meant to wait for you, but a delete got past this in testing: use Ask until that is fixed |
 | **Plan first** | Pilot writes every step down and does nothing until you say yes; the plan then runs by Auto's rules |
 
 `sudo` and anything that changes macOS's permissions are refused in every mode.
