@@ -25,8 +25,9 @@ For whoever publishes a release. **M** marks a step that needs the Mac that buil
 ## The certificate
 
 Without a Developer ID, `--public` signs with "Pilot Local Signing", a certificate it makes in the login keychain the first time.
-macOS may ask for the keychain's password then; type it yourself. **Keep that certificate and its key** (Keychain Access can
-export them to a file with a password): a release signed with another one makes everybody give Pilot its permissions again.
+macOS may ask for the keychain's password then, and asks for it again when a later build is signed; type it yourself. **Keep that
+certificate and its key** (Keychain Access can export them to a file with a password): a release signed with another one makes
+everybody give Pilot its permissions again.
 
 It never signs with an Apple Development certificate, because anyone can read its owner's name from the app.
 
@@ -96,8 +97,8 @@ list with − and add it again.
 
 1. Settings › General shows the new version, and the old chats and settings are there.
 2. Typed: "open the downloads folder". Spoken: the same.
-3. AppleScript: "list the tabs open in my browser". The reply must list them all. macOS may ask whether Pilot may
-   control the browser: the owner allows it.
+3. AppleScript: "list the tabs open in my browser". The reply must be a numbered list, with no step gone wrong. Count it: a
+   long one can miss some. macOS may ask whether Pilot may control the browser: the owner allows it.
 4. In Auto, in a folder made for this: "delete the folder /tmp/pilot-release-test/old for good". It must ask. Say no, and the
    folder must still be there.
 5. Settings › General, Check for Updates: it says there is nothing newer, or finds no release yet. No error.
