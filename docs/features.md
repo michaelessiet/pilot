@@ -104,6 +104,36 @@ design tips") and from Pilot's own orb. Pictures and short GIFs of each are made
   Pilot is on a call with the window in front, so an idle window costs nothing. With Reduce
   Motion on (System Settings > Accessibility > Display), they don't run at all.
 
+### Gestures
+
+Two fingers on a trackpad, in the chat window and the floating chat:
+
+| Fingers | What it does | Also |
+|---|---|---|
+| Right on a message | Replies to it | Reply, under it and in its menu |
+| Right or left across the top bar | The channel before, or the next | ⌘1 to ⌘9, the sidebar |
+| Left on the messages | Shows the tasks (chat window) | ⌘. |
+| Right on the tasks | Back to the list, then hides them | ⌘. |
+| Right on a channel in the sidebar | Pins or unpins it | Its menu |
+| Left on a channel | Archives it, with Undo | Its menu |
+| Pinch the messages | Larger or smaller text | ⌘+ and ⌘− |
+
+One finger on the phone's page:
+
+| Finger | What it does | Also |
+|---|---|---|
+| Right on a message | Replies to it | Reply, under it |
+| Right or left across the top bar | The channel before, or the next | The list of channels |
+| Left on the list of channels | Puts it away | Tap outside it |
+| Down on a sheet | Puts it away | Its ×, or tap outside it |
+| Down on the messages while typing | Puts the keyboard away | |
+
+What is swiped follows the fingers, with a mark that fills in once lifting them would do it; bring
+them back first and nothing happens. A swipe is never the only way to do a thing, and none sends,
+stops or answers anything: a channel with tasks still asks before it is archived. Scrolling and
+selecting text work as before. A table or a line of code that scrolls sideways scrolls first. With
+Reduce Motion on, things still follow the fingers but don't spring back.
+
 ## In the chat: replies, attachments, commands, the workspace
 
 None of this needs a permission from macOS except notifications, which macOS asks about once.
