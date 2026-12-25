@@ -22,14 +22,21 @@ the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way 
 > **Pilot is version 0.9 and it controls your Mac.** Its rules about asking first are a seat belt, not a sandbox, and
 > there are known ways past them. Read [what it may do and what it can get wrong](docs/safety.md) before you give it
 > Accessibility.
->
-> **Leave it in Ask mode for now.** In testing, Auto mode deleted a folder for good without asking first, which it must
-> never do. A fix is being worked on. Ask is what Pilot starts in.
 
 ## Get it
 
-There is no download yet: you build Pilot on your Mac, with three commands and [what is listed below](#run-it-on-your-mac).
-To see what it does first, play the tour, which can't touch anything.
+**Download it** (Apple silicon, macOS 26 or later): `Pilot.dmg` from the
+[latest release](https://github.com/michaelessiet/pilot/releases/latest). Open it and drag Pilot to Applications.
+
+Apple hasn't checked this app: it isn't notarized, so macOS stops it the first time. If you trust it, and only if you got
+it from the page above:
+
+1. Open Pilot once, and choose **Done** when macOS says it can't check it.
+2. Within the hour, go to System Settings › Privacy & Security, scroll down to Security, and click **Open Anyway**.
+3. Enter your login password. From then on Pilot opens as any app does.
+
+[Apple says what this skips](https://support.apple.com/102445). If you would rather not, **build it yourself**:
+three commands, [below](#build-it-yourself). To see what Pilot does before either, play the tour, which can't touch anything.
 
 ## Try it without giving it anything
 
@@ -53,11 +60,9 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
 
 ## Run it on your Mac
 
-**You need**
+**You need**, with the download or your own build
 
 - a Mac with Apple silicon. It has been tried on one Mac, with 64 GB of memory and macOS 26 or later
-- [Rust](https://rustup.rs) 1.82 or later, and Apple's command line tools (`xcode-select --install`). No Apple developer
-  account
 - one of these to do the thinking:
   - **a model on your Mac**, in [LM Studio](https://lmstudio.ai), [oMLX](https://github.com/jundot/omlx), Pilot's own
     server (Python with `mlx-lm` and `mlx-vlm`), or anything that speaks OpenAI's chat API. The one Pilot is developed
@@ -67,17 +72,21 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
     OpenAI
 - about 1.8 GB of disk for the voice, downloaded the first time you use it
 
-**Build it and open it**
+Turn on Accessibility when macOS asks, pick the model in Settings › Model, and start in **Ask** or **Plan first**.
+
+### Build it yourself
+
+This also needs [Rust](https://rustup.rs) 1.82 or later and Apple's command line tools (`xcode-select --install`). No Apple
+developer account.
 
 ```sh
 git clone https://github.com/michaelessiet/pilot && cd pilot    # unless you have it from the tour
-scripts/uni build --release --app .                    # makes Pilot.app
+scripts/uni build --release --app .                           # makes Pilot.app
 open Pilot.app
 ```
 
-Turn on Accessibility when macOS asks, pick the model in Settings › Model, and stay in **Ask** or **Plan first**. macOS
-takes each new build for a new app and asks again; [`scripts/release`](docs/running.md#building-the-app) builds one that
-keeps its permissions.
+macOS takes each new build for a new app and asks for the permissions again;
+[`scripts/release`](docs/running.md#building-the-app) builds one that keeps them.
 
 **Or look before it leaps**, from the terminal:
 
@@ -141,7 +150,7 @@ item still works; set another `hotkey`.
 | Mode | What happens before a send, a delete, a public post or a payment |
 |---|---|
 | **Ask** (default) | Pilot waits for your yes, every time |
-| **Auto** | A second, short question to the model lets the step run if your command plainly asked for it. Payments, permanent deletes, public posts and overwriting a file are meant to wait for you, but a delete got past this in testing: use Ask until that is fixed |
+| **Auto** | A second, short question to the model lets the step run if your command plainly asked for it. Payments, permanent deletes, public posts and overwriting a file still wait for you |
 | **Plan first** | Pilot writes every step down and does nothing until you say yes; the plan then runs by Auto's rules |
 
 `sudo` and anything that changes macOS's permissions are refused in every mode.
@@ -189,7 +198,8 @@ off screen. They can't show how well a real model does on real apps. There is no
 - Only as good as its model. Small models misread screens and long output.
 - Games and canvases work from the picture alone, which is slower and less sure. Notes are drawn on the main screen only.
 - The voice is set for English.
-- `Pilot.app` isn't notarized, so a copy sent to another Mac is stopped by Gatekeeper. Build it there instead.
+- `Pilot.app` isn't notarized, so macOS stops its first opening on another Mac until its owner allows it. An update comes
+  as a new disk image that you install yourself.
 - Not tried with real accounts: watching mail and calendars, and sending through a replayed command.
 - uni is experimental too, so Pilot is pinned to [one commit of it](docs/uni-pin.md).
 

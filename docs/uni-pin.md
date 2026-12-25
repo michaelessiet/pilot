@@ -20,7 +20,9 @@ uni-lang, rather than a dependency:
 1. A change Pilot needs in uni goes to uni-lang first, as a pull request of its own. Pilot's code
    never goes into uni-lang.
 2. When it is on uni-lang's `main`, put its commit in `uni.rev`.
-3. Run `scripts/test --all`, and build and try the app on a Mac.
+3. If uni's vendored libraries or their licences changed (`compiler/third_party`), bring
+   `licences/in-the-app.txt` up to date.
+4. Run `scripts/test --all`, and build and try the app on a Mac.
 
 Once uni publishes a release with everything Pilot uses, `uni.rev` can give way to a version number and
 uni's own installer.

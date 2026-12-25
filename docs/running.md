@@ -94,7 +94,8 @@ own (`PILOT_SIGN` or a `.pilot-sign` file), the one Apple Development identity i
 have none, a self-signed certificate that it makes in your login keychain. No paid Apple account is needed.
 macOS may ask for the keychain's password while it does this; that is yours to type.
 
-Neither build is notarized, so a copy sent to another Mac is stopped by Gatekeeper.
+Neither build is notarized, so macOS stops its first opening on another Mac. `scripts/release --public` makes the one
+that is published, and notarizes it when there is a Developer ID to sign with: see [releasing.md](releasing.md).
 
 ## When something goes wrong
 
