@@ -39,8 +39,12 @@ it from the page above:
    beside the line that says Pilot was blocked.
 3. Enter your login password. From then on Pilot opens as any app does.
 
-[Apple says what this skips](https://support.apple.com/102445). If you would rather not, **build it yourself**:
-three commands, [below](#build-it-yourself). To see what Pilot does before either, play the tour, which can't touch anything.
+[Apple says what this skips](https://support.apple.com/102445). To see what Pilot does before you decide, play the
+tour below, which can't touch anything.
+
+**Or build it from source.** An app that you build on your own Mac opens without those steps. Pilot is written in uni, a young
+language that you don't have to know or install: a script here builds its compiler for you.
+[Build Pilot from source](docs/building.md) goes from nothing to a running app, one step at a time.
 
 ## Try it without giving it anything
 
@@ -82,8 +86,8 @@ Settings › Model, and start in **Ask**.
 
 ### Build it yourself
 
-This also needs [Rust](https://rustup.rs) 1.82 or later and Apple's command line tools (`xcode-select --install`). No Apple
-developer account.
+[Build Pilot from source](docs/building.md) has every step, how to update, and what the errors mean. In short, with
+[Rust](https://rustup.rs) 1.82 or later and Apple's command line tools (`xcode-select --install`), and no Apple developer account:
 
 ```sh
 git clone https://github.com/michaelessiet/pilot && cd pilot    # unless you have it from the tour

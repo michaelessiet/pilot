@@ -84,6 +84,8 @@ Over the first commands of a call Pilot learns your voice, and then leaves other
 
 ## Building the app
 
+[Build Pilot from source](building.md) goes through it from the start. This is about how the app is signed.
+
 ```sh
 scripts/uni build --release --app .   # Pilot.app, signed ad hoc
 scripts/release                       # Pilot.app and Pilot.dmg, signed with one identity
