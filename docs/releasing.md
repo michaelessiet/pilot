@@ -45,6 +45,7 @@ vtool -show-build Pilot.app/Contents/MacOS/Pilot | grep minos            # 26.0
 plutil -p Pilot.app/Contents/Info.plist | grep -E 'Version|Usage'        # the version, 26.0, two reasons
 ls Pilot.app/Contents/Resources/Licences                                 # LICENSE, in-the-app.txt
 find Pilot.app \( -name '*.dylib' -o -name '*.onnx' \)                   # nothing
+codesign -dv Pilot.dmg                                                   # not signed at all, without a Developer ID
 ```
 
 **B. Save what is there.** Quit Pilot when no command runs, and check that it is gone (`pgrep -x Pilot`).
@@ -76,9 +77,14 @@ xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;$(uuidgen)
 **D. Install it as the README says.** Open the disk image in the Finder and **drag** Pilot to Applications, replacing the old
 one. `cp` and `ditto` aren't the same: macOS may then run the app from a hidden copy.
 
+The disk image must open without a word from macOS. If macOS stops it ("Pilot.dmg" Not Opened), choose **Done**, never the
+highlighted Move to Trash, take a picture, and see whether it was signed: macOS stops a signed one that Apple hasn't notarized,
+which is why `scripts/release` signs it only with a Developer ID.
+
 1. `xattr -p com.apple.quarantine /Applications/Pilot.app` prints a mark. If it doesn't, the rest of D shows nothing.
 2. `spctl --assess --type exec -vv /Applications/Pilot.app` says rejected. That is right for an app that isn't notarized.
-3. Open Pilot from the Finder. macOS must stop it. Take a picture, and compare the words and buttons with the README's step 1.
+3. Open Pilot from the Finder. macOS must stop it. Take a picture, compare the words and buttons with the README's step 1, and
+   choose **Done**.
 4. The owner clicks Open Anyway in Privacy & Security, and enters their password. Take a picture of the section before.
 5. Pilot opens. Quit it and open it again: nothing asks this time.
 
