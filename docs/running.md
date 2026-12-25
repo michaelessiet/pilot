@@ -43,7 +43,8 @@ run writes `~/Library/Application Support/Pilot/settings.toml`, with a comment o
 the app changes the same file.
 
 Run from a terminal, macOS gives the permissions to the terminal, so Accessibility is turned on for
-Terminal, iTerm or Ghostty, which then has to be quit and opened again. Pilot.app asks for itself.
+Terminal, iTerm or Ghostty, which then has to be quit and opened again. Pilot.app has permissions of its own: turn
+them on from its Settings › Permissions.
 
 ## Ways to run it
 

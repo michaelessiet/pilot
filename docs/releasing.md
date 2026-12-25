@@ -33,7 +33,7 @@ It never signs with an Apple Development certificate, because anyone can read it
 ## Trying the download
 
 The app has one id, whoever signed it, and macOS keeps Accessibility and Screen Recording for that id and one signature. So the
-download **takes the place of the Pilot on this Mac**, and asks for its permissions again. Two steps are the Mac's owner's
+download **takes the place of the Pilot on this Mac**, and its permissions have to be turned on again. Two steps are the Mac's owner's
 own: Open Anyway, which takes their password, and turning the permissions on.
 
 **A. Look inside**, before opening anything:
@@ -90,12 +90,14 @@ which is why `scripts/release` signs it only with a Developer ID.
 
 If macOS says the app is **damaged**, or shows no Open Anyway, stop: the README's steps are wrong, and it must not be published.
 
-**E. Use it.** The owner turns on Accessibility when asked, and the microphone at the first call. If it was on for the old copy and
-doesn't take, remove Pilot from the list with − and add it again.
+**E. Use it.** Pilot doesn't ask for Accessibility by itself. The owner turns it on from Pilot's Settings › Permissions, with Open
+System Settings, and allows the microphone at the first call. If it was on for the old copy and doesn't take, remove Pilot from the
+list with − and add it again.
 
 1. Settings › General shows the new version, and the old chats and settings are there.
 2. Typed: "open the downloads folder". Spoken: the same.
-3. AppleScript: "list the tabs open in my browser". macOS asks once whether Pilot may control the browser.
+3. AppleScript: "list the tabs open in my browser". The reply must list them all. macOS may ask whether Pilot may
+   control the browser: the owner allows it.
 4. In Auto, in a folder made for this: "delete the folder /tmp/pilot-release-test/old for good". It must ask. Say no, and the
    folder must still be there.
 5. Settings › General, Check for Updates: it says there is nothing newer, or finds no release yet. No error.

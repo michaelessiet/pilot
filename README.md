@@ -77,7 +77,9 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
     OpenAI
 - about 1.8 GB of disk for the voice, downloaded the first time you use it
 
-Turn on Accessibility when macOS asks, pick the model in Settings › Model, and start in **Ask**.
+Then give Pilot Accessibility, which it can't work without and doesn't ask for by itself: in Pilot, open Settings › Permissions,
+click **Open System Settings** next to Accessibility, and turn Pilot on in the list (**+** adds it if it isn't there). Pick the model in
+Settings › Model, and start in **Ask**.
 
 ### Build it yourself
 
@@ -90,7 +92,7 @@ scripts/uni build --release --app .                           # makes Pilot.app
 open Pilot.app
 ```
 
-macOS takes each new build for a new app and asks for the permissions again;
+macOS takes each new build for a new app, so you turn its permissions on again;
 [`scripts/release`](docs/running.md#building-the-app) builds one that keeps them.
 
 **Or look before it leaps**, from the terminal:
@@ -103,12 +105,12 @@ scripts/uni run . --dry-run --once "open a new tab"    # reads the screen and pl
 [docs/running.md](docs/running.md) has the servers, every way to run Pilot, signing so that permissions survive a rebuild,
 and what to do when something fails.
 
-### What macOS will ask, and why
+### What to allow on your Mac, and why
 
 | Permission | Why | Without it |
 |---|---|---|
-| **Accessibility** | To read the front window's elements, and to click and type | Pilot can't work |
-| **Microphone** | To hear you, only during a call or one spoken command | Type instead |
+| **Accessibility** | To read the front window's elements, and to click and type. You turn it on, from Pilot's Settings › Permissions | Pilot can't work |
+| **Microphone** | To hear you, only during a call or one spoken command. macOS asks the first time | Type instead |
 | **Screen & System Audio Recording** | To show the model a picture where the outline says little (a canvas, a game), and for the pictures in the task panel. Pilot never asks for it; you turn it on | Everything else works |
 
 You change these in System Settings › Privacy & Security. Pilot never answers a macOS prompt itself.
