@@ -34,11 +34,10 @@ the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way 
 Apple hasn't checked this app: it isn't notarized, so macOS stops it the first time. If you trust it, and only if you got
 it from the page above:
 
-1. Open Pilot once. When macOS says it can't check it, choose **Done**, not the highlighted **Move to Trash**.
-2. Within the hour, go to System Settings › Privacy & Security, scroll down to Security, and click **Open Anyway**.
+1. Open Pilot once. macOS stops it ("Pilot" Not Opened). Choose **Done**, not the highlighted **Move to Trash**.
+2. Within the hour, go to System Settings › Privacy & Security, scroll down to Security, and click **Open Anyway**
+   beside the line that says Pilot was blocked.
 3. Enter your login password. From then on Pilot opens as any app does.
-
-If macOS says the same of `Pilot.dmg` before you get to the app, do these steps for the disk image first.
 
 [Apple says what this skips](https://support.apple.com/102445). If you would rather not, **build it yourself**:
 three commands, [below](#build-it-yourself). To see what Pilot does before either, play the tour, which can't touch anything.
