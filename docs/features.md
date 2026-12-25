@@ -127,6 +127,10 @@ One finger on the phone's page:
 | Down on the list of channels | Puts it away | Tap outside it |
 | Down on the messages while typing | Puts the keyboard away | |
 
+A channel can be changed while Pilot works. What it is doing, and what it asks, stays in the channel
+you asked in: in another, the top bar says where Pilot is, and a question shows as a line over the
+box with **Show**, which goes to it. Return and Escape answer it only there.
+
 What is swiped follows the fingers, with a mark that fills in once lifting them would do it; bring
 them back first and nothing happens. A swipe is never the only way to do a thing, and none sends,
 stops or answers anything: a channel with tasks still asks before it is archived. Scrolling and

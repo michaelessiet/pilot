@@ -1062,7 +1062,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 expected.push(w.copy())
             }
             v.expect_words(expected)
-            events.send(Note { kind: "status", text: "listening" })
+            events.send(Note { kind: "status", text: "listening", items: [past.name.copy()] })
             const heard_once = hear(mut a, mut v, events, ending, if in_call { QUIET_MS } else { 60000 }, quiet.busy, jobs)
             if job.once {
                 // Heard: the microphone is let go of before the command is done.
@@ -1148,7 +1148,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         if agent.is_stop(command) {
             v.hush()
         }
-        events.send(Note { kind: "heard", text: command.copy() })
+        events.send(Note { kind: "heard", text: command.copy(), items: [past.name.copy()] })
         // "New conversation about the trip", "switch to the trip conversation": Pilot's own,
         // not the screen's.
         // "Remember that...", "what do you remember about me?": Pilot's own too.
@@ -4156,6 +4156,11 @@ pub struct Pilot implements ui.Component {
     @state pub channel_hits: List<String> = []
     /// The channel the command running now is in.
     @state pub running_in: String = ""
+    /// The channel gone to while a command runs in another: the worker opens it once the
+    /// command is done, and what it says of the command's own channel until then doesn't take
+    /// the windows back there (`stays`). When it was asked for, or the command ended.
+    @state pub went: String = ""
+    @state pub went_ms: i64 = 0
     /// The hotkey started the call: its commands go to the hotkey's channel.
     @state pub hotkey_call: bool = false
     @state pub messages: List<history.Entry> = []
@@ -4908,15 +4913,66 @@ pub struct Pilot implements ui.Component {
         self.messages.clear()
         self.open_steps.clear()
         self.jobs.send(Job { action: "conversation", value: name.copy() })
+        self.gone_to()
+    }
+
+    /// The channel shown was changed, and the worker told. While a command runs the worker
+    /// opens it only after, so its messages are read beside it (`peek`), and the windows stay
+    /// on it till then.
+    fn gone_to(mut self) {
+        self.went = String.new()
+        if self.busy() {
+            self.went = self.conversation.copy()
+            self.went_ms = time.now_ms()
+            self.side.send(Job { action: "peek", value: self.conversation.copy() })
+        }
+    }
+
+    /// Whether the windows stay on the channel gone to, though the worker says it is in `name`:
+    /// the command there is still running, or it just ended and the worker is on its way.
+    fn stays(self, name: str): bool {
+        if self.went.len == 0 || name == self.went || (self.went.starts_with(history.NEW_NAME) && name.starts_with(history.NEW_NAME)) {
+            return false
+        }
+        return self.busy() || time.now_ms() - self.went_ms < 3000
+    }
+
+    /// What a new chat is called until its first message names it: with a number while the
+    /// command running is in one that has no other name yet, so that the two are told apart.
+    fn new_name(self): String {
+        return if self.busy() && self.running_in == history.NEW_NAME { "{history.NEW_NAME} 2" } else { history.NEW_NAME.copy() }
+    }
+
+    /// Whether what Pilot is doing is in the channel shown.
+    fn runs_here(self): bool {
+        return self.running_in.len == 0 || self.running_in == self.conversation
+    }
+
+    /// Whether Pilot asks something in the channel shown: there the question is under what was
+    /// asked for, and Return and Escape answer it. In another a line over the box says where
+    /// it is (`asks_elsewhere`), and nothing answers it unseen.
+    fn asks_here(self): bool {
+        return self.asking.len > 0 && self.runs_here()
+    }
+
+    /// The running command's channel, as it is titled.
+    fn running_title(self): String {
+        return if self.running_in == MAIN { "Everything".copy() } else { bar_title(self.running_in) }
+    }
+
+    /// Goes to the channel Pilot asks in.
+    fn go_to_question(mut self) {
+        self.float_channel(self.running_in.copy())
     }
 
     /// Starts a chat, named by its first message, and opens the chat window on it.
     pub fn new_chat(mut self) {
         self.open_chat()
-        self.conversation = history.NEW_NAME.copy()
+        self.conversation = self.new_name()
         self.messages.clear()
         self.open_steps.clear()
         self.jobs.send(Job { action: "new_conversation" })
+        self.gone_to()
     }
 
     pub fn clear_conversation(mut self, name: str) {
@@ -4936,6 +4992,9 @@ pub struct Pilot implements ui.Component {
         self.undone_name = name.copy()
         self.undone_ms = time.now_ms()
         self.archived_name = String.new()
+        if self.went == name {
+            self.went = String.new()
+        }
         self.jobs.send(Job { action: "delete_conversation", value: name.copy() })
     }
 
@@ -5231,12 +5290,13 @@ pub struct Pilot implements ui.Component {
             self.close_channel_dialog()
             self.page = "chat"
             const was = self.conversation.copy()
-            self.conversation = if name.len == 0 { history.NEW_NAME.copy() } else { name.copy() }
+            self.conversation = if name.len == 0 { self.new_name() } else { name.copy() }
             const now_in = self.conversation.copy()
             self.swap_draft(was, now_in)
             self.messages.clear()
             self.open_steps.clear()
             self.jobs.send(Job { action: "new_conversation", value: name, text: paint })
+            self.gone_to()
             if icon.len > 0 {
                 self.jobs.send(Job { action: "set_up", files: ["".copy(), "".copy(), icon] })
             }
@@ -5668,14 +5728,14 @@ pub struct Pilot implements ui.Component {
         keys.push(Key("cmd-=", (mut me) => me.bigger()))
         keys.push(Key("cmd-+", (mut me) => me.bigger()))
         keys.push(Key("cmd--", (mut me) => me.smaller()))
-        if self.asking.len == 0 && self.page == "chat" && !self.plus_open && !self.palette && !self.sheet && self.offers().len > 0 {
+        if !self.asks_here() && self.page == "chat" && !self.plus_open && !self.palette && !self.sheet && self.offers().len > 0 {
             // The list over the box: the arrows move its lit row, Return or Tab takes it.
             keys.push(Key("up", (mut me) => me.offer_move(-1)))
             keys.push(Key("down", (mut me) => me.offer_move(1)))
             keys.push(Key("tab", (mut me) => me.offer_pick()))
             keys.push(Key("enter", (mut me) => me.offer_pick()))
         }
-        if self.asking.len > 0 {
+        if self.asks_here() {
             keys.push(Key("enter", (mut me) => me.answer(true)))
             keys.push(Key("escape", (mut me) => me.answer(false)))
         } else if self.searching && !self.dialog_open() && self.big_at < 0 {
@@ -6031,7 +6091,7 @@ pub struct Pilot implements ui.Component {
         const now = history.now()
         // Not while the words are still being heard: nothing is worked on yet.
         if self.busy() && self.heard.len > 0 && self.phase != Listening {
-            out.push(Running { sub: 0, title: self.heard.copy(), tone: if self.phase == Asking { Tone.Asking } else { Tone.Working }, detail: if self.phase == Asking { "{phase_label(Asking)} · {one_line(self.asking)}" } else { self.chat_state() } })
+            out.push(Running { sub: 0, title: self.heard.copy(), tone: if self.phase == Asking { Tone.Asking } else { Tone.Working }, detail: if self.phase == Asking { "{phase_label(Asking)} · {one_line(self.asking)}" } else { self.doing_state() } })
         }
         for s in self.subs {
             if s.busy() {
@@ -6145,6 +6205,9 @@ pub struct Pilot implements ui.Component {
             }
             if self.page == "chat" {
                 self.chips()
+                if self.asking.len > 0 && !self.runs_here() {
+                    self.asks_elsewhere()
+                }
                 self.banner()
                 if self.plus_open {
                     self.plus_view()
@@ -6182,6 +6245,9 @@ pub struct Pilot implements ui.Component {
                     self.message_gestures(Column(grow: 1, key: 700000 + self.jumps) {
                         ListView(self.turns(), row: (me, i) => me.turn_view(i), estimated_height: 120, anchor: Bottom, fade: 16, scroll_to: if time.now_ms() < self.jump_until_ms { Some(if self.jump_to >= 0 { self.jump_to } else { self.turns() - 1 }) } else { None }, grow: 1, key: 9603)
                     }, true)
+                }
+                if self.asking.len > 0 && !self.runs_here() {
+                    self.asks_elsewhere()
                 }
                 self.banner()
                 if self.plus_open {
@@ -6308,10 +6374,11 @@ pub struct Pilot implements ui.Component {
 
     /// A new chat from the panel, which stays where it is.
     fn new_float_chat(mut self) {
-        self.conversation = history.NEW_NAME.copy()
+        self.conversation = self.new_name()
         self.messages.clear()
         self.open_steps.clear()
         self.jobs.send(Job { action: "new_conversation" })
+        self.gone_to()
     }
 
     /// The panel's keys: Esc puts it away (and is No to a question, and leaves a reply first);
@@ -6327,13 +6394,13 @@ pub struct Pilot implements ui.Component {
         keys.push(Key("cmd-e", (mut me) => me.edit_last()))
         keys.push(Key("cmd-=", (mut me) => me.bigger()))
         keys.push(Key("cmd--", (mut me) => me.smaller()))
-        if self.asking.len == 0 && !self.plus_open && self.offers().len > 0 {
+        if !self.asks_here() && !self.plus_open && self.offers().len > 0 {
             keys.push(Key("up", (mut me) => me.offer_move(-1)))
             keys.push(Key("down", (mut me) => me.offer_move(1)))
             keys.push(Key("tab", (mut me) => me.offer_pick()))
             keys.push(Key("enter", (mut me) => me.offer_pick()))
         }
-        if self.asking.len > 0 {
+        if self.asks_here() {
             keys.push(Key("enter", (mut me) => me.answer(true)))
             keys.push(Key("escape", (mut me) => me.answer(false)))
         } else if self.reply_to != None {
@@ -6439,6 +6506,15 @@ pub struct Pilot implements ui.Component {
         if self.in_call && self.phase == Listening {
             return if self.hearing { "Hearing you…".copy() } else { "On a call · listening".copy() }
         }
+        if self.busy() && !self.runs_here() {
+            // Beside the name of a channel the work isn't in: it says whose it is.
+            return "{phase_label(self.phase)} in “{self.running_title()}”"
+        }
+        return self.doing_state()
+    }
+
+    /// What Pilot is doing, for where the channel it is in is named or plain.
+    fn doing_state(self): String {
         if self.phase == Asking {
             return phase_label(Asking)
         }
@@ -6491,9 +6567,10 @@ pub struct Pilot implements ui.Component {
         return self.messages.len + if self.live_turn() { 1 } else { 0 }
     }
 
-    /// Whether the command Pilot is working on isn't among the messages yet.
+    /// Whether the command Pilot is working on is this channel's, and isn't among its messages
+    /// yet.
     fn live_turn(self): bool {
-        if !self.busy() || self.heard.len == 0 {
+        if !self.busy() || self.heard.len == 0 || !self.runs_here() {
             return false
         }
         if self.messages.len > 0 && self.messages[self.messages.len - 1].said == self.heard.trim() && history.now() - self.messages[self.messages.len - 1].at_ms < 15000 {
@@ -6631,6 +6708,23 @@ pub struct Pilot implements ui.Component {
                 }
                 IconButton(Close, label: "Cancel the reply", on_click: (mut me) => me.cancel_reply(), size: 24)
                     .tooltip("Cancel  Esc")
+            }
+        }
+            .transition(Rise)
+    }
+
+    /// Over the box in a channel Pilot isn't asking in: which it is asking in, the question,
+    /// and the way there. It is answered there, under what was asked for.
+    fn asks_elsewhere(self): ui.View<Pilot> {
+        return Row(justify: Center, padding_x: 24, padding_y: 4, key: 7420) {
+            Row(max_width: COLUMN, width: 0, grow: 1, gap: 10, align: Center, padding_x: 12, padding_y: 8, radius: 12, background: Elevated, border: Warning) {
+                Column(grow: 1, width: 0, gap: 1) {
+                    Text("Pilot needs you in “{self.running_title()}”", style: Caption, weight: Semibold, color: Muted, wrap: false, lines: 1)
+                    Text(one_line(self.asking), style: Caption, lines: 2)
+                }
+                Button("Show", on_click: (mut me) => me.go_to_question(), style: Primary, size: Small, radius: 13, key: 7421)
+                    .glass(title: "Show", tint: Some(ui.Color.Primary), round: false)
+                    .tooltip("Go to the question")
             }
         }
             .transition(Rise)
@@ -9103,6 +9197,7 @@ pub struct Pilot implements ui.Component {
                     self.conversation = MAIN.copy()
                     self.messages.clear()
                     self.jobs.send(Job { action: "new_conversation", value: MAIN.copy() })
+                    self.gone_to()
                 }
             }
             "tasks" => {
@@ -9464,6 +9559,7 @@ pub struct Pilot implements ui.Component {
         }
         self.clear_command()
         self.heard = if j.listen { String.new() } else { j.text.copy() }
+        self.running_in = if j.channel.len > 0 { j.channel.copy() } else { self.conversation.copy() }
         self.phase = if j.listen { Listening } else { Thinking }
         self.thought = String.new()
         self.jobs.send(j)
@@ -9691,6 +9787,7 @@ pub struct Pilot implements ui.Component {
                 // On a call, the last answer stays in view until you speak again.
                 const shown = self.reply.len > 0 || self.result.len > 0
                 if n.text == "listening" && !(self.in_call && shown && !self.hearing) {
+                    self.running_in = if n.items.len > 0 { n.items[0].copy() } else { self.conversation.copy() }
                     self.phase = Listening
                 }
             }
@@ -9714,7 +9811,8 @@ pub struct Pilot implements ui.Component {
             "heard" => {
                 self.hearing = false
                 self.heard = n.text
-                self.running_in = self.conversation.copy()
+                // The channel the worker does it in: you may have gone to another since.
+                self.running_in = if n.items.len > 0 { n.items[0].copy() } else { self.conversation.copy() }
                 // The list goes to its end for the new command: kept on its last row for a
                 // moment, not made again (`jumps`), which faded every message out and in again.
                 self.jump_to = -1
@@ -9774,6 +9872,10 @@ pub struct Pilot implements ui.Component {
                 self.phase = Asking
                 // With the text overlay a question is asked in the floating chat, not the bar.
                 if self.text_overlay() && !self.float_open && !(self.chat_open && self.chat_active) {
+                    // Opened for the question, it opens on it.
+                    if !self.runs_here() {
+                        self.go_to_question()
+                    }
                     self.open_float(over: false)
                 }
             }
@@ -9800,13 +9902,36 @@ pub struct Pilot implements ui.Component {
                         }
                     }
                 }
-                // Pilot went to another channel (the hotkey's, a scheduled task's): each keeps
-                // what was typed in it. Renamed, the draft stays.
-                if n.text != self.conversation && was_there {
-                    const was = self.conversation.copy()
-                    self.swap_draft(was, n.text)
+                // The command's channel got its name as it was kept (a new chat's first): still the
+                // same channel.
+                var named = false
+                if self.busy() && self.running_in.starts_with(history.NEW_NAME) {
+                    named = true
+                    for l in list {
+                        if l.name == self.running_in {
+                            named = false
+                        }
+                    }
                 }
-                self.conversation = n.text
+                if named {
+                    if self.went.len > 0 && self.went == self.running_in {
+                        // Left and come back to: the worker is told what to open by that name.
+                        self.went = n.text.copy()
+                        self.conversation = n.text.copy()
+                        self.jobs.send(Job { action: "conversation", value: n.text.copy() })
+                    }
+                    self.running_in = n.text.copy()
+                }
+                if !self.stays(n.text) {
+                    self.went = String.new()
+                    // Pilot went to another channel (the hotkey's, a scheduled task's): each
+                    // keeps what was typed in it. Renamed, the draft stays.
+                    if n.text != self.conversation && was_there {
+                        const was = self.conversation.copy()
+                        self.swap_draft(was, n.text)
+                    }
+                    self.conversation = n.text
+                }
                 self.chats = list
                 self.speak_mode.store(speak_code(self.chat_speak()))
             }
@@ -9815,7 +9940,14 @@ pub struct Pilot implements ui.Component {
                     self.channel_hits = n.items
                 }
             }
-            "history" => {
+            "peeked" => {
+                // The messages of a channel gone to while a command runs in another.
+                if n.text == self.conversation && self.went == n.text && self.messages.len == 0 {
+                    self.jumps += 1
+                    self.messages = entries_in(n.items)
+                }
+            }
+            "history" => if !self.stays(n.text) {
                 if n.text != self.conversation || self.messages.len == 0 {
                     self.jumps += 1
                 }
@@ -9823,13 +9955,7 @@ pub struct Pilot implements ui.Component {
                     self.open_steps.clear()
                 }
                 self.conversation = n.text
-                var list: List<history.Entry> = []
-                for item in n.items {
-                    if const e = history.entry_from(item) {
-                        list.push(e)
-                    }
-                }
-                self.messages = list
+                self.messages = entries_in(n.items)
                 self.ask_suggestions()
             }
             "suggestions" => {
@@ -9931,6 +10057,8 @@ pub struct Pilot implements ui.Component {
                 self.finish_step(Did)
                 self.result = n.text
                 self.phase = if n.ok { Finished } else { Failed }
+                // The worker opens the channel gone to meanwhile now.
+                self.went_ms = time.now_ms()
                 if n.ok && self.reply.len == 0 {
                     self.reply = self.result.copy()
                 }
@@ -10875,7 +11003,8 @@ pub struct Pilot implements ui.Component {
         self.shown.lock().chat = self.conversation.copy()
         self.shown.lock().doing = if live { self.heard.copy() } else { String.new() }
         self.shown.lock().reply = if live { self.reply.copy() } else { String.new() }
-        self.shown.lock().asking = self.asking.copy()
+        // Asked in another channel than the phone shows, it says which.
+        self.shown.lock().asking = if self.asking.len > 0 && !self.runs_here() { "In “{self.running_title()}”: {self.asking}" } else { self.asking.copy() }
         self.shown.lock().messages = lines
         // Every channel but the archived, whatever is being searched for on the Mac.
         var chats: List<remote.Chat> = [remote.Chat { name: MAIN.copy() }]
@@ -12271,6 +12400,17 @@ fn draw_bars(bars: Channel<overlay.Mark>) {
     }
 }
 
+/// A conversation's messages, from their JSON lines.
+fn entries_in(lines: [String]): List<history.Entry> {
+    var out: List<history.Entry> = []
+    for line in lines {
+        if const e = history.entry_from(line) {
+            out.push(e)
+        }
+    }
+    return out
+}
+
 /// The phase in a word or two.
 pub fn phase_label(p: Phase): String {
     return match p {
@@ -12416,6 +12556,12 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
                 }
             }
             "session" => _ = fs.write_text("{home}/session.json", job.text)
+            // A channel's messages, while the worker that has them is at a command.
+            "peek" => if s.history {
+                if const lines = history.peek(conversations_dir(), job.value) {
+                    events.send(Note { kind: "peeked", text: job.value.copy(), items: lines })
+                }
+            }
             "offers" => events.send(Note { kind: "offers", text: job.value.copy(), items: attach.options(job.value, [], [], most: 7) })
             "front" => {
                 const (app, selected) = mac.front_context()
@@ -16314,6 +16460,18 @@ test "pictures of the gestures, when asked for" {
     o.settle()
     o.trackpad_swipe(80, key: 9610, lift: false)
     shot(mut o, dir, "gesture-float-channel")
+    o.trackpad_lift(0, 0, cancelled: true)
+    for floating in [true, false] {
+        var q = asked_tester(floating)
+        q.root.use_conversation("Trip to Lisbon")
+        q.root.got(Note { kind: "peeked", text: "Trip to Lisbon", items: main_lines() })
+        q.refresh()
+        q.settle()
+        shot(mut q, dir, if floating { "question-elsewhere-float" } else { "question-elsewhere-window" })
+        q.set_appearance(true)
+        q.settle()
+        shot(mut q, dir, if floating { "question-elsewhere-float-dark" } else { "question-elsewhere-window-dark" })
+    }
 }
 
 test "a pinch over the messages changes their text's size, a size at a time" {
@@ -16359,6 +16517,98 @@ test "in the floating chat a message is replied to and the channel changed by tw
         asks.settle()
     }
     assert asks.root.asking == "Send the reply to ana@example.com?" && asks.root.answers.try_receive() == None
+}
+
+/// A question asked in "Invoices for December", in the floating chat or the chat window.
+fn asked_tester(floating: bool): ui.Tester<Pilot> {
+    var t = if floating { float_tester() } else { chat_tester() }
+    t.root.start(Job { text: "Email Dana the invoice" })
+    t.root.got(Note { kind: "heard", text: "Email Dana the invoice", items: ["Invoices for December".copy()] })
+    t.root.got(Note { kind: "ask", text: "Should I send the email to Dana?" })
+    t.refresh()
+    t.settle()
+    while t.root.jobs.try_receive() != None {}
+    while t.root.side.try_receive() != None {}
+    return t
+}
+
+test "a question stays in the channel it was asked in: in another a line says where it is, and no key answers it" {
+    for floating in [true, false] {
+        var t = asked_tester(floating)
+        const here = t.root.conversation.copy()
+        assert here == "Invoices for December"
+        // The panel beside the chat has the task, and names its channel: only the chat now.
+        t.root.panel = false
+        t.refresh()
+        t.settle()
+        t.expect_text("Do it")
+        const bar = if floating { 9610 } else { 72 }
+        const right = t.root.channel_beside(1) == None
+        const other = (if right { t.root.channel_beside(-1) } else { t.root.channel_beside(1) }) ?? ""
+        t.trackpad_swipe(if right { 120 } else { -120 }, key: bar)
+        t.refresh()
+        t.settle()
+        assert t.root.conversation == other && other != here
+        // Neither what was asked for nor its buttons are here, nor in the state by the name.
+        assert !t.exists(text: "Do it") && !t.root.live_turn() && !t.root.asks_here()
+        assert t.root.chat_state() == "Needs you in “Invoices for December”"
+        t.expect_text("Pilot needs you in “Invoices for December”")
+        t.expect_text("Should I send the email to Dana?")
+        // Its messages are read beside the worker, which is at the command.
+        assert side_job(mut t, "peek").value == other
+        t.root.got(Note { kind: "peeked", text: other.copy(), items: main_lines() })
+        t.refresh()
+        assert t.root.messages.len == main_lines().len && t.root.turns() == t.root.messages.len
+        // Return says Pilot is still working, and answers nothing.
+        t.root.draft = "hello".copy()
+        t.refresh()
+        t.press("enter")
+        assert t.root.answers.try_receive() == None && t.root.draft == "hello"
+        // Shown, it is answered where it was asked.
+        t.click(text: "Show")
+        t.refresh()
+        t.settle()
+        assert t.root.conversation == here && t.root.asks_here() && !t.exists(text: "Show")
+        t.click(text: "Do it")
+        assert t.root.answers.try_receive() == Some(true)
+    }
+}
+
+test "gone to another channel while Pilot works, the windows stay there when the command ends" {
+    var t = asked_tester(true)
+    t.root.use_conversation("Trip to Lisbon")
+    t.root.got(Note { kind: "answered", text: "yes" })
+    assert t.root.chat_state() == "Working in “Invoices for December”"
+    // What the worker says as it keeps the command, which was in the other channel.
+    t.root.got(Note { kind: "conversations", text: "Invoices for December", items: sample_chats() })
+    t.root.got(Note { kind: "history", text: "Invoices for December", items: invoice_lines() })
+    assert t.root.conversation == "Trip to Lisbon" && t.root.messages.len == 0
+    t.root.got(Note { kind: "done", text: "Sent." })
+    assert t.root.conversation == "Trip to Lisbon" && t.root.chat_state() == ""
+    // Then it opens the one gone to.
+    t.root.got(Note { kind: "conversations", text: "Trip to Lisbon", items: sample_chats() })
+    t.root.got(Note { kind: "history", text: "Trip to Lisbon", items: main_lines() })
+    assert t.root.conversation == "Trip to Lisbon" && t.root.messages.len == main_lines().len && t.root.went == ""
+    // From then on the windows go where the worker does, as to the hotkey's channel.
+    t.root.got(Note { kind: "conversations", text: "Main", items: sample_chats() })
+    assert t.root.conversation == "Main"
+}
+
+test "a new chat left and come back to while its first command runs is still found under the name it gets" {
+    var t = float_tester()
+    t.root.new_float_chat()
+    t.root.start(Job { text: "Email Dana the invoice" })
+    t.root.got(Note { kind: "heard", text: "Email Dana the invoice", items: [history.NEW_NAME.copy()] })
+    assert t.root.live_turn()
+    // Another made meanwhile is told apart from it.
+    t.root.new_float_chat()
+    assert !t.root.live_turn() && t.root.conversation != history.NEW_NAME
+    t.root.use_conversation(history.NEW_NAME)
+    assert t.root.live_turn()
+    while t.root.jobs.try_receive() != None {}
+    t.root.got(Note { kind: "conversations", text: "Email Dana the invoice", items: [history.Listed { name: "Email Dana the invoice", count: 1, read: 1 }.to_json().to_json()] })
+    assert t.root.conversation == "Email Dana the invoice" && t.root.runs_here()
+    assert t.root.jobs.try_receive() == Some(Job { action: "conversation", value: "Email Dana the invoice" })
 }
 
 test "a tab is drawn as the spaces to its next column" {
