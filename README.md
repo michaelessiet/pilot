@@ -22,10 +22,13 @@ the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way 
 > **Pilot is version 0.9 and it controls your Mac.** Its rules about asking first are a seat belt, not a sandbox, and
 > there are known ways past them. Read [what it may do and what it can get wrong](docs/safety.md) before you give it
 > Accessibility.
+>
+> **Did you build Pilot on December 24 or 25, 2026?** Get the release, or pull and build again. In Auto, and in a plan
+> you had said yes to, that code could delete something for good without asking first. That is fixed.
 
 ## Get it
 
-**Download it** (Apple silicon, macOS 26 or later): `Pilot.dmg` from the
+**Download it** (Apple silicon, macOS 26 or later; tried on macOS 27): `Pilot.dmg` from the
 [latest release](https://github.com/michaelessiet/pilot/releases/latest). Open it and drag Pilot to Applications.
 
 Apple hasn't checked this app: it isn't notarized, so macOS stops it the first time. If you trust it, and only if you got
@@ -62,7 +65,7 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
 
 **You need**, with the download or your own build
 
-- a Mac with Apple silicon. It has been tried on one Mac, with 64 GB of memory and macOS 26 or later
+- a Mac with Apple silicon. It has been tried on one Mac, with 64 GB of memory and macOS 27
 - one of these to do the thinking:
   - **a model on your Mac**, in [LM Studio](https://lmstudio.ai), [oMLX](https://github.com/jundot/omlx), Pilot's own
     server (Python with `mlx-lm` and `mlx-vlm`), or anything that speaks OpenAI's chat API. The one Pilot is developed
@@ -72,7 +75,7 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
     OpenAI
 - about 1.8 GB of disk for the voice, downloaded the first time you use it
 
-Turn on Accessibility when macOS asks, pick the model in Settings › Model, and start in **Ask** or **Plan first**.
+Turn on Accessibility when macOS asks, pick the model in Settings › Model, and start in **Ask**.
 
 ### Build it yourself
 

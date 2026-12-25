@@ -6,7 +6,7 @@ For whoever publishes a release. **M** marks a step that needs the Mac that buil
 2. Raise `VERSION` in `pilot/update.uni` and `version` in `uni.toml`, and write `docs/releases/VERSION.md`. The first line
    of those notes shows inside Pilot when it offers the update, so make it one plain sentence of 200 characters at most.
 3. **M** `scripts/test --all`.
-4. **M** `scripts/release --public`. It checks steps 1 and 2, builds for macOS 26 and later, leaves the voice kit out, puts the
+4. **M** `scripts/release --public`. It checks steps 1 and 2, builds for macOS 26 and later (only 27 has been tried), leaves the voice kit out, puts the
    licences in, and prints the disk image's SHA-256.
 5. **M** Try that `Pilot.dmg`, and not another build, the way a stranger would: download it in a browser on another Mac or in
    a new user account, open it as the README says, and give it a typed command, a spoken one, an AppleScript one ("list
