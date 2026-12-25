@@ -16,7 +16,7 @@ goes ahead with what you asked, and stops for a yes before a step that would:
 | Kind | How Pilot recognizes it |
 |---|---|
 | **Send** | A button with a word such as Send, Reply, Forward or Share; Return in a text box of a chat app it knows, or in the message box of a chat's page in a browser; ⌘Return; `mail`, `sendmail`; `scp`, `rsync` and `ssh` when they send files; an AppleScript that tells an app to send |
-| **Delete or destroy** | Delete, Remove, Erase, Trash, Discard; ⌘Delete; `rm`, `trash`, `dd`, `kill` and others; `find -delete`; `crontab -r`, `defaults delete`; `git clean`, `git reset --hard`, `git stash drop`; `docker rm`; `drop table`; the same in Python, Perl, Ruby or Node code that is in the line; writing over a file that exists with `>`, `tee`, `mv`, `cp` or `curl -o` |
+| **Delete or destroy** | Delete, Remove, Erase, Trash, Discard; ⌘Delete, and Finder’s ⌘⌥Delete and ⌘⇧⌥Delete; `rm`, `trash`, `dd`, `kill` and others; `find -delete`; `crontab -r`, `defaults delete`; `git clean`, `git reset --hard`, `git stash drop`; `docker rm`; `drop table`; the same in Python, Perl, Ruby or Node code that is in the line; writing over a file that exists with `>`, `tee`, `mv`, `cp` or `curl -o` |
 | **Post publicly** | Post, Publish, Submit, Deploy; `git push`; `gh pr create` and the like; `npm publish`; `curl` that sends data, or an address with what a command prints in it |
 | **Pay** | Pay, Buy, Order, Checkout, Transfer, Book, Reserve |
 | **Can't tell** | A line that runs code which isn't in it to be read: `curl … \| sh`, `… \| base64 -d \| sh`, `eval "$(curl …)"` |
@@ -52,6 +52,12 @@ The picker is beside the message box, and in Settings › Asking first.
   payments, deleting for good (not the Trash), public posts, writing over a file, and code it can't read first. So does a step whose
   words came from a page, a mail or a file and not from you, and one the check isn't sure of. Commands from a
   schedule or a phone don't use Auto unless you switch that on too.
+  Deleting for good is told by the command line (`rm`, `find -delete`, `git clean` and the rest of the table), by
+  Finder's keys (⌘⌥⌫ Delete Immediately, ⌘⇧⌥⌫ Empty Trash), by a button's name (Delete Immediately, Empty Trash,
+  Delete Forever, Erase), by a connector's tool that deletes, destroys, purges, wipes or drops (not one that
+  trashes), and by the model's own question ("delete it for good?"). When the model asks first in its own words,
+  only your yes covers the delete after it, not the check's (test: *in Auto, the check's yes to the model's
+  question doesn't let a delete for good through*).
 - **Plan first** has Pilot write the steps down and do nothing until you say yes. After your yes, the plan runs
   by Auto's rules, not Ask's: a message the plan plainly covers is sent without a second question. The four
   kinds that always ask still do.
