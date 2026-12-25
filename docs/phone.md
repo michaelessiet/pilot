@@ -70,7 +70,23 @@ System Settings; Pilot doesn't ask from the phone. While someone watches, Pilot'
 shown*, its menu names the phone and stops it, and macOS shows its own sign. *Show this Mac's screen* in Settings ›
 Phone switches it off altogether. Only one display is shown, and a locked or sleeping Mac shows what it shows there.
 
-What a phone can do: what you can in Pilot's chat. When Pilot asks first is the same as for a message typed at the
+**What a phone can do**: what you can in Pilot's chat.
+
+- Channels: make, search, name, colour, pin, file in folders, archive, delete with Undo, branch, and give one its own
+  model, instructions and memory. The Mac's window stays in the channel it is in.
+- Messages: reply, edit and send again, ask again, copy, the steps and pictures of the screen behind an answer, its
+  sources, and saving a channel as Markdown. A page or a picture Pilot wrote opens live, shut off from the phone page,
+  its keys and the network.
+- Plans, with *Run This Plan*; subagents, with their questions; tasks, saved commands, memory; the model, how much it
+  thinks, and when Pilot asks.
+- `/` for commands and skills, `@` for a channel, the Mac's clipboard, its screen or a file on it.
+- One finger: across the top bar for the next channel, right on a message to reply, down on a sheet to put it away.
+  Each is a button too.
+
+Not from a phone: switching Auto on, *Always Allow*, calls and spoken replies, the workspace and its terminal, and the
+settings that aren't about the chat. The page can't notify you while it is closed.
+
+When Pilot asks first is the same as for a message typed at the
 Mac, and Auto counts for it only with *Auto for scheduled and phone tasks* on.
 
 **Answering Pilot's questions.** When Pilot asks before it sends, deletes or pays, the question shows on the Mac and on

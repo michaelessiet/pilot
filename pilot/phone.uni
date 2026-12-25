@@ -8,11 +8,14 @@ import json
 import process
 import pilot.attach
 import pilot.history
+import pilot.mathtext
 
 /// The longest message a phone may send, in characters.
 pub const MOST_SAID: i64 = 20000
 /// The most messages of a chat given at once.
 const MOST_MESSAGES: i64 = 40
+/// The most pictures of the screen given of a message.
+const MOST_SHOTS: i64 = 40
 
 /// A step of the command being done: `mark` is `doing`, `did` or `missed`.
 pub struct Step {
@@ -36,6 +39,8 @@ pub struct Live {
     /// The question that waits for a yes or a no, and its number, which the answer names.
     pub asking: String = ""
     pub ask_n: i64 = 0
+    /// How many pictures of the screen it took.
+    pub shots: i64 = 0
 
     pub fn to_json(self): String {
         var o = json.object()
@@ -56,11 +61,12 @@ pub struct Live {
             a.push(one)
         }
         o.set("steps", a)
-        o.set("reply", json.text(self.reply))
+        o.set("reply", json.text(mathtext.render(self.reply)))
         o.set("result", json.text(self.result))
         o.set("ok", json.boolean(self.ok))
         o.set("asking", json.text(self.asking))
         o.set("ask", json.int(self.ask_n))
+        o.set("shots", json.int(self.shots))
         return o.to_json()
     }
 }
@@ -97,7 +103,31 @@ pub fn chat_json(c: history.Listed, hex: str): json.Value {
     if c.folder.len > 0 {
         o.set("folder", json.text(c.folder))
     }
+    if c.place > 0 {
+        o.set("place", json.int(c.place))
+    }
+    if c.instructions.len > 0 {
+        o.set("instructions", json.text(c.instructions))
+    }
+    if c.model.len > 0 {
+        o.set("model", json.text(c.model))
+    }
+    if c.voice.len > 0 {
+        o.set("voice", json.text(c.voice))
+    }
+    if c.own_memory {
+        o.set("own_memory", json.boolean(true))
+    }
     return o
+}
+
+/// Words as a JSON list.
+pub fn words_json(items: [String]): json.Value {
+    var a = json.array()
+    for x in items {
+        a.push(json.text(x))
+    }
+    return a
 }
 
 pub fn list_json(items: [json.Value]): String {
@@ -114,20 +144,125 @@ pub fn list_json(items: [json.Value]): String {
 
 /// A chat's messages from its file: the `most` newest said before `before` (0 for the newest
 /// there are), oldest first, and whether there are more before them. Read apart from the
-/// worker, which only adds lines to the file or writes it anew.
+/// worker, which only adds lines to the file or writes it anew. Maths is given as text beside
+/// the reply (`shown`), and how many pictures of the screen are kept in `screens`.
 @blocking
-pub fn messages(dir: str, chat: str, before: i64, most: i64 = MOST_MESSAGES): Result<String> {
-    var all: List<String> = []
+pub fn messages(dir: str, chat: str, before: i64, most: i64 = MOST_MESSAGES, screens: str = ""): Result<String> {
+    var all: List<history.Entry> = []
     for line in lines_of(dir, chat)? {
         // Each is read and written anew, so that half a line being written now isn't sent.
         if const e = history.entry_from(line) {
             if before == 0 || e.at_ms < before {
-                all.push(e.to_json().to_json())
+                all.push(e)
             }
         }
     }
     const from = if all.len > most { all.len - most } else { 0 }
-    return "\{\"messages\":[{all[from..all.len].join(",")}],\"more\":{from > 0}\}"
+    var out: List<String> = []
+    for e in all[from..all.len] {
+        var o = e.to_json()
+        const shown = mathtext.render(e.answer)
+        if shown != e.answer {
+            o.set("shown", json.text(shown))
+        }
+        var n = 0
+        while screens.len > 0 && n < MOST_SHOTS && fs.exists("{screens}/{e.at_ms}/{n + 1}.png") {
+            n += 1
+        }
+        if n > 0 {
+            o.set("shots", json.int(n))
+        }
+        out.push(o.to_json())
+    }
+    return "\{\"messages\":[{out.join(",")}],\"more\":{from > 0}\}"
+}
+
+/// The message said at `at` in a chat, whole.
+@blocking
+pub fn entry_at(dir: str, chat: str, at: i64): history.Entry? {
+    for line in (lines_of(dir, chat).ok() ?? []) {
+        if const e = history.entry_from(line) {
+            if e.at_ms == at {
+                return Some(e)
+            }
+        }
+    }
+    return None
+}
+
+/// The chats whose messages hold `query`, as JSON: each with the newest message that does, and
+/// its words around it.
+@blocking
+pub fn search(dir: str, query: str): String {
+    const q = query.trim().to_lower()
+    var out: List<json.Value> = []
+    if q.len < 2 || dir.len == 0 {
+        return "[]".copy()
+    }
+    const index = json.parse(fs.read_text("{dir}/conversations.json").ok() ?? "").ok() ?? json.object()
+    for item in index.items_of("conversations") {
+        const name = item.get("name").as_text() ?? continue
+        var hit: json.Value? = None
+        for line in (lines_of(dir, name).ok() ?? []) {
+            // The quick look first: most lines of a long chat don't hold it.
+            if !line.to_lower().contains(q) {
+                continue
+            }
+            const e = history.entry_from(line) ?? continue
+            const words = if e.said.to_lower().contains(q) { e.said.copy() } else if e.answer.to_lower().contains(q) { e.answer.copy() } else { continue }
+            var o = json.object()
+            o.set("chat", json.text(name))
+            o.set("at", json.int(e.at_ms))
+            o.set("words", json.text(around(words, q)))
+            hit = Some(o)
+        }
+        if const h = hit {
+            out.push(h.copy())
+        }
+    }
+    return list_json(out)
+}
+
+/// The words around `q` in a text, on one line.
+fn around(text: str, q: str): String {
+    const flat = text.split("\n").to_list().join(" ")
+    const all = flat.chars().to_list()
+    const at = (flat.to_lower().split(q).to_list()[0]).chars().to_list().len
+    const from = if at > 30 { at - 30 } else { 0 }
+    const to = if from + 120 < all.len { from + 120 } else { all.len }
+    var out = if from > 0 { "…".copy() } else { String.new() }
+    for ch in all[from..to] {
+        out.push_char(ch)
+    }
+    return out
+}
+
+/// A whole chat as Markdown, as Export and Share give it.
+@blocking
+pub fn markdown(dir: str, chat: str, offset_min: i64): Result<String> {
+    var all: List<history.Entry> = []
+    for line in lines_of(dir, chat)? {
+        if const e = history.entry_from(line) {
+            all.push(e)
+        }
+    }
+    return history.as_markdown(chat, all, offset_min)
+}
+
+/// Picture `k` (from 0) of the screen, kept of the message said at `at`, or of the command
+/// being done for 0; the larger copy for `large`.
+@blocking
+pub fn shot(screens: str, at: i64, k: i64, large: bool): Result<List<u8>> {
+    if screens.len == 0 || at < 0 || k < 0 || k >= MOST_SHOTS {
+        return error("There is no such picture.")
+    }
+    const path = "{screens}/{if at == 0 { "live" } else { "{at}" }}/{k + 1}"
+    if large {
+        if const b = fs.read_bytes("{path}.full.png").ok() {
+            return b
+        }
+    }
+    return fs.read_bytes("{path}.png").ok() ?? return error("That picture is no longer there.")
 }
 
 /// The lines of a chat's file.
@@ -253,5 +388,29 @@ test "a phone gets the files of messages, in pieces, and no others" {
     assert String.from_utf8_lossy(data) == "456" && head.contains("\"size\":10") && head.contains("\"name\":\"notes.txt\"")
     assert (piece(path, 10, 3) ?? panic("no end")).1.len == 0
     assert piece("{dir}/gone.txt", 0, 3).is_error() && piece(dir, 0, 3).is_error()
+    _ = file.remove_all(dir)
+}
+
+test "a phone searches the chats, and gets a message's pictures of the screen, its maths as text, and a chat as Markdown" {
+    const dir = file.temp_dir("pilot-phone-") ?? panic("no folder")
+    assert fs.write_text("{dir}/conversations.json", "\{\"conversations\":[\{\"name\":\"Main\",\"file\":\"main.jsonl\"\},\{\"name\":\"Trip\",\"file\":\"trip.jsonl\"\}]\}").is_ok()
+    assert fs.write_text("{dir}/main.jsonl", "\{\"at\":5,\"said\":\"what is E\",\"answer\":\"$E = mc^2$\"\}\n").is_ok()
+    assert fs.write_text("{dir}/trip.jsonl", "\{\"at\":6,\"said\":\"trains to Porto\",\"answer\":\"One at 9\"\}\n\{\"at\":7,\"said\":\"and back\",\"answer\":\"From PORTO at 18:00\"\}\n").is_ok()
+    const hits = json.parse(search(dir, " porto ")).ok() ?? json.object()
+    assert hits.at(0).get("chat").as_text() == Some("Trip") && hits.at(0).get("at").as_int() == Some(7) && hits.at(1).get("chat").as_text() == None
+    assert search(dir, "p") == "[]" && search(dir, "nowhere") == "[]" && search("", "porto") == "[]"
+    // The pictures: only by a number, small ones when there is no larger.
+    _ = fs.create_dir("{dir}/screens")
+    _ = fs.create_dir("{dir}/screens/5")
+    assert fs.write_text("{dir}/screens/5/1.png", "one").is_ok() && fs.write_text("{dir}/screens/5/1.full.png", "one, large").is_ok()
+    assert fs.write_text("{dir}/screens/5/2.png", "two").is_ok()
+    const e = (json.parse(messages(dir, "Main", 0, screens: "{dir}/screens").ok() ?? "").ok() ?? json.object()).get("messages").at(0)
+    assert e.get("shots").as_int() == Some(2) && (e.get("shown").as_text() ?? "").contains("mc²") && (e.get("answer").as_text() ?? "").contains("mc^2")
+    assert String.from_utf8_lossy(shot("{dir}/screens", 5, 0, true) ?? []) == "one, large" && String.from_utf8_lossy(shot("{dir}/screens", 5, 1, true) ?? []) == "two"
+    for (at, k) in [(5, 2), (5, -1), (6, 0), (-5, 0), (0, 0)] {
+        assert shot("{dir}/screens", at, k, false).is_error()
+    }
+    assert (markdown(dir, "Trip", 0) ?? "").contains("# Trip") && markdown(dir, "Gone", 0).is_error()
+    assert (entry_at(dir, "Trip", 6) ?? history.Entry {}).answer == "One at 9" && entry_at(dir, "Trip", 5) == None
     _ = file.remove_all(dir)
 }

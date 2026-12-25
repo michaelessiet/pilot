@@ -156,8 +156,8 @@ a yes. `/undo` goes back to before the last command.
   your own shell commands run when a command starts, finishes, fails or needs an answer.
 - *Phone*: Pilot's chat on your phone, at home or away (off by default). It goes through
   Tailscale, sealed end to end, and only for phones you add with a QR code, Touch ID on the
-  Mac and Face ID on the phone. It can send photos, videos and files, and watch the Mac's
-  screen live. Questions before sending, deleting or paying can be answered there.
+  Mac and Face ID on the phone. It has the chat's channels, plans, subagents, tasks and
+  commands, sends photos, videos and files, and shows the Mac's screen live. Questions before sending, deleting or paying can be answered there.
   [phone.md](phone.md) says how to set it up and how it is kept safe.
 
 **After a crash** Pilot opens the chat you were in with what you had typed and attached, and

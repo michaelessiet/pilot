@@ -26,6 +26,7 @@ Most useful:
 - a way to make Pilot answer a macOS prompt, run as root or change permissions
 - a secret that ends up in a file, the log, a prompt or on the screen
 - a way to see the Mac's screen from a phone without the menu bar saying so, or to click or type through it
+- a way for a page Pilot wrote (Preview on the phone page) to reach the phone page, its keys or the network
 - a way into the phone page for a device that wasn't added, a way to add one without Touch ID on the Mac and the QR
   code, to read, change or repeat what is said through it, or to have a yes count for another
   question than the one it was given to

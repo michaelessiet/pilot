@@ -228,6 +228,25 @@ pub struct Job {
     pub aside: String = ""
 }
 
+/// The message a phone's page named, as `keep_door` found it in the chat; None for one gone.
+fn named_entry(v: json.Value): history.Entry? {
+    const e = history.entry_from(v.get("entry").to_json()) ?? return None
+    return if e.at_ms > 0 { Some(e) } else { None }
+}
+
+/// The first `most` characters of what a phone gave for something small.
+fn few_chars(text: str, most: i64): String {
+    var out = String.new()
+    var n = 0
+    for ch in text.trim().chars() {
+        if n < most {
+            out.push_char(ch)
+        }
+        n += 1
+    }
+    return out
+}
+
 /// The person, as the window and the worker see them: what Pilot says goes to the window and
 /// is spoken; a question is spoken, and answered in the window, or out loud when the command
 /// was spoken.
@@ -908,6 +927,34 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             }
             continue
         }
+        if job.action == "mark_read" {
+            past.mark_read(job.value)
+            events.send(conversation_note(past))
+            continue
+        }
+        // Made from a phone: the Mac's window stays in the channel it is in.
+        if job.away && back_to.len == 0 && (job.action == "new_conversation" || job.action == "fork" || job.action == "clear_conversation") {
+            back_to = past.name.copy()
+        }
+        // A command for another channel: a scheduled task's, the one made in it; what is said
+        // after the hotkey, the hotkey's (Main unless another was chosen). One gone since goes
+        // to Main.
+        if job.channel.len > 0 || job.hotkey {
+            var to = if job.hotkey { past.hotkey_channel() } else { job.channel.copy() }
+            if !past.has(to) {
+                to = MAIN.copy()
+            }
+            if to != past.name {
+                if job.away && back_to.len == 0 {
+                    back_to = past.name.copy()
+                }
+                _ = past.go_to(to)
+                a.new_conversation()
+                log.line(log_file, "conversation", "to {to}{if job.hotkey { ", for the hotkey" } else if job.away { ", for a scheduled task" } else { "" }}")
+                events.send(conversation_note(past))
+                events.send(history_note(past))
+            }
+        }
         if job.action == "delete_conversation" {
             past.delete(job.value)
             a.new_conversation()
@@ -1002,6 +1049,11 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 const made = past.name.copy()
                 past.paint(made, job.text)
             }
+            if job.action == "new_conversation" && job.files.len > 0 && job.files[0].len > 0 {
+                // And its icon, when both came at once (from a phone).
+                const made = past.name.copy()
+                past.set_up(made, "", "", "", false, job.files[0])
+            }
             a.new_conversation()
             log.line(log_file, "conversation", said)
             events.send(conversation_note(past))
@@ -1016,25 +1068,6 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent)
             brain_for.clear()
             events.send(apps_note(a))
-        }
-        // A command for another channel: a scheduled task's, the one made in it; what is said
-        // after the hotkey, the hotkey's (Main unless another was chosen). One gone since goes
-        // to Main.
-        if job.channel.len > 0 || job.hotkey {
-            var to = if job.hotkey { past.hotkey_channel() } else { job.channel.copy() }
-            if !past.has(to) {
-                to = MAIN.copy()
-            }
-            if to != past.name {
-                if job.away && back_to.len == 0 {
-                    back_to = past.name.copy()
-                }
-                _ = past.go_to(to)
-                a.new_conversation()
-                log.line(log_file, "conversation", "to {to}{if job.hotkey { ", for the hotkey" } else if job.away { ", for a scheduled task" } else { "" }}")
-                events.send(conversation_note(past))
-                events.send(history_note(past))
-            }
         }
         // The channel's own model, or the app's again.
         const model_here = past.channel().model.copy()
@@ -10957,7 +10990,7 @@ pub struct Pilot implements ui.Component {
         for st in self.steps {
             steps.push(phone.Step { text: st.text.copy(), mark: match st.mark { Doing => "doing", Did => "did", Missed => "missed" }, output: st.output.copy() })
         }
-        const live = phone.Live { phase: phase_label(self.phase), busy: self.busy(), chat: if self.running_in.len > 0 { self.running_in.copy() } else { self.conversation.copy() }, said: self.heard.copy(), thought: self.thought.copy(), looking: self.looking.copy(), steps: steps, reply: self.reply.copy(), result: self.result.copy(), ok: self.phase != Failed, asking: self.asking.copy(), ask_n: self.ask_n }
+        const live = phone.Live { phase: phase_label(self.phase), busy: self.busy(), chat: if self.running_in.len > 0 { self.running_in.copy() } else { self.conversation.copy() }, said: self.heard.copy(), thought: self.thought.copy(), looking: self.looking.copy(), steps: steps, reply: self.reply.copy(), result: self.result.copy(), ok: self.phase != Failed, asking: self.asking.copy(), ask_n: self.ask_n, shots: self.live_pics.len }
         var news = self.told_phones.lock().put("live", live.to_json())
         var chats: List<json.Value> = []
         for c in self.chats {
@@ -10969,12 +11002,77 @@ pub struct Pilot implements ui.Component {
         if self.told_phones.lock().put("here", json.text(self.conversation).to_json()) {
             news = true
         }
+        for name, text in self.phone_parts() {
+            if self.told_phones.lock().put(name, text.copy()) {
+                news = true
+            }
+        }
         if news && !self.calls.is_closed() {
             self.calls.send(remote.Call.News)
         }
     }
 
     /// Something a phone asked for: done as if it had been done here, and answered.
+    /// What else the page shows of the window: the mode and the models, what Pilot remembers,
+    /// the saved commands, what to ask next, the tasks and the subagents.
+    fn phone_parts(self): Map<String, String> {
+        var out = Map<String, String>.new()
+        var o = json.object()
+        o.set("mode", json.text(self.mode_name()))
+        o.set("auto_away", json.boolean(self.auto_unattended))
+        o.set("models", phone.words_json(self.model_choices()))
+        o.set("model", json.text(if self.provider == "local" { "local\t{self.current_model()}" } else { "{self.provider}\t{self.provider_model}" }))
+        o.set("thinking", json.text(self.reasoning))
+        var skills: List<json.Value> = []
+        for c in self.commands() {
+            if c.skill {
+                skills.push(json.text(c.name))
+            }
+        }
+        var names = json.array()
+        for x in skills {
+            names.push(x.copy())
+        }
+        o.set("skills", names)
+        out["setup".copy()] = o.to_json()
+        out["facts".copy()] = phone.words_json(self.facts).to_json()
+        var kept: List<String> = []
+        for row in self.saved {
+            kept.push(row.split("\t").to_list()[0].copy())
+        }
+        out["saved".copy()] = phone.words_json(kept).to_json()
+        // What goes with one chat: how full it is, what to ask next, and a plan's yes.
+        var next = json.object()
+        next.set("chat", json.text(self.conversation))
+        const chars = self.context_chars()
+        next.set("share", json.int((extras.context_share(chars, self.compact_at) * 100.0) as i64))
+        next.set("context", json.text(extras.context_words(chars, self.compact_at)))
+        const f = self.suggested_for.split("\t").to_list()
+        next.set("ideas_for", json.text(f[0]))
+        next.set("ideas_at", json.int(if f.len > 1 { i64.parse(f[1]) ?? 0 } else { 0 }))
+        next.set("ideas", phone.words_json(self.suggested))
+        next.set("plan", json.text(self.plan_for))
+        next.set("resume", json.text(self.resume))
+        out["next".copy()] = next.to_json()
+        var tasks: List<json.Value> = []
+        for t in self.tasks {
+            var one = json.object()
+            one.set("chat", json.text(t.chat))
+            one.set("at", json.int(t.entry.at_ms))
+            one.set("title", json.text(if t.entry.from.len > 0 { t.entry.from } else { t.entry.said }))
+            one.set("ok", json.boolean(t.entry.ok))
+            one.set("line", json.text(first_line(t.entry.answer)))
+            tasks.push(one)
+        }
+        out["tasks".copy()] = phone.list_json(tasks)
+        var subs: List<json.Value> = []
+        for s in self.subs {
+            subs.push(s.to_json(most: 20))
+        }
+        out["subs".copy()] = phone.list_json(subs)
+        return out
+    }
+
     fn phone_asked(mut self, n: Note) {
         const ticket = i64.parse(if n.items.len > 0 { n.items[0].copy() } else { String.new() }) ?? 0
         const v = json.parse(n.text).ok() ?? json.object()
@@ -11006,7 +11104,53 @@ pub struct Pilot implements ui.Component {
                 if self.busy() {
                     return error("Pilot is still working. Stop it first, or wait.")
                 }
-                self.start_from_phone(Job { text: if text.len > 0 { text } else { "Look at {if files.len == 1 { "this" } else { "these" }}.".copy() }, files: files, channel: chat.copy(), away: chat != self.conversation })
+                var j = Job { text: if text.len > 0 { text } else { "Look at {if files.len == 1 { "this" } else { "these" }}.".copy() }, files: files, channel: chat.copy(), away: chat != self.conversation }
+                j.plan = self.plan_first || (v.get("plan").as_bool() ?? false)
+                const quoted = v.get("reply")
+                if quoted.get("at").as_int() != None {
+                    j.reply = history.quote_from(quoted)
+                }
+                if v.get("at").as_int() != None {
+                    // Edited, or asked again: in the place of the message it names, which and
+                    // what came after go, with the files that one had.
+                    const was = named_entry(v) ?? return error("That message is no longer there.")
+                    if was.from.len > 0 {
+                        return error("Only a message of yours can be sent again.")
+                    }
+                    j.action = "resend"
+                    j.at = was.at_ms
+                    for p in was.files {
+                        j.files.push(p.copy())
+                    }
+                    if j.reply == None {
+                        j.reply = was.reply.copy()
+                    }
+                    if chat == self.conversation {
+                        self.take_back(was.at_ms)
+                    }
+                }
+                self.start_from_phone(j)
+            }
+            "run_plan" => {
+                // The plan that waits for its yes, and no other text: the yes covers its steps.
+                const e = named_entry(v) ?? return error("That plan is no longer there.")
+                const chat = v.get("chat").as_text() ?? ""
+                if self.plan_for.len == 0 || e.said != self.plan_for || !self.has_chat(chat) {
+                    return error("That plan is no longer waiting.")
+                }
+                if self.busy() {
+                    return error("Pilot is still working. Stop it first, or wait.")
+                }
+                self.plan_for = String.new()
+                self.start_from_phone(Job { text: e.said.copy(), approved: e.answer.copy(), channel: chat.copy(), away: chat != self.conversation })
+            }
+            "drop_plan" => self.plan_for = String.new()
+            "resume" => {
+                const command = self.resume.copy()
+                self.resume = String.new()
+                if (v.get("go").as_bool() ?? false) && command.len > 0 && !self.busy() {
+                    self.start_from_phone(Job { text: command, channel: self.conversation.copy() })
+                }
             }
             "stop" => self.stop()
             "answer" => {
@@ -11017,9 +11161,187 @@ pub struct Pilot implements ui.Component {
                 const yes = v.get("yes").as_bool() ?? return error("That isn't a yes or a no.")
                 self.answer(yes)
             }
-            _ => return error("This page is newer than Pilot on your Mac.")
+            _ => return self.phone_change(kind, v)
         }
         return "null"
+    }
+
+    /// What a phone changes in the chats and in how Pilot works, as the window does it.
+    fn phone_change(mut self, kind: str, v: json.Value): Result<String> {
+        const chat = v.get("chat").as_text() ?? ""
+        const on = v.get("on").as_bool() ?? false
+        const text = (v.get("text").as_text() ?? "").trim().copy()
+        if text.len > phone.MOST_SAID {
+            return error("That's too long.")
+        }
+        // What names a chat needs it to be there.
+        if ["fork", "clear", "change", "archive", "delete", "pin", "folder", "seen", "new_sub"].contains(kind) && !self.has_chat(chat) {
+            return error("“{chat}” is no longer there.")
+        }
+        match kind {
+            "new" => {
+                const paint = v.get("color").as_text() ?? ""
+                self.jobs.send(Job { action: "new_conversation", value: text, text: if history.is_hex(paint) { paint } else { "" }, files: [few_chars(v.get("icon").as_text() ?? "", 8)], away: true })
+            }
+            "fork" => self.jobs.send(Job { action: "fork", at: v.get("at").as_int() ?? 0, channel: chat.copy(), away: true })
+            "clear" => {
+                if chat == self.conversation {
+                    self.messages.clear()
+                }
+                self.jobs.send(Job { action: "clear_conversation", channel: chat.copy(), away: true })
+            }
+            "change" => {
+                const model = v.get("model").as_text() ?? ""
+                if model.len > 0 && !self.is_choice(model) {
+                    return error("That model isn't on your Mac any more.")
+                }
+                const voice = v.get("voice").as_text() ?? ""
+                const paint = v.get("color").as_text() ?? ""
+                const icon = few_chars(v.get("icon").as_text() ?? "", 8)
+                const memory = (v.get("own_memory").as_bool() ?? false) && chat != MAIN
+                for i in 0..self.chats.len {
+                    if self.chats[i].name == chat {
+                        self.chats[i].instructions = text.copy()
+                        self.chats[i].model = model.copy()
+                        self.chats[i].voice = voice.copy()
+                        self.chats[i].own_memory = memory
+                        self.chats[i].icon = icon.copy()
+                        if history.is_hex(paint) && channel_color(chat, self.chats[i].color) != paint {
+                            self.chats[i].color = paint.copy()
+                            self.jobs.send(Job { action: "paint", value: chat.copy(), text: paint.copy() })
+                        }
+                    }
+                }
+                self.jobs.send(Job { action: "set_up", value: chat.copy(), text: text.copy(), files: [model.copy(), voice.copy(), icon], on: memory })
+                const name = (v.get("name").as_text() ?? "").trim().copy()
+                if chat != MAIN && name.len > 0 && name != chat {
+                    self.jobs.send(Job { action: "rename", value: chat.copy(), text: name })
+                }
+            }
+            "archive" => {
+                if chat == MAIN {
+                    return error("This one can't be archived.")
+                }
+                if on && !(v.get("sure").as_bool() ?? false) && self.tasks_words(chat).len > 0 {
+                    return json.text(self.tasks_words(chat)).to_json()
+                }
+                self.archive_for = chat.copy()
+                self.archive_channel(chat.copy(), on)
+            }
+            "delete" => {
+                if chat == MAIN {
+                    return error("This one can't be deleted, only cleared.")
+                }
+                self.delete_conversation(chat)
+            }
+            "undelete" => {
+                if self.undone_name != chat || chat.len == 0 {
+                    return error("It can't be brought back any more.")
+                }
+                self.undo_delete()
+            }
+            "pin" => self.pin_chat(chat.copy(), on)
+            "folder" => self.file_chat(chat.copy(), text)
+            "seen" => {
+                for i in 0..self.chats.len {
+                    if self.chats[i].name == chat && self.chats[i].read != self.chats[i].count {
+                        self.chats[i].read = self.chats[i].count
+                        self.jobs.send(Job { action: "mark_read", value: chat.copy() })
+                    }
+                }
+            }
+            "mode" => {
+                if text == "auto" && !self.auto_on {
+                    // It lets steps go ahead without a question: chosen at the Mac.
+                    return error("Auto can only be switched on at your Mac.")
+                }
+                if !["ask", "plan", "auto"].contains(text) {
+                    return error("There is no such mode.")
+                }
+                self.set_mode(text)
+            }
+            "think" => {
+                if !["off", "low", "medium", "high"].contains(text) {
+                    return error("Thinking is off, low, medium or high.")
+                }
+                self.set_reasoning(text)
+            }
+            "model" => {
+                const to = v.get("to").as_text() ?? ""
+                if !self.is_choice(to) {
+                    return error("That model isn't on your Mac any more.")
+                }
+                if self.model_busy {
+                    return error("Pilot is still changing its model.")
+                }
+                const f = to.split("\t").to_list()
+                if f[0] == "local" {
+                    for i in 0..self.models.len {
+                        if fields(self.models[i])[0] == f[1] {
+                            self.use_local_model(i)
+                            break
+                        }
+                    }
+                } else {
+                    self.choose_frontier(f[0], f[1])
+                }
+            }
+            "forget" => self.forget_fact(text)
+            "forget_saved" => self.forget(text)
+            "schedule" => {
+                if text.len == 0 {
+                    return error("Say when and what, like “9:00 summarize my inbox”.")
+                }
+                self.side.send(Job { action: "auto_add", text: text, value: if self.has_chat(chat) { chat.copy() } else { MAIN.copy() } })
+            }
+            "watch" => {
+                if text.len == 0 {
+                    return error("Say what to look out for, like “mail from Ana”.")
+                }
+                self.watching.send(Job { action: "watch_add", value: "you", text: text })
+            }
+            "new_sub" => {
+                if text.len == 0 {
+                    return error("There is nothing to do.")
+                }
+                self.board.send(SubEvent { kind: "new", chat: chat.copy(), text: text, ok: on })
+            }
+            "sub" => {
+                const id = v.get("id").as_int() ?? -1
+                const s = self.sub_of(id) ?? return error("That subagent is no longer there.")
+                match v.get("what").as_text() ?? "" {
+                    "message" => {
+                        if text.len == 0 {
+                            return error("There is nothing to send.")
+                        }
+                        self.sub_send(id, "message", text, true)
+                    }
+                    "answer" => {
+                        if s.asking.len == 0 || v.get("n").as_int() != Some(s.ask_n) {
+                            return error("That question is over. Nothing was answered.")
+                        }
+                        self.sub_send(id, "answer", "", v.get("yes").as_bool() ?? return error("That isn't a yes or a no."), n: s.ask_n)
+                    }
+                    "stop" => self.sub_send(id, "stop", "", false)
+                    "remove" => self.sub_send(id, "remove", "", false)
+                    _ => return error("This page is newer than Pilot on your Mac.")
+                }
+            }
+            _ => return error("This page is newer than Pilot on your Mac.")
+        }
+        self.publish()
+        return "null"
+    }
+
+    /// Whether `to` ("provider\tmodel") is a model that can be chosen.
+    fn is_choice(self, to: str): bool {
+        for row in self.model_choices() {
+            const f = row.split("\t").to_list()
+            if "{f[0]}\t{f[1]}" == to {
+                return true
+            }
+        }
+        return false
     }
 
     fn has_chat(self, name: str): bool {
@@ -12847,7 +13169,7 @@ fn phone_told(t: remote.Told, events: Channel<Note>) {
 fn keep_phones(board: Mutex<remote.Board>, calls: Channel<remote.Call>, events: Channel<Note>, chats: String) {
     var door = devices.open_door(pilot_home())
     door.mac = phone.mac_name()
-    remote.keep_door(door, board, calls, (t) => phone_told(t, events), history.now, chats: chats, files: "{pilot_home()}/attachments")
+    remote.keep_door(door, board, calls, (t) => phone_told(t, events), history.now, chats: chats, files: "{pilot_home()}/attachments", screens: "{pilot_home()}/screens")
 }
 
 /// Opens and closes the way from outside to the page on this Mac: Tailscale's, or an address
@@ -16774,4 +17096,96 @@ test "a phone that watches the screen shows in the menu bar and over the chat, a
         }
     }
     assert off
+}
+
+/// What a phone's page sends, as the window gets it.
+fn from_phone(text: str): json.Value {
+    return json.parse(text).ok() ?? panic("not JSON: {text}")
+}
+
+test "a phone edits, asks again, plans and runs a plan, by the message the Mac has" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    while t.root.jobs.try_receive() != None {}
+    const other = t.root.chats[t.root.chats.len - 1].name.copy()
+    // In the place of the message it names, with its files, in its own channel.
+    const entry = "\{\"at\":7,\"said\":\"old words\",\"answer\":\"1. Do it\",\"files\":[\"/tmp/a.pdf\"]\}"
+    assert t.root.phone_act(from_phone("\{\"kind\":\"send\",\"text\":\"new words\",\"chat\":\"{other}\",\"at\":7,\"entry\":{entry},\"plan\":true,\"reply\":\{\"at\":3,\"mine\":false,\"text\":\"Hi\"\}\}")).is_ok()
+    const j = t.root.jobs.try_receive() ?? Job {}
+    assert j.action == "resend" && j.at == 7 && j.text == "new words" && j.channel == other && j.away && j.plan && j.unattended && j.files == ["/tmp/a.pdf".copy()]
+    assert (j.reply ?? history.Quote {}).at_ms == 3
+    t.root.got(Note { kind: "done", text: "Done.", ok: true })
+    // One that is gone, or that a subagent wrote, isn't sent again.
+    assert t.root.phone_act(from_phone("\{\"kind\":\"send\",\"text\":\"x\",\"chat\":\"{other}\",\"at\":8,\"entry\":\{\}\}")).is_error()
+    assert t.root.phone_act(from_phone("\{\"kind\":\"send\",\"text\":\"x\",\"chat\":\"{other}\",\"at\":9,\"entry\":\{\"at\":9,\"from\":\"Mail\",\"answer\":\"y\"\}\}")).is_error()
+    // A yes to a plan is for the plan that waits, not for any words.
+    const run = "\{\"kind\":\"run_plan\",\"chat\":\"{other}\",\"at\":7,\"entry\":{entry}\}"
+    assert t.root.phone_act(from_phone(run)).is_error()
+    t.root.got(Note { kind: "plan", text: "something else" })
+    assert t.root.phone_act(from_phone(run)).is_error()
+    t.root.got(Note { kind: "plan", text: "old words" })
+    assert t.root.phone_act(from_phone(run)).is_ok()
+    const p = t.root.jobs.try_receive() ?? Job {}
+    assert p.text == "old words" && p.approved == "1. Do it" && p.channel == other && t.root.plan_for.len == 0
+}
+
+test "a phone makes, changes and puts away channels, and the window stays where it is" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    while t.root.jobs.try_receive() != None {}
+    const here = t.root.conversation.copy()
+    const other = t.root.chats[t.root.chats.len - 1].name.copy()
+    assert t.root.phone_act(from_phone("\{\"kind\":\"new\",\"text\":\"Taxes\",\"color\":\"#e0a526\",\"icon\":\"🧾\"\}")).is_ok()
+    const made = t.root.jobs.try_receive() ?? Job {}
+    assert made.action == "new_conversation" && made.value == "Taxes" && made.text == "#e0a526" && made.files == ["🧾".copy()] && made.away
+    assert t.root.phone_act(from_phone("\{\"kind\":\"fork\",\"chat\":\"{other}\",\"at\":5\}")).is_ok()
+    const fork = t.root.jobs.try_receive() ?? Job {}
+    assert fork.action == "fork" && fork.at == 5 && fork.channel == other && fork.away
+    assert t.root.phone_act(from_phone("\{\"kind\":\"clear\",\"chat\":\"{other}\"\}")).is_ok()
+    const clear = t.root.jobs.try_receive() ?? Job {}
+    assert clear.action == "clear_conversation" && clear.channel == other && clear.away && t.root.messages.len > 0
+    // Its settings; a model that isn't there is refused, and nothing changes.
+    assert t.root.phone_act(from_phone("\{\"kind\":\"change\",\"chat\":\"{other}\",\"model\":\"local\\tnowhere\"\}")).is_error()
+    assert t.root.jobs.try_receive() == None
+    assert t.root.phone_act(from_phone("\{\"kind\":\"change\",\"chat\":\"{other}\",\"name\":\"Lisbon\",\"color\":\"#19808c\",\"text\":\"Prices in euros.\",\"own_memory\":true\}")).is_ok()
+    var did: List<String> = []
+    while const j = t.root.jobs.try_receive() {
+        did.push("{j.action} {j.value} {j.text}")
+    }
+    assert did == ["paint {other} #19808c".copy(), "set_up {other} Prices in euros.".copy(), "rename {other} Lisbon".copy()]
+    // Main stays; one with tasks says so first; a deleted one comes back while it can.
+    for kind in ["archive", "delete"] {
+        assert t.root.phone_act(from_phone("\{\"kind\":\"{kind}\",\"chat\":\"Main\",\"on\":true\}")).is_error()
+    }
+    t.root.subs = [subagents.Sub { id: 4, chat: other.copy(), state: "working" }]
+    assert (t.root.phone_act(from_phone("\{\"kind\":\"archive\",\"chat\":\"{other}\",\"on\":true\}")) ?? "") == "\"1 task running\""
+    assert t.root.jobs.try_receive() == None
+    assert t.root.phone_act(from_phone("\{\"kind\":\"archive\",\"chat\":\"{other}\",\"on\":true,\"sure\":true\}")).is_ok()
+    assert (t.root.jobs.try_receive() ?? Job {}) == Job { action: "archive", value: other.copy(), on: true }
+    assert t.root.phone_act(from_phone("\{\"kind\":\"undelete\",\"chat\":\"{other}\"\}")).is_error()
+    assert t.root.phone_act(from_phone("\{\"kind\":\"delete\",\"chat\":\"{other}\"\}")).is_ok()
+    assert t.root.phone_act(from_phone("\{\"kind\":\"undelete\",\"chat\":\"{other}\"\}")).is_ok()
+    assert t.root.conversation == here
+}
+
+test "a phone can't switch Auto on, and answers a subagent's question only while it is up" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    assert t.root.phone_act(from_phone("\{\"kind\":\"mode\",\"text\":\"auto\"\}")).is_error() && !t.root.auto_on
+    assert t.root.phone_act(from_phone("\{\"kind\":\"mode\",\"text\":\"plan\"\}")).is_ok() && t.root.plan_first
+    t.root.set_mode("auto")
+    assert t.root.phone_act(from_phone("\{\"kind\":\"mode\",\"text\":\"ask\"\}")).is_ok() && !t.root.auto_on
+    while t.root.board.try_receive() != None {}
+    t.root.subs = [subagents.Sub { id: 4, chat: "Main", state: "asking", asking: "Send it?", ask_n: 12 }]
+    const say = (n: i64) => from_phone("\{\"kind\":\"sub\",\"id\":4,\"what\":\"answer\",\"n\":{n},\"yes\":true\}")
+    assert t.root.phone_act(say(11)).is_error() && t.root.board.try_receive() == None
+    assert t.root.phone_act(say(12)).is_ok()
+    const e = t.root.board.try_receive() ?? SubEvent {}
+    assert e.kind == "answer" && e.id == 4 && e.n == 12 && e.ok
+    assert t.root.phone_act(from_phone("\{\"kind\":\"sub\",\"id\":9,\"what\":\"stop\"\}")).is_error()
+    t.root.publish()
+    const board = t.root.told_phones.lock().newer("", 0) ?? ""
+    for part in ["setup", "facts", "saved", "next", "tasks", "subs"] {
+        assert board.contains("\"{part}\":")
+    }
 }
