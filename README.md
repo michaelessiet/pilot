@@ -23,8 +23,9 @@ the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way 
 > there are known ways past them. Read [what it may do and what it can get wrong](docs/safety.md) before you give it
 > Accessibility.
 >
-> **Leave it in Ask mode for now.** In testing, Auto mode deleted a folder for good without asking first, which it must
-> never do. A fix is being worked on. Ask is what Pilot starts in.
+> **Did you build Pilot on December 24 or 25, 2026?** Pull and build it again. In Auto, and in a plan you had said yes
+> to, that code could delete something for good without asking first. That is fixed. Ask is what Pilot starts in, and
+> the mode to learn it in.
 
 ## Get it
 
@@ -75,7 +76,7 @@ scripts/uni build --release --app .                    # makes Pilot.app
 open Pilot.app
 ```
 
-Turn on Accessibility when macOS asks, pick the model in Settings › Model, and stay in **Ask** or **Plan first**. macOS
+Turn on Accessibility when macOS asks, pick the model in Settings › Model, and start in **Ask**. macOS
 takes each new build for a new app and asks again; [`scripts/release`](docs/running.md#building-the-app) builds one that
 keeps its permissions.
 
@@ -141,7 +142,7 @@ item still works; set another `hotkey`.
 | Mode | What happens before a send, a delete, a public post or a payment |
 |---|---|
 | **Ask** (default) | Pilot waits for your yes, every time |
-| **Auto** | A second, short question to the model lets the step run if your command plainly asked for it. Payments, permanent deletes, public posts and overwriting a file are meant to wait for you, but a delete got past this in testing: use Ask until that is fixed |
+| **Auto** | A second, short question to the model lets the step run if your command plainly asked for it. Payments, permanent deletes, public posts and overwriting a file still wait for you |
 | **Plan first** | Pilot writes every step down and does nothing until you say yes; the plan then runs by Auto's rules |
 
 `sudo` and anything that changes macOS's permissions are refused in every mode.
