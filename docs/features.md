@@ -18,6 +18,9 @@ opens it. Typed and spoken commands go to the same chats.
   it; ⌘F searches.
 - **Channels:** a channel is a chat for one thing Pilot does for you, with its own colour, icon
   and instructions, and, if you like, its own model, voice setting and memory. ⌘1 to ⌘9 go to them.
+  What Pilot is doing, and what it asks, stays in the channel you asked in: in another, the top
+  bar says where Pilot is, and a question shows as a line over the box with **Show**, which goes
+  to it. Return and Escape answer it only there.
 - **Replies:** reply to any message, yours or Pilot's, and its quote goes with yours.
 - **The chat:** your words on the right in Pilot's colour; Pilot's replies in grey bubbles
   on the left, in Markdown, each with a link to the task it did ("Did 3 steps"); a few of your
