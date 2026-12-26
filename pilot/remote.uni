@@ -185,7 +185,12 @@ fn file(status: i64, data: Result<List<u8>>, kind: str): http.Response {
 
 /// What a browser may do on the page: run its own script and nothing else, load nothing from
 /// elsewhere, and be put in nobody's frame.
-const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; frame-src blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
+const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; frame-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
+
+/// A page Pilot wrote (Preview): it runs with an origin of its own, so without the phone's
+/// keys, and can reach nothing, not even this page.
+const PREVIEW_POLICY = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+const PREVIEW = "<!doctype html><meta charset=utf-8><title>Preview</title><script>addEventListener('message',(e)=>\{document.open();document.write(e.data);document.close()\},\{once:true\});parent.postMessage('ready','*')</script>"
 
 fn guarded(own r: http.Response): http.Response {
     var out = r
@@ -210,6 +215,9 @@ fn page(path: str): http.Response? {
         "/files.js" => Some(file(200, assets.read("web/files.js"), js))
         "/screen.js" => Some(file(200, assets.read("web/screen.js"), js))
         "/words.js" => Some(file(200, assets.read("web/words.js"), js))
+        "/panels.js" => Some(file(200, assets.read("web/panels.js"), js))
+        "/more.js" => Some(file(200, assets.read("web/more.js"), js))
+        "/preview" => Some(file(200, PREVIEW.bytes().to_list(), "text/html; charset=utf-8"))
         "/manifest.webmanifest" => Some(file(200, assets.read("web/manifest.webmanifest"), "application/manifest+json"))
         "/icon.png" => Some(file(200, assets.read("web/icon.png"), "image/png"))
         _ => None
@@ -258,6 +266,8 @@ struct Keeper {
     asked: List<Asked> = []
     /// Where the chats are kept; empty when they aren't.
     chats: String = ""
+    /// Where the pictures of the screen Pilot took are kept.
+    screens: String = ""
     inbox: Inbox = Inbox {}
     /// Whether phones may see the screen, who does, how much the video may take, and what the
     /// thread that has it (`show_screen`) is told: a flag to stop at.
@@ -290,7 +300,11 @@ struct Keeper {
     fn web(mut self, req: http.Request, back: Channel<http.Response>, now: i64, tell: fn(Told)): bool {
         const path = req.path()
         if req.method == "GET" || req.method == "HEAD" {
-            back.send(guarded(page(path) ?? http.text(404, "Not found")))
+            var r = guarded(page(path) ?? http.text(404, "Not found"))
+            if path == "/preview" {
+                r.set_header("content-security-policy", PREVIEW_POLICY)
+            }
+            back.send(r)
             return false
         }
         if self.door.site.origin.len == 0 || req.method != "POST" {
@@ -376,7 +390,7 @@ struct Keeper {
                 return true
             }
             "messages" => {
-                match phone.messages(self.chats, v.get("chat").as_text() ?? "", v.get("before").as_int() ?? 0) {
+                match phone.messages(self.chats, v.get("chat").as_text() ?? "", v.get("before").as_int() ?? 0, screens: self.screens) {
                     Ok(text) => back.send(self.sealed(m, "ok", text))
                     Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
                 }
@@ -410,6 +424,25 @@ struct Keeper {
                             Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
                         }
                     }
+                    Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                }
+            }
+            "search" => back.send(self.sealed(m, "ok", phone.search(self.chats, v.get("q").as_text() ?? "")))
+            "markdown" => {
+                match phone.markdown(self.chats, v.get("chat").as_text() ?? "", v.get("offset").as_int() ?? 0) {
+                    Ok(text) => back.send(self.sealed(m, "ok", json.text(text).to_json()))
+                    Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                }
+            }
+            "path" => {
+                // What `@~/Doc` may become: the files of its folder, as the Mac's box offers.
+                const typed = v.get("typed").as_text() ?? ""
+                const found = if typed.starts_with("/") || typed.starts_with("~") { attach.options(typed, [], [], most: 7) } else { [] }
+                back.send(self.sealed(m, "ok", phone.words_json(found).to_json()))
+            }
+            "shot" => {
+                match phone.shot(self.screens, v.get("at").as_int() ?? -1, v.get("k").as_int() ?? -1, v.get("large").as_bool() ?? false) {
+                    Ok(data) => back.send(self.sealed(m, "ok", "null", blob: data))
                     Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
                 }
             }
@@ -464,6 +497,10 @@ struct Keeper {
                     paths.push(json.text(p))
                 }
                 ask.set("files", paths)
+                // A message it names, as the Mac has it and not as the phone says.
+                const at = v.get("at").as_int() ?? 0
+                const named = if at > 0 { phone.entry_at(self.chats, v.get("chat").as_text() ?? "", at) } else { None }
+                ask.set("entry", if const e = named { e.to_json() } else { json.object() })
                 tell(Told { kind: "act", text: ask.to_json(), who: self.name_of(m.device), at: self.tickets })
                 return true
             }
@@ -836,8 +873,8 @@ pub fn host_of(address: str): String {
 /// in `files`. `made_up_owner` says yes
 /// in Touch ID's place, for tests and the page's own server (tests/page_server.uni).
 @blocking
-pub fn keep_door(own door: Door, board: Mutex<Board>, calls: Channel<Call>, tell: fn(Told), clock: fn(): i64, chats: str = "", files: str = "", made_up_owner: bool = false) {
-    var k = Keeper { door: door, board: board, chats: chats.copy(), inbox: inbox.open_inbox(files) }
+pub fn keep_door(own door: Door, board: Mutex<Board>, calls: Channel<Call>, tell: fn(Told), clock: fn(): i64, chats: str = "", files: str = "", screens: str = "", made_up_owner: bool = false) {
+    var k = Keeper { door: door, board: board, chats: chats.copy(), screens: screens.copy(), inbox: inbox.open_inbox(files) }
     // There from the start: one started only when it is needed could wait long for a thread.
     const looks = k.looks
     spawn(() => make_small(looks, calls)).detach()
@@ -936,7 +973,7 @@ fn test_ask(mut k: Keeper, method: str, target: str, body: str = "", headers: [(
 
 test "a stranger gets the page's own files, and nothing else" {
     var k = test_keeper()
-    for path in ["/", "/app.js", "/files.js", "/screen.js", "/link.js", "/words.js", "/app.css", "/icon.png", "/manifest.webmanifest"] {
+    for path in ["/", "/app.js", "/files.js", "/screen.js", "/link.js", "/words.js", "/more.js", "/panels.js", "/app.css", "/icon.png", "/manifest.webmanifest"] {
         const (status, policy) = test_ask(mut k, "GET", path)
         assert status == 200 && policy.contains("script-src 'self'") && policy.contains("frame-ancestors 'none'")
     }

@@ -44,7 +44,8 @@ allowed, each with Remove.
 
 A phone you added can answer a question with *Do It* or *Don't*, not with Always Allow. The answer counts only for the
 question the phone shows (tests: *a phone answers the question it shows, and no other*, *an answer to an earlier
-question is not taken for this one*). See [phone.md](phone.md).
+question is not taken for this one*). A yes to a plan from a phone is for the plan that waits, as the Mac has it, and a
+phone can't switch Auto on (*a phone edits, asks again, plans and runs a plan…*, *a phone can't switch Auto on…*). See [phone.md](phone.md).
 
 ## The three modes
 

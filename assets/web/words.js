@@ -17,7 +17,7 @@ export function h(tag, props = {}, ...kids) {
 
 const ICONS = {
   menu: 'M4 7h16M4 12h16M4 17h10', more: 'M5 12h.01M12 12h.01M19 12h.01', up: 'M12 19V5M5.5 11.5 12 5l6.5 6.5',
-  plus: 'M12 5v14M5 12h14', x: 'M6 6l12 12M18 6 6 18', check: 'M5 12.5l4.5 4.5L19 7', chevron: 'M9 6l6 6-6 6', down: 'M6 9l6 6 6-6', left: 'M15 6l-6 6 6 6',
+  plus: 'M12 5v14M5 12h14', x: 'M6 6l12 12M18 6 6 18', check: 'M5 12.5l4.5 4.5L19 7', chevron: 'M9 6l6 6-6 6', chevdown: 'M6 9l6 6 6-6', down: 'M6 9l6 6 6-6', left: 'M15 6l-6 6 6 6',
   copy: 'M9 9h10v11H9zM5 15V4h10', reply: 'M9 7 4 12l5 5M4 12h10a6 6 0 0 1 6 6', edit: 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4', retry: 'M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6',
   branch: 'M6 4v10M6 14a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM18 4a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM18 10c0 4-6 3-11 5.5', file: 'M7 3h7l5 5v13H7zM14 3v5h5', image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M9 9h.01',
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l4.5 4.5', pin: 'M9 4h6l-1 6 3 3H7l3-3zM12 13v7', box: 'M4 7h16v3H4zM6 10v9h12v-9M10 13.5h4', folder: 'M3 6h6l2 2h10v11H3z', trash: 'M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13',
@@ -35,6 +35,15 @@ export function icon(name, size = 22) {
   svg.append(p);
   return svg;
 }
+
+/** Black or white, whichever reads better on a colour. */
+export function inkOn(hex) {
+  const v = [1, 3, 5].map((k) => parseInt(hex.slice(k, k + 2), 16) / 255).map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2] > 0.36 ? '#1d1d1f' : '#ffffff';
+}
+
+/** A reply on one line, without its Markdown. */
+export const plainWords = (t) => t.replace(/```[\s\S]*?(```|$)/g, ' ').replace(/^\s*(#{1,6}|>|[-*+]|\d+\.)\s+/gm, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`~|]/g, '').replace(/\s+/g, ' ').trim();
 
 /** An address a tap may open: the web and mail, nothing that runs. */
 export function safeLink(to) {
@@ -100,6 +109,14 @@ export function code(text, lang) {
 const FENCE = /^(\s{0,3})(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/, ITEM = /^(\s*)([-*+•]|\d{1,9}[.)])(\s+)(.*)$/, RULE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
 const cells = (line) => line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
 
+/** What a code block is, when it is something to look at rather than read. */
+function previewOf(text, lang) {
+  const l = lang.toLowerCase(), t = text.trim().toLowerCase();
+  if (l === 'svg' || t.startsWith('<svg')) return 'picture';
+  if (l === 'html' || t.startsWith('<!doctype html') || t.startsWith('<html')) return 'page';
+  return '';
+}
+
 /** A reply as elements. `copy` is given a code block's text when its button is pressed. */
 export function markdown(source, copy, deep = 0) {
   const lines = source.replace(/\r\n?/g, '\n').split('\n'), out = [];
@@ -115,7 +132,7 @@ export function markdown(source, copy, deep = 0) {
       while (i < lines.length && !end.test(lines[i])) body.push(lines[i++].replace(new RegExp(`^\\s{0,${m[1].length}}`), ''));
       i++;
       const text = body.join('\n'), lang = m[3];
-      out.push(h('figure', { class: 'code' }, h('figcaption', {}, h('span', {}, lang || 'Code'), h('button', { type: 'button', class: 'mini', onclick: (e) => copy(text, e.currentTarget) }, 'Copy')), h('pre', { tabIndex: 0 }, code(text, lang))));
+      out.push(h('figure', { class: 'code' }, h('figcaption', {}, h('span', {}, lang || 'Code'), h('span', { class: 'gap' }), copy.look && previewOf(text, lang) ? h('button', { type: 'button', class: 'mini', onclick: () => copy.look(text, previewOf(text, lang)) }, 'Preview') : null, h('button', { type: 'button', class: 'mini', onclick: (e) => copy(text, e.currentTarget) }, 'Copy')), h('pre', { tabIndex: 0 }, code(text, lang))));
     } else if ((m = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) {
       out.push(h(`h${Math.min(6, m[1].length + 1)}`, {}, inline(m[2])));
       i++;
