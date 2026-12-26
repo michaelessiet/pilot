@@ -192,6 +192,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | [`watch.uni`](../pilot/watch.uni), [`auto.uni`](../pilot/auto.uni), [`login.uni`](../pilot/login.uni), [`remote.uni`](../pilot/remote.uni), [`update.uni`](../pilot/update.uni) | Watches; schedules and hooks; opening at login; the phone page; the update check |
 | **The voice** | |
 | [`voice.uni`](../pilot/voice.uni), [`speech.uni`](../pilot/speech.uni), [`engine.uni`](../pilot/engine.uni) | Which voice is used; the Python one; turns and talking over Pilot |
+| [`spoken.uni`](../pilot/spoken.uni) | A reply's words, without its Markdown |
 | [`native.uni`](../pilot/native.uni), [`kit.uni`](../pilot/kit.uni), [`caramel.uni`](../pilot/caramel.uni) | The C side; the voice's downloads; the Caramel-2 voice |
 | **The window** | |
 | [`menubar.uni`](../pilot/menubar.uni) | The menu bar item, the hotkey, the chat window, Settings, and the worker threads |
