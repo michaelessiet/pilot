@@ -282,8 +282,20 @@ unknown.
 
 Pilot can plan with Claude or Codex instead of the model on this Mac, the way T3 Code does it:
 it drives the agent programs already installed and signed in on this Mac, so your own
-subscription is used. The model on this Mac stays the default, and Pilot's memory, suggestions
-and summaries stay on it whichever model plans.
+subscription is used. The model on this Mac stays the default.
+
+**The model you pick does all of it.** Plans, Auto's check, what to ask next, what to remember, the
+rule in a correction, a long chat's summary and the watches all go to the same model, wherever it
+runs. A channel with a model of its own uses that one for its commands and what follows them;
+subagents and watches use Pilot's. The model on this Mac is only one of those to pick: while
+another is used, Pilot neither starts its server nor sends it anything, and lists its models only
+when you open Settings › Model. App skills and saved commands need no model of their own.
+`Settings.helper` in [`pilot/setup.uni`](../pilot/setup.uni) is where the small work gets its model.
+
+- Picking the model on this Mac again starts its server and loads it. So does the first command in a
+  channel that has it as its own.
+- A provider that fails says why. Pilot doesn't turn to the model on this Mac by itself, and
+  neither does taking out the key or the model in use: pick another.
 
 - **Claude** runs through the installed Claude Code: `claude -p`, its replies streamed as JSON
   lines, one run a round. Sign-in is Claude Code's own (`claude auth login`), checked with
@@ -331,8 +343,12 @@ for what you use. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
 - **Where it goes**: what Pilot reads of your screen, its picture when the model takes one, and
   what you say go to the service you picked. OpenRouter passes them on to a company that runs the
   model; which ones may, and whether they may keep it, is set in the privacy settings of your
-  account there. Pilot's memory, suggestions and summaries stay on the model on this Mac.
-- **Only commands are sent.** A model on this Mac reads your screen while you still speak, so that
+  account there. The short requests after a command go there too, and you pay
+  for them: measured with a stand-in, two of them (what to ask next, what to remember), about 1,000
+  tokens read between them, where the plan of the shortest command read 3,500. A correction adds
+  one, Auto's check one a step, and a long chat's summary comes now and then. Opening an old chat
+  asks nothing.
+- **Nothing is sent ahead.** A model on this Mac reads your screen while you still speak, so that
   it answers sooner. Here you would pay for that, so it isn't done, and answers start later.
 - **The planner only writes the plan**, as with Claude and Codex: it is given no tools.
 - **Thinking** follows Pilot's own setting, at the nearest level the model has. A model that always

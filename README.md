@@ -83,6 +83,9 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
     OpenAI
   - **an API key for [OpenRouter](https://openrouter.ai) or [Together AI](https://www.together.ai)**, which charge you for what
     you use. What you say and what is on your screen then goes to them, and from OpenRouter to a company that runs the model
+
+  The one you pick does everything Pilot asks of a model. With one of the last two, no model on your Mac is loaded, asked or
+  needed
 - about 1.8 GB of disk for the voice, downloaded the first time you use it
 
 Then give Pilot Accessibility, which it can't work without and doesn't ask for by itself: in Pilot, open Settings › Permissions,
@@ -179,12 +182,18 @@ model. [docs/safety.md](docs/safety.md) says exactly what is covered, by which t
 With a model on your Mac, what you say and what is on your screen stay on your Mac, apart from what you ask Pilot to send,
 search or run. There is no account, no analytics, and no server of Pilot's.
 
+The model you pick does all of Pilot's work, not only the plans. After a command it is asked, in short requests, what to
+suggest next and what in the conversation is worth remembering; now and then for a rule in something you corrected, a summary
+of a long chat, or what is new in a connector Pilot watches. A channel with a model of its own uses that one for its commands and
+those requests; subagents and watches use Pilot's.
+
 **What leaves your Mac, and when**
 
 | What | Where to | When |
 |---|---|---|
-| What you say, the window's outline, and its picture when the model gets one | Anthropic or OpenAI | Only if you pick Claude or Codex as the planner |
-| The same | OpenRouter, which passes it to a company that runs the model, or Together AI | Only if you pick one of their models as the planner |
+| What you say, the window's outline, and its picture when the model gets one | Anthropic or OpenAI | Only if you pick Claude or Codex, for Pilot or for a channel |
+| Parts of the chat, what Pilot remembers about you, and what a watched connector answered, for the short requests above | The same | The same: after a command, and when a watch finds something new. Settings › Memory and Automation turn off remembering, learning and watches |
+| All of that | OpenRouter, which passes it to a company that runs the model, or Together AI | Only if you pick one of their models, for Pilot or for a channel |
 | Your API key, to check it and list the models | OpenRouter or Together AI | Only once you keep a key for them: when you save it, open Settings › Providers, or start Pilot with no list kept |
 | Search words, and the addresses of pages it reads | DuckDuckGo (or Brave, or your own SearXNG), and those sites | When a command needs the web. **On by default**; `web = false` turns it off |
 | What a connector's tool is called with | That service | When a command uses a connector, and on its own for connected mail, calendars and chats, which Pilot checks for news (`watch = false` turns that off) |

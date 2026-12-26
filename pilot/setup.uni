@@ -22,6 +22,7 @@ import pilot.frontier
 import pilot.hosted
 import pilot.hosted.{Hosted}
 import pilot.providers
+import pilot.secrets
 import pilot.talk.{DryRun}
 import pilot.voice
 import pilot.voice.{Voice}
@@ -52,7 +53,7 @@ pub const EXAMPLE = """
     mlx_python = ""
     pilot_mtp = false
 
-    # Where the model that plans comes from: "local" (the server above, on this Mac), "claude"
+    # Where the model comes from: "local" (the server above, on this Mac), "claude"
     # (Claude Code, installed and signed in on this Mac: its own claude auth login, or an
     # Anthropic API key kept in Pilot's keychain) or "codex" (the Codex CLI, signed in with its
     # own codex login). The provider's model: opus, sonnet, haiku for Claude; a name Codex lists
@@ -62,6 +63,9 @@ pub const EXAMPLE = """
     # your own API key, which Settings, Providers keeps in your keychain (never here), and which
     # they charge. The models picked at each are what the menus list; an address is only for a
     # region of theirs (https://eu.openrouter.ai/api/v1). All in Settings, Providers.
+    # Whichever it is does all of Pilot's work: it plans, and it writes the suggestions, what is
+    # remembered and learned, the summaries and the watches. The server above is started and
+    # asked only while the provider, or a channel's own model, is "local".
     provider = "local"
     provider_model = ""
     claude_path = ""
@@ -156,7 +160,8 @@ pub const EXAMPLE = """
 
     # Whether Pilot remembers on its own what is worth keeping about you from what you ask
     # (your name, who people are, what you like), besides what you tell it to remember. It's
-    # all in ~/.pilot/memory.md and on the Memory page, to read and forget.
+    # all in ~/.pilot/memory.md and on the Memory page, to read and forget. The model you picked
+    # reads the conversation for it: a short request after a command.
     auto_memory = true
 
     # Whether the model may look things up on the web and read pages, to answer with the
@@ -334,21 +339,33 @@ pub struct Settings {
         return true
     }
 
+    /// These settings with a channel's own model ("provider\tmodel") in place of the app's; as
+    /// they are for a channel with none.
+    pub fn with_model(self, model: str): Settings {
+        var t = self.copy()
+        const f = model.split("\t").to_list()
+        if f.len < 2 || f[1].len == 0 {
+            return t
+        }
+        t.provider = f[0].copy()
+        if f[0] == providers.LOCAL {
+            t.model = f[1].copy()
+            t.provider_model = String.new()
+        } else {
+            t.provider_model = f[1].copy()
+        }
+        return t
+    }
+
     /// The model that plans what Pilot does: the provider's when one is picked, else the one on
-    /// this Mac (`lm`). Pilot's work in the background (memory, suggestions, summaries) stays on
-    /// the model on this Mac.
+    /// this Mac (`lm`). What Pilot asks beside a command goes to the same one (`helper`).
     @blocking
     pub fn brain(self): Box<any agent.Brain> {
         if self.provider == providers.CLAUDE {
-            const path = providers.find("claude", self.claude_path) ?? "claude"
-            const model = if self.provider_model.len > 0 { self.provider_model.copy() } else { "sonnet".copy() }
-            const efforts: List<String> = ["low", "medium", "high", "xhigh", "max"]
-            return Box.new(frontier.ClaudeCode { path: path, config_dir: self.claude_config_dir.copy(), model: model, effort: providers.effort_for(self.reasoning, efforts) })
+            return Box.new(self.claude(self.reasoning))
         }
         if self.provider == providers.CODEX {
-            const path = providers.find("codex", self.codex_path) ?? "codex"
-            const efforts: List<String> = ["low", "medium", "high"]
-            return Box.new(frontier.CodexAgent { path: path, home: self.codex_home.copy(), model: self.provider_model.copy(), effort: providers.effort_for(self.reasoning, efforts) })
+            return Box.new(self.codex(self.reasoning))
         }
         if providers.hosted(self.provider) {
             return Box.new(Hosted.from(self.provider, self.providers_setup(), self.provider_model, self.reasoning, self.temperature, self.top_p, self.max_tokens))
@@ -356,6 +373,55 @@ pub struct Settings {
         return Box.new(self.lm())
     }
 
+    /// The model picked, for what Pilot asks of it beside a command (what to remember, the rule in
+    /// a correction, what to ask next, a summary, a watch, Auto's check): the same one that
+    /// plans, wherever it runs, so that none of these needs another. It answers in plain words
+    /// rather than a plan, without thinking, in at most `max_tokens` and `ms`. `keep` leaves
+    /// Codex's program running for the next request, for a caller that holds on to the brain.
+    @blocking
+    pub fn helper(self, ms: i64, max_tokens: i64, temperature: f64, keep: bool = false): Box<any agent.Brain> {
+        if self.provider == providers.CLAUDE {
+            var c = self.claude("off")
+            c.plain = true
+            c.most_ms = ms
+            return Box.new(c)
+        }
+        if self.provider == providers.CODEX {
+            var c = self.codex("off")
+            c.plain = true
+            c.most_ms = ms
+            c.once = !keep
+            return Box.new(c)
+        }
+        if providers.hosted(self.provider) {
+            var h = Hosted.from(self.provider, self.providers_setup(), self.provider_model, "off", temperature, self.top_p, max_tokens)
+            h.aside(ms)
+            return Box.new(h)
+        }
+        var lm = self.lm()
+        lm.in_background(ms)
+        lm.reasoning = "off"
+        lm.max_tokens = max_tokens
+        lm.temperature = temperature
+        return Box.new(lm)
+    }
+
+    @blocking
+    fn claude(self, reasoning: str): frontier.ClaudeCode {
+        const path = providers.find("claude", self.claude_path) ?? "claude"
+        const model = if self.provider_model.len > 0 { self.provider_model.copy() } else { "sonnet".copy() }
+        const efforts: List<String> = ["low", "medium", "high", "xhigh", "max"]
+        return frontier.ClaudeCode { path: path, config_dir: self.claude_config_dir.copy(), model: model, effort: providers.effort_for(reasoning, efforts) }
+    }
+
+    @blocking
+    fn codex(self, reasoning: str): frontier.CodexAgent {
+        const path = providers.find("codex", self.codex_path) ?? "codex"
+        const efforts: List<String> = ["low", "medium", "high"]
+        return frontier.CodexAgent { path: path, home: self.codex_home.copy(), model: self.provider_model.copy(), effort: providers.effort_for(reasoning, efforts) }
+    }
+
+    /// The model on this Mac, or at the server the settings name.
     @blocking
     pub fn lm(self): Lm {
         const h = self.host()
@@ -697,6 +763,29 @@ fn has(program: str): bool {
     return voice.installed(program)
 }
 
+/// Why the provider picked can't be asked, as far as this Mac shows without asking it: its
+/// program isn't here, or it has no key or no model. Empty when nothing is missing.
+@blocking
+pub fn provider_trouble(s: Settings): String {
+    const p = s.provider.copy()
+    const name = providers.label(p)
+    if p == providers.CLAUDE && providers.find("claude", s.claude_path) == None {
+        return "{name} is picked, but isn't installed on this Mac"
+    }
+    if p == providers.CODEX && providers.find("codex", s.codex_path) == None {
+        return "{name} is picked, but isn't installed on this Mac"
+    }
+    if providers.hosted(p) {
+        if s.provider_model.len == 0 {
+            return "{name} is picked, but none of its models: pick one in Settings, Providers"
+        }
+        if secrets.get(providers.key_item(p)) == None {
+            return "{name} is picked, but there is no key for it: put one in Settings, Providers"
+        }
+    }
+    return String.new()
+}
+
 /// Checks what Pilot needs, printing a line for each, and whether all of it is there.
 @blocking
 pub fn check(s: Settings): bool {
@@ -713,8 +802,16 @@ pub fn check(s: Settings): bool {
         _ = accessibility.ask_trust()
         ok = false
     }
-    const lm = s.lm()
-    if s.host().kind == "pilot" {
+    if s.frontier() {
+        // Another provider's model does everything: no server on this Mac is needed, or asked.
+        const why = provider_trouble(s)
+        if why.len > 0 {
+            print("  ✗ {why}")
+            ok = false
+        } else {
+            print("  ✓ Pilot uses {if s.provider_model.len > 0 { "{s.provider_model} through " } else { "" }}{providers.label(s.provider)}; no model on this Mac is needed (--providers shows the sign-in and the models)")
+        }
+    } else if s.host().kind == "pilot" {
         match servers.mlx_python(s.mlx_python) {
             Ok(py) => print("  ✓ Pilot's MLX server runs on {py.path}")
             Err(e) => {
@@ -728,6 +825,7 @@ pub fn check(s: Settings): bool {
             print("      {m}{if m == s.model { "  <- in your settings" } else { "" }}")
         }
     } else {
+        const lm = s.lm()
         match lm.models() {
             Ok(models) => {
                 print("  ✓ {servers.name(lm.kind)} answers at {s.server}, with {models.len} model(s):")
@@ -904,4 +1002,64 @@ test "speak is true, false or \"outside chat\", and is kept as it was read" {
         assert speak_mode(s) == mode && speak_value(mode) == value
     }
     _ = fs.remove("{dir}/settings.toml")
+}
+
+test "a channel's own model takes the app's place in the settings, whichever the two are" {
+    const s = Settings { provider: "together", provider_model: "maker/open-1", model: "acorn" }
+    assert s.with_model("").provider_model == "maker/open-1" && s.with_model("local\t").frontier()
+    const here = s.with_model("local\toak")
+    assert !here.frontier() && here.model == "oak" && here.provider_model == ""
+    const there = Settings { model: "acorn" }.with_model("claude\tsonnet")
+    assert there.frontier() && there.provider_model == "sonnet" && there.model == "acorn"
+}
+
+test "the small work beside a command is asked of the provider picked, in plain words, and Codex's program ends with it" {
+    const dir = file.temp_dir("pilot-helper-").ok() ?? return
+    const at = dir.copy()
+    const run = (name: str, script: str) => {
+        const path = "{at}/{name}"
+        _ = fs.write_text(path, "#!/bin/sh\n{script}")
+        _ = process.command("/bin/chmod", ["+x", path.copy()]).output_blocking()
+        return path
+    }
+    // Each writes down what it was asked, and answers.
+    const claude = run("claude", "cat >> \"$0.asked\"\necho '\{\"type\":\"assistant\",\"message\":\{\"content\":[\{\"type\":\"text\",\"text\":\"NONE\"\}]\}\}'\necho '\{\"type\":\"result\",\"usage\":\{\}\}'\n")
+    const codex = run("codex", "while read -r line; do echo \"$line\" >> \"$0.asked\"; case \"$line\" in\n*'\"initialize\"'*) echo '\{\"id\":1,\"result\":\{\}\}';;\n*'\"thread/start\"'*) echo '\{\"id\":2,\"result\":\{\"thread\":\{\"id\":\"t1\"\}\}\}';;\n*'\"turn/start\"'*) echo '\{\"id\":3,\"result\":\{\"turn\":\{\"id\":\"u1\"\}\}\}'; echo '\{\"method\":\"item/agentMessage/delta\",\"params\":\{\"threadId\":\"t1\",\"delta\":\"NONE\"\}\}'; echo '\{\"method\":\"turn/completed\",\"params\":\{\"threadId\":\"t1\",\"turn\":\{\"status\":\"completed\"\}\}\}';;\nesac; done\necho ended >> \"$0.asked\"\n")
+    const msgs = [agent.Message { role: "system", content: "You keep the memory." }, agent.Message { role: "user", content: "What is worth keeping?" }]
+    for (name, path) in [("claude", claude.copy()), ("codex", codex.copy())] {
+        const s = Settings { provider: name.copy(), provider_model: "m", claude_path: claude.copy(), codex_path: codex.copy() }
+        var brain = s.helper(10000, 100, 0.2)
+        assert brain.start(msgs, true).is_ok()
+        var said = String.new()
+        while const piece = brain.next().ok() ?? None {
+            said.push(piece)
+        }
+        const asked = fs.read_text("{path}.asked").ok() ?? ""
+        assert said == "NONE" && asked.contains("What is worth keeping?") && !asked.contains("Pilot's plan lines")
+        // A plan is still asked for as one.
+        var planner = s.brain()
+        assert planner.start(msgs, false).is_ok()
+        while const piece = planner.next().ok() ?? None {}
+        assert (fs.read_text("{path}.asked").ok() ?? "").contains("Pilot's plan lines")
+        planner.stop()
+    }
+    // The helper's app-server is gone; the planner's stays for the next round.
+    const lines = (fs.read_text("{codex}.asked").ok() ?? "").split("\n").to_list()
+    var starts = 0
+    for l in lines {
+        if l.contains("\"initialize\"") {
+            starts += 1
+        }
+    }
+    assert starts == 2
+    // The model on this Mac: in the background, without thinking.
+    const local = Settings { reasoning: "high", quick_model: "tiny" }.helper(1000, 60, 0.5)
+    assert local.stats() == ""
+    _ = file.remove_all(dir)
+}
+
+test "what is missing for the provider picked is said, without a word about the server on this Mac" {
+    assert provider_trouble(Settings {}) == ""
+    assert provider_trouble(Settings { provider: "claude", claude_path: "/nowhere/claude" }).ends_with("isn't installed on this Mac")
+    assert provider_trouble(Settings { provider: "together" }).contains("none of its models")
 }
