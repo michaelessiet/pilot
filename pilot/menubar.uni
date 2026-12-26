@@ -60,6 +60,7 @@ import pilot.appskills
 import pilot.providers
 import pilot.secrets
 import pilot.demo
+import pilot.devices
 import pilot.llm.{Lm}
 import pilot.subagents.{Board, Sub, SubEvent, Turns}
 import pilot.mac
@@ -76,13 +77,16 @@ import pilot.auto
 import pilot.extras
 import pilot.mathtext
 import pilot.md
+import pilot.phone
+import pilot.qr
 import pilot.remote
 import pilot.session
 import pilot.slash
+import pilot.tunnel
 import pilot.update
 import pilot.watch
 import pilot.work
-import http
+@experimental import signal
 import time
 import url
 
@@ -211,6 +215,8 @@ pub struct Job {
     /// Nobody gave it just now: a scheduled task's, or the phone's. Auto is for these only
     /// when "Auto for scheduled and phone tasks" is on.
     pub unattended: bool = false
+    /// Its reply is shown and never spoken: a phone sent it, and its owner isn't at the Mac.
+    pub quiet: bool = false
     /// The plan the user said yes to (Run This Plan): in it, a step that would ask is checked
     /// against the plan, as Auto checks against the request.
     pub approved: String = ""
@@ -238,10 +244,12 @@ struct Bridge implements agent.Person {
     /// window last set it, and whether the command being run came from the chat window.
     mode: Atomic<i64> = Atomic.new(SPEAK_ALWAYS)
     chat: Atomic<bool> = Atomic.new(false)
+    /// Whether a phone sent it: then nothing is spoken here.
+    quiet: Atomic<bool> = Atomic.new(false)
 
     /// Whether what Pilot says for this command is spoken, or only shown.
     fn aloud(self): bool {
-        return aloud(self.mode, self.chat)
+        return aloud(self.mode, self.chat, self.quiet)
     }
 
     @blocking
@@ -393,10 +401,10 @@ pub fn speak_code(mode: str): i64 {
 }
 
 /// Whether a reply is spoken: always, never, or when the command didn't come from the chat
-/// window.
-fn aloud(mode: Atomic<i64>, chat: Atomic<bool>): bool {
+/// window; and never one to a phone (`quiet`).
+fn aloud(mode: Atomic<i64>, chat: Atomic<bool>, quiet: Atomic<bool>): bool {
     const m = mode.load()
-    return m == SPEAK_ALWAYS || (m == SPEAK_OUTSIDE_CHAT && !chat.load())
+    return !quiet.load() && (m == SPEAK_ALWAYS || (m == SPEAK_OUTSIDE_CHAT && !chat.load()))
 }
 
 /// How long a call listens before it starts listening afresh (it doesn't end: only a goodbye,
@@ -721,6 +729,8 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
     // questions of a command typed there; and a reply to it being spoken is stopped when voice
     // in the chat is turned off (the window says so on `crew.hushes`).
     const chat_cmd = Atomic.new(false)
+    // Whether it is a phone's, whose reply is never spoken here.
+    const quiet_cmd = Atomic.new(false)
     // The voice as it is once started (a copy made before had no engine, and hushed nothing),
     // and again whenever it is started again.
     const hush_voice = Mutex.new(v.copy())
@@ -752,7 +762,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
     }
     hush_voice.lock() = v.copy()
     var seen = version.load()
-    var a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd }, crew.turns, crew.lent)
+    var a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent)
     events.send(saved(a))
     events.send(apps_note(a))
     events.send(Note { kind: "connectors", items: a.tools.states() })
@@ -985,7 +995,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             seen = version.load()
             s = common.lock().s.copy()
             see_screen(s.see_screen, log.path())
-            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd }, crew.turns, crew.lent)
+            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent)
             brain_for.clear()
             events.send(apps_note(a))
         }
@@ -1036,6 +1046,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         // A command from the chat window is quiet when voice there is off; a message typed in
         // the chat during a call started elsewhere is part of that call.
         chat_cmd.store(job.chat && (job.once || !in_call))
+        quiet_cmd.store(job.quiet)
         if job.listen {
             if job.once {
                 // Voice off in the chat window, and its mic pressed: one command is heard, and
@@ -1090,9 +1101,9 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                         if v.restart_live() {
                             hush_voice.lock() = v.copy()
                             // Pilot speaks with the voice that was started again.
-                            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd }, crew.turns, crew.lent)
+                            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent)
                         }
-                        time.sleep_blocking(if missed < 5 { 300 * missed } else { 1500 })
+                        rest(if missed < 5 { 300 * missed } else { 1500 })
                         continue
                     }
                     missed = 0
@@ -1165,7 +1176,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             }
             a.set_memory(memory_text(past, common))
             log.line(log_file, "memory", said)
-            if aloud(crew.speak_mode, chat_cmd) {
+            if aloud(crew.speak_mode, chat_cmd, quiet_cmd) {
                 v.speak(said, cut: false)
             }
             events.send(memory_note(common.lock().mem.copy()))
@@ -1183,7 +1194,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             const said = if s.history { history.answer(mut past, ask, history.now()) } else { "Conversations are off: history = false in settings.toml." }
             a.new_conversation()
             log.line(log_file, "conversation", said)
-            if aloud(crew.speak_mode, chat_cmd) {
+            if aloud(crew.speak_mode, chat_cmd, quiet_cmd) {
                 v.speak(said, cut: false)
             }
             events.send(conversation_note(past))
@@ -1237,7 +1248,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 if back.len == 0 {
                     seen = version.load()
                     s = common.lock().s.copy()
-                    a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd }, crew.turns, crew.lent)
+                    a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent)
                     brain_for.clear()
                     a.earlier = told(past, s)
                     a.past = if s.history { past.past() } else { [] }
@@ -1385,7 +1396,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         }
         // A step that went wrong is said out loud, with why, and the call goes on.
         match o {
-            Failed(why) => if aloud(crew.speak_mode, chat_cmd) {
+            Failed(why) => if aloud(crew.speak_mode, chat_cmd, quiet_cmd) {
                 v.speak(spoken_failure(why), cut: false)
             }
             _ => {}
@@ -1404,7 +1415,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             events.send(apps_note(a))
         }
         if job.listen {
-            time.sleep_blocking(50)
+            rest(50)
             const t = timing(v.answer_ms(), a.stats())
             log.line(log_file, "timing", t)
             events.send(Note { kind: "timing", text: t })
@@ -2008,6 +2019,15 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
     }
 }
 
+/// Waits, in one of Pilot's threads. Unlike `time.sleep_blocking`, the wait counts as one, so
+/// that uni starts another thread for work that is queued (`spawn` runs at most as many at once
+/// as the Mac has cores, or as many as don't wait): on a Mac with few cores, the threads that
+/// mostly sleep would else keep the later ones, the phone's among them, from ever starting.
+@blocking
+fn rest(ms: i64) {
+    _ = Channel<bool>.new().receive_timeout_blocking(ms)
+}
+
 /// Why a command failed when the model's server is to blame and reconnecting may help: its key
 /// was refused, it isn't running, or the model isn't there. `None` for any other failure.
 /// ~/.pilot, made if it is missing.
@@ -2047,7 +2067,7 @@ fn summarize_quietly(common: Mutex<Shared>, quiet: Quiet) {
         var tries = 0
         while tries < 5 {
             while quiet.busy.load() || time.now_ms() - quiet.idle_since.load() < QUIET_FOR_MS {
-                time.sleep_blocking(500)
+                rest(500)
             }
             const s = common.lock().s.copy()
             var brain: Box<any agent.Brain> = Box.new(s.lm())
@@ -2302,7 +2322,7 @@ fn bring_up(mut h: servers.Server, mut s: setup.Settings, pick: bool): Result<St
         }
         const until = time.now_ms() + 90000
         while !h.answers() && time.now_ms() < until {
-            time.sleep_blocking(500)
+            rest(500)
         }
         if !h.answers() {
             return error(still_down(h))
@@ -2778,7 +2798,7 @@ fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, 
                     corrections.push(job)
                 }
                 log.line(log_file, "learned", "the rule in “{one_line(fix.said)}” wasn't asked for ({if r.halted { "a command started".copy() } else { r.failed.copy() }}, {took} ms){if again { ": it is asked again when Pilot is idle" } else { "" }}")
-                time.sleep_blocking(if r.halted { 300 } else { 2000 })
+                rest(if r.halted { 300 } else { 2000 })
                 continue
             }
             if r.rule.len == 0 {
@@ -2802,7 +2822,7 @@ fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, 
         }
         // Not while a command runs: the model is the command's.
         if at < 0 || busy.load() {
-            time.sleep_blocking(300)
+            rest(300)
             continue
         }
         var w = waiting.remove(at)
@@ -3345,6 +3365,30 @@ fn setting_row(title: str, hint: str, own children: List<ui.View<Pilot>>): ui.Vi
         }
         Row(gap: 8, align: Center, children: children)
     }
+}
+
+/// The QR code a phone scans, dark on white in both appearances: cameras want it so.
+fn qr_view(c: qr.Code): ui.View<Pilot> {
+    const code = c.copy()
+    return Canvas("QR code to add a phone", width: 236, height: 236, paint: (mut p) => {
+        p.rect(0, 0, p.width, p.height, Hex("#ffffff"), radius: 14)
+        // Four modules of white around it, as a reader wants.
+        const step = p.width / ((code.size + 8) as f64)
+        for y in 0..code.size {
+            var x = 0
+            while x < code.size {
+                var n = 0
+                while code.at(x + n, y) {
+                    n += 1
+                }
+                if n > 0 {
+                    // A run as one piece, a hair taller, so that no seam shows between rows.
+                    p.rect(((x + 4) as f64) * step, ((y + 4) as f64) * step, (n as f64) * step, step + 0.35, Hex("#000000"))
+                }
+                x += n + 1
+            }
+        }
+    })
 }
 
 /// A row whose control is wide (a list to pick from with a button beside it, a field, four
@@ -4375,8 +4419,12 @@ pub struct Pilot implements ui.Component {
     /// started from the chat window.
     @state pub speak: String = "always"
     @state pub call_from_chat: bool = false
-    /// What the page for a phone shows, kept as the window changes.
-    pub shown: Mutex<remote.Shown> = Mutex.new(remote.Shown {})
+    /// What the phones' page shows, kept as the window changes (`publish`); what the thread
+    /// that has their keys is told (`remote.keep_door`); and the way there, opened and closed
+    /// (`keep_way`).
+    pub told_phones: Mutex<remote.Board> = Mutex.new(remote.Board {})
+    pub calls: Channel<remote.Call> = Channel<remote.Call>.new()
+    pub ways: Channel<Job> = Channel<Job>.new()
     /// The files and pictures to go with the next message; the dialogs that add them (each
     /// counted, so that it opens once); and a picture being kept from the clipboard.
     @state pub files: List<String> = []
@@ -4452,9 +4500,26 @@ pub struct Pilot implements ui.Component {
     @state pub update_dmg: String = ""
     @state pub update_note: String = ""
     @state pub update_busy: bool = false
-    /// The page for a phone: whether it is served, and its address.
+    /// Phones (Settings › Phone): whether the page is served, who reaches it (`private`, the
+    /// user's own Tailscale devices, `public`, any browser, or `own`, an address of the user's),
+    /// the address once it is reached there, what stands in the way, and Tailscale's page to
+    /// turn something on.
     @state pub remote_on: bool = false
-    @state pub remote_link: String = ""
+    @state pub remote_way: String = "private"
+    @state pub remote_own: String = ""
+    @state pub remote_port: i64 = 8765
+    @state pub remote_address: String = ""
+    @state pub remote_note: String = ""
+    @state pub remote_consent: String = ""
+    /// The phones let in (`devices.Door.lines`), the QR code that is up and until when, whether
+    /// macOS is asking for Touch ID, the phone Remove was pressed for, and whether the Mac is
+    /// kept awake for them.
+    @state pub phones: List<String> = []
+    @state pub phone_code: qr.Code? = None
+    @state pub phone_until_ms: i64 = 0
+    @state pub phone_asking: bool = false
+    @state pub phone_leaving: String = ""
+    @state pub remote_awake: bool = false
     /// The workspace: its folder, what git says of it (`extras.workspace_lines`), the file
     /// whose diff is shown and the diff, the commit message, the command line and what it
     /// printed, and the checkpoint waiting for a yes to be put back.
@@ -4506,6 +4571,8 @@ pub struct Pilot implements ui.Component {
     fn view(self): ui.View<Pilot> {
         const events = self.events
         const lent = self.lent
+        const port = self.remote_port
+        const calls = self.calls
         return App(stays_open: !self.quitting, menus: self.app_menus()) {
             if !self.quitting && self.chat_open {
                 self.chat_window()
@@ -4542,6 +4609,10 @@ pub struct Pilot implements ui.Component {
                         // not move when the views after them come and go.
                         Stream(key: "events", run: (out) => pump(events, out), each: (mut me, n: Note) => me.got(n))
                         Stream(key: "lent", run: (out) => pump_lent(lent, out), each: (mut me, on: bool) => me.keys_back(!on))
+                        // The phones' page, for as long as it is switched on.
+                        if self.remote_on {
+                            Stream(key: "remote", run: (out) => serve_phones(port, calls, out), each: (mut me, n: Note) => me.got(n))
+                        }
                         // The clock is here, not in the chat window, so that it runs for a
                         // subagent's window too.
                         if self.beating() {
@@ -8869,6 +8940,8 @@ pub struct Pilot implements ui.Component {
             self.set("auto_unattended", if self.auto_unattended { "true" } else { "false" })
         } else if setting == "remote" {
             self.set_remote(!self.remote_on)
+        } else if setting == "remote_awake" {
+            self.set_remote_awake(!self.remote_awake)
         } else if setting == "see_screen" {
             self.see_screen = !self.see_screen
             self.ask_model("see_screen", "", self.see_screen)
@@ -8889,6 +8962,10 @@ pub struct Pilot implements ui.Component {
 
     /// What a segment chosen in Settings sets.
     fn choose(mut self, setting: str, value: str) {
+        if setting == "remote_way" {
+            self.set_remote_way(value)
+            return
+        }
         if setting == "text_size" {
             self.set_text_size(value)
         } else if setting == "density" {
@@ -10216,15 +10293,7 @@ pub struct Pilot implements ui.Component {
             }
             "plan" => self.plan_for = n.text
             "scheduled" => self.say_toast("Scheduled task: {brief(n.text, 60)}")
-            "remote_said" => self.say_toast("From your phone: {brief(n.text, 60)}")
-            "remote_open" => {
-                // As a click in the sidebar, if it is still there.
-                if n.text == MAIN {
-                    self.go("everything")
-                } else if self.sidebar_order(all: true).iter().any((c) => c.name == n.text) {
-                    self.use_conversation(n.text)
-                }
-            }
+            "phone" => self.phone_asked(n)
             "update" => {
                 self.update_busy = false
                 self.update_version = n.text.copy()
@@ -10240,9 +10309,34 @@ pub struct Pilot implements ui.Component {
                 self.update_note = n.text
                 self.update_busy = n.ok
             }
+            "remote_port" => {
+                // The page is served on this Mac: now the way to it from outside.
+                if n.ok {
+                    self.ways.send(Job { action: self.remote_way.copy(), at: i64.parse(n.text) ?? 0, value: self.remote_own.copy() })
+                } else {
+                    self.remote_note = n.text
+                }
+            }
             "remote" => {
-                self.remote_on = n.ok
-                self.remote_link = n.text
+                self.remote_address = n.text
+                self.remote_note = if n.items.len > 0 { n.items[0].copy() } else { String.new() }
+                self.remote_consent = if n.items.len > 1 { n.items[1].copy() } else { String.new() }
+            }
+            "phones" => self.phones = n.items
+            "phone_asking" => self.phone_asking = true
+            "phone_code" => {
+                self.phone_asking = false
+                self.phone_code = if n.text.len > 0 { qr.code(n.text) } else { None }
+                self.phone_until_ms = if n.items.len > 0 { i64.parse(n.items[0]) ?? 0 } else { 0 }
+            }
+            "phone_added" => {
+                self.say_toast("{n.text} can use Pilot now.")
+                self.tell("{n.text} was added", "It can use Pilot on this Mac from anywhere. If that wasn't you, remove it in Settings › Phone.")
+            }
+            "phone_note" => {
+                self.phone_asking = false
+                self.say_trouble(n.text)
+                self.remote_note = if self.remote_address.len > 0 { n.text.copy() } else { self.remote_note.copy() }
             }
             _ => {}
         }
@@ -10255,7 +10349,7 @@ pub struct Pilot implements ui.Component {
             self.tell("Pilot needs your answer", question)
         }
         if self.remote_on {
-            self.show_remote()
+            self.publish()
         }
         // Pilot's own window shows nothing (`host_active`): it goes as soon as it is there.
         // In the window look, the chat is Pilot's window from the start.
@@ -10997,40 +11091,139 @@ pub struct Pilot implements ui.Component {
         }
     }
 
+    // ---- Phones.
+
     pub fn set_remote(mut self, on: bool) {
         self.remote_on = on
-        if !on {
-            self.remote_link = String.new()
+        self.remote_address = String.new()
+        self.remote_note = String.new()
+        self.remote_consent = String.new()
+        self.phone_code = None
+        self.set("remote", if on { "true" } else { "false" })
+        if on {
+            self.publish()
+        } else {
+            self.ways.send(Job { action: "off" })
         }
-        self.side.send(Job { action: "remote", on: on })
     }
 
-    /// What the page for a phone shows now.
-    fn show_remote(self) {
-        var lines: List<String> = []
-        const from = if self.messages.len > 12 { self.messages.len - 12 } else { 0 }
-        for e in self.messages[from..self.messages.len] {
-            lines.push(e.to_json().to_json())
+    /// Who can reach the page; the way there is opened again.
+    fn set_remote_way(mut self, way: str) {
+        if way == self.remote_way {
+            return
         }
-        const live = self.live_turn()
-        self.shown.lock().phase = phase_label(self.phase)
-        self.shown.lock().chat = self.conversation.copy()
-        self.shown.lock().doing = if live { self.heard.copy() } else { String.new() }
-        self.shown.lock().reply = if live { self.reply.copy() } else { String.new() }
-        // Asked in another channel than the phone shows, it says which.
-        self.shown.lock().asking = if self.asking.len > 0 && !self.runs_here() { "In “{self.running_title()}”: {self.asking}" } else { self.asking.copy() }
-        self.shown.lock().messages = lines
-        // Every channel but the archived, whatever is being searched for on the Mac.
-        var chats: List<remote.Chat> = [remote.Chat { name: MAIN.copy() }]
+        self.remote_way = way.copy()
+        self.remote_address = String.new()
+        self.remote_note = String.new()
+        self.remote_consent = String.new()
+        self.set("remote_way", way)
+        if self.remote_on {
+            self.ways.send(Job { action: way.copy(), value: self.remote_own.copy() })
+        }
+    }
+
+    fn set_remote_awake(mut self, on: bool) {
+        self.remote_awake = on
+        self.set("remote_awake", if on { "true" } else { "false" })
+        self.ways.send(Job { action: "awake", on: on })
+    }
+
+    pub fn add_phone(mut self) {
+        self.remote_note = String.new()
+        self.calls.send(remote.Call.Add)
+    }
+
+    fn hide_phone_code(mut self) {
+        self.phone_code = None
+        self.calls.send(remote.Call.Hide)
+    }
+
+    fn remove_phone(mut self, id: str) {
+        self.phone_leaving = String.new()
+        self.calls.send(remote.Call.Remove(id.copy()))
+    }
+
+    /// Puts what the phones' page shows on its board, and wakes those that wait for news.
+    fn publish(self) {
+        var steps: List<phone.Step> = []
+        for st in self.steps {
+            steps.push(phone.Step { text: st.text.copy(), mark: match st.mark { Doing => "doing", Did => "did", Missed => "missed" }, output: st.output.copy() })
+        }
+        const live = phone.Live { phase: phase_label(self.phase), busy: self.busy(), chat: if self.running_in.len > 0 { self.running_in.copy() } else { self.conversation.copy() }, said: self.heard.copy(), thought: self.thought.copy(), looking: self.looking.copy(), steps: steps, reply: self.reply.copy(), result: self.result.copy(), ok: self.phase != Failed, asking: self.asking.copy() }
+        var news = self.told_phones.lock().put("live", live.to_json())
+        var chats: List<json.Value> = []
         for c in self.chats {
-            if c.name == MAIN {
-                chats[0].unread = c.read < c.count && self.conversation != MAIN
+            chats.push(phone.chat_json(c, channel_color(c.name, c.color)))
+        }
+        if self.told_phones.lock().put("chats", phone.list_json(chats)) {
+            news = true
+        }
+        if self.told_phones.lock().put("here", json.text(self.conversation).to_json()) {
+            news = true
+        }
+        if news && !self.calls.is_closed() {
+            self.calls.send(remote.Call.News)
+        }
+    }
+
+    /// Something a phone asked for: done as if it had been done here, and answered.
+    fn phone_asked(mut self, n: Note) {
+        const ticket = i64.parse(if n.items.len > 0 { n.items[0].copy() } else { String.new() }) ?? 0
+        const v = json.parse(n.text).ok() ?? json.object()
+        const done = self.phone_act(v)
+        match done {
+            Ok(said) => self.calls.send(remote.Call.Did(ticket, true, said.copy()))
+            Err(e) => self.calls.send(remote.Call.Did(ticket, false, e.message.copy()))
+        }
+    }
+
+    /// Does what a phone asked: what it gets back, as JSON, or why not, in words.
+    pub fn phone_act(mut self, v: json.Value): Result<String> {
+        const kind = v.get("kind").as_text() ?? ""
+        match kind {
+            "send" => {
+                const text = (v.get("text").as_text() ?? "").trim().copy()
+                const chat = v.get("chat").as_text() ?? self.conversation.copy()
+                if text.len == 0 || text.len > phone.MOST_SAID {
+                    return error(if text.len == 0 { "There is nothing to send." } else { "That's too long for one message." })
+                }
+                if !self.has_chat(chat) {
+                    return error("“{chat}” is no longer there.")
+                }
+                if self.busy() {
+                    return error("Pilot is still working. Stop it first, or wait.")
+                }
+                self.start_from_phone(Job { text: text, channel: chat.copy(), away: chat != self.conversation })
+            }
+            "stop" => self.stop()
+            _ => return error("This page is newer than Pilot on your Mac.")
+        }
+        return "null"
+    }
+
+    fn has_chat(self, name: str): bool {
+        for c in self.chats {
+            if c.name == name {
+                return true
             }
         }
-        for c in self.sidebar_order(all: true) {
-            chats.push(remote.Chat { name: c.name.copy(), unread: c.read < c.count && self.conversation != c.name })
-        }
-        self.shown.lock().chats = chats
+        return false
+    }
+
+    /// Starts a command a phone sent: nobody is at the Mac, so its reply is shown and not
+    /// spoken there, and Auto is for it only when it is on for phone tasks.
+    fn start_from_phone(mut self, own job: Job) {
+        var j = job.copy()
+        j.unattended = true
+        j.quiet = true
+        self.live_reply = j.reply.copy()
+        self.clear_command()
+        self.heard = j.text.copy()
+        self.running_in = j.channel.copy()
+        self.phase = Thinking
+        self.thought = String.new()
+        self.jobs.send(j)
+        self.sync_bar()
     }
 
     // ---- Notifications, the first run, and what is kept for a restart.
@@ -12242,28 +12435,83 @@ pub struct Pilot implements ui.Component {
     }
 
     fn settings_remote(self): ui.View<Pilot> {
-        const link = self.remote_link.copy()
-        const open = self.remote_link.copy()
+        const consent = self.remote_consent.copy()
+        const missing = self.remote_on && self.remote_note.starts_with("Install Tailscale")
         return Column(gap: 22, key: 8800) {
-            settings_title("Phone", "A small page for your phone, on your own network: send Pilot something to do, go between channels, watch it work, and stop it.")
-            settings_card(8810) {
-                setting_row("Serve the page", "Off until you turn it on. Anyone on your network with the link can send Pilot commands and read your channels, so share it with care.") {
-                    self.switch(self.remote_on, "Serve the page", "remote", false, 8811)
-                }
-                if self.remote_on && self.remote_link.len > 0 {
-                    Divider()
-                    Column(gap: 8, padding_y: 12) {
-                        Text("Open this on your phone, on the same Wi-Fi:", style: Caption, color: Muted)
-                        Text(self.remote_link.copy(), style: Code, wrap: true).selectable()
-                        Row(gap: 8) {
-                            Button("Copy Link", on_click: (mut me) => me.copy_text(link.copy()), size: Small, height: 28, icon: Copy)
-                            Button("Open Here", on_click: (mut me) => me.side.send(Job { action: "open", value: open.copy() }), size: Small, height: 28, icon: ExternalLink)
-                            Button("New Link", on_click: (mut me) => me.side.send(Job { action: "remote", on: true, value: "new_key" }), size: Small, height: 28)
-                        }
+            settings_title("Phone", "Use Pilot from your phone, at home or away: send it things to do, watch it work and stop it. Only phones you add here get in, and what you send is sealed between the phone and this Mac.")
+            // The code to scan is all the page is about while it is up.
+            if const c = self.phone_code {
+                settings_card(8818) {
+                    Column(gap: 12, padding_y: 18, align: Center) {
+                        qr_view(c)
+                        Text("Point your phone's camera at this, then confirm with Face ID there.", weight: Medium, align: Center, wrap: true)
+                        Text("It lets one phone in, and works until {history.clock(self.phone_until_ms, self.offset_min)}.", style: Caption, color: Muted, align: Center, wrap: true)
+                        Button("Cancel", on_click: (mut me) => me.hide_phone_code(), size: Small, height: 28)
                     }
                 }
             }
-            Text("The link carries a key made on this Mac; a new link stops the old one working. The page is plain HTTP, so use it on a network you trust. Pilot's questions before it sends, deletes or pays are answered on the Mac only: the phone shows that one is waiting.", style: Caption, color: Muted, wrap: true, padding_x: 16)
+            settings_card(8810) {
+                setting_row("Use Pilot from your phone", "Off until you turn it on. It needs Tailscale, a free app that leads your phone to this Mac.") {
+                    self.switch(self.remote_on, "Use Pilot from your phone", "remote", false, 8811)
+                }
+                Divider()
+                setting_stack("Who can reach it", if self.remote_way == "public" { "Any browser can open the page, with nothing installed on the phone. Only phones you added get past it." } else if self.remote_way == "own" { "Your own address leads to this Mac. Whoever runs it could change the page on its way." } else { "Only your own devices with Tailscale on them can open the page. The safest." }) {
+                    self.segmented(if self.remote_own.len > 0 { ["private", "public", "own"] } else { ["private", "public"] }, if self.remote_own.len > 0 { ["My Tailscale devices", "Any browser", "My own address"] } else { ["My Tailscale devices", "Any browser"] }, self.remote_way, 8812, "remote_way")
+                }
+                Divider()
+                setting_row("Keep this Mac awake", "A sleeping Mac can't be reached. With this on it stays awake while Pilot is open and your phone can reach it, on battery too. Closing the lid still puts it to sleep.") {
+                    self.switch(self.remote_awake, "Keep this Mac awake", "remote_awake", false, 8813)
+                }
+            }
+            if self.remote_on {
+                if self.remote_address.len > 0 {
+                    settings_note("Ready at {remote.host_of(self.remote_address)}", false, 8815)
+                } else if self.remote_note.len == 0 {
+                    settings_note("Opening the way to this Mac…", false, 8815)
+                }
+                if self.remote_note.len > 0 {
+                    settings_note(self.remote_note, true, 8816)
+                }
+                if missing {
+                    Row(padding_x: 16) {
+                        Button("Get Tailscale", on_click: (mut me) => me.open_source("https://tailscale.com/download/mac"), size: Small, height: 28, icon: ExternalLink)
+                    }
+                }
+                if consent.len > 0 {
+                    Row(padding_x: 16) {
+                        Button("Turn It On in Tailscale", on_click: (mut me) => me.open_source(consent.copy()), size: Small, height: 28, icon: ExternalLink)
+                    }
+                }
+            }
+            settings_card(8820) {
+                setting_row("Your phones", if self.phones.len == 0 { "None yet. Adding one takes {if remote.owner_check() == 2 { "this Mac's password" } else { "Touch ID" }} here, and Face ID or a fingerprint on the phone." } else { "Each can do what you can do in Pilot's chat, and answer its questions." }) {
+                    Button(if self.phone_asking { "Confirm on This Mac…" } else { "Add a Phone" }, on_click: (mut me) => me.add_phone(), size: Small, height: 28, disabled: self.remote_address.len == 0 || self.phone_asking)
+                }
+                for line in self.phones {
+                    Divider()
+                    self.phone_row(line)
+                }
+            }
+            Text("Added phones stay added until you remove them here, or until one hasn't been used for three months. While the switch is off, none of them gets in.", style: Caption, color: Muted, wrap: true, padding_x: 16)
+        }
+    }
+
+    /// A phone in Settings: its name, when it was last here, and Remove, which asks once more.
+    fn phone_row(self, line: str): ui.View<Pilot> {
+        const v = json.parse(line).ok() ?? json.object()
+        const id = v.get("id").as_text() ?? ""
+        const name = v.get("name").as_text() ?? ""
+        const seen = v.get("seen").as_int() ?? 0
+        const now = history.now()
+        const leaving = self.phone_leaving == id
+        const gone = id.copy()
+        return setting_row(name, if now - seen < 120000 { "Here now" } else { "Last here {history.day_label(seen, now, self.offset_min)}, {history.clock(seen, self.offset_min)}" }) {
+            if leaving {
+                Button("Keep", on_click: (mut me) => me.phone_leaving = String.new(), size: Small, height: 28)
+                Button("Remove {name}", on_click: (mut me) => me.remove_phone(gone), size: Small, height: 28, style: Danger)
+            } else {
+                Button("Remove", on_click: (mut me) => me.phone_leaving = gone.copy(), size: Small, height: 28)
+            }
         }
     }
 
@@ -12438,40 +12686,6 @@ pub fn phase_label(p: Phase): String {
     }
 }
 
-test "from the phone: a channel is gone to, a reply carries its quote, and the page has every channel" {
-    var t = chat_tester()
-    while t.root.jobs.try_receive() != None {}
-    t.root.remote_on = true
-    // What is searched for on the Mac doesn't shorten the phone's list.
-    t.root.search = "lisbon".copy()
-    t.root.got(Note { kind: "remote_open", text: "Trip to Lisbon" })
-    assert t.root.conversation == "Trip to Lisbon"
-    const job = t.root.jobs.try_receive() ?? Job {}
-    assert job.action == "conversation" && job.value == "Trip to Lisbon"
-    var shown = t.root.shown.lock().copy()
-    assert shown.chat == "Trip to Lisbon" && shown.chats.len == t.root.sidebar_order(all: true).len + 1 && shown.chats.len > 3
-    assert shown.chats[0].name == MAIN && !shown.chats.iter().any((c) => c.name == "Trip to Lisbon" && c.unread)
-    t.root.got(Note { kind: "remote_open", text: "Not a channel" })
-    assert t.root.conversation == "Trip to Lisbon"
-    t.root.got(Note { kind: "remote_open", text: MAIN.copy() })
-    assert t.root.conversation == MAIN && t.root.shown.lock().chat == MAIN
-    // A reply, as the worker is given it.
-    const e = history.Entry { at_ms: 1500, said: "what's the weather in Porto", answer: "Sunny, 18°C." }
-    shown.messages = [e.to_json().to_json()]
-    assert quoted(shown, 1500, false) == Some(history.Quote { at_ms: 1500, mine: false, text: "Sunny, 18°C." })
-    assert quoted(shown, 1500, true)!.text == "what's the weather in Porto"
-    assert quoted(shown, 0, true) == None && quoted(shown, 99, true) == None
-}
-
-test "the phone page calls Pilot idle in exactly the phases it is" {
-    for p in [Phase.Ready, Phase.Finished, Phase.Failed] {
-        assert remote.IDLE_PHASES.contains(phase_label(p))
-    }
-    for p in [Phase.Listening, Phase.Thinking, Phase.Working, Phase.Asking] {
-        assert !remote.IDLE_PHASES.contains(phase_label(p))
-    }
-}
-
 /// A breath of about two seconds, in the accent colour.
 fn breath(mut p: ui.Painter, cx: f64, cy: f64, beat: i64) {
     const t = ((beat % 2000) as f64) / 2000
@@ -12515,10 +12729,9 @@ pub struct Crew {
 /// workspace (git's status, diffs, commits, checkpoints, a command line), the automation, the
 /// update check, the page for a phone, and the session kept for a restart.
 @blocking
-fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, events: Channel<Note>, jobs: Channel<Job>, stop: Atomic<bool>, shown: Mutex<remote.Shown>) {
+fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, events: Channel<Note>) {
     const home = pilot_home()
     const auto_path = "{home}/automation.json"
-    var server: http.Server? = None
     events.send(Note { kind: "machine", text: "{extras.memory_bytes()}" })
     events.send(Note { kind: "automation", items: extras.automation_lines(auto.load(auto_path)) })
     events.send(Note { kind: "allowed", items: load_allowed() })
@@ -12527,15 +12740,9 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
     if first.workspace.len > 0 {
         events.send(Note { kind: "workspace", text: first.workspace.copy(), items: extras.workspace_lines(first.workspace) })
     }
-    if first.remote && first.remote_key.len > 0 {
-        server = start_remote(first.remote_port, first.remote_key, shown, jobs, stop, events)
-    }
     while true {
         const next = side.receive_blocking()
         if next == None {
-            if const sv = server {
-                remote.stop(sv)
-            }
             return
         }
         const job = next ?? Job {}
@@ -12753,30 +12960,6 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
                     Err(e) => events.send(Note { kind: "update_note", text: e.message.copy(), ok: false })
                 }
             }
-            "remote" => {
-                if const sv = server {
-                    remote.stop(sv)
-                    server = None
-                }
-                var link = String.new()
-                if job.on {
-                    if s.remote_key.len == 0 || job.value == "new_key" {
-                        s.remote_key = remote.new_key()
-                        keep(s, "remote_key", setup.quoted(s.remote_key))
-                    }
-                    server = start_remote(s.remote_port, s.remote_key, shown, jobs, stop, events)
-                    if server != None {
-                        link = remote.link(remote.address(), s.remote_port, s.remote_key)
-                    } else {
-                        said = "Port {s.remote_port} is taken, so the page couldn't be served.".copy()
-                        failed = true
-                    }
-                }
-                s.remote = job.on && server != None
-                keep(s, "remote", if s.remote { "true" } else { "false" })
-                common.lock().s = s.copy()
-                events.send(Note { kind: "remote", text: link, ok: s.remote })
-            }
             _ => {}
         }
         if look_again {
@@ -12822,47 +13005,121 @@ fn ending_of(text: str, most: i64): String {
     return "…{text[from..text.len]}"
 }
 
-/// Serves the page for a phone, and hands what it asks for to the worker: a command, or a
-/// stop. None when the port is taken.
-@blocking
-fn start_remote(port: i64, key: str, shown: Mutex<remote.Shown>, jobs: Channel<Job>, stop: Atomic<bool>, events: Channel<Note>): http.Server? {
-    const sv = remote.listen(port).ok() ?? return None
-    const asked = Channel<remote.Asked>.new()
-    const k = key.copy()
-    const serving = sv.copy()
-    spawn(() => remote.serve(serving, k, shown, asked)).detach()
-    spawn(() => relay(asked, shown, jobs, stop, events)).detach()
-    return sv
-}
-
-@blocking
-fn relay(asked: Channel<remote.Asked>, shown: Mutex<remote.Shown>, jobs: Channel<Job>, stop: Atomic<bool>, events: Channel<Note>) {
-    while const a = asked.receive_blocking() {
-        if a.kind == "stop" {
-            stop.store(true)
-        } else if a.kind == "send" {
-            events.send(Note { kind: "remote_said", text: a.text.copy() })
-            jobs.send(Job { text: a.text.copy(), unattended: true, reply: quoted(shown.lock().copy(), a.reply, a.mine) })
-        } else if a.kind == "open" {
-            events.send(Note { kind: "remote_open", text: a.text.copy() })
+/// Serves the phones' page on this Mac, among the window's streams, until it is switched off;
+/// the port it got, or why none, comes first.
+async fn serve_phones(port: i64, calls: Channel<remote.Call>, out: ui.Outlet<Note>) {
+    match remote.listen(port) {
+        Ok(server) => {
+            out.send(Note { kind: "remote_port", text: "{server.port()}" })
+            _ = await remote.serve(server, calls)
         }
+        Err(e) => out.send(Note { kind: "remote_port", ok: false, text: "The page couldn't be served on this Mac: {e.message}." })
     }
 }
 
-/// The quote of a message on the phone's page, by its time, for a command that replies to it;
-/// none when it isn't there any more.
-fn quoted(shown: remote.Shown, at: i64, mine: bool): history.Quote? {
-    if at == 0 {
-        return None
+/// What the thread with the phones' keys says, as the window takes it.
+fn phone_told(t: remote.Told, events: Channel<Note>) {
+    if events.is_closed() {
+        return
     }
-    for line in shown.messages {
-        if const e = history.entry_from(line) {
-            if e.at_ms == at {
-                return Some(history.quote_of(e, mine))
+    match t.kind {
+        "devices" => events.send(Note { kind: "phones", items: t.items.copy() })
+        "asking" => events.send(Note { kind: "phone_asking" })
+        "code" => events.send(Note { kind: "phone_code", text: t.text.copy(), items: ["{t.at}"] })
+        "added" => events.send(Note { kind: "phone_added", text: t.text.copy() })
+        "act" => events.send(Note { kind: "phone", text: t.text.copy(), items: ["{t.at}", t.who.copy()] })
+        _ => events.send(Note { kind: "phone_note", text: t.text.copy() })
+    }
+}
+
+/// Has the phones' keys (`remote.keep_door`), in a thread of its own.
+@blocking
+fn keep_phones(board: Mutex<remote.Board>, calls: Channel<remote.Call>, events: Channel<Note>, chats: String) {
+    var door = devices.open_door(pilot_home())
+    door.mac = phone.mac_name()
+    remote.keep_door(door, board, calls, (t) => phone_told(t, events), history.now, chats: chats)
+}
+
+/// Opens and closes the way from outside to the page on this Mac: Tailscale's, or an address
+/// of the user's own that already leads here. A way that couldn't be opened is tried again now
+/// and then (Tailscale may start after Pilot does). And keeps the Mac awake for it, if asked.
+@blocking
+fn keep_way(ways: Channel<Job>, calls: Channel<remote.Call>, events: Channel<Note>, own awake_first: bool) {
+    var want = "off".copy()
+    var own_address = String.new()
+    var port: i64 = 0
+    var way: tunnel.Way? = None
+    var awake = awake_first
+    var holding: process.Child? = None
+    var open = false
+    while true {
+        const next = ways.receive_timeout_blocking(if want == "off" || open { 3600000 } else { 30000 })
+        var again = false
+        match next {
+            Ok(got) => {
+                if got == None {
+                    // Pilot quits.
+                    if const w = way {
+                        tunnel.stop(w)
+                    }
+                    if const c = holding {
+                        _ = c.kill()
+                    }
+                    return
+                }
+                const job = got ?? Job {}
+                if job.action == "awake" {
+                    awake = job.on
+                } else {
+                    want = job.action.copy()
+                    own_address = job.value.copy()
+                    if job.at > 0 {
+                        port = job.at
+                    }
+                    if const w = way {
+                        tunnel.stop(w)
+                        way = None
+                    }
+                    if open {
+                        calls.send(remote.Call.Site(""))
+                        open = false
+                    }
+                }
+            }
+            Err(_) => again = true
+        }
+        if want != "off" && !open && port > 0 {
+            if want == "own" {
+                open = true
+                calls.send(remote.Call.Site(own_address.copy()))
+                events.send(Note { kind: "remote", text: own_address.copy() })
+            } else {
+                const ask = (link: String) => events.send(Note { kind: "remote", items: ["Tailscale wants you to allow this once, in its console.", link.copy()] })
+                match tunnel.start(port, want == "public", ask) {
+                    Ok(w) => {
+                        open = true
+                        calls.send(remote.Call.Site(w.address.copy()))
+                        events.send(Note { kind: "remote", text: w.address.copy() })
+                        way = Some(w)
+                    }
+                    Err(e) => if !again || !e.message.starts_with("Tailscale still waits") {
+                        events.send(Note { kind: "remote", items: [e.message.copy()] })
+                    }
+                }
+            }
+        }
+        // Awake only while a phone can come in, and never after Pilot is gone (-w).
+        const hold = awake && open
+        if hold && holding == None {
+            holding = process.command("/usr/bin/caffeinate", ["-i", "-s", "-w", "{signal.pid()}"]).spawn().ok()
+        } else if !hold {
+            if const c = holding {
+                _ = c.kill()
+                _ = c.wait_blocking()
+                holding = None
             }
         }
     }
-    return None
 }
 
 /// Every twenty seconds: the scheduled tasks that are due are given to the worker, and once
@@ -12873,7 +13130,7 @@ fn tick(common: Mutex<Shared>, jobs: Channel<Job>, side: Channel<Job>, events: C
     var checked: i64 = 0
     var first = true
     while !over.load() {
-        time.sleep_blocking(if first { 5000 } else { 20000 })
+        rest(if first { 5000 } else { 20000 })
         first = false
         if over.load() {
             return
@@ -13025,13 +13282,13 @@ fn keep_watch(common: Mutex<Shared>, asks: Channel<Job>, turns: Turns, busy: Ato
         }
         const now = history.now()
         if !changed && now < next_ms {
-            time.sleep_blocking(400)
+            rest(400)
             continue
         }
         // Not while a command runs: the model and the Mac are the command's.
         if busy.load() {
             next_ms = now + 5000
-            time.sleep_blocking(400)
+            rest(400)
             continue
         }
         next_ms = now + WATCH_EVERY_MS
@@ -13499,6 +13756,10 @@ pub fn run(s: setup.Settings): Result<void> {
     p.onboarded = s.onboarded
     p.auto_update = s.auto_update
     p.remote_on = s.remote
+    p.remote_way = s.remote_way.copy()
+    p.remote_own = s.remote_address.copy()
+    p.remote_port = s.remote_port
+    p.remote_awake = s.remote_awake
     p.workspace = s.workspace.copy()
     p.plan_first = s.plan_first
     p.auto_on = s.auto
@@ -13529,7 +13790,6 @@ pub fn run(s: setup.Settings): Result<void> {
     const crew = Crew { board: p.board, stop: p.stopper, speak_mode: p.speak_mode, hushes: p.hushes, watching: p.watching, side: p.side, noticing: p.noticing, lent: p.lent }
     const side = p.side
     const stopper = p.stopper
-    const shown = p.shown
     const over = Atomic.new(false)
     const for_worker = crew.copy()
     const for_board = crew.copy()
@@ -13549,8 +13809,14 @@ pub fn run(s: setup.Settings): Result<void> {
     const to_worker = jobs
     var library = spawn(() => browse(library_jobs, events, to_worker))
     var drawer = spawn(() => draw_bars(bars))
-    const to_worker_too = jobs
-    var helper = spawn(() => assist(common, version, side, events, to_worker_too, stopper, shown))
+    var helper = spawn(() => assist(common, version, side, events))
+    const board_now = p.told_phones
+    const calls = p.calls
+    const chats_at = if s.history { conversations_dir() } else { String.new() }
+    var phones = spawn(() => keep_phones(board_now, calls, events, chats_at))
+    const ways = p.ways
+    const awake = s.remote_awake
+    var way = spawn(() => keep_way(ways, calls, events, awake))
     const for_tick = jobs
     var ticker = spawn(() => tick(common, for_tick, side, events, over))
     const watch_asks = p.watching
@@ -13559,6 +13825,11 @@ pub fn run(s: setup.Settings): Result<void> {
     var watcher = spawn(() => keep_watch(common, watch_asks, watch_turns, busy, for_watch, events, over))
     ui.run(p)
     over.store(true)
+    // The way from outside goes with Pilot.
+    ways.close()
+    way.wait()
+    calls.close()
+    phones.detach()
     // Quit properly: nothing was cut short.
     var ended = session.load(session_file)
     ended.running = String.new()
@@ -15667,7 +15938,9 @@ test "Settings holds text size, sampling, instructions, automation, updates and 
     assert t.root.text_size == "large" && t.root.scale() > 1.0
     t.root.got(Note { kind: "presets", items: ["Terse".copy(), "Work".copy()] })
     t.root.got(Note { kind: "automation", items: ["t\t1\t1\tEvery day at 9:00\tsummarize my inbox".copy(), "h\t0\t1\tWhen a command finishes\tafplay /System/Library/Sounds/Glass.aiff".copy()] })
-    t.root.got(Note { kind: "remote", text: "http://192.168.1.20:8765/?k=abc", ok: true })
+    t.root.remote_on = true
+    t.root.got(Note { kind: "remote", text: "https://mac.tail1a2b.ts.net" })
+    t.root.got(Note { kind: "phones", items: ["\{\"id\":\"ab\",\"name\":\"iPhone\",\"added\":1,\"seen\":1\}"] })
     t.root.got(Note { kind: "update", text: "1.2.0", items: ["https://example.com/release".copy(), "https://example.com/Pilot.dmg".copy(), "Faster replies".copy()] })
     t.refresh()
     t.expect_text("Download")
@@ -15695,8 +15968,8 @@ test "Settings holds text size, sampling, instructions, automation, updates and 
     assert added.text == "every 30m check the build"
     t.root.show_section("remote")
     t.refresh()
-    t.expect_text("http://192.168.1.20:8765/?k=abc")
-    t.expect_text("Copy Link")
+    t.expect_text("Ready at mac.tail1a2b.ts.net")
+    t.expect_text("iPhone")
     t.root.show_section("asking")
     t.refresh()
     t.expect_text("Plan before doing")
@@ -16055,7 +16328,8 @@ test "what the chat gained, as a walkthrough, when asked for" {
     t.root.got(Note { kind: "presets", items: ["Terse".copy(), "Work".copy()] })
     t.root.preset = "Terse".copy()
     t.root.got(Note { kind: "automation", items: ["t\t1\t1\tEvery day at 9:00\tsummarize my inbox".copy(), "t\t2\t1\tEvery 30 minutes\tcheck whether the build passed".copy(), "h\t0\t1\tWhen a command finishes\tafplay /System/Library/Sounds/Glass.aiff".copy()] })
-    t.root.got(Note { kind: "remote", text: "http://192.168.1.20:8765/?k=4f9a2c71", ok: true })
+    t.root.remote_on = true
+    t.root.got(Note { kind: "remote", text: "https://mac.tail1a2b.ts.net" })
     t.root.open_settings("general")
     t.refresh()
     t.use_window("settings")
@@ -16083,7 +16357,7 @@ test "what the chat gained, as a walkthrough, when asked for" {
     shot(mut t, dir, "new-settings-automation")
     t.root.show_section("remote")
     t.refresh()
-    r.caption = "A page for your phone, on your own network".copy()
+    r.caption = "Pilot from your phone, at home or away".copy()
     r.hold(mut t, 2000)
     shot(mut t, dir, "new-settings-phone")
     r.save()
@@ -16197,9 +16471,12 @@ test "voice off in the chat window: replies aren't spoken there, the mic listens
     // Turned off during a call started from the chat: the call ends, and the mic goes.
     p.toggle_chat_voice()
     assert !p.in_call && p.ending.load()
-    assert aloud(p.speak_mode, Atomic.new(false)) && !aloud(p.speak_mode, Atomic.new(true))
+    const loud = Atomic.new(false)
+    // One to a phone never is.
+    assert !aloud(p.speak_mode, Atomic.new(false), Atomic.new(true))
+    assert aloud(p.speak_mode, Atomic.new(false), loud) && !aloud(p.speak_mode, Atomic.new(true), loud)
     p.speak_mode.store(SPEAK_NEVER)
-    assert !aloud(p.speak_mode, Atomic.new(false))
+    assert !aloud(p.speak_mode, Atomic.new(false), loud)
 }
 
 test "the chat's voice switch is in the window's top bar, and Settings, Voice has the three choices" {
@@ -16904,4 +17181,97 @@ test "Settings, Model waits for the server's models, names no server it doesn't 
     t.refresh()
     assert !t.exists(text: "The model on this Mac that plans what Pilot does. Nothing you say leaves it.")
     t.expect_text("The model on this Mac. Claude Code plans now, so what you say goes to it; this model still does Pilot's memory, suggestions and summaries.")
+}
+
+test "Settings, Phone: the way there, a QR code to add a phone after Touch ID, and Remove asks once more" {
+    var t = chat_tester()
+    const dir = os.env("PILOT_SHOTS") ?? ""
+    t.root.open_settings("remote")
+    t.refresh()
+    t.use_window("settings")
+    t.resize(SETTINGS_WIDTH, 760)
+    t.expect_text("Off until you turn it on. It needs Tailscale, a free app that leads your phone to this Mac.")
+    // Off, nothing can be added.
+    t.click(text: "Add a Phone")
+    assert t.root.calls.try_receive() == None
+    t.click(label: "Use Pilot from your phone")
+    const on = side_job(mut t, "setting")
+    assert t.root.remote_on && on.value == "remote" && on.text == "true"
+    t.root.got(Note { kind: "remote_port", text: "8766" })
+    const way = t.root.ways.try_receive() ?? Job {}
+    assert way.action == "private" && way.at == 8766
+    // Tailscale isn't there; then it wants something turned on; then the way is open.
+    t.root.got(Note { kind: "remote", items: ["Install Tailscale on this Mac first: it's free for personal use.".copy()] })
+    t.refresh()
+    t.expect_text("Get Tailscale")
+    t.root.got(Note { kind: "remote", items: ["Tailscale wants you to allow this once, in its console.".copy(), "https://login.tailscale.com/f/serve?node=x".copy()] })
+    t.refresh()
+    t.expect_text("Turn It On in Tailscale")
+    t.root.got(Note { kind: "remote", text: "https://mac.tail1a2b.ts.net" })
+    t.refresh()
+    t.expect_text("Ready at mac.tail1a2b.ts.net")
+    while t.root.calls.try_receive() != None {}
+    t.click(text: "Add a Phone")
+    match t.root.calls.try_receive() ?? remote.Call.News {
+        Add => {}
+        _ => panic("nothing asked for Touch ID")
+    }
+    t.root.got(Note { kind: "phone_asking" })
+    t.refresh()
+    t.expect_text("Confirm on This Mac…")
+    t.root.got(Note { kind: "phone_code", text: "https://mac.tail1a2b.ts.net/#pair=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", items: ["{history.now() + 300000}"] })
+    t.refresh()
+    t.expect_text("Point your phone's camera at this, then confirm with Face ID there.")
+    if dir.len > 0 {
+        t.settle()
+        shot(mut t, dir, "phone-code")
+    }
+    t.root.got(Note { kind: "phone_code" })
+    t.root.got(Note { kind: "phones", items: ["\{\"id\":\"ab\",\"name\":\"iPhone\",\"added\":1,\"seen\":{history.now()}\}", "\{\"id\":\"cd\",\"name\":\"iPad\",\"added\":1,\"seen\":{history.now() - 90000000}\}"] })
+    t.refresh()
+    t.expect_text("Here now")
+    if dir.len > 0 {
+        t.settle()
+        shot(mut t, dir, "phone-settings")
+    }
+    while t.root.calls.try_receive() != None {}
+    t.click(text: "Remove")
+    t.click(text: "Remove iPhone")
+    match t.root.calls.try_receive() ?? remote.Call.News {
+        Remove(id) => {
+            assert id == "ab"
+        }
+        _ => panic("nothing was removed")
+    }
+    // Another way there: opened anew.
+    t.click(text: "Any browser")
+    assert t.root.remote_address.len == 0 && (t.root.ways.try_receive() ?? Job {}).action == "public"
+    t.click(label: "Use Pilot from your phone")
+    assert !t.root.remote_on && (t.root.ways.try_receive() ?? Job {}).action == "off"
+}
+
+test "what a phone asks is done here as if by hand, in the chat it names, and why not is said" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    t.root.publish()
+    const board = t.root.told_phones.lock().newer("", 0) ?? ""
+    assert board.contains("\"chats\":[") && board.contains("\"phase\":")
+    const say = (text: String) => json.parse(text).ok() ?? json.object()
+    assert t.root.phone_act(say("\{\"kind\":\"send\",\"text\":\" \"\}")).is_error()
+    assert t.root.phone_act(say("\{\"kind\":\"send\",\"text\":\"hi\",\"chat\":\"Nowhere\"\}")).is_error()
+    assert t.root.phone_act(say("\{\"kind\":\"format the disk\"\}")).is_error()
+    while t.root.jobs.try_receive() != None {}
+    const other = t.root.chats[t.root.chats.len - 1].name.copy()
+    assert other != t.root.conversation
+    var o = json.object()
+    o.set("kind", json.text("send"))
+    o.set("text", json.text("check the build"))
+    o.set("chat", json.text(other))
+    assert t.root.phone_act(o).is_ok()
+    const j = t.root.jobs.try_receive() ?? Job {}
+    assert j.text == "check the build" && j.channel == other && j.away && j.unattended && j.quiet && !j.chat
+    assert t.root.busy()
+    // One command at a time; and Stop.
+    assert t.root.phone_act(o).is_error()
+    assert t.root.phone_act(say("\{\"kind\":\"stop\"\}")).is_ok() && t.root.stopper.load()
 }

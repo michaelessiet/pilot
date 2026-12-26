@@ -1,0 +1,83 @@
+# Pilot from your phone
+
+A chat page your own Mac serves, for a phone, a tablet or another computer you let in, at home or away. It is
+off until you switch it on, and nothing of it runs on a server of Pilot's: there is none.
+
+## Set it up
+
+1. Install [Tailscale](https://tailscale.com/download) on the Mac, open it and sign in. A free account does.
+2. In Pilot, **Settings › Phone**, switch on *Use Pilot from your phone*, and choose who can reach the page:
+   - **My Tailscale devices** (the default): only what is signed in to your Tailscale network. The phone needs
+     Tailscale's app too, switched on when you use the page.
+   - **Any browser**: the page has a public address, so the phone needs no app. A stranger who finds the address
+     gets the empty page and nothing else. Tailscale calls this Funnel and it is in beta.
+
+   The first time, Tailscale may ask you to allow HTTPS or Funnel for your account. Pilot shows the link.
+3. Press **Add a Phone** and confirm with Touch ID. A QR code shows for five minutes.
+4. Point the phone's camera at it, open the page and confirm with Face ID (or a fingerprint, or the phone's
+   passcode). On an iPhone, *Share › Add to Home Screen* then makes it an app.
+
+Settings › Phone lists the devices, each with when it was last used and **Remove**. Switching it off closes the
+way in at once and keeps the list.
+
+The Mac has to be awake, with Pilot running. *Keep this Mac awake* stops it from going to sleep by itself, on
+battery too; closing the lid still puts it to sleep. While the Mac is locked Pilot can answer and run
+command lines, but can't click or read the screen.
+
+**A way of your own.** With a tunnel or a proxy you run, set `remote_way = "own"` and
+`remote_address = "https://…"` in the settings file, and lead that address to `http://127.0.0.1:8765`
+(`remote_port`). It has to be https. Whoever runs it can read nothing you say, but could swap the page itself
+for another, so use one you trust.
+
+## How it is kept safe
+
+Two locks, one inside the other:
+
+- **The way in.** Pilot listens on this Mac alone (`127.0.0.1`). Tailscale leads an https address there; the
+  connection is decrypted on the Mac, not at Tailscale.
+- **Its own end-to-end encryption.** Everything said is sealed again between the phone's browser and Pilot, with
+  keys that come from the QR code. Someone who could read the https connection would still see only sealed
+  messages, and could not change one, send one again or answer in the Mac's place.
+
+What happens when a phone is added ([`devices.uni`](../pilot/devices.uni) has the steps in full):
+
+1. Touch ID on the Mac, or its password where there is no Touch ID. A Mac with neither can't add a phone.
+2. The QR code holds a 256-bit secret, good for five minutes and one phone. It is in the part of the address that a
+   browser doesn't send, so it never goes over the network.
+3. The phone makes a key that its browser won't give out, not even to the page. The two sides exchange public keys,
+   each marked with the secret, so nobody between can put in their own.
+4. The phone makes a passkey, which needs Face ID or its like, over that exchange. Without it nothing is added.
+5. The Mac tells you which phone was added.
+
+From then on, each visit agrees on keys of its own (P-256, HKDF-SHA256, AES-256-GCM), so a key that leaked later
+doesn't open what was said before. Each message has a number and is taken once.
+
+A browser that lost its key (Safari clears a page not opened for a week) gets back in with Face ID, if it still has
+the page's cookie. The passkey alone, on another device your iCloud Keychain synced it to, doesn't. A device not used
+for three months has to be added again.
+
+What a phone can do: what you can in Pilot's chat. When Pilot asks first is the same as for a message typed at the
+Mac, and Auto counts for it only with *Auto for scheduled and phone tasks* on.
+
+## What it can't promise
+
+- **The phone's word for Face ID.** Pilot checks that the passkey says its owner was recognized. A phone that was
+  tampered with, or a browser with a made-up passkey, could say so without asking. The secret in the QR code, which
+  only shows after Touch ID, is what keeps strangers out.
+- **An unlocked phone.** Once added, the page opens without Face ID each time, like a mail app. Remove a lost phone
+  in Settings › Phone.
+- **The page itself comes from the way in.** Tailscale owns the `ts.net` names. In theory it could get a certificate
+  for yours and serve another page; that would show in the public certificate logs. With a proxy of your own it is
+  whoever runs that.
+- **Someone at your unlocked Mac**, or a program that runs as you, can already do all this and more.
+
+## Working on the page
+
+The page is a few files in [`assets/web`](../assets/web), with no build step and nothing from elsewhere.
+
+```sh
+scripts/uni run tests/page_server.uni /tmp/page
+```
+
+serves it with a made-up Pilot behind it, on this computer only, and prints an address that adds the browser you open
+it in.

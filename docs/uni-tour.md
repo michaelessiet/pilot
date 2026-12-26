@@ -189,7 +189,8 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | **Reaching out** | |
 | [`mcp.uni`](../pilot/mcp.uni), [`connectors.uni`](../pilot/connectors.uni), [`registry.uni`](../pilot/registry.uni), [`oauth.uni`](../pilot/oauth.uni), [`secrets.uni`](../pilot/secrets.uni) | Connectors: the protocol, what is installed, the library, signing in, the keychain |
 | [`web.uni`](../pilot/web.uni), [`skills.uni`](../pilot/skills.uni) | Search and reading pages; skills |
-| [`watch.uni`](../pilot/watch.uni), [`auto.uni`](../pilot/auto.uni), [`login.uni`](../pilot/login.uni), [`remote.uni`](../pilot/remote.uni), [`update.uni`](../pilot/update.uni) | Watches; schedules and hooks; opening at login; the phone page; the update check |
+| [`watch.uni`](../pilot/watch.uni), [`auto.uni`](../pilot/auto.uni), [`login.uni`](../pilot/login.uni), [`update.uni`](../pilot/update.uni) | Watches; schedules and hooks; opening at login; the update check |
+| [`remote.uni`](../pilot/remote.uni), [`devices.uni`](../pilot/devices.uni), [`seal.uni`](../pilot/seal.uni), [`passkey.uni`](../pilot/passkey.uni), [`tunnel.uni`](../pilot/tunnel.uni), [`qr.uni`](../pilot/qr.uni), [`phone.uni`](../pilot/phone.uni) | [Pilot on a phone](phone.md): its server; who may come in; the encryption; Face ID's proof; Tailscale; the QR code; what the page is told |
 | **The voice** | |
 | [`voice.uni`](../pilot/voice.uni), [`speech.uni`](../pilot/speech.uni), [`engine.uni`](../pilot/engine.uni) | Which voice is used; the Python one; turns and talking over Pilot |
 | [`native.uni`](../pilot/native.uni), [`kit.uni`](../pilot/kit.uni), [`caramel.uni`](../pilot/caramel.uni) | The C side; the voice's downloads; the Caramel-2 voice |

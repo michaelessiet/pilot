@@ -1,0 +1,741 @@
+// The phones (and other browsers) that may use Pilot from afar: how one is let in, how it
+// proves each time that it is the one, and how it is shown out. No web server here, only what
+// each message must hold; `pilot/remote.uni` serves it.
+//
+// Letting one in needs the Mac's owner twice. The Mac shows a QR code only after Touch ID (or
+// the Mac's password, where Touch ID can't be used). The code holds the page's address and,
+// after its #, which browsers send to nobody, a secret good once and for five minutes. The
+// phone makes a key pair whose private half its browser won't give out, and the two exchange
+// public keys, each marked with the secret, so nothing between them can put in its own. Then
+// the phone makes a passkey, which it does only after Face ID (or its like), for exactly this
+// exchange; only with that is the phone kept.
+//
+// Each time the page opens, both sides make one more key pair for the occasion and work out
+// that time's keys from all four (`mix`): someone who gets hold of a device's key later can't
+// read what was sent before.
+//
+// Safari forgets what a page keeps after a week without a visit, and an app on the Home Screen
+// starts with nothing but the page's cookies. For those, a cookie that only the Mac can read
+// says which phone it was, and its passkey signs the phone's new key (`back`). Neither is
+// enough alone: a passkey that a cloud keychain copied to another device has no cookie.
+
+import crypto
+import encoding
+import file
+import fs
+import json
+import process
+import pilot.passkey
+import pilot.passkey.{Site}
+import pilot.seal
+import pilot.seal.{Pair}
+import pilot.secrets
+
+/// How long a QR code lets a phone in, and how long one may take over its passkey.
+pub const CODE_MS: i64 = 300000
+/// A device not seen for this long has to be let in again.
+pub const UNUSED_MS: i64 = 7776000000
+/// How long the keys of one visit last without a message.
+const VISIT_MS: i64 = 900000
+/// The most visits kept, and the most browsers one phone has (Safari and its Home Screen's app).
+const MOST_VISITS: i64 = 40
+const MOST_KEYS: i64 = 3
+/// How far behind the newest a message may come, as several are sent at once.
+const WINDOW: i64 = 256
+/// The keychain's name for this Mac's own key.
+const SERVICE = "Pilot remote access"
+
+/// A phone that was let in.
+pub struct Device {
+    pub id: String = ""
+    pub name: String = ""
+    /// Its browsers' public keys, the newest last.
+    keys: List<List<u8>> = []
+    /// The passkey made when it was let in, and the hash of its cookie.
+    pass: passkey.Key = passkey.Key {}
+    cookie: List<u8> = []
+    pub added_ms: i64 = 0
+    pub seen_ms: i64 = 0
+
+    fn to_json(self): json.Value {
+        var o = json.object()
+        o.set("id", json.text(self.id))
+        o.set("name", json.text(self.name))
+        var ks = json.array()
+        for k in self.keys {
+            ks.push(json.text(encoding.base64url(k)))
+        }
+        o.set("keys", ks)
+        o.set("passkey", json.text(encoding.base64url(self.pass.id)))
+        o.set("passkey_open", json.text(encoding.base64url(self.pass.open)))
+        o.set("cookie", json.text(encoding.base64url(self.cookie)))
+        o.set("added", json.int(self.added_ms))
+        o.set("seen", json.int(self.seen_ms))
+        return o
+    }
+}
+
+fn bytes_of(v: json.Value, key: str): List<u8> {
+    return encoding.base64_decode(v.get(key).as_text() ?? "").ok() ?? []
+}
+
+fn device_from(v: json.Value): Device? {
+    var d = Device { id: v.get("id").as_text() ?? "", name: v.get("name").as_text() ?? "", cookie: bytes_of(v, "cookie"), added_ms: v.get("added").as_int() ?? 0, seen_ms: v.get("seen").as_int() ?? 0 }
+    d.pass = passkey.Key { id: bytes_of(v, "passkey"), open: bytes_of(v, "passkey_open") }
+    for k in v.items_of("keys") {
+        const b = encoding.base64_decode(k.as_text() ?? "").ok() ?? []
+        if b.len == 65 {
+            d.keys.push(b)
+        }
+    }
+    return if d.id.len > 0 && d.keys.len > 0 && d.pass.open.len == 65 && d.cookie.len == 32 { Some(d) } else { None }
+}
+
+/// The QR code that is up: its secret, until when, and the phone that answered it.
+struct Coming {
+    secret: List<u8> = []
+    until_ms: i64 = 0
+    phone: List<u8> = []
+    ask: List<u8> = []
+    id: String = ""
+}
+
+/// One visit of a phone's page: which device, its two keys, and the numbers of the messages
+/// it has sent, so that none is taken twice.
+struct Visit {
+    device: String = ""
+    up: List<u8> = []
+    down: List<u8> = []
+    high: i64 = 0
+    seen: Set<i64> = Set<i64>.new()
+    last_ms: i64 = 0
+}
+
+/// A phone that lost its key and has been asked for its passkey.
+struct Returning {
+    device: String = ""
+    ask: List<u8> = []
+    until_ms: i64 = 0
+}
+
+/// A message opened: from which device, in which visit, its number and what it held.
+pub struct Opened {
+    pub device: String = ""
+    pub visit: List<u8> = []
+    pub n: i64 = 0
+    pub data: List<u8> = []
+}
+
+/// The door as it was left, with this Mac's key (made the first time): in the login keychain, or
+/// with `keychain` false in a file in `dir`, for tests.
+@blocking
+pub fn open_door(dir: str, keychain: bool = true): Door {
+    var d = Door { dir: dir.copy(), me: identity(dir, keychain && fs.exists("/usr/bin/security")) }
+    const v = json.parse(fs.read_text("{dir}/devices.json").ok() ?? "").ok() ?? json.object()
+    for item in v.items_of("devices") {
+        if const one = device_from(item) {
+            d.devices.push(one)
+        }
+    }
+    return d
+}
+
+/// This Mac's key pair: in the login keychain, or in a file only its user reads.
+@blocking
+fn identity(dir: str, mac: bool): Pair {
+    const path = "{dir}/remote-identity"
+    const kept = if mac { secrets.get("identity", service: SERVICE) ?? "" } else { fs.read_text(path).ok() ?? "" }
+    if const p = seal.pair_of(encoding.hex_decode(kept.trim()).ok() ?? []) {
+        return p
+    }
+    const p = seal.pair()
+    if mac {
+        _ = secrets.set("identity", encoding.hex(p.secret), service: SERVICE)
+    } else {
+        _ = write_private(path, encoding.hex(p.secret))
+    }
+    return p
+}
+
+/// Writes a file only its owner can read, whole or not at all.
+@blocking
+fn write_private(path: str, text: str): Result<void> {
+    const part = "{path}.new"
+    fs.write_text(part, "")?
+    _ = process.run_blocking("/bin/chmod", ["600", part])
+    fs.write_text(part, text)?
+    fs.rename(part, path)?
+    return
+}
+
+fn b64(b: [u8]): json.Value {
+    return json.text(encoding.base64url(b))
+}
+
+fn joined(parts: [[u8]]): List<u8> {
+    var out: List<u8> = []
+    for p in parts {
+        out.extend(p)
+    }
+    return out
+}
+
+fn plain(text: str): List<u8> {
+    return text.bytes().to_list()
+}
+
+/// The keys of one visit, up and down, from the four agreements between each side's lasting
+/// key and its key for the occasion, and every public key that was used.
+fn mix(agreed: List<u8>, all: [u8]): (List<u8>, List<u8>) {
+    const salt = crypto.sha256(all)
+    return (seal.derive(agreed, salt, "pilot web 1 up", 32), seal.derive(agreed, salt, "pilot web 1 down", 32))
+}
+
+/// A name a phone gives itself: a line, short, with nothing that reads as something else.
+fn tidy_name(name: str): String {
+    var out = String.new()
+    var n = 0
+    for c in name.trim().chars() {
+        const k = c as i64
+        // No control characters, and none that turn the direction of what follows.
+        if k < 32 || k == 127 || (k >= 0x200E && k <= 0x200F) || (k >= 0x202A && k <= 0x202E) || (k >= 0x2066 && k <= 0x2069) {
+            continue
+        }
+        if n < 40 {
+            out.push_char(c)
+        }
+        n += 1
+    }
+    return if out.trim().len == 0 { "Phone".copy() } else { out.trim().copy() }
+}
+
+pub struct Refused {
+    pub status: i64 = 403
+    pub why: String = ""
+}
+
+fn no(why: str, status: i64 = 403): Refused {
+    return Refused { status: status, why: why.copy() }
+}
+
+/// Everything about who may come in.
+pub struct Door {
+    /// `~/.pilot`; empty keeps nothing, for tests.
+    dir: String = ""
+    me: Pair = Pair {}
+    /// How the Mac names itself on the phone.
+    pub mac: String = "Mac"
+    pub site: Site = Site {}
+    pub devices: List<Device> = []
+    coming: Coming? = None
+    visits: Map<String, Visit> = Map<String, Visit>.new()
+    returning: Map<String, Returning> = Map<String, Returning>.new()
+
+    @blocking
+    fn keep(self) {
+        if self.dir.len == 0 {
+            return
+        }
+        var list = json.array()
+        for d in self.devices {
+            list.push(d.to_json())
+        }
+        var o = json.object()
+        o.set("devices", list)
+        _ = write_private("{self.dir}/devices.json", o.to_json())
+    }
+
+    fn find(self, id: str): i64? {
+        for i, d in self.devices {
+            if d.id == id {
+                return Some(i)
+            }
+        }
+        return None
+    }
+
+    pub fn knows(self, id: str): bool {
+        return self.find(id) != None
+    }
+
+    // ---- Letting a phone in.
+
+    /// A new QR code's text, for after Touch ID: the page's address and the secret. The one
+    /// before it no longer works.
+    pub fn show_code(mut self, now: i64): String {
+        const secret = crypto.random_bytes(32)
+        const text = "{self.site.origin}/#pair={encoding.base64url(secret)}"
+        self.coming = Some(Coming { secret: secret, until_ms: now + CODE_MS })
+        return text
+    }
+
+    /// Takes the code down.
+    pub fn hide_code(mut self) {
+        self.coming = None
+    }
+
+    /// Until when the code that is up works; 0 when none is.
+    pub fn code_until(self, now: i64): i64 {
+        const c = self.coming.copy() ?? return 0
+        return if c.until_ms > now { c.until_ms } else { 0 }
+    }
+
+    fn code(self, v: json.Value, now: i64): Coming? {
+        const c = self.coming.copy() ?? return None
+        if now >= c.until_ms || !crypto.equal(bytes_of(v, "id"), seal.derive(c.secret, [], "pilot pair 1 id", 16)) {
+            return None
+        }
+        return Some(c)
+    }
+
+    /// The phone's first word after scanning: its public key, marked with the secret. The
+    /// Mac's comes back, marked too, and what the passkey must answer.
+    pub fn pair_start(mut self, v: json.Value, now: i64): Result<json.Value, Refused> {
+        const c = self.code(v, now) ?? return Err(no("This code is no longer good. Show a new one on your Mac.", status: 410))
+        const mark = seal.derive(c.secret, [], "pilot pair 1 mark", 32)
+        const phone = bytes_of(v, "key")
+        if !crypto.equal(bytes_of(v, "mark"), crypto.hmac_sha256(mark, joined([plain("phone"), phone]))) || seal.agree(self.me.secret, phone) == None {
+            return Err(no("That isn't the code your Mac shows."))
+        }
+        const id = encoding.hex(crypto.random_bytes(16))
+        const ask = crypto.random_bytes(32)
+        self.coming = Some(Coming { secret: c.secret.copy(), until_ms: c.until_ms, phone: phone.copy(), ask: ask.copy(), id: id.copy() })
+        var o = json.object()
+        o.set("device", json.text(id))
+        o.set("key", b64(self.me.open))
+        o.set("ask", b64(ask))
+        o.set("mark", b64(crypto.hmac_sha256(mark, joined([plain("mac"), phone, self.me.open, ask, plain(id)]))))
+        return Ok(o)
+    }
+
+    /// The phone's passkey, sealed with the key the two now have. The device kept, its
+    /// cookie, and the sealed yes.
+    @blocking
+    pub fn pair_finish(mut self, v: json.Value, now: i64): Result<(json.Value, String), Refused> {
+        const c = self.code(v, now) ?? return Err(no("This code is no longer good. Show a new one on your Mac.", status: 410))
+        if c.phone.len == 0 {
+            return Err(no("Scan the code again."))
+        }
+        const agreed = joined([seal.agree(self.me.secret, c.phone) ?? [], c.secret])
+        const about = plain("pilot pair 1")
+        const box = seal.open(seal.derive(agreed, c.secret, "pilot pair 1 up", 32), 1, about, bytes_of(v, "box")) ?? return Err(no("That isn't the phone that scanned the code."))
+        const said = json.parse(String.from_utf8_lossy(box)).ok() ?? json.object()
+        const ask = crypto.sha256(joined([plain("pilot passkey 1"), c.ask, c.phone, self.me.open]))
+        const made = passkey.made(bytes_of(said, "client"), bytes_of(said, "auth"), ask, self.site)
+        if made.is_error() {
+            const e = made.err() ?? return Err(no("The passkey couldn't be checked."))
+            return Err(no("It wasn't added: {e.message}."))
+        }
+        const cookie = encoding.base64url(crypto.random_bytes(32))
+        const d = Device { id: c.id.copy(), name: tidy_name(said.get("name").as_text() ?? ""), keys: [c.phone.copy()], pass: made.ok() ?? passkey.Key {}, cookie: crypto.sha256(cookie.bytes().to_list()), added_ms: now, seen_ms: now }
+        self.devices.push(d)
+        self.coming = None
+        self.keep()
+        var yes = json.object()
+        yes.set("mac", json.text(self.mac))
+        var o = json.object()
+        o.set("box", b64(seal.seal(seal.derive(agreed, c.secret, "pilot pair 1 down", 32), 1, about, plain(yes.to_json()))))
+        return Ok((o, cookie))
+    }
+
+    /// Shows a device out: its keys, its visits and what it was asked go.
+    @blocking
+    pub fn remove(mut self, id: str) {
+        self.devices.retain((d) => d.id != id)
+        var gone_visits: List<String> = []
+        for k, one in self.visits {
+            if one.device == id {
+                gone_visits.push(k.copy())
+            }
+        }
+        for k in gone_visits {
+            _ = self.visits.remove(k)
+        }
+        var gone_returning: List<String> = []
+        for k, one in self.returning {
+            if one.device == id {
+                gone_returning.push(k.copy())
+            }
+        }
+        for k in gone_returning {
+            _ = self.returning.remove(k)
+        }
+        self.keep()
+    }
+
+    @blocking
+    pub fn rename(mut self, id: str, name: str) {
+        if const i = self.find(id) {
+            self.devices[i].name = tidy_name(name)
+            self.keep()
+        }
+    }
+
+    /// Ends every visit, as when remote access is switched off.
+    pub fn close(mut self) {
+        self.visits.clear()
+        self.returning.clear()
+        self.coming = None
+    }
+
+    // ---- A visit.
+
+    /// The page opened on a device that was let in: its key and one for the occasion. Back
+    /// come the Mac's for the occasion and the visit's name, with a sealed word that only the
+    /// Mac could have written.
+    @blocking
+    pub fn visit(mut self, v: json.Value, now: i64): Result<json.Value, Refused> {
+        const i = self.find(v.get("device").as_text() ?? "") ?? return Err(no("This device was removed. Add it again on your Mac."))
+        const mine = bytes_of(v, "key")
+        const once = bytes_of(v, "once")
+        if !self.devices[i].keys.contains(mine) {
+            return Err(no("This device was removed. Add it again on your Mac."))
+        }
+        if now - self.devices[i].seen_ms > UNUSED_MS {
+            const id = self.devices[i].id.copy()
+            self.remove(id)
+            return Err(no("This device wasn't used for three months, so your Mac forgot it. Add it again."))
+        }
+        const here = seal.pair()
+        const a = seal.agree(here.secret, once) ?? return Err(no("That isn't a key.", status: 400))
+        const b = seal.agree(here.secret, mine) ?? return Err(no("That isn't a key.", status: 400))
+        const c = seal.agree(self.me.secret, once) ?? return Err(no("That isn't a key.", status: 400))
+        const e = seal.agree(self.me.secret, mine) ?? return Err(no("That isn't a key.", status: 400))
+        const id = crypto.random_bytes(16)
+        const (up, down) = mix(joined([a, b, c, e]), joined([plain(self.devices[i].id), id, mine, self.me.open, once, here.open]))
+        self.sweep(now)
+        const word = seal.seal(down, 0, id, plain("welcome"))
+        self.visits[encoding.hex(id)] = Visit { device: self.devices[i].id.copy(), up: up, down: down, last_ms: now }
+        var o = json.object()
+        o.set("visit", b64(id))
+        o.set("once", b64(here.open))
+        o.set("word", b64(word))
+        return Ok(o)
+    }
+
+    /// Lets go of the visits that ended, and of the oldest when there are too many.
+    fn sweep(mut self, now: i64) {
+        var ended: List<String> = []
+        for k, w in self.visits {
+            if now - w.last_ms > VISIT_MS {
+                ended.push(k.copy())
+            }
+        }
+        for k in ended {
+            _ = self.visits.remove(k)
+        }
+        while self.visits.len >= MOST_VISITS {
+            var oldest = String.new()
+            var at = now + 1
+            for k, w in self.visits {
+                if w.last_ms < at {
+                    at = w.last_ms
+                    oldest = k.copy()
+                }
+            }
+            _ = self.visits.remove(oldest)
+        }
+    }
+
+    /// Opens a message: the visit's name (16 bytes), the message's number (8) and the sealed
+    /// rest. Each number is taken once.
+    @blocking
+    pub fn take(mut self, body: [u8], now: i64): Result<Opened, Refused> {
+        if body.len < 40 {
+            return Err(no("Not a message.", status: 400))
+        }
+        const id = body[0..16].copy()
+        const k = encoding.hex(id)
+        const n = seal.number_at(body, 16)
+        // 401: the phone opens a new visit and sends it again.
+        const w = self.visits.get(k) ?? return Err(no("Open the page again.", status: 401))
+        if now - w.last_ms > VISIT_MS {
+            _ = self.visits.remove(k)
+            return Err(no("Open the page again.", status: 401))
+        }
+        if n < 1 || n <= w.high - WINDOW || w.seen.contains(n) {
+            return Err(no("That message was already taken.", status: 409))
+        }
+        const data = seal.open(w.up, n, id, body[24..body.len].copy()) ?? return Err(no("That message was changed on its way.", status: 400))
+        const device = w.device.copy()
+        const at = self.find(device) ?? return Err(no("This device was removed. Add it again on your Mac."))
+        self.visits[k].last_ms = now
+        _ = self.visits[k].seen.insert(n)
+        if n > self.visits[k].high {
+            self.visits[k].high = n
+            const from = n - WINDOW
+            const old = self.visits[k].seen.iter().filter((x) => x <= from).to_list()
+            for x in old {
+                _ = self.visits[k].seen.remove(x)
+            }
+        }
+        // Kept now and then, not at every message.
+        const was = self.devices[at].seen_ms
+        self.devices[at].seen_ms = now
+        if now - was > 60000 {
+            self.keep()
+        }
+        return Ok(Opened { device: device, visit: id, n: n, data: data })
+    }
+
+    /// The answer to message `n`, sealed: its number and the rest. None when the visit is over.
+    pub fn give(self, visit: [u8], n: i64, own data: List<u8>): List<u8>? {
+        const w = self.visits.get(encoding.hex(visit)) ?? return None
+        var out = seal.number(n)
+        out.extend(seal.seal(w.down, n, visit, data))
+        return Some(out)
+    }
+
+    pub fn visiting(self, visit: [u8]): bool {
+        return self.visits.contains(encoding.hex(visit))
+    }
+
+    // ---- A phone that lost its key.
+
+    /// The phone whose cookie this is may show its passkey: what to answer, and with which.
+    pub fn back(mut self, cookie: str, now: i64): Result<json.Value, Refused> {
+        const hash = crypto.sha256(cookie.bytes().to_list())
+        for d in self.devices {
+            if cookie.len > 0 && crypto.equal(d.cookie, hash) && now - d.seen_ms <= UNUSED_MS {
+                const ask = crypto.random_bytes(32)
+                var late: List<String> = []
+                for k, r in self.returning {
+                    if r.until_ms < now || self.returning.len > 40 {
+                        late.push(k.copy())
+                    }
+                }
+                for k in late {
+                    _ = self.returning.remove(k)
+                }
+                self.returning[encoding.hex(ask)] = Returning { device: d.id.copy(), ask: ask.copy(), until_ms: now + CODE_MS }
+                var o = json.object()
+                o.set("ask", b64(ask))
+                o.set("passkey", b64(d.pass.id))
+                o.set("key", b64(self.me.open))
+                return Ok(o)
+            }
+        }
+        return Err(no("Not a device your Mac knows.", status: 404))
+    }
+
+    /// The passkey's signature of the phone's new key: that key is the device's now.
+    @blocking
+    pub fn back_signed(mut self, cookie: str, v: json.Value, now: i64): Result<json.Value, Refused> {
+        const r = self.returning.remove(encoding.hex(bytes_of(v, "ask"))) ?? return Err(no("That took too long. Try again."))
+        const i = self.find(r.device) ?? return Err(no("This device was removed. Add it again on your Mac."))
+        const mine = bytes_of(v, "key")
+        if now > r.until_ms || !crypto.equal(self.devices[i].cookie, crypto.sha256(cookie.bytes().to_list())) || seal.agree(self.me.secret, mine) == None {
+            return Err(no("That took too long. Try again."))
+        }
+        const ask = crypto.sha256(joined([plain("pilot passkey back 1"), r.ask, mine, self.me.open]))
+        const ok = passkey.proved(self.devices[i].pass, bytes_of(v, "client"), bytes_of(v, "auth"), bytes_of(v, "sig"), ask, self.site)
+        if const e = ok.err() {
+            return Err(no("It didn't work: {e.message}."))
+        }
+        self.devices[i].keys.push(mine)
+        while self.devices[i].keys.len > MOST_KEYS {
+            _ = self.devices[i].keys.remove(0)
+        }
+        self.devices[i].seen_ms = now
+        self.keep()
+        var o = json.object()
+        o.set("device", json.text(self.devices[i].id))
+        o.set("mac", json.text(self.mac))
+        return Ok(o)
+    }
+
+    /// The devices, for Settings: a JSON line each, without a key in it.
+    pub fn lines(self): List<String> {
+        var out: List<String> = []
+        for d in self.devices {
+            var o = json.object()
+            o.set("id", json.text(d.id))
+            o.set("name", json.text(d.name))
+            o.set("added", json.int(d.added_ms))
+            o.set("seen", json.int(d.seen_ms))
+            out.push(o.to_json())
+        }
+        return out
+    }
+}
+
+// ---- Tests: a phone, made up here, on the other side.
+
+/// What the phone's page does (assets/web/link.js), with the same steps.
+struct TestPhone {
+    me: Pair = Pair {}
+    mac: List<u8> = []
+    id: String = ""
+    cookie: String = ""
+    visit: List<u8> = []
+    up: List<u8> = []
+    down: List<u8> = []
+
+    /// Says something as message `n`, as it goes over the network.
+    fn say(self, n: i64, text: str): List<u8> {
+        return joined([self.visit, seal.number(n), seal.seal(self.up, n, self.visit, plain(text))])
+    }
+
+    /// Opens the page: the keys for a visit.
+    @blocking
+    fn come(mut self, mut d: Door, now: i64): bool {
+        const once = seal.pair()
+        var o = json.object()
+        o.set("device", json.text(self.id))
+        o.set("key", b64(self.me.open))
+        o.set("once", b64(once.open))
+        const a = d.visit(o, now).ok() ?? return false
+        const theirs = bytes_of(a, "once")
+        self.visit = bytes_of(a, "visit")
+        const agreed = joined([seal.agree(once.secret, theirs) ?? [], seal.agree(self.me.secret, theirs) ?? [], seal.agree(once.secret, self.mac) ?? [], seal.agree(self.me.secret, self.mac) ?? []])
+        const (up, down) = mix(agreed, joined([plain(self.id), self.visit, self.me.open, self.mac, once.open, theirs]))
+        self.up = up
+        self.down = down
+        return seal.open(self.down, 0, self.visit, bytes_of(a, "word")) == Some(plain("welcome"))
+    }
+}
+
+const TEST_NOW: i64 = 1000000000000
+
+fn test_door(): Door {
+    return Door { me: seal.pair(), site: Site { origin: "https://mac.example.ts.net", host: "mac.example.ts.net" } }
+}
+
+/// The phone's first word with the secret of a QR code's text.
+fn test_scan(p: TestPhone, code: str): (json.Value, List<u8>) {
+    const at = code.find("#pair=") ?? 0
+    const secret = encoding.base64_decode(code[at + 6..code.len]).ok() ?? []
+    var o = json.object()
+    o.set("id", b64(seal.derive(secret, [], "pilot pair 1 id", 16)))
+    o.set("key", b64(p.me.open))
+    o.set("mark", b64(crypto.hmac_sha256(seal.derive(secret, [], "pilot pair 1 mark", 32), joined([plain("phone"), p.me.open]))))
+    return (o, secret)
+}
+
+/// The phone's second word: its new passkey, sealed. `flags` says whether its owner was
+/// recognized (69) or only there (65).
+fn test_passkey(p: TestPhone, secret: List<u8>, first: json.Value, site: Site, flags: u8 = 69): json.Value {
+    const mac = bytes_of(first, "key")
+    const ask = crypto.sha256(joined([plain("pilot passkey 1"), bytes_of(first, "ask"), p.me.open, mac]))
+    const key = seal.pair().open.copy()
+    const auth = joined([crypto.sha256(plain(site.host)), [flags], List<u8>.filled(0, 20), [0, 16], List<u8>.filled(9, 16), [165, 1, 2, 3, 38, 32, 1, 33, 88, 32], key[1..33], [34, 88, 32], key[33..65]])
+    var client = json.object()
+    client.set("type", json.text("webauthn.create"))
+    client.set("challenge", b64(ask))
+    client.set("origin", json.text(site.origin))
+    var said = json.object()
+    said.set("name", json.text("My phone"))
+    said.set("client", b64(plain(client.to_json())))
+    said.set("auth", b64(auth))
+    const agreed = joined([seal.agree(p.me.secret, mac) ?? [], secret])
+    var o = json.object()
+    o.set("id", b64(seal.derive(secret, [], "pilot pair 1 id", 16)))
+    o.set("box", b64(seal.seal(seal.derive(agreed, secret, "pilot pair 1 up", 32), 1, plain("pilot pair 1"), plain(said.to_json()))))
+    return o
+}
+
+/// A phone let in.
+@blocking
+fn test_pair(mut d: Door, now: i64): TestPhone? {
+    var p = TestPhone { me: seal.pair() }
+    const (first, secret) = test_scan(p, d.show_code(now))
+    const a = d.pair_start(first, now).ok() ?? return None
+    const (_, cookie) = d.pair_finish(test_passkey(p, secret, a, d.site), now).ok() ?? return None
+    p.id = a.get("device").as_text() ?? ""
+    p.mac = bytes_of(a, "key")
+    p.cookie = cookie
+    return Some(p)
+}
+
+test "a phone comes in by the code on the Mac's screen, once, in time, with its owner recognized" {
+    var d = test_door()
+    const p = TestPhone { me: seal.pair() }
+    // No code is up, or another's.
+    const (stale, _) = test_scan(p, d.show_code(TEST_NOW))
+    d.hide_code()
+    assert d.pair_start(stale, TEST_NOW).is_error()
+    const code = d.show_code(TEST_NOW)
+    assert d.code_until(TEST_NOW) == TEST_NOW + CODE_MS && d.code_until(TEST_NOW + CODE_MS) == 0
+    assert d.pair_start(stale, TEST_NOW).is_error()
+    const (first, secret) = test_scan(p, code)
+    // Too late; or with another key under the same mark.
+    assert d.pair_start(first, TEST_NOW + CODE_MS).is_error()
+    var other = json.parse(first.to_json()).ok() ?? json.object()
+    other.set("key", b64(seal.pair().open))
+    assert d.pair_start(other, TEST_NOW).is_error()
+    const said = d.pair_start(first, TEST_NOW).ok() ?? panic("not started")
+    // Someone at the phone whom it didn't recognize, and an answer for another page.
+    assert d.pair_finish(test_passkey(p, secret, said, d.site, flags: 65), TEST_NOW).is_error()
+    assert d.pair_finish(test_passkey(p, secret, said, Site { origin: "https://evil.example", host: "evil.example" }), TEST_NOW).is_error()
+    // Another phone that saw the code after this one began.
+    const thief = TestPhone { me: seal.pair() }
+    assert d.pair_finish(test_passkey(thief, secret, said, d.site), TEST_NOW).is_error()
+    assert d.devices.len == 0
+    assert d.pair_finish(test_passkey(p, secret, said, d.site), TEST_NOW).is_ok()
+    assert d.devices.len == 1 && d.devices[0].name == "My phone"
+    // The code let one phone in.
+    assert d.code_until(TEST_NOW) == 0 && d.pair_start(first, TEST_NOW).is_error()
+}
+
+test "a message is taken once, unchanged, from a device that is in" {
+    var d = test_door()
+    var p = test_pair(mut d, TEST_NOW) ?? panic("not let in")
+    assert p.come(mut d, TEST_NOW)
+    const one = p.say(1, "hello")
+    const got = d.take(one, TEST_NOW).ok() ?? panic("not taken")
+    assert String.from_utf8_lossy(got.data) == "hello" && got.device == p.id && got.n == 1
+    assert (d.take(one, TEST_NOW).err() ?? no("")).status == 409
+    // Out of turn is fine, as several are sent at once; too far behind is not.
+    assert d.take(p.say(3, "c"), TEST_NOW).is_ok() && d.take(p.say(2, "b"), TEST_NOW).is_ok()
+    assert d.take(p.say(400, "z"), TEST_NOW).is_ok() && d.take(p.say(144, "old"), TEST_NOW).is_error() && d.take(p.say(145, "late"), TEST_NOW).is_ok()
+    var bad = p.say(401, "pay")
+    bad[bad.len - 1] = bad[bad.len - 1] ^ 1
+    assert (d.take(bad, TEST_NOW).err() ?? no("")).status == 400
+    // Under another number than it was sealed with.
+    var moved = p.say(402, "pay")
+    moved[23] = moved[23] ^ 1
+    assert d.take(moved, TEST_NOW).is_error() && d.take([], TEST_NOW).is_error()
+    // The answer opens on the phone, as the answer to that message only.
+    const back = d.give(p.visit, 1, plain("hi")) ?? panic("no answer")
+    const box = back[8..back.len].copy()
+    assert seal.open(p.down, 1, p.visit, box.copy()) == Some(plain("hi")) && seal.open(p.down, 2, p.visit, box) == None
+    // A visit ends when nothing is said for a while; another begins.
+    assert (d.take(p.say(500, "x"), TEST_NOW + VISIT_MS + 1).err() ?? no("")).status == 401
+    assert p.come(mut d, TEST_NOW + VISIT_MS + 1)
+}
+
+test "a removed phone, a stranger and one long unused stay out" {
+    var d = test_door()
+    var p = test_pair(mut d, TEST_NOW) ?? panic("not let in")
+    var q = test_pair(mut d, TEST_NOW) ?? panic("not let in")
+    assert p.come(mut d, TEST_NOW) && q.come(mut d, TEST_NOW) && d.devices.len == 2
+    d.remove(p.id)
+    assert !d.visiting(p.visit) && d.take(p.say(1, "still here"), TEST_NOW).is_error()
+    assert !p.come(mut d, TEST_NOW) && d.back(p.cookie, TEST_NOW).is_error()
+    // The other one stays; under its name, another's key doesn't come in.
+    assert d.take(q.say(1, "mine"), TEST_NOW).is_ok()
+    var fake = TestPhone { me: seal.pair(), id: q.id.copy(), mac: q.mac.copy() }
+    assert !fake.come(mut d, TEST_NOW)
+    // Its cookie alone gets a question, not a way in.
+    assert d.back(q.cookie, TEST_NOW).is_ok() && d.back("", TEST_NOW).is_error() && d.back("x", TEST_NOW).is_error()
+    assert d.back_signed(q.cookie, json.object(), TEST_NOW).is_error()
+    d.close()
+    assert !d.visiting(q.visit)
+    assert !q.come(mut d, TEST_NOW + UNUSED_MS + 1) && d.devices.len == 0
+}
+
+test "the devices are kept in a file only you can read, and a phone's name stays a name" {
+    const dir = file.temp_dir("pilot-devices-") ?? panic("no folder")
+    var d = open_door(dir, keychain: false)
+    d.site = Site { origin: "https://mac.example.ts.net", host: "mac.example.ts.net" }
+    var p = test_pair(mut d, TEST_NOW) ?? panic("not let in")
+    d.rename(p.id, "  Ana’s\n iPhone\u{202e}  ")
+    assert d.devices[0].name == "Ana’s iPhone"
+    // Opened again, it has the same key and the same devices.
+    var again = open_door(dir, keychain: false)
+    assert again.devices.len == 1 && again.devices[0].name == "Ana’s iPhone" && p.come(mut again, TEST_NOW)
+    const text = fs.read_text("{dir}/devices.json").ok() ?? ""
+    assert !text.contains(p.cookie) && !again.lines()[0].contains("key")
+    const mode = process.command("/bin/ls", ["-l", "{dir}/devices.json"]).output_blocking().ok()
+    assert (mode?.text() ?? "").starts_with("-rw-------")
+}

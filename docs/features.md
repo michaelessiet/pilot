@@ -188,11 +188,10 @@ a yes. `/undo` goes back to before the last command.
 - *Automation*: commands at a time of day, on some days, once, or every so often (`9:00
   summarize my inbox`, `weekdays at 9 …`, `every 30m check the build`), and hooks, which are
   your own shell commands run when a command starts, finishes, fails or needs an answer.
-- *Phone*: a small page served on your network (off by default) to send a command, reply to a
-  message, go from channel to channel, watch and stop. A channel gone to there is gone to on
-  the Mac too. Its link carries a key made on this Mac, and with it anyone can read your
-  channels' names and latest messages. Questions before sending, deleting or paying are
-  answered on the Mac only.
+- *Phone*: Pilot's chat on your phone, at home or away (off by default). It goes through
+  Tailscale, sealed end to end, and only for phones you add with a QR code, Touch ID on the
+  Mac and Face ID on the phone. Questions before sending, deleting or paying are answered on
+  the Mac only. [phone.md](phone.md) says how to set it up and how it is kept safe.
 
 **After a crash** Pilot opens the chat you were in with what you had typed and attached, and
 offers to run again the command that was cut short.
