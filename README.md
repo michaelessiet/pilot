@@ -4,8 +4,8 @@ Say or type what you want done, and Pilot does it in the app in front: it reads 
 Mac write a short plan, and clicks, types and runs commands. It asks you first before it sends, deletes, posts or pays.
 
 Pilot runs without internet access once its model and voice are on your Mac. It goes online only for what needs it: a web
-search, a connector such as Slack's, a daily look for a new version, or Claude or Codex if you pick one of them as the
-model. [Privacy](#privacy) lists every case.
+search, a connector such as Slack's, a daily look for a new version, or Claude, Codex, OpenRouter or Together AI if you pick
+one of them for the model. [Privacy](#privacy) lists every case.
 
 It is written in [**uni**](https://github.com/michaelessiet/uni-lang), a small language that compiles to C: the agent,
 the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way to meet it.
@@ -66,6 +66,8 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
     been measured
   - **Claude Code or Codex**, installed and signed in. What you say and what is on your screen then goes to Anthropic or
     OpenAI
+  - **an API key for [OpenRouter](https://openrouter.ai) or [Together AI](https://www.together.ai)**, which charge you for what
+    you use. What you say and what is on your screen then goes to them, and from OpenRouter to a company that runs the model
 - about 1.8 GB of disk for the voice, downloaded the first time you use it
 
 **Build it and open it**
@@ -161,6 +163,8 @@ search or run. There is no account, no analytics, and no server of Pilot's.
 | What | Where to | When |
 |---|---|---|
 | What you say, the window's outline, and its picture when the model gets one | Anthropic or OpenAI | Only if you pick Claude or Codex as the planner |
+| The same | OpenRouter, which passes it to a company that runs the model, or Together AI | Only if you pick one of their models as the planner |
+| Your API key, to check it and list the models | OpenRouter or Together AI | Only once you keep a key for them: when you save it, open Settings › Providers, or start Pilot with no list kept |
 | Search words, and the addresses of pages it reads | DuckDuckGo (or Brave, or your own SearXNG), and those sites | When a command needs the web. **On by default**; `web = false` turns it off |
 | What a connector's tool is called with | That service | When a command uses a connector, and on its own for connected mail, calendars and chats, which Pilot checks for news (`watch = false` turns that off) |
 | What you look for in the connector library | The MCP Registry and GitHub's | When you open it |
@@ -171,7 +175,8 @@ search or run. There is no account, no analytics, and no server of Pilot's.
 **What is kept on your Mac**, unencrypted, in `~/.pilot` and `~/Library/Application Support/Pilot`: your chats, what Pilot
 remembers about you, small pictures of the screen for the newest 40 commands, a voiceprint, what it learned of your apps,
 and a log of the last 2 MB with what you said and what was on the screen. `history = false` stops the chats and pictures.
-Connector tokens are in the login keychain; an API key you type into `settings.toml` is plain text there.
+Connector tokens and the keys you type into Settings › Providers are in the login keychain; an API key you type into
+`settings.toml` is plain text there.
 
 ## Tests
 
