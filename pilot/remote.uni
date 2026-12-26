@@ -28,6 +28,9 @@ import encoding
 import http
 import json
 import pilot.devices.{Door, Opened, Refused}
+import pilot.attach
+import pilot.inbox
+import pilot.inbox.{Inbox}
 import pilot.phone
 
 extern fn pr_owner_kind(): i32
@@ -41,6 +44,10 @@ const MOST_BODY: i64 = 1100000
 const MOST_OPEN: i64 = 16384
 /// How long `watch` waits for news. Less than any relay on the way gives up after.
 const WATCH_MS: i64 = 25000
+/// How much of a file goes out in one answer.
+const PIECE: i64 = 1000000
+/// How long making a small picture of a file may take.
+const LOOK_MS: i64 = 30000
 /// How long the window may take over what a phone asked of it.
 const ACT_MS: i64 = 8000
 /// What isn't a sealed message, by address and in all, in a minute; more waits.
@@ -96,6 +103,8 @@ pub enum Call {
     News
     /// The window did what ticket `n` asked: `ok`, or why not.
     Did(n: i64, ok: bool, text: String)
+    /// A small picture of a file, for ticket `n`, or why there is none.
+    Made(n: i64, ok: bool, text: String, data: List<u8>)
     /// Where the page is reached now; empty when remote access is off.
     Site(address: String)
     /// Someone pressed Add a Phone; the code is taken down.
@@ -187,6 +196,7 @@ fn page(path: str): http.Response? {
         "/app.css" => Some(file(200, assets.read("web/app.css"), "text/css; charset=utf-8"))
         "/app.js" => Some(file(200, assets.read("web/app.js"), js))
         "/link.js" => Some(file(200, assets.read("web/link.js"), js))
+        "/files.js" => Some(file(200, assets.read("web/files.js"), js))
         "/words.js" => Some(file(200, assets.read("web/words.js"), js))
         "/manifest.webmanifest" => Some(file(200, assets.read("web/manifest.webmanifest"), "application/manifest+json"))
         "/icon.png" => Some(file(200, assets.read("web/icon.png"), "image/png"))
@@ -236,6 +246,9 @@ struct Keeper {
     asked: List<Asked> = []
     /// Where the chats are kept; empty when they aren't.
     chats: String = ""
+    inbox: Inbox = Inbox {}
+    /// Asks for small pictures of files (`make_small`).
+    looks: Channel<Look> = Channel<Look>.new()
 
     fn sealed(self, m: Opened, status: str, data: str, own blob: List<u8> = []): http.Response {
         // The JSON's length, the JSON, and the bytes after it.
@@ -349,6 +362,38 @@ struct Keeper {
                     Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
                 }
             }
+            "put" => {
+                // A piece of a file. How much of it is here is the answer: the phone goes on
+                // from there.
+                match self.inbox.put(m.device, v.get("id").as_text() ?? "", v.get("name").as_text() ?? "", v.get("size").as_int() ?? -1, v.get("at").as_int() ?? -1, blob, now) {
+                    Ok(got) => back.send(self.sealed(m, "ok", "{got}"))
+                    Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                }
+            }
+            "drop" => {
+                self.inbox.drop_file(m.device, v.get("id").as_text() ?? "")
+                back.send(self.sealed(m, "ok", ""))
+            }
+            "file" => {
+                // A file that went with a message: a piece of it, or a small picture of it.
+                match phone.file_of(self.chats, v.get("chat").as_text() ?? "", v.get("at").as_int() ?? 0, v.get("k").as_int() ?? -1) {
+                    Ok(path) => {
+                        if v.get("small").as_bool() ?? false {
+                            // Read elsewhere: a large picture takes a moment, and others wait here.
+                            self.tickets += 1
+                            const n = self.tickets
+                            self.waiting.push(Waiting { m: Opened { device: m.device.copy(), visit: m.visit.copy(), n: m.n }, back: back, ticket: n, until_ms: now + LOOK_MS })
+                            self.looks.send(Look { n: n, path: path.copy() })
+                            return true
+                        }
+                        match phone.piece(path, v.get("from").as_int() ?? 0, PIECE) {
+                            Ok((head, data)) => back.send(self.sealed(m, "ok", head, blob: data))
+                            Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                        }
+                    }
+                    Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                }
+            }
             "leave" => {
                 // This phone shows itself out.
                 back.send(self.sealed(m, "ok", ""))
@@ -374,12 +419,23 @@ struct Keeper {
                     _ = self.asked.remove(0)
                 }
                 self.waiting.push(Waiting { m: Opened { device: m.device.copy(), visit: m.visit.copy(), n: m.n }, back: back, ticket: self.tickets, until_ms: now + ACT_MS })
-                tell(Told { kind: "act", text: v.to_json(), who: self.name_of(m.device), at: self.tickets })
+                var ask = v.copy()
+                const files = self.inbox.take(m.device, ids_of(v))
+                if const e = files.err() {
+                    self.did(self.tickets, false, e.message)
+                    return true
+                }
+                // The window gets paths, and only those of what this phone sent.
+                var paths = json.array()
+                for p in files.ok() ?? [] {
+                    paths.push(json.text(p))
+                }
+                ask.set("files", paths)
+                tell(Told { kind: "act", text: ask.to_json(), who: self.name_of(m.device), at: self.tickets })
                 return true
             }
             _ => back.send(self.sealed(m, "error", "\"This page is newer than Pilot on your Mac.\""))
         }
-        _ = blob
         return false
     }
 
@@ -415,7 +471,7 @@ struct Keeper {
         self.waiting = left
     }
 
-    fn did(mut self, ticket: i64, ok: bool, text: str) {
+    fn did(mut self, ticket: i64, ok: bool, text: str, blob: List<u8> = []) {
         const data = if ok { text.copy() } else { json.text(text).to_json() }
         for i in 0..self.asked.len {
             if self.asked[i].ticket == ticket {
@@ -427,7 +483,7 @@ struct Keeper {
         var left: List<Waiting> = []
         for w in self.waiting {
             if w.ticket == ticket {
-                w.back.send(self.sealed(w.m, if ok { "ok" } else { "error" }, data))
+                w.back.send(self.sealed(w.m, if ok { "ok" } else { "error" }, data, blob: blob.copy()))
             } else {
                 left.push(w.copy())
             }
@@ -468,6 +524,36 @@ struct Keeper {
         }
         return if least < 1 { 1 } else { least }
     }
+}
+
+/// A small picture wanted of a file, for ticket `n`.
+struct Look {
+    n: i64
+    path: String
+}
+
+/// Makes the small pictures, in a thread of its own: a large picture takes a moment, and
+/// whoever else asks something of Pilot shouldn't wait for it.
+@blocking
+fn make_small(looks: Channel<Look>, calls: Channel<Call>) {
+    while const l = looks.receive_blocking() {
+        const made = attach.small_picture(l.path)
+        if calls.is_closed() {
+            return
+        }
+        calls.send(if const e = made.err() { Call.Made(l.n, false, e.message.copy(), []) } else { Call.Made(l.n, true, "null", made.ok() ?? []) })
+    }
+}
+
+/// The files a message goes with, as the phone names them.
+fn ids_of(v: json.Value): List<String> {
+    var out: List<String> = []
+    for one in v.items_of("files") {
+        if out.len < 12 {
+            out.push(one.as_text() ?? "")
+        }
+    }
+    return out
 }
 
 /// The page's cookie. The prefix has a browser keep it to this host and to https.
@@ -563,11 +649,16 @@ pub fn host_of(address: str): String {
     return h
 }
 
-/// Has the keys and the devices, and answers, until `calls` is closed. `made_up_owner` says yes
+/// Has the keys and the devices, and answers, until `calls` is closed. What phones send is kept
+/// in `files`. `made_up_owner` says yes
 /// in Touch ID's place, for tests and the page's own server (tests/page_server.uni).
 @blocking
-pub fn keep_door(own door: Door, board: Mutex<Board>, calls: Channel<Call>, tell: fn(Told), clock: fn(): i64, chats: str = "", made_up_owner: bool = false) {
-    var k = Keeper { door: door, board: board, chats: chats.copy() }
+pub fn keep_door(own door: Door, board: Mutex<Board>, calls: Channel<Call>, tell: fn(Told), clock: fn(): i64, chats: str = "", files: str = "", made_up_owner: bool = false) {
+    var k = Keeper { door: door, board: board, chats: chats.copy(), inbox: inbox.open_inbox(files) }
+    // There from the start: one started only when it is needed could wait long for a thread.
+    const looks = k.looks
+    spawn(() => make_small(looks, calls)).detach()
+    defer looks.close()
     tell(Told { kind: "devices", items: k.door.lines() })
     while true {
         const next = calls.receive_timeout_blocking(k.patience(clock()))
@@ -579,6 +670,7 @@ pub fn keep_door(own door: Door, board: Mutex<Board>, calls: Channel<Call>, tell
                     Web(req, back) => _ = k.web(req, back, now, tell)
                     News => {}
                     Did(n, ok, text) => k.did(n, ok, text)
+                    Made(n, ok, text, data) => k.did(n, ok, text, blob: data.copy())
                     Site(address) => {
                         k.door.site.origin = address.copy()
                         k.door.site.host = host_of(address)
@@ -644,7 +736,7 @@ fn test_ask(mut k: Keeper, method: str, target: str, body: str = "", headers: [(
 
 test "a stranger gets the page's own files, and nothing else" {
     var k = test_keeper()
-    for path in ["/", "/app.js", "/link.js", "/words.js", "/app.css", "/icon.png", "/manifest.webmanifest"] {
+    for path in ["/", "/app.js", "/files.js", "/link.js", "/words.js", "/app.css", "/icon.png", "/manifest.webmanifest"] {
         const (status, policy) = test_ask(mut k, "GET", path)
         assert status == 200 && policy.contains("script-src 'self'") && policy.contains("frame-ancestors 'none'")
     }

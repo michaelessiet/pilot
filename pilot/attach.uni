@@ -24,9 +24,12 @@ const PICTURE_MOST: i64 = 1024
 const LARGEST: i64 = 20000000
 
 const PICTURES = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "tiff"]
+const VIDEOS = ["mov", "mp4", "m4v", "webm", "mkv", "avi"]
 const DOCUMENTS = ["pdf", "doc", "docx", "rtf", "rtfd", "odt", "html", "htm", "webarchive"]
 
-/// One attachment: its path, its name, `image`, `pdf`, `doc`, `text` or `folder`, and its
+extern fn pr_video_frames(path: *u8, folder: *u8, most_n: i32, side: i32, at: *f64, seconds: *f64): i32
+
+/// One attachment: its path, its name, `image`, `video`, `pdf`, `doc`, `text` or `folder`, and its
 /// size in bytes.
 pub struct Attached {
     pub path: String
@@ -57,6 +60,9 @@ pub fn kind_of(path: str): String {
     const e = extension(path)
     if PICTURES.contains(e) {
         return "image".copy()
+    }
+    if VIDEOS.contains(e) {
+        return "video".copy()
     }
     if e == "pdf" {
         return "pdf".copy()
@@ -149,6 +155,9 @@ pub fn read_text(path: str): Result<String> {
     if kind == "image" {
         return error("{name_of(p)} is a picture")
     }
+    if kind == "video" {
+        return error("{name_of(p)} is a video")
+    }
     const bytes = fs.read_bytes(p)?
     // A file that isn't text (a zero byte early in it) is named, not read.
     var k = 0
@@ -159,6 +168,36 @@ pub fn read_text(path: str): Result<String> {
         k += 1
     }
     return fs.read_text(p)?
+}
+
+/// The picture scaled down to at most `most` pixels wide, each pixel the mean of four.
+pub fn shrink(img: image.Image, most: i64): image.Image {
+    if img.width <= most {
+        return img.copy()
+    }
+    const w = most
+    const h = img.height * most / img.width
+    var out = image.new(w, h)
+    for y in 0..h {
+        const sy = y * img.height / h
+        const sy2 = if sy + 1 < img.height { sy + 1 } else { sy }
+        for x in 0..w {
+            const sx = x * img.width / w
+            const sx2 = if sx + 1 < img.width { sx + 1 } else { sx }
+            var c = [0, 0, 0, 0]
+            for p in [(sx, sy), (sx2, sy), (sx, sy2), (sx2, sy2)] {
+                const i = (p.1 * img.width + p.0) * 4
+                for k in 0..4 {
+                    c[k] += img.pixels[i + k] as i64
+                }
+            }
+            const o = (y * w + x) * 4
+            for k in 0..4 {
+                out.pixels[o + k] = (c[k] / 4) as u8
+            }
+        }
+    }
+    return out
 }
 
 /// A picture as the model takes it (a PNG data URL), no larger than it needs: `shrink` makes
@@ -181,6 +220,113 @@ pub fn picture_url(path: str, shrink: fn(image.Image, i64): image.Image): Result
     const img = image.decode(fs.read_bytes(from)?)?
     const small = shrink(img, PICTURE_MOST)
     return "data:image/png;base64,{encoding.base64(image.encode_png(small, level: 1))}"
+}
+
+/// The longest side of a small picture of a file.
+const SMALL: i64 = 480
+
+/// A small picture of a file, for a list: of a picture, or the first of a video. A JPEG from
+/// macOS's own `sips`, else a PNG.
+@blocking
+pub fn small_picture(path: str): Result<List<u8>> {
+    const p = expand(path)
+    const kind = kind_of(p)
+    if kind != "image" && kind != "video" {
+        return error("{name_of(p)} is no picture")
+    }
+    const folder = file.temp_dir("pilot-small-")?
+    const made = small_in(folder, p, kind)
+    _ = file.remove_all(folder)
+    return made
+}
+
+@blocking
+fn small_in(folder: str, p: str, kind: str): Result<List<u8>> {
+    if kind == "video" {
+        const (all, _) = frames(p, folder, most: 1, side: SMALL)?
+        return fs.read_bytes(all[0].path)
+    }
+    if fs.exists("/usr/bin/sips") {
+        const out = "{folder}/small.jpg"
+        const o = process.command("/usr/bin/sips", ["-s", "format", "jpeg", "-Z", "{SMALL}", p, "--out", out]).timeout_ms(20000).output_blocking()?
+        if o.status.is_success() {
+            return fs.read_bytes(out)
+        }
+    }
+    return image.encode_png(shrink(image.decode(fs.read_bytes(p)?)?, SMALL), level: 1)
+}
+
+/// How many pictures of a video the model gets, and their longest side.
+pub const FRAMES: i64 = 8
+const FRAME_MOST: i64 = 768
+
+/// A picture from a video: where it is, and from how far in, in seconds.
+pub struct Frame {
+    pub path: String
+    pub at: f64 = 0.0
+}
+
+/// Up to `most` pictures of the video at `path`, evenly over its length, written in `folder`,
+/// and how long it is. macOS reads it; one it can't (WebM, MKV) is read by ffmpeg where that is
+/// installed. No model Pilot talks to takes a video itself.
+@blocking
+pub fn frames(path: str, folder: str, most: i64 = FRAMES, side: i64 = FRAME_MOST): Result<(List<Frame>, f64)> {
+    const p = expand(path)
+    if !fs.exists(p) {
+        return error("there is no file at {p}")
+    }
+    var at = List<f64>.filled(0.0, most)
+    var length = 0.0
+    const from = p.to_c()
+    const into = folder.to_c()
+    var n = 0
+    unsafe {
+        n = pr_video_frames(from.ptr, into.ptr, most as i32, side as i32, &at[0], &length) as i64
+    }
+    if n < 0 {
+        return frames_by_ffmpeg(p, folder, most, side)
+    }
+    var out: List<Frame> = []
+    for k in 0..n {
+        out.push(Frame { path: "{folder}/{k + 1}.jpg", at: at[k] })
+    }
+    return (out, length)
+}
+
+@blocking
+fn frames_by_ffmpeg(p: str, folder: str, most: i64, side: i64): Result<(List<Frame>, f64)> {
+    const cannot = error("{name_of(p)} is a video this Mac can't read")
+    var bin = String.new()
+    for place in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        if bin.len == 0 && fs.exists("{place}/ffmpeg") && fs.exists("{place}/ffprobe") {
+            bin = place.copy()
+        }
+    }
+    if bin.len == 0 {
+        return cannot
+    }
+    const asked = process.command("{bin}/ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p]).timeout_ms(20000).output_blocking()?
+    const length = f64.parse(asked.text().trim()).ok() ?? return cannot
+    if !(length > 0.0) {
+        return cannot
+    }
+    var out: List<Frame> = []
+    for k in 0..most {
+        const when = length * (k as f64 + 0.5) / (most as f64)
+        const made = "{folder}/{out.len + 1}.jpg"
+        const o = process.command("{bin}/ffmpeg", ["-v", "error", "-nostdin", "-y", "-ss", "{when}", "-i", p, "-frames:v", "1", "-vf", "scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease", made]).timeout_ms(20000).output_blocking()
+        if (o.ok()?.status.is_success() ?? false) && fs.exists(made) {
+            out.push(Frame { path: made, at: when })
+        }
+    }
+    return if out.len > 0 { (out, length) } else { cannot }
+}
+
+/// A time in a video as people write one: `0:07`, `12:30`, `1:02:05`.
+pub fn clock(seconds: f64): String {
+    const s = seconds as i64
+    const two = (n: i64) => if n < 10 { "0{n}" } else { "{n}" }
+    return if s >= 3600 { "{s / 3600}:{two(s / 60 % 60)}:{two(s % 60)}" } else { "{s / 60}:{two(s % 60)}" }
 }
 
 // ---- What an `@` names.
@@ -575,6 +721,7 @@ pub fn told(reads: [Read], query: str, budget: i64 = BUDGET): String {
 test "a path's name, extension and kind" {
     assert name_of("/a/b/Notes.TXT") == "Notes.TXT" && name_of("/a/b/") == "b"
     assert extension("/a/b/Notes.TXT") == "txt" && extension("/a/Makefile") == ""
+    assert kind_of("IMG_2041.MOV") == "video" && clock(7.9) == "0:07" && clock(3725.0) == "1:02:05"
     assert kind_of("x.PNG") == "image" && kind_of("a.pdf") == "pdf" && kind_of("a.docx") == "doc" && kind_of("main.uni") == "text"
     assert size_words(812) == "812 B" && size_words(14200) == "14 KB" && size_words(2340000) == "2.3 MB"
 }

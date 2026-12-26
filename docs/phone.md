@@ -56,6 +56,12 @@ A browser that lost its key (Safari clears a page not opened for a week) gets ba
 the page's cookie. The passkey alone, on another device your iCloud Keychain synced it to, doesn't. A device not used
 for three months has to be added again.
 
+**Files.** Photos, videos and files go up to the Mac in sealed pieces, up to 500 MB each and 12 with a message. They land
+in `~/.pilot/attachments`, each in a folder of its own, readable by you only, never as something that runs, and marked as
+downloaded, so macOS asks before it opens an app or a script among them. The phone doesn't choose where. What isn't
+sent with a message within a day is deleted. No model Pilot talks to takes video, so a video goes to it as eight pictures
+spread over its length; its sound isn't heard. The phone can bring back a file that went with a message, and no other.
+
 What a phone can do: what you can in Pilot's chat. When Pilot asks first is the same as for a message typed at the
 Mac, and Auto counts for it only with *Auto for scheduled and phone tasks* on.
 

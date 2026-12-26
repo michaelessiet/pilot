@@ -91,13 +91,23 @@ int32_t pr_open(const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, in
 }
 
 #ifndef __APPLE__
-/* Touch ID is a Mac's (native/pilot_touch.m). */
+/* What only a Mac has: Touch ID (native/pilot_touch.m) and AVFoundation (pilot_frames.m). */
 int32_t pr_owner_kind(void) {
     return 0;
 }
 
 int32_t pr_owner_ask(const char *reason) {
     (void)reason;
+    return -1;
+}
+
+int32_t pr_video_frames(const char *path, const char *folder, int32_t most_n, int32_t side, double *at, double *seconds) {
+    (void)path;
+    (void)folder;
+    (void)most_n;
+    (void)side;
+    (void)at;
+    (void)seconds;
     return -1;
 }
 

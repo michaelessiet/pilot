@@ -3,6 +3,7 @@
 // done here is done by Pilot there (`act`). link.js seals all of it.
 
 import { Link, LinkError, cantCheck, forget, kept, pairing, returning, unb64 } from './link.js';
+import { MOST, Outgoing, chip, given } from './files.js';
 import { h, icon, markdown } from './words.js';
 
 const app = document.getElementById('app');
@@ -11,7 +12,7 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const wide = matchMedia('(min-width: 860px)');
 
 /** What the page knows: the Mac's parts, the chat shown, each chat's messages, what is typed. */
-const S = { link: null, mac: 'your Mac', parts: {}, boot: '', n: 0, chat: '', msgs: new Map(), drafts: new Map(), up: false, waiting: null };
+const S = { link: null, sent: null, mac: 'your Mac', parts: {}, boot: '', n: 0, chat: '', msgs: new Map(), drafts: new Map(), files: new Map(), up: false, waiting: null };
 
 const live = () => S.parts.live || { phase: 'Ready', steps: [], busy: false };
 const chats = () => S.parts.chats || [];
@@ -383,7 +384,7 @@ function turn(e, newest) {
     under(e, newest));
 }
 
-const said = (e) => h('div', { class: 'you' }, e.said);
+const said = (e) => [e.files?.length ? given(e.files, () => S.link, S.chat, e.at) : null, h('div', { class: 'you' }, e.said)];
 const under = () => null;
 
 /** The question that is up and its card, kept while it is, so that a tap isn't lost to a redraw. */
@@ -397,9 +398,12 @@ function drawLive() {
   const list = S.msgs.get(S.chat)?.list || [], newest = list[list.length - 1];
   // Done, and in the list: the message there says it all.
   const over = !l.busy && (!l.said || (newest && newest.said === l.said.slice(0, 1000)) || !['Done', "Didn't work"].includes(l.phase));
-  if (!here || over) { box.replaceChildren(); if (S.waiting && !l.busy && !here) S.waiting = null; if (!S.waiting) return; }
-  const words = l.busy || !S.waiting ? l.said : S.waiting;
-  const kids = [h('div', { class: 'you' }, words)];
+  // On its way from here, to this chat: not yet what Pilot is doing.
+  const mineNow = S.waiting !== null && S.sent.chat === S.chat;
+  if ((!here || over) && !mineNow) { box.replaceChildren(); return; }
+  const words = l.busy && here || !mineNow ? l.said : S.waiting;
+  const mine = S.sent && (mineNow || S.sent.words === l.said) ? S.sent.files : [];
+  const kids = [mine.length ? h('ul', { class: 'given' }, mine.map((o) => h('li', {}, o.preview ? h('span', { class: 'tile' }, h('img', { src: o.preview, alt: o.name })) : h('span', { class: 'doc' }, icon('file', 18), h('span', {}, o.name))))) : null, h('div', { class: 'you' }, words)];
   if (here && l.steps.length) kids.push(steps(l.steps));
   if (here && l.reply) kids.push(h('div', { class: 'pilot' }, markdown(l.reply, copy)));
   else if (here && !l.busy && l.result) kids.push(h('div', { class: 'pilot bad' }, markdown(l.result, copy)));
@@ -433,9 +437,12 @@ function asking(l) {
 // ---- The box to write in.
 
 function composer() {
-  const text = h('textarea', { rows: 1, placeholder: 'Message Pilot', 'aria-label': 'Message Pilot', enterKeyHint: 'enter', autocapitalize: 'sentences', oninput: typed, onkeydown: keys });
+  const pick = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { attach([...pick.files]); pick.value = ''; } });
+  const text = h('textarea', { rows: 1, placeholder: 'Message Pilot', 'aria-label': 'Message Pilot', enterKeyHint: 'enter', autocapitalize: 'sentences', oninput: typed, onkeydown: keys, onpaste: (e) => { const f = [...e.clipboardData.files]; if (f.length) { e.preventDefault(); attach(f); } } });
   return h('form', { class: 'box', onsubmit: (e) => { e.preventDefault(); send(); } },
-    h('div', { class: 'box-row' }, text, h('button', { type: 'submit', class: 'go', 'aria-label': 'Send' }, icon('up'))));
+    h('ul', { class: 'tray', 'aria-label': 'Files to send' }),
+    h('div', { class: 'box-row' },
+      h('button', { type: 'button', class: 'round add', 'aria-label': 'Attach photos, videos or files', onclick: () => pick.click() }, icon('plus')), pick, text, h('button', { type: 'submit', class: 'go', 'aria-label': 'Send' }, icon('up'))));
 }
 
 function typed() {
@@ -451,12 +458,51 @@ function keys(e) {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(hover: hover) and (pointer: fine)').matches) { e.preventDefault(); send(); }
 }
 
+const tray = () => S.files.get(S.chat) || [];
+
+function attach(files) {
+  const mine = tray(), room = MOST - mine.length;
+  if (files.length > room) toast(`A message takes ${MOST} files at most.`, true);
+  const chat = S.chat;
+  S.files.set(chat, [...mine, ...files.slice(0, Math.max(room, 0)).map((f) => new Outgoing(f, () => S.link, () => { if (S.chat === chat) { drawTray(); drawBox(); } }))]);
+  drawTray();
+  drawBox();
+}
+
+function drawTray() {
+  const box = $('.tray');
+  if (!box) return;
+  const mine = tray();
+  for (const el of [...box.children]) if (!mine.includes(el.file)) el.remove();
+  for (const o of mine) {
+    const was = [...box.children].find((el) => el.file === o), now = chip(o, () => {
+      o.drop();
+      S.files.set(S.chat, tray().filter((x) => x !== o));
+      drawTray();
+      drawBox();
+    });
+    now.file = o;
+    // Only a new one comes in with a movement; one that goes on is changed in place.
+    if (was) { now.classList.add('still'); was.replaceWith(now); } else box.append(now);
+  }
+  if (atEnd) toEnd();
+}
+
+// Files dropped on the page from a computer.
+let over = 0;
+const carries = (e) => S.link && e.dataTransfer?.types.includes('Files');
+addEventListener('dragenter', (e) => { if (carries(e)) { over++; document.body.classList.add('dropping'); } });
+addEventListener('dragleave', (e) => { if (carries(e) && --over <= 0) { over = 0; document.body.classList.remove('dropping'); } });
+addEventListener('dragover', (e) => { if (carries(e)) e.preventDefault(); });
+addEventListener('drop', (e) => { if (carries(e)) { e.preventDefault(); over = 0; document.body.classList.remove('dropping'); attach([...e.dataTransfer.files]); } });
+
 function swapDraft(to) {
   const t = $('.box textarea');
   if (!t) return;
   t.value = S.drafts.get(to) || '';
   t.style.height = 'auto';
   t.style.height = `${Math.min(t.scrollHeight, 160)}px`;
+  drawTray();
 }
 
 function drawBox() {
@@ -470,14 +516,31 @@ function drawBox() {
     go.classList.toggle('stop', stop);
     go.setAttribute('aria-label', stop ? 'Stop Pilot' : 'Send');
   }
-  go.disabled = !S.up || (!stop && !$('.box textarea').value.trim());
+  go.disabled = !S.up || (!stop && !$('.box textarea').value.trim() && !tray().some((o) => !o.error));
 }
 
 async function send() {
   const t = $('.box textarea'), text = t.value.trim();
-  if (live().busy || S.waiting !== null) { await act({ kind: 'stop' }); return; }
-  if (!text) return;
-  await submit({ kind: 'send', chat: S.chat, text }, text, () => { t.value = ''; typed(); });
+  if (live().busy) { await act({ kind: 'stop' }); return; }
+  // Not on its way to Pilot yet: only held for its files.
+  if (S.waiting !== null) { S.waiting = null; drawLive(); drawBox(); return; }
+  const chat = S.chat, files = tray();
+  if (!text && !files.length) return;
+  if (files.some((o) => o.error)) { toast('Take off the file that couldn\u2019t be sent first.', true); return; }
+  S.waiting = text || (files.length === 1 ? 'Look at this.' : 'Look at these.');
+  S.sent = { words: S.waiting, files, chat };
+  atEnd = true;
+  drawLive();
+  drawBox();
+  // What is still on its way goes first.
+  const all = await Promise.all(files.map((o) => o.whole));
+  if (S.waiting === null) return;
+  if (!all.every(Boolean)) { S.waiting = null; drawLive(); drawBox(); return; }
+  await submit({ kind: 'send', chat, text, files: files.map((o) => o.id) }, S.waiting, () => {
+    S.files.delete(chat);
+    S.drafts.delete(chat);
+    if (S.chat === chat) { t.value = ''; typed(); drawTray(); }
+  });
 }
 
 /** Sends a command, shown at once; `sent` runs when Pilot has taken it. */

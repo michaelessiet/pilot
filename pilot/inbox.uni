@@ -1,0 +1,264 @@
+// The files a phone sends: they come in pieces, a piece to a sealed message (`pilot/remote.uni`),
+// and wait in a folder of their own until the message they go with is sent. What a phone calls
+// a file only ever names it there: it decides neither where the file goes nor what may run.
+
+import date
+import file
+import fs
+import process
+import pilot.attach
+
+/// The largest file taken, and how much may wait at once from all phones.
+pub const LARGEST: i64 = 500000000
+const MOST_WAITING: i64 = 2000000000
+const MOST_FILES: i64 = 40
+/// A file that no message came for goes after this long.
+const FORGOTTEN_MS: i64 = 86400000
+
+/// A file on its way, or here and waiting for its message.
+struct Arriving {
+    who: String
+    name: String
+    size: i64 = 0
+    got: i64 = 0
+    path: String = ""
+    at_ms: i64 = 0
+    sent: bool = false
+}
+
+pub struct Inbox {
+    /// `~/.pilot/attachments`; empty takes nothing.
+    dir: String = ""
+    files: Map<String, Arriving> = Map<String, Arriving>.new()
+
+    /// A piece of file `id` of phone `who`, which starts at `at` of its `size` bytes. How much of
+    /// it is here now: a piece that came twice changes nothing, and after one that was lost the
+    /// phone goes on from there.
+    @blocking
+    pub fn put(mut self, who: str, id: str, name: str, size: i64, at: i64, data: [u8], now: i64): Result<i64> {
+        if self.dir.len == 0 {
+            return error("Files aren't kept on this Mac.")
+        }
+        if !is_id(id) || size < 0 || at < 0 {
+            return error("That isn't a file.")
+        }
+        if size > LARGEST {
+            return error("{safe_name(name)} is {attach.size_words(size)}. The most is {attach.size_words(LARGEST)}.")
+        }
+        if self.files.get(id) == None {
+            self.tidy(now)
+            var waiting = size
+            var n = 0
+            for _, f in self.files {
+                if !f.sent {
+                    waiting += f.size
+                    n += 1
+                }
+            }
+            if n >= MOST_FILES || waiting > MOST_WAITING {
+                return error("Too many files are waiting. Send the message first.")
+            }
+            const folder = "{self.dir}/arriving/{id}"
+            _ = fs.create_dir("{self.dir}/arriving")
+            fs.create_dir(folder)?
+            const path = "{folder}/{safe_name(name)}"
+            // Yours only, and nothing that runs.
+            file.open_with(path, file.Options { read: false, write: true, create_new: true, mode: 384 })?.close()
+            self.files[id.copy()] = Arriving { who: who.copy(), name: safe_name(name), size: size, path: path, at_ms: now }
+        }
+        const f = self.files.get(id) ?? return error("That file is gone.")
+        if f.who != who || f.size != size || f.sent {
+            return error("That isn't your file.")
+        }
+        if at != f.got || at + data.len > size {
+            return f.got
+        }
+        const out = file.append(f.path)?
+        const wrote = out.write_bytes(data)
+        out.close()
+        if wrote.is_error() {
+            self.drop_file(who, id)
+            return error("It couldn't be saved: {wrote.err()?.message ?? "the disk may be full"}.")
+        }
+        const got = f.got + data.len
+        self.files[id].got = got
+        self.files[id].at_ms = now
+        if got == size {
+            quarantine(self.files[id].path)
+        }
+        return got
+    }
+
+    /// Lets a file go that isn't sent after all.
+    @blocking
+    pub fn drop_file(mut self, who: str, id: str) {
+        if const f = self.files.get(id) {
+            if f.who == who && !f.sent {
+                _ = self.files.remove(id)
+                _ = file.remove_all("{self.dir}/arriving/{id}")
+            }
+        }
+    }
+
+    /// The paths of the files a message goes with, kept from now on. Asked again (the message
+    /// wasn't taken the first time), the same.
+    @blocking
+    pub fn take(mut self, who: str, ids: [String]): Result<List<String>> {
+        for id in ids {
+            const f = self.files.get(id) ?? return error("A file is no longer there. Attach it again.")
+            if f.who != who || f.got != f.size {
+                return error("{f.name} isn't all here yet.")
+            }
+        }
+        var out: List<String> = []
+        for id in ids {
+            const f = (self.files.get(id) ?? continue).copy()
+            if !f.sent {
+                fs.rename("{self.dir}/arriving/{id}", "{self.dir}/{id}")?
+                self.files[id.copy()].path = "{self.dir}/{id}/{f.name}"
+                self.files[id.copy()].sent = true
+            }
+            out.push(self.files[id.copy()].path.copy())
+        }
+        return out
+    }
+
+    /// Lets go of what no message came for.
+    @blocking
+    fn tidy(mut self, now: i64) {
+        var late: List<String> = []
+        for id, f in self.files {
+            if now - f.at_ms > FORGOTTEN_MS {
+                late.push(id.copy())
+            }
+        }
+        for id in late {
+            const sent = (self.files.get(id) ?? continue).sent
+            _ = self.files.remove(id)
+            if !sent {
+                _ = file.remove_all("{self.dir}/arriving/{id}")
+            }
+        }
+    }
+}
+
+/// Marks a file as one from elsewhere, as a browser's downloads are: macOS then asks before
+/// opening what could run.
+@blocking
+fn quarantine(path: str) {
+    if fs.exists("/usr/bin/xattr") {
+        const now = date.unix_ms() / 1000
+        _ = process.command("/usr/bin/xattr", ["-w", "com.apple.quarantine", "0083;{hex_of(now)};Pilot;", path]).timeout_ms(3000).output_blocking()
+    }
+}
+
+fn hex_of(n: i64): String {
+    const digits = "0123456789abcdef"
+    var out = String.new()
+    var shift = 28
+    while shift >= 0 {
+        const d = (n >> shift) & 15
+        out.push(digits[d..d + 1])
+        shift -= 4
+    }
+    return out
+}
+
+/// The inbox in `dir`, with what an earlier start of Pilot left half done cleared.
+@blocking
+pub fn open_inbox(dir: str): Inbox {
+    if dir.len > 0 {
+        _ = fs.create_dir(dir)
+        _ = file.remove_all("{dir}/arriving")
+    }
+    return Inbox { dir: dir.copy() }
+}
+
+/// A name for a file from the one it has on the phone: the last part of it, with nothing that
+/// means something to a file system or can't be seen, not hidden, and not too long.
+pub fn safe_name(name: str): String {
+    var out = String.new()
+    for c in attach.name_of(name).chars() {
+        const k = c as i64
+        if k < 32 || k == 127 || (k >= 0x200B && k <= 0x200F) || (k >= 0x202A && k <= 0x202E) || (k >= 0x2060 && k <= 0x206F) || c == '/' || c == ':' || c == '\\' {
+            continue
+        }
+        out.push_char(c)
+    }
+    var t = out.trim().copy()
+    while t.starts_with(".") || t.starts_with(" ") {
+        t = t[1..t.len].copy()
+    }
+    // The end is what says its kind.
+    const ext = attach.extension(t)
+    const most = 100
+    if t.len > most {
+        var head = String.new()
+        for c in t.chars() {
+            if head.len > most - 20 {
+                break
+            }
+            head.push_char(c)
+        }
+        t = if ext.len > 0 && ext.len < 12 { "{head.trim()}.{ext}" } else { head.trim().copy() }
+    }
+    return if t.len == 0 { "file".copy() } else { t }
+}
+
+fn is_id(id: str): bool {
+    if id.len != 32 {
+        return false
+    }
+    for b in id.bytes() {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    return true
+}
+
+test "a phone's file lands in Pilot's folder whole, under a safe name, and only its own phone sends it" {
+    const dir = file.temp_dir("pilot-inbox-") ?? panic("no folder")
+    var b = open_inbox("{dir}/in")
+    const id = "0123456789abcdef0123456789abcdef"
+    assert b.put("ana", id, "../../.zshrc", 6, 0, [1, 2, 3], 1000).ok() == Some(3)
+    // Not whole yet; the same piece again, one too far on, and one that would make it too long.
+    assert b.take("ana", [id.copy()]).is_error()
+    assert b.put("ana", id, "x", 6, 0, [1, 2, 3], 1000).ok() == Some(3) && b.put("ana", id, "x", 6, 5, [9], 1000).ok() == Some(3)
+    assert b.put("ana", id, "x", 6, 3, [4, 5, 6, 7], 1000).ok() == Some(3)
+    // Another phone can't add to it, take it or drop it.
+    assert b.put("ben", id, "x", 6, 3, [4, 5, 6], 1000).is_error() && b.take("ben", [id.copy()]).is_error()
+    b.drop_file("ben", id)
+    assert b.put("ana", id, "x", 6, 3, [4, 5, 6], 1000).ok() == Some(6)
+    const path = (b.take("ana", [id.copy()]).ok() ?? panic("not taken"))[0].copy()
+    assert path == "{dir}/in/{id}/zshrc" && fs.read_bytes(path).ok() == Some([1, 2, 3, 4, 5, 6])
+    assert (file.info(path).ok() ?? panic("no file")).mode & 511 == 384
+    // The message wasn't taken the first time: the same file again. Nothing is added to it now.
+    assert b.take("ana", [id.copy()]).ok() == Some([path.copy()]) && b.put("ana", id, "x", 6, 6, [], 1000).is_error()
+    b.drop_file("ana", id)
+    assert fs.exists(path)
+    for bad in ["", "../x", "0123456789ABCDEF0123456789abcdef", "0123456789abcdef0123456789abcde/"] {
+        assert b.put("ana", bad, "x", 1, 0, [1], 1000).is_error()
+    }
+    assert b.put("ana", "1123456789abcdef0123456789abcdef", "x", LARGEST + 1, 0, [1], 1000).is_error()
+    // An empty file is a file; one left behind goes after a day, and at the next start.
+    const empty = "2123456789abcdef0123456789abcdef"
+    assert b.put("ana", empty, "empty.txt", 0, 0, [], 1000).ok() == Some(0) && fs.exists("{dir}/in/arriving/{empty}/empty.txt")
+    assert b.put("ana", "3123456789abcdef0123456789abcdef", "late.txt", 1, 0, [1], 1001 + FORGOTTEN_MS).is_ok()
+    assert !fs.exists("{dir}/in/arriving/{empty}") && b.take("ana", [empty.copy()]).is_error()
+    _ = open_inbox("{dir}/in")
+    assert !fs.exists("{dir}/in/arriving") && fs.exists(path)
+    _ = file.remove_all(dir)
+}
+
+test "a file's name keeps what it says and loses what it could do" {
+    assert safe_name("IMG 2041.HEIC") == "IMG 2041.HEIC" && safe_name("a/b/c.txt") == "c.txt" && safe_name("..") == "file" && safe_name("") == "file"
+    assert safe_name("in\u{202e}voice\n:exe.pdf") == "invoiceexe.pdf" && safe_name("...hidden") == "hidden"
+    var long = String.new()
+    for _ in 0..200 {
+        long.push("é")
+    }
+    const n = safe_name("{long}.jpeg")
+    assert n.len < 110 && n.ends_with("é.jpeg")
+    assert hex_of(1700000000) == "6553f100"
+}
