@@ -226,6 +226,7 @@ function shell() {
         h('div', { class: 'head-mid' }, h('h1'), h('p', { class: 'state', role: 'status' })),
         h('div', { class: 'head-end' })),
       h('div', { class: 'away', role: 'alert', hidden: true }),
+      h('button', { type: 'button', class: 'elsewhere', hidden: true, onclick: () => goTo(live().chat) }),
       h('main', { class: 'log', tabIndex: -1, onscroll: scrolled }, h('div', { class: 'older' }), h('div', { class: 'msgs' }), h('div', { class: 'live' })),
       h('button', { type: 'button', class: 'round to-end', 'aria-label': 'To the newest message', hidden: true, onclick: () => toEnd(true) }, icon('down')),
       composer()));
@@ -245,6 +246,10 @@ function drawHead() {
   name.textContent = title(S.chat) || 'Pilot';
   let words = S.up ? (l.busy ? (here ? phaseWords(l) : `Working in ${title(l.chat)}`) : `On ${S.mac}`) : 'Not reachable';
   state.replaceChildren(h('i', { class: `dot ${!S.up ? 'off' : l.asking ? 'ask' : l.busy ? 'busy' : ''}` }), words);
+  const wants = l.asking && !here;
+  $('.elsewhere').hidden = !wants;
+  if (wants) $('.elsewhere').textContent = `Pilot asks something in ${title(l.chat)}`;
+  document.title = l.asking ? 'Pilot needs your answer' : l.busy ? 'Pilot is working' : 'Pilot';
   const hex = c?.color || '#c8643f';
   document.documentElement.style.setProperty('--tint', hex);
   document.documentElement.style.setProperty('--on-tint', inkOn(hex));
@@ -381,6 +386,9 @@ function turn(e, newest) {
 const said = (e) => h('div', { class: 'you' }, e.said);
 const under = () => null;
 
+/** The question that is up and its card, kept while it is, so that a tap isn't lost to a redraw. */
+let asked = null;
+
 /** What Pilot is doing now, at the end of its chat, until the message it becomes arrives. */
 function drawLive() {
   const box = $('.live');
@@ -396,7 +404,7 @@ function drawLive() {
   if (here && l.reply) kids.push(h('div', { class: 'pilot' }, markdown(l.reply, copy)));
   else if (here && !l.busy && l.result) kids.push(h('div', { class: 'pilot bad' }, markdown(l.result, copy)));
   else if (!l.asking) kids.push(h('div', { class: 'thinking' }, h('i'), h('i'), h('i'), h('span', {}, l.thought ? lastWords(l.thought) : l.phase === 'Working' ? '' : l.looking || '')));
-  if (here && l.asking) kids.push(asking(l));
+  if (here && l.asking) kids.push(asked && asked.n === l.ask ? asked.card : (asked = { n: l.ask, card: asking(l) }).card);
   box.replaceChildren(h('article', { class: 'turn' }, kids));
   if (!stay) toEnd();
 }
@@ -410,8 +418,16 @@ function steps(list) {
     open.map((s) => h('li', { class: s.mark }, h('i', { class: 'mark', role: 'img', 'aria-label': { doing: 'Now', did: 'Done', missed: "Didn't work" }[s.mark] }, s.mark === 'did' ? icon('check', 12) : s.mark === 'missed' ? icon('x', 12) : null), h('div', {}, s.text, s.output ? h('details', {}, h('summary', {}, 'What it printed'), h('pre', {}, s.output)) : null))));
 }
 
+/** Pilot's question, and the two answers. They name the question, so that one that has just
+ *  changed on the Mac isn't answered by a tap meant for the one before. */
 function asking(l) {
-  return h('div', { class: 'ask', role: 'alertdialog', 'aria-label': 'Pilot asks' }, h('p', {}, l.asking), h('small', {}, 'Answer this on your Mac.'));
+  const card = h('div', { class: 'question', role: 'group', 'aria-label': 'Pilot asks' }, h('p', { role: 'alert' }, l.asking),
+    h('div', { class: 'question-row' }, button('Do It', () => reply(true)), button("Don't", () => reply(false), 'plain')));
+  const reply = async (yes) => {
+    for (const b of card.querySelectorAll('button')) b.disabled = true;
+    if (await act({ kind: 'answer', n: l.ask, yes }) === null) for (const b of card.querySelectorAll('button')) b.disabled = false;
+  };
+  return card;
 }
 
 // ---- The box to write in.

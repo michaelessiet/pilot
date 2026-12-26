@@ -26,7 +26,8 @@ Most useful:
 - a way to make Pilot answer a macOS prompt, run as root or change permissions
 - a secret that ends up in a file, the log, a prompt or on the screen
 - a way into the phone page for a device that wasn't added, a way to add one without Touch ID on the Mac and the QR
-  code, or to read, change or repeat what is said through it
+  code, to read, change or repeat what is said through it, or to have a yes count for another
+  question than the one it was given to
 - a way for another program or user on the Mac to drive Pilot that it doesn't have already
 
 Already known, and welcome as ordinary issues or pull requests: another command line that `pilot/guard.uni` misses.
@@ -36,8 +37,8 @@ Already known, and welcome as ordinary issues or pull requests: another command 
 - `api_key` and `brave_key` in `settings.toml` are kept as plain text. Connector tokens and a Claude
   API key are kept in the login keychain.
 - The phone page (off by default) can be reached from outside your home, through Tailscale, by the devices you
-  added. What is said through it is sealed end to end, apart from the https connection. Questions are answered on the
-  Mac only. [docs/phone.md](docs/phone.md) says how it works and what it can't promise.
+  added. What is said through it is sealed end to end, apart from the https connection. An added phone can answer
+  Pilot's questions with a yes, so whoever holds it unlocked can too. [docs/phone.md](docs/phone.md) says how it works and what it can't promise.
 - The voice kit and the models are downloaded over HTTPS. The kit's version is pinned, but its files aren't checked
   against a hash.
 - The hardened runtime is off, because Pilot loads a library that it downloads. That also means macOS doesn't stop
