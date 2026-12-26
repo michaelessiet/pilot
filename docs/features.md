@@ -299,6 +299,11 @@ for what you use. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
 - **The planner only writes the plan**, as with Claude and Codex: it is given no tools.
 - **Thinking** follows Pilot's own setting, at the nearest level the model has. A model that always
   thinks gets its least when it is off.
+- A model that thinks has room for about 16,000 tokens a reply, thoughts included, and is asked
+  once more with twice that when it used all of it thinking. You are charged for both.
+- Some models turn to their own way of calling tools in a long task (`<invoke name="run">`, with
+  DeepSeek's marks or without). Such a call is read as the plan line it stands for, and asks first
+  just as that line does. One that is only quoted, or cut short, isn't run.
 - Claude's models, through OpenRouter, are asked to cache Pilot's instructions, which costs less
   from the second request on.
 - A model that reads less than 24,000 tokens isn't listed: Pilot's instructions, a screen and the
@@ -306,8 +311,9 @@ for what you use. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
 - `openrouter_url` and `together_url` in `settings.toml` are for an address of theirs for one region,
   such as `https://eu.openrouter.ai/api/v1`. Your key goes there, so it has to be https.
 
-Tested with a stand-in for both services, written from their documentation. No real key, account or
-model has been tried yet, so how well any of these models plans is unknown.
+Tested with a stand-in for both services, written from their documentation. Together AI has also
+answered with a real key; OpenRouter hasn't been tried with one. How well these models plan hasn't
+been measured.
 
 ## App skills
 

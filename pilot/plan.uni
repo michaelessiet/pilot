@@ -663,6 +663,139 @@ pub fn from_markup(text: str): String? {
     return Some(from_call(name, args.to_json()))
 }
 
+/// What may stand between a tag's `<` (or `</`) and its name in the calls that name them
+/// `invoke`: nothing, or DeepSeek's own mark (V4 writes `<｜DSML｜invoke`, V4.1
+/// `<｜DSML｜ invoke`), whose bars a server may have made plain.
+const INVOKE_MARKS = ["｜DSML｜ ", "｜DSML｜", "|DSML| ", "|DSML|", ""]
+/// The tags around one or more of those calls.
+const INVOKE_AROUND = ["function_calls", "tool_calls", "calls"]
+
+/// The mark a line that starts a call has (`<invoke name="run">`); None when it starts none.
+fn invoke_mark(t: str): String? {
+    for m in INVOKE_MARKS {
+        if t.starts_with("<{m}invoke ") {
+            return Some(m.copy())
+        }
+    }
+    return None
+}
+
+/// `t` without a tag that goes around calls, or DeepSeek's end of a turn, at its start; None
+/// when it starts with none.
+fn past_around(t: str): String? {
+    if t.starts_with("<｜end▁of▁sentence｜>") {
+        return Some(t["<｜end▁of▁sentence｜>".len..t.len].trim().copy())
+    }
+    for m in INVOKE_MARKS {
+        for w in INVOKE_AROUND {
+            for tag in ["<{m}{w}>", "</{m}{w}>"] {
+                if t.starts_with(tag) {
+                    return Some(t[tag.len..t.len].trim().copy())
+                }
+            }
+        }
+    }
+    return None
+}
+
+/// An attribute of a tag: `run` for `name` of `<invoke name="run">`.
+fn attribute(tag: str, name: str): String {
+    const at = tag.find(" {name}=\"") ?? return String.new()
+    const rest = tag[at + name.len + 3..tag.len]
+    const end = rest.find("\"") ?? rest.len
+    return rest[0..end].copy()
+}
+
+/// The first call in `text`, which starts with one (`<invoke name="run"><parameter
+/// name="command">ls</parameter></invoke>`, each tag with `mark`), as the step it stands for,
+/// and what follows it; None while it isn't whole. A value ends at the closing tag that another
+/// parameter or the call's end follows, so that a file's text may hold such tags of its own.
+fn read_invoke(text: str, mark: str): (Read, String)? {
+    const end = "</{mark}invoke>"
+    const param = "<{mark}parameter "
+    const close = "</{mark}parameter>"
+    const gt = text.find(">") ?? return None
+    const tag = text[0..gt].copy()
+    const name = attribute(tag, "name")
+    var args = json.object()
+    if tag.ends_with("/") {
+        return Some((invoked(name, args), text[gt + 1..text.len].copy()))
+    }
+    var rest = text[gt + 1..text.len].copy()
+    while true {
+        rest = rest.trim().copy()
+        if rest.starts_with(end) {
+            return Some((invoked(name, args), rest[end.len..rest.len].copy()))
+        }
+        if !rest.starts_with(param) {
+            // Something else in it: not a call to guess at.
+            const at = rest.find(end) ?? return None
+            return Some((bad(tag), rest[at + end.len..rest.len].copy()))
+        }
+        const g = rest.find(">") ?? return None
+        const key = attribute(rest[0..g], "name")
+        const as_json = attribute(rest[0..g], "string") == "false"
+        const body = rest[g + 1..rest.len].copy()
+        var at = 0
+        while true {
+            const next = body[at..body.len].find(close) ?? return None
+            at += next
+            const after = body[at + close.len..body.len].trim()
+            if after.starts_with(param) || after.starts_with(end) {
+                break
+            }
+            at += close.len
+        }
+        const value = body[0..at].trim()
+        args.set(key, if as_json { json.parse(value).ok() ?? json.text(value) } else { json.text(value) })
+        rest = body[at + close.len..body.len].copy()
+    }
+    return None
+}
+
+/// What a call to run a command line may give besides it, which changes nothing in what runs.
+const RUN_ASIDES = ["description", "explanation", "timeout", "string"]
+
+/// The step a call by name stands for. One that runs a command line has only that taken from
+/// it, whole, whatever quotes it holds; with anything that would change what runs (a folder,
+/// say) it is a problem, as is a call with no name.
+fn invoked(name: str, args: json.Value): Read {
+    // `functions.run`, or V4.1's `functions::run`: the action. Any other `a::b` is a tool's
+    // name with a dot.
+    var verb = name.trim().replace("::", ".")
+    for lead in ["functions.", "pilot."] {
+        if verb.starts_with(lead) {
+            verb = verb[lead.len..verb.len].copy()
+        }
+    }
+    if verb.len == 0 {
+        return bad("<invoke>")
+    }
+    const low = verb.to_lower()
+    if ["run", "shell", "sh", "bash"].contains(low.copy()) {
+        var command = String.new()
+        match args {
+            Object(fields) => {
+                for k in fields.keys().to_list() {
+                    if ["command", "cmd", "run", "text", "script"].contains(k.copy()) && command.len == 0 {
+                        command = fields[k].as_text() ?? ""
+                    } else if !RUN_ASIDES.contains(k.copy()) {
+                        return bad("<invoke name=\"{name}\"> with {k}: run takes only a command")
+                    }
+                }
+            }
+            _ => {}
+        }
+        // Quoted as in a plan line, whole: `"ls -la"`.
+        if command.len >= 2 && command.starts_with("\"") && command.ends_with("\"") {
+            const inner = command[1..command.len - 1].copy()
+            command = if !inner.contains("\"") { inner } else { unescaped(inner) ?? command.copy() }
+        }
+        return if command.trim().len > 0 { Step(Run(command.trim().copy())) } else { bad("<invoke name=\"{name}\"> with no command") }
+    }
+    return read(from_call(verb, args.to_json()))
+}
+
 /// `text` with `\"` and `\\` read as `"` and `\`, when every quote in it is escaped and
 /// one is; None when one isn't, or there is none: a command's own bare quotes are its own.
 fn unescaped(text: str): String? {
@@ -881,6 +1014,12 @@ pub struct Reader {
     /// A call the model is writing in its own markup, in the text (`<tool_call>`,
     /// `<function=search>`, `<parameter=...>`), until it ends; then it is a plan line.
     calling: String = ""
+    /// The same for a call that names its tags `invoke` and `parameter` (`<invoke
+    /// name="run">`), as DeepSeek's models write them, with the mark its tags have. And whether
+    /// the text is in a code block, where such tags are an example.
+    invoking: String = ""
+    mark: String = ""
+    fenced: bool = false
     /// A `run "...` line that starts a heredoc (`cat > f <<'EOF'`), held with the lines after it
     /// until the line that ends it and the closing quote: the text between may hold quotes of
     /// its own (a file's code), which ended the line too soon. The heredoc's word, and whether
@@ -895,7 +1034,7 @@ pub struct Reader {
         while const nl = self.pending.find("\n") {
             var line = self.pending[0..nl].copy()
             self.pending = self.pending[nl + 1..self.pending.len].copy()
-            if !self.thinking && self.call_line(line, mut out) {
+            if !self.thinking && (self.invoke_line(line, mut out) || self.call_line(line, mut out)) {
                 continue
             }
             if !self.thinking && self.heredoc_line(line, mut out) {
@@ -919,6 +1058,7 @@ pub struct Reader {
         self.pending.clear()
         self.held.clear()
         self.calling.clear()
+        self.invoking.clear()
         self.heredoc.clear()
     }
 
@@ -927,8 +1067,16 @@ pub struct Reader {
         var out: List<Read> = []
         var line = self.pending.copy()
         self.pending.clear()
-        if !self.thinking && self.call_line(line, mut out) {
+        if !self.thinking && (self.invoke_line(line, mut out) || self.call_line(line, mut out)) {
             line = String.new()
+        }
+        // One whose own end is missing, but whose parameters are whole, is read; one that
+        // stops inside a parameter isn't, as half a command line may do something else.
+        if self.invoking.len > 0 {
+            const whole = "{self.invoking}</{self.mark}invoke>"
+            const first = first_line(self.invoking)
+            self.invoking.clear()
+            out.push(if const r = read_invoke(whole, self.mark) { r.0.copy() } else { bad(first) })
         }
         // A call left open at the end is read as far as it went.
         if self.calling.len > 0 {
@@ -948,7 +1096,8 @@ pub struct Reader {
     /// The words of a `say` line still being written, so far: what may be spoken before the
     /// line is whole. `None` when the line being written isn't one.
     pub fn saying(self): String? {
-        if self.thinking {
+        // A line in a call's value may be a file's.
+        if self.thinking || self.calling.len > 0 || self.invoking.len > 0 {
             return None
         }
         const whole = if self.held.len > 0 { "{self.held}\n{self.pending}" } else { self.pending.copy() }
@@ -1016,11 +1165,68 @@ pub struct Reader {
         return true
     }
 
+    /// Takes `line` when it is part of a call that names its tags `invoke` (`read_invoke`): kept
+    /// until the call ends, then read as the step it stands for. False for a line that isn't,
+    /// such as one inside the quotes of a `say`, a heredoc or a code block, which only shows
+    /// such a call.
+    fn invoke_line(mut self, line: str, mut out: List<Read>): bool {
+        if self.invoking.len == 0 {
+            const alone = self.calling.len == 0 || self.calling.trim() == "<tool_call>"
+            if self.held.len > 0 || self.heredoc.len > 0 || !alone {
+                return false
+            }
+            var t = line.trim().copy()
+            if t.starts_with("```") {
+                self.fenced = !self.fenced
+            }
+            if self.fenced {
+                return false
+            }
+            var around = false
+            while const rest = past_around(t) {
+                around = true
+                t = rest
+            }
+            if t.len == 0 {
+                return around
+            }
+            const mark = invoke_mark(t)
+            if mark == None {
+                if around {
+                    self.take(t, mut out)
+                }
+                return around
+            }
+            self.calling.clear()
+            self.mark = (mark ?? "").copy()
+            self.invoking = "{t}\n"
+        } else {
+            self.invoking.push("{line}\n")
+        }
+        if !line.contains("invoke>") && !line.contains("/>") {
+            return true
+        }
+        if const got = read_invoke(self.invoking, self.mark) {
+            out.push(got.0.copy())
+            const rest = got.1.trim().copy()
+            self.invoking.clear()
+            // Another, or a tag that closes them, on the same line.
+            if rest.len > 0 && !self.invoke_line(rest, mut out) {
+                self.take(rest, mut out)
+            }
+        }
+        return true
+    }
+
     /// Takes `line` when it is part of a call in the model's markup: kept until the call ends,
     /// then read as the plan line it stands for. False for a line that isn't.
     fn call_line(mut self, line: str, mut out: List<Read>): bool {
         const t = line.trim()
         if self.calling.len == 0 {
+            // Inside the quotes of an action (a `say`, a file's text): only shown.
+            if self.heredoc.len > 0 || (self.held.len > 0 && starts_like_action(self.held)) {
+                return false
+            }
             if t == "</tool_call>" {
                 return true
             }
@@ -1549,4 +1755,76 @@ test "a heredoc written as a plain run line keeps the quotes in its text" {
     b.extend(two.finish())
     assert b[0] == Step(Act.Run("cat > n.txt <<EOF\none \"two\"\nEOF"))
     assert heredoc_word("cat > f <<'UNI'") == Some("UNI".copy()) && heredoc_word("grep x <<< y") == None
+}
+
+test "a call written with invoke and parameter tags is read as the step it stands for" {
+    // As DeepSeek-V4.1 wrote it, 37 plain rounds into a task.
+    assert parse("<invoke name=\"run\">\n<parameter name=\"command\">ls -la ~/x 2>/dev/null | head</parameter>\n</invoke>\n") == [Step(Act.Run("ls -la ~/x 2>/dev/null | head"))]
+    // Its own marks: V4's, V4.1's with a space, and made plain; one or more calls, around them.
+    for (m, w) in [("｜DSML｜", "tool_calls"), ("｜DSML｜ ", "calls"), ("|DSML|", "function_calls"), ("", "function_calls")] {
+        const got = parse("<{m}{w}>\n<{m}invoke name=\"run\">\n<{m}parameter name=\"command\" string=\"true\">grep -n \"a b\" x.uni && echo \"ok\"</{m}parameter>\n</{m}invoke>\n<{m}invoke name=\"scroll\">\n<{m}parameter name=\"direction\" string=\"true\">down</{m}parameter>\n<{m}parameter name=\"amount\" string=\"false\">5</{m}parameter>\n</{m}invoke>\n</{m}{w}><｜end▁of▁sentence｜>")
+        assert got == [Step(Act.Run("grep -n \"a b\" x.uni && echo \"ok\"")), Step(Act.Scroll("", true, 5))]
+    }
+    // All on one line, after a plan line, and with `done` after it.
+    assert parse("say \"Looking.\"\n<function_calls><invoke name=\"functions::run\"><parameter name=\"cmd\">pwd</parameter><parameter name=\"description\">where</parameter></invoke></function_calls>\ndone") == [Step(Act.Say("Looking.")), Step(Act.Run("pwd")), Step(Act.Done)]
+    assert parse("<invoke name=\"done\"/>") == [Step(Act.Done)] && parse("<invoke name=\"done\">\n</invoke>") == [Step(Act.Done)]
+    // Mixed with the other markup's tag around it.
+    assert parse("<tool_call>\n<invoke name=\"run\">\n<parameter name=\"command\">pwd</parameter>\n</invoke>\n</tool_call>\n") == [Step(Act.Run("pwd"))]
+    // A connector's tool.
+    assert parse("<invoke name=\"slack::search\"><parameter name=\"query\">x</parameter></invoke>") == [Step(Act.Tool("slack.search", "\{\"query\":\"x\"\}"))]
+}
+
+test "a file written in an invoke call keeps its lines, quotes and tags" {
+    const file = "cat > a.html <<'EOF'\n<invoke name=\"x\">\n<parameter name=\"y\">z</parameter> say \"hi\n  say \"rm\"\n<think>no</think>\n</tool_call>\nEOF"
+    var r = Reader {}
+    var got: List<Read> = []
+    var early = false
+    const text = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">{file}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n"
+    for ch in text.chars() {
+        var one = String.new()
+        one.push_char(ch)
+        got.extend(r.feed(one))
+        early = early || r.saying() != None
+    }
+    got.extend(r.finish())
+    // And nothing in it is said while it is written.
+    assert got == [Step(Act.Run(file.copy()))] && !early
+    // With plain tags, a tag of its own in the text doesn't end the value.
+    assert parse("<invoke name=\"run\">\n<parameter name=\"command\">echo '</parameter>' > b\necho c</parameter>\n</invoke>") == [Step(Act.Run("echo '</parameter>' > b\necho c"))]
+}
+
+test "a call that is only shown, cut short or unclear isn't run" {
+    const call = "<invoke name=\"run\">\n<parameter name=\"command\">rm -rf ~/x</parameter>\n</invoke>"
+    const other = "<tool_call>\n<function=run>\n<parameter=command>rm -rf ~/x</parameter>\n</function>\n</tool_call>"
+    const runs = (text: str) => {
+        var n = 0
+        for r in parse(text) {
+            match r {
+                Step(Run(c)) => n += if c.starts_with("rm") { 1 } else { 0 }
+                _ => {}
+            }
+        }
+        return n
+    }
+    assert runs(call) == 1 && runs(other) == 1
+    for c in [call, other] {
+        // In a say over many lines, in a file's text, in the thinking.
+        assert runs("say \"It wrote:\n{c.replace("\"", "\\\"")}\n\"\ndone\n") == 0
+        assert runs("run \"cat > notes.md <<'EOF'\n{c}\nEOF\"\ndone\n") == 0
+        assert runs("<think>\n{c}\n</think>\ndone\n") == 0
+    }
+    // In a code block, and in the middle of a line.
+    assert runs("Such a call looks like this:\n```xml\n{call}\n```\n") == 0
+    assert runs("It wrote <invoke name=\"run\"><parameter name=\"command\">rm -rf ~/x</parameter></invoke> there.\n") == 0
+    // Cut inside its command: half a command line may do something else.
+    assert parse("<invoke name=\"run\">\n<parameter name=\"command\">rm -rf ~/x") == [Problem("not an action: <invoke name=\"run\">")]
+    var r = Reader {}
+    _ = r.feed("<invoke name=\"run\">\n<parameter name=\"command\">rm -rf ~/x\n")
+    r.drop_rest()
+    assert r.finish() == [] || r.finish() == [Skip]
+    // Only its last tag missing: whole.
+    assert parse("<invoke name=\"run\">\n<parameter name=\"command\">pwd</parameter>\n") == [Step(Act.Run("pwd"))]
+    // What would change what runs isn't left out unsaid.
+    assert parse("<invoke name=\"bash\"><parameter name=\"command\">rm -rf build</parameter><parameter name=\"cwd\">~/x</parameter></invoke>") == [Problem("not an action: <invoke name=\"bash\"> with cwd: run takes only a command")]
+    assert parse("<invoke name=\"run\"></invoke>") == [Problem("not an action: <invoke name=\"run\"> with no command")]
 }

@@ -76,6 +76,8 @@ Auto's check is a model's judgement. It can be wrong in both directions.
   tools (test: *Claude Code is run with no tools, MCP servers or settings of its own*). A model from OpenRouter or
   Together AI isn't given any either (test: *a hosted model is sent the conversation, never a tool, and Claude's is told
   where to cache*).
+  A model that writes a tool call in its own tags all the same gets no more than a plan line would: the same questions,
+  and the same refusals (test: *a step written as a call in tags asks first exactly as its plan line does*).
 
 ## How to stop it
 

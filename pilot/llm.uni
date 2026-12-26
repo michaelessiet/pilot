@@ -146,6 +146,16 @@ pub struct Lm implements Brain {
     /// (a file's text in a heredoc doesn't fit in 600 tokens, and thinking first used all of
     /// them, which left an empty reply), back to 1 once one fits in 1 (`room_after`).
     room: i64 = 1
+    /// The most a reply may take however often it is cut, for a service that refuses more than
+    /// the model reads or charges for all of it; 0 for `MOST_ROOM` alone.
+    pub most_tokens: i64 = 0
+    /// How the reply being written goes, for the log (`how_ended`): why the server says it ended,
+    /// how often it was asked for (again with more room), what the tries before it thought,
+    /// and the calls it made apart from its text.
+    finish: String = ""
+    tries: i64 = 1
+    thought_before: i64 = 0
+    called: List<String> = []
     /// The reply being written was cut at its length limit; and what it was asked with, to ask
     /// again with more room when nothing came of it but thinking.
     pub cut_at_limit: bool = false
@@ -282,7 +292,7 @@ pub struct Lm implements Brain {
         if self.top_p > 0.0 && self.top_p < 1.0 {
             b.set("top_p", json.number(self.top_p))
         }
-        b.set("max_tokens", json.int(self.max_tokens * self.room))
+        b.set("max_tokens", json.int(self.limit()))
         if self.no_thinking_fields {
             // Refused once: left out.
         } else if const fields = self.thinking_fields {
@@ -303,6 +313,12 @@ pub struct Lm implements Brain {
             b.set("reasoning_effort", json.text(if self.thinks() { self.reasoning } else { "none" }))
         }
         return b.to_json()
+    }
+
+    /// The most tokens the next reply may take.
+    fn limit(self): i64 {
+        const n = self.max_tokens * self.room
+        return if self.most_tokens > 0 && n > self.most_tokens { self.most_tokens } else { n }
     }
 
     /// Whether the model is asked to think at all.
@@ -372,6 +388,10 @@ pub struct Lm implements Brain {
         self.sent_count = messages.len
         self.served = -1
         self.cut_at_limit = false
+        self.finish.clear()
+        self.tries = 1
+        self.thought_before = 0
+        self.called.clear()
         self.asked.clear()
         for m in messages {
             self.asked.push(m.copy())
@@ -475,8 +495,11 @@ pub struct Lm implements Brain {
             if const err = v.get("error").get("message").as_text() {
                 return error("the model's server: {err}")
             }
-            if (v.get("choices").at(0).get("finish_reason").as_text() ?? "") == "length" {
-                self.cut_at_limit = true
+            if const why = v.get("choices").at(0).get("finish_reason").as_text() {
+                self.finish = why.copy()
+                if why == "length" {
+                    self.cut_at_limit = true
+                }
             }
             const delta = v.get("choices").at(0).get("delta")
             var thinking = false
@@ -514,11 +537,16 @@ pub struct Lm implements Brain {
         // asked again at once with it, rather than coming back empty.
         // A warm-up asks for one token (`warm_now`): cut there, it is done, not asked again.
         // It was asked again with 4 and 16, three requests where one was meant.
-        if self.cut_at_limit && self.room < MOST_ROOM && self.max_tokens > 1 {
+        const more = self.most_tokens == 0 || self.limit() < self.most_tokens
+        if self.cut_at_limit && self.room < MOST_ROOM && self.max_tokens > 1 && more {
             self.room = self.room * 4
             if self.pieces == 0 && self.call_names.len == 0 && self.served < 0 && !self.native() {
                 const again = self.asked.copy()
+                const tries = self.tries + 1
+                const thought = self.thought_before + self.thought.len
                 self.start(again, self.asked_quick)?
+                self.tries = tries
+                self.thought_before = thought
                 self.stats = "the reply was cut at the length limit, asked again with more room"
                 return ""
             }
@@ -528,11 +556,14 @@ pub struct Lm implements Brain {
         if self.cut_at_limit && self.pieces > 0 {
             // Its last line is unfinished: the agent drops it (`agent.CUT_AT_LIMIT`).
             self.stats = agent.CUT_AT_LIMIT.copy()
+        } else if self.cut_at_limit && self.max_tokens > 1 && self.call_names.len == 0 {
+            self.stats = agent.ONLY_THOUGHT.copy()
         }
         if self.call_names.len > 0 {
             var lines = String.new()
             for (i, name) in self.call_names.iter().enumerate() {
                 if name.trim().len > 0 {
+                    self.called.push(name.trim().copy())
                     lines.push("{plan.from_call(name, self.call_args[i])}\n")
                 }
             }
@@ -647,6 +678,23 @@ pub struct Lm implements Brain {
 
     pub fn thought_so_far(self): String {
         return self.thought.copy()
+    }
+
+    pub fn how_ended(self): String {
+        if self.served >= 0 || self.asked_ms == 0 || self.native() {
+            return String.new()
+        }
+        // Stopped by the agent, which had read what it needed (`done`, a step gone wrong).
+        var out = if self.finish.len > 0 { "ended: {self.finish}" } else { "not read to its end".copy() }
+        const thought = self.thought_before + self.thought.len
+        out.push(", {thought} characters of thinking, {self.pieces} pieces written, at most {self.limit()} tokens")
+        if self.tries > 1 {
+            out.push(", asked {self.tries} times")
+        }
+        if self.called.len > 0 {
+            out.push(", called apart from the text: {self.called.join(", ")}")
+        }
+        return out
     }
 
     pub fn stats(self): String {

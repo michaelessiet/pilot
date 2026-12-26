@@ -34,9 +34,14 @@ import pilot.secrets
 /// the reply don't fit in less. A model the service says reads less isn't listed.
 pub const LEAST_CONTEXT: i64 = 24000
 
-/// The least room for a reply of a model that thinks: its thoughts count towards the same limit
-/// as the plan, and OpenRouter gives Claude's at least 1,024 of it.
-const THINKING_ROOM: i64 = 4096
+/// The room for a reply of a model that thinks, in tokens: its thoughts count towards the same
+/// limit as the plan, and only what is used is charged. With 4,096, a model 38 rounds into a
+/// task most likely thought until it was cut, twice, and wrote nothing.
+const THINKING_ROOM: i64 = 16384
+
+/// The most a reply may take when that was too little: asked once more with it, and no more, as
+/// each try is charged. Never over half of what the model reads, which a service refuses.
+const MOST_ROOM: i64 = 32768
 
 /// How long the key check and the list may take, each request.
 const LOOK_MS: i64 = 15000
@@ -519,6 +524,7 @@ pub struct Hosted implements Brain {
     /// The planner for a model at an address, with a key.
     pub fn with(m: Model, base: str, key: str, reasoning: str): Hosted {
         const thinks = m.thinks && (m.always_thinks || reasoning != "off")
+        const most = if m.context > 0 && m.context / 2 < MOST_ROOM { m.context / 2 } else { MOST_ROOM }
         return Hosted {
             id: m.provider.copy(),
             key: key.copy(),
@@ -530,6 +536,7 @@ pub struct Hosted implements Brain {
                 api_key: key.copy(),
                 reasoning: reasoning.copy(),
                 max_tokens: if thinks { THINKING_ROOM } else { 0 },
+                most_tokens: most,
                 thinking_fields: Some(thinking_fields(m, reasoning)),
                 cache_system: m.provider == providers.OPENROUTER && m.id.contains("anthropic/"),
             },
@@ -603,6 +610,10 @@ pub struct Hosted implements Brain {
     pub fn warm(mut self, messages: [Message]) {}
 
     pub fn prefetch(mut self, messages: [Message]) {}
+
+    pub fn how_ended(self): String {
+        return self.lm.how_ended()
+    }
 
     pub fn stats(self): String {
         return self.lm.stats()
@@ -757,6 +768,27 @@ test "a plan streams from a hosted model, thinking and keep-alives left out of i
     const broken = all_of(mut h).err()
     assert (broken?.message ?? "") == "OpenRouter: Provider disconnected."
     t.wait()
+}
+
+test "a model that only thinks is asked once more with more room, and the log says how it ended" {
+    const server = http.listen(0, host: "127.0.0.1").ok() ?? return
+    const asked = Channel<String>.new()
+    const thinking = "data: \{\"choices\":[\{\"delta\":\{\"reasoning\":\"Hmm, secret.\"\},\"finish_reason\":\"length\"\}]\}\n\ndata: [DONE]\n\n"
+    const seen = asked
+    const answers: List<http.Response> = [http.respond(200, thinking, content_type: "text/event-stream"), http.respond(200, thinking, content_type: "text/event-stream"), http.respond(200, "data: \{\"choices\":[\{\"delta\":\{\"content\":\"done\\n\"\},\"finish_reason\":\"stop\"\}]\}\n\ndata: [DONE]\n\n", content_type: "text/event-stream")]
+    const base = "http://127.0.0.1:{server.port()}/v1"
+    const t = spawn(() => stand_in(server.copy(), answers.copy(), seen))
+    var h = Hosted.with(Model { provider: "together", id: "m/x", thinks: true, context: 1000000 }, base, "test-key-1", "low")
+    const msgs = [Message { role: "user", content: "Command: open Mail" }]
+    assert h.start(msgs, false).is_ok()
+    assert all_of(mut h).ok() == Some("") && h.stats().contains(agent.ONLY_THOUGHT)
+    assert h.how_ended() == "ended: length, 24 characters of thinking, 0 pieces written, at most {MOST_ROOM} tokens, asked 2 times"
+    assert h.start(msgs, false).is_ok() && all_of(mut h).ok() == Some("done\n")
+    assert h.how_ended().starts_with("ended: stop, 0 characters of thinking, 1 pieces written")
+    t.wait()
+    assert (asked.try_receive() ?? "").contains("\"max_tokens\":{THINKING_ROOM},") && (asked.try_receive() ?? "").contains("\"max_tokens\":{MOST_ROOM},")
+    // Never more than half of what a small model reads.
+    assert Hosted.with(Model { provider: "together", id: "m/x", thinks: true, context: 24000 }, "https://x/v1", "k", "low").lm.body(msgs, false).contains("\"max_tokens\":12000,")
 }
 
 test "a key is checked with its service, and the list read, without asking a model anything" {
