@@ -652,11 +652,7 @@ pub struct Engine {
         while true {
             while const line = inbox.try_receive() {
                 if !self.command(line) {
-                    // Nothing may be left running in the models when the program ends: the
-                    // microphone, and a sentence being made into sound, are stopped first.
-                    self.close_mic()
-                    self.sound.shutdown()
-                    self.emit(Heard { kind: "stopped" })
+                    self.stop()
                     return
                 }
             }
@@ -673,9 +669,33 @@ pub struct Engine {
                 continue
             }
             if !heard {
-                time.sleep_blocking(8)
+                // Waits for a command rather than sleeping: a wait on a channel counts as one,
+                // so uni starts another thread for work that is queued (as `rest` in menubar.uni
+                // does). This loop holds one of the threads `spawn` runs for good, and its sleep
+                // kept the later ones, the suggestions among them, from ever starting.
+                match inbox.receive_timeout_blocking(8) {
+                    Ok(got) => if const line = got {
+                        if !self.command(line) {
+                            self.stop()
+                            return
+                        }
+                    } else {
+                        // Closed and empty: nothing more comes, and the frames go on as before.
+                        time.sleep_blocking(8)
+                    }
+                    Err(_) => {}
+                }
             }
         }
+    }
+
+    /// Stops what runs in the models before the program ends: the microphone, and a sentence
+    /// being made into sound.
+    @blocking
+    fn stop(mut self) {
+        self.close_mic()
+        self.sound.shutdown()
+        self.emit(Heard { kind: "stopped" })
     }
 
     /// One command; false for `quit`.
@@ -1650,4 +1670,38 @@ test "the words so far are written out less often when writing them is slow" {
     assert next_partial_every(30, 350) == 350
     assert next_partial_every(200, 350) == 800
     assert next_partial_every(900, 350) == 2000
+}
+
+// On a Mac (Dec 26) the suggestions were never asked for: every thread `spawn` runs was held by
+// one of Pilot's loops, and this one slept between frames, which uni doesn't count as waiting,
+// so it never started another for the work queued after them.
+test "the engine's loop waits on its inbox, so work queued beside it still starts" {
+    const sink = Sink.new()
+    const inbox = Channel<String>.new()
+    const loop_inbox = inbox
+    const loop_sink = sink.share()
+    // Made on its thread, as `native.serve` makes it.
+    var running = spawn(() => {
+        var e = engine(Settings { chime: false }, Box.new(Fake {}), loop_sink.share(), false)
+        e.run(loop_inbox)
+    })
+    // More loops that wait than the pool has threads, as Pilot's are.
+    const hold = Channel<bool>.new()
+    var holders: List<Task<bool?>> = []
+    for _ in 0..64 {
+        const h = hold
+        holders.push(spawn(() => h.receive_blocking()))
+    }
+    // A short job queued after them, as a suggestion is.
+    const done = Channel<bool>.new()
+    const d = done
+    spawn(() => d.send(true)).detach()
+    assert (done.receive_timeout_blocking(5000).ok() ?? None) == Some(true)
+    inbox.send("\{\"op\": \"quit\"\}")
+    hold.close()
+    running.wait()
+    while const h = holders.pop() {
+        var one = h
+        _ = one.wait()
+    }
 }

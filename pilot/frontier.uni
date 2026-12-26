@@ -25,8 +25,9 @@ pub const FORMAT = "(Reply only in Pilot's plan lines, as your instructions desc
 const ROUND_MS: i64 = 240000
 
 /// The conversation for a frontier model: Pilot's instructions, the conversation in one
-/// message (earlier turns marked, the latest as it is), and the latest turn's pictures.
-pub fn transcript(messages: [Message]): (String, String, List<String>) {
+/// message (earlier turns marked, the latest as it is), and the latest turn's pictures. `plain`
+/// leaves out that only a plan is read, for a question that wants another answer.
+pub fn transcript(messages: [Message], plain: bool = false): (String, String, List<String>) {
     var system = String.new()
     var last = -1
     for i, m in messages {
@@ -60,7 +61,9 @@ pub fn transcript(messages: [Message]): (String, String, List<String>) {
         for u in messages[last].images {
             images.push(u.copy())
         }
-        text.push("\n\n{FORMAT}")
+        if !plain {
+            text.push("\n\n{FORMAT}")
+        }
     }
     return (system, text, images)
 }
@@ -98,6 +101,10 @@ pub struct ClaudeCode implements Brain {
     pub model: String = "sonnet"
     /// How hard it thinks (`--effort`); empty for its own.
     pub effort: String = ""
+    /// Asked for plain words rather than a plan (`Settings.helper`).
+    pub plain: bool = false
+    /// The longest a round may take, start to end.
+    pub most_ms: i64 = ROUND_MS
     child: process.Child? = None
     pending: String = ""
     asked_ms: i64 = 0
@@ -125,7 +132,7 @@ pub struct ClaudeCode implements Brain {
     @blocking
     pub fn start(mut self, messages: [Message], quick: bool): Result<void> {
         self.stop()
-        const (system, text, images) = transcript(messages)
+        const (system, text, images) = transcript(messages, plain: self.plain)
         var content = json.array()
         var t = json.object()
         t.set("type", json.text("text"))
@@ -227,10 +234,10 @@ pub struct ClaudeCode implements Brain {
                     return None
                 }
             }
-            const left = self.asked_ms + ROUND_MS - time.now_ms()
+            const left = self.asked_ms + self.most_ms - time.now_ms()
             if left <= 0 {
                 self.stop()
-                return error("Claude Code didn't finish in {ROUND_MS / 1000} seconds")
+                return error("Claude Code didn't finish in {self.most_ms / 1000} seconds")
             }
             const got = match self.child {
                 Some(c) => c.stdout.with_timeout(if left > 1000 { 1000 } else { left }).read_blocking().ok()
@@ -297,6 +304,12 @@ pub struct CodexAgent implements Brain {
     pub home: String = ""
     pub model: String = ""
     pub effort: String = ""
+    /// Asked for plain words rather than a plan (`Settings.helper`).
+    pub plain: bool = false
+    /// The longest a round may take, start to end.
+    pub most_ms: i64 = ROUND_MS
+    /// The app-server is closed as each round ends, for a brain that is thrown away after it.
+    pub once: bool = false
     server: Codex = Codex {}
     thread: String = ""
     turn: String = ""
@@ -322,8 +335,25 @@ pub struct CodexAgent implements Brain {
     @blocking
     pub fn start(mut self, messages: [Message], quick: bool): Result<void> {
         self.stop()
+        const asked = self.ask(messages)
+        if asked.is_error() {
+            self.round_over()
+        }
+        return asked
+    }
+
+    /// The round is over: the app-server goes too when it was for this one alone.
+    @blocking
+    fn round_over(mut self) {
+        if self.once {
+            self.server.close()
+        }
+    }
+
+    @blocking
+    fn ask(mut self, messages: [Message]): Result<void> {
         self.ready()?
-        const (system, text, images) = transcript(messages)
+        const (system, text, images) = transcript(messages, plain: self.plain)
         const run = providers.run_folder("codex-run")
         var features = json.object()
         for f in providers.CODEX_OFF {
@@ -385,10 +415,10 @@ pub struct CodexAgent implements Brain {
             return None
         }
         while true {
-            const left = self.asked_ms + ROUND_MS - time.now_ms()
+            const left = self.asked_ms + self.most_ms - time.now_ms()
             if left <= 0 {
                 self.stop()
-                return error("Codex didn't finish in {ROUND_MS / 1000} seconds")
+                return error("Codex didn't finish in {self.most_ms / 1000} seconds")
             }
             var got: json.Value? = None
             if self.server.events.len > 0 {
@@ -430,12 +460,14 @@ pub struct CodexAgent implements Brain {
             } else if method == "error" {
                 if !(p.get("willRetry").as_bool() ?? false) {
                     self.ended = true
+                    self.round_over()
                     const why = p.get("error").get("message").as_text() ?? "an error"
                     return error("Codex: {why}{hint(why, "codex login")}")
                 }
             } else if method == "turn/completed" {
                 self.ended = true
                 self.turn.clear()
+                self.round_over()
                 const turn = p.get("turn")
                 if turn.get("status").as_text() == Some("failed") {
                     return error("Codex: {turn.get("error").get("message").as_text() ?? "the turn failed"}")
@@ -454,6 +486,7 @@ pub struct CodexAgent implements Brain {
             p.set("turnId", json.text(self.turn))
             _ = self.server.request("turn/interrupt", p, 5000)
             self.turn.clear()
+            self.round_over()
         }
     }
 

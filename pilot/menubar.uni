@@ -22,6 +22,7 @@
 import date
 import file
 import fs
+import http
 import json
 import math
 import os
@@ -62,7 +63,6 @@ import pilot.providers
 import pilot.secrets
 import pilot.demo
 import pilot.devices
-import pilot.llm.{Lm}
 import pilot.subagents.{Answer, Board, Sub, SubEvent, Turns}
 import pilot.mac
 import pilot.mac.{Mac}
@@ -229,6 +229,9 @@ pub struct Job {
     /// Typed in the floating panel: the app it was called over and the text selected there,
     /// for the model to be told (`context.aside`).
     pub aside: String = ""
+    /// For work beside a command (`suggest`, `notice`, `rule`): the model of the channel it is
+    /// about ("provider\tmodel"), which does it; the app's when empty.
+    pub model: String = ""
 }
 
 /// The message a phone's page named, as `keep_door` found it in the chat; None for one gone.
@@ -808,7 +811,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
     events.send(Note { kind: "connectors", items: a.tools.states() })
     var in_call = false
     const log_file = log.path()
-    log.line(log_file, "started", "Pilot, with {s.server}")
+    log.line(log_file, "started", "Pilot, with {if s.frontier() { "{providers.label(s.provider)}: {s.provider_model}" } else { s.server.copy() }}")
     var missed = 0
     // What the user said over Pilot while it worked: the next command, without listening.
     var cut_in = String.new()
@@ -898,11 +901,17 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         while const done = quiet.summaries.try_receive() {
             past.set_summary(done.name, done.upto, done.text)
             summarizing = false
-            log.line(log_file, "conversation", "summarized the first {done.upto} commands of {done.name}")
+            if done.text.len > 0 {
+                log.line(log_file, "conversation", "summarized the first {done.upto} commands of {done.name}")
+            }
         }
         if job.action == "warm" {
             // Typing in the chat window: the server reads the conversation and the screen
-            // while the rest is typed.
+            // while the rest is typed. Only with the model the command will use: the agent is
+            // made again for it when the command starts, not before.
+            if !warms_as_is(version.load(), seen, past.channel().model, brain_for) {
+                continue
+            }
             a.earlier = told(past, s)
             a.past = if s.history { past.past() } else { [] }
             a.set_memory(memory_text(past, common))
@@ -1077,7 +1086,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         // The channel's own model, or the app's again.
         const model_here = past.channel().model.copy()
         if model_here != brain_for {
-            a.brain = Box.new(subagents.Lane { inner: brain_of(s, model_here), turns: crew.turns.copy() })
+            plan_with(mut a, s.with_model(model_here), crew.turns)
             brain_for = model_here.copy()
         }
         // Logged by its name whenever it is another one, the app's too: "the app's again" named
@@ -1298,14 +1307,15 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             }
         }
         var o = a.run(command)
-        // The model's server didn't take it: a key changed under Pilot, or the server isn't
-        // running. The model's worker gets it going again, with the key read afresh, and the
-        // command is tried once more when nothing of it was done yet.
+        // The model's server on this Mac didn't take it: a key changed under Pilot, or the server
+        // isn't running (it is only started once its model is asked). The model's worker gets it
+        // going, with the key read afresh, and the command is tried once more when nothing of it
+        // was done yet. Another provider's failure is told as it is: a server here can't help it.
         if const why = server_trouble(o) {
-            if !a.did_anything() {
+            if !a.did_anything() && !s.with_model(model_here).frontier() {
                 log.line(log_file, "model", "reconnecting: {why}")
                 events.send(Note { kind: "note", text: "model: {why}; reconnecting" })
-                model_jobs.send(Job { action: "reconnect" })
+                model_jobs.send(Job { action: "reconnect", model: model_here.copy() })
                 const back = reconnected.receive_blocking() ?? "Pilot is quitting"
                 if back.len == 0 {
                     seen = version.load()
@@ -1397,7 +1407,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                         k -= 1
                     }
                     if lines.len > 0 || learn.is_standing(e.said) {
-                        crew.noticing.send(Job { action: "rule", value: past.name.copy(), text: "{lines}{e.to_json().to_json()}" })
+                        crew.noticing.send(Job { action: "rule", value: past.name.copy(), text: "{lines}{e.to_json().to_json()}", model: model_here.copy() })
                     }
                 }
                 if back_to.len > 0 {
@@ -1741,15 +1751,19 @@ pub fn timing(sound_ms: i64, stats: str): String {
 /// The model's worker: picks the server and the model, loads and unloads models and switches
 /// MTP and the reasoning level, saving each choice in the settings file and telling the command worker
 /// through `version`. It says what it does in `model_note`s, and what there is in `server` and
-/// `models`.
+/// `models`. While another provider does Pilot's work, the server on this Mac is neither started
+/// nor asked for anything, until the window asks about it (`ABOUT_LOCAL`) or it is picked.
 @blocking
-fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, events: Channel<Note>, reconnected: Channel<String>) {
+fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, events: Channel<Note>, reconnected: Channel<String>, log_file: String) {
     // One server for all the jobs: it holds the process Pilot started for Splash or its own
     // server, to stop it when another server is picked or Pilot quits.
     var h = common.lock().s.host()
     // At the start, the server is brought up if it isn't running (oMLX opened, LM Studio's
     // server started, Pilot's own started with the model picked), so the first command works.
-    if !h.answers() {
+    // Only when its model is the one picked: with another provider's, a large model was loaded here
+    // for nothing.
+    const away = common.lock().s.frontier()
+    if !away && !h.answers() {
         var s = common.lock().s.copy()
         events.send(Note { kind: "model_note", text: "Starting {h.name()}…", ok: true })
         match bring_up(mut h, mut s, false) {
@@ -1761,7 +1775,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
             Err(e) => events.send(Note { kind: "model_note", text: e.message.copy(), ok: false, items: ["failed"] })
         }
     }
-    tell_models(common, events, false)
+    tell_models(common, events, false, !away)
     // From the lists kept: with one there, nothing is asked over the web until Settings,
     // Providers opens.
     tell_providers(common, events, false)
@@ -1784,6 +1798,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
             "provider" => {
                 // Which model plans: one on this Mac, Claude's through Claude Code, Codex's, or a
                 // hosted one, which joins those picked.
+                const was_away = s.frontier()
                 s.provider = if providers.remote(job.value) { job.value.copy() } else { providers.LOCAL.copy() }
                 s.provider_model = if s.provider == providers.LOCAL { String.new() } else { job.text.copy() }
                 keep(s, "provider", setup.quoted(s.provider))
@@ -1794,7 +1809,25 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 }
                 changed = true
                 if s.provider != providers.LOCAL {
-                    said = "Pilot plans with {job.text} through {providers.label(s.provider)}. What it reads on your screen and what you say go to {providers.goes_to(s.provider)}."
+                    said = "Pilot uses {job.text} through {providers.label(s.provider)}. What it reads on your screen and what you say go to {providers.goes_to(s.provider)}."
+                    if !was_away && (h.kind == "pilot" || h.kind == "splash") {
+                        // A server Pilot runs itself has nothing left to do: its memory is given back.
+                        h.stop_splash()
+                    }
+                } else if was_away {
+                    // The server on this Mac was left alone until now.
+                    if job.text.len > 0 {
+                        s.model = job.text.copy()
+                        keep(s, "model", setup.quoted(s.model))
+                    }
+                    events.send(Note { kind: "model_note", text: "Getting {h.name()} ready…", ok: true })
+                    match bring_up(mut h, mut s, true) {
+                        Ok(_) => said = "Pilot uses {if s.model.len > 0 { short(s.model) } else { "the model" }} on this Mac."
+                        Err(e) => {
+                            said = e.message.copy()
+                            failed = true
+                        }
+                    }
                 }
             }
             "hosted_drop" => {
@@ -1802,7 +1835,10 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 if s.pick(job.value, job.text, false) {
                     keep_picks(s, job.value)
                     if s.provider == job.value && s.provider_model == job.text {
-                        plan_here(mut s)
+                        // No other is picked in its place: that is for the user to do.
+                        s.provider_model = String.new()
+                        keep(s, "provider_model", setup.quoted(""))
+                        said = "Pilot has no model now: pick another."
                     }
                     changed = true
                 }
@@ -1817,8 +1853,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                     secrets.remove(providers.key_item(job.text))
                     said = "The {name} API key is removed."
                     if s.provider == job.text {
-                        plan_here(mut s)
-                        said.push(" Pilot plans on this Mac again.")
+                        said.push(" Pilot used it: put in another, or pick another model.")
                     }
                 } else {
                     const kept = match hosted.tidy_key(job.value) {
@@ -1983,9 +2018,10 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                         entries.push(e)
                     }
                 }
-                const lm = s.lm()
+                const here = s.with_model(job.model)
                 const key = job.value.copy()
-                spawn(() => suggest_for(lm.copy(), entries.copy(), key.copy(), events)).detach()
+                const to = log_file.copy()
+                spawn(() => suggest_for(here.copy(), entries.copy(), key.copy(), events, to.copy())).detach()
                 continue
             }
             "full_screen" => {
@@ -2102,9 +2138,15 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
             "open" => _ = process.command("open", [job.value.copy()]).output_blocking()
             "reconnect" => {
                 events.send(Note { kind: "model_note", text: "Reconnecting to {h.name()}…", ok: true })
-                match bring_up(mut h, mut s, true) {
+                // For a channel with a model of its own on this Mac, that one is loaded.
+                var here = s.with_model(job.model)
+                match bring_up(mut h, mut here, true) {
                     Ok(did) => {
                         said = did.copy()
+                        s.api_key = here.api_key.copy()
+                        if job.model.len == 0 {
+                            s.model = here.model.copy()
+                        }
                         // The command worker makes its agent again from these, with the key
                         // read afresh, as soon as it hears back: so they are set first.
                         common.lock().s = s.copy()
@@ -2125,9 +2167,14 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
             _ = version.fetch_add(1)
         }
         events.send(Note { kind: "model_note", text: said, ok: false, items: if failed { ["failed".copy()] } else { [] } })
-        tell_models(common, events, failed)
+        const here = !common.lock().s.frontier()
+        tell_models(common, events, failed, here || ABOUT_LOCAL.contains(job.action))
     }
 }
+
+/// The jobs about the model on this Mac itself, after which its server is asked what it has even
+/// while another provider does Pilot's work.
+const ABOUT_LOCAL: [str; 7] = ["list", "server", "use", "load", "unload", "mtp", "reconnect"]
 
 /// Waits, in one of Pilot's threads. Unlike `time.sleep_blocking`, the wait counts as one, so
 /// that uni starts another thread for work that is queued (`spawn` runs at most as many at once
@@ -2167,33 +2214,62 @@ pub struct Quiet {
     pub summaries: Channel<history.SummaryJob> = Channel<history.SummaryJob>.new()
 }
 
-/// Writes the summaries the worker asks for, with the model, only while nobody is speaking
-/// and no command runs (and has run for `QUIET_FOR_MS`): one that is being written when the
-/// user starts speaking stops, and is written again later.
+/// Writes the summaries the worker asks for, with the conversation's model, only while nobody
+/// is speaking and no command runs (and has run for `QUIET_FOR_MS`): one that the model on this
+/// Mac is writing when the user starts speaking stops, and is written again later. One that
+/// can't be written goes back empty, so that the worker asks again after a later command.
 @blocking
-fn summarize_quietly(common: Mutex<Shared>, quiet: Quiet) {
+fn summarize_quietly(common: Mutex<Shared>, quiet: Quiet, log_file: String) {
     while true {
         const job = quiet.wanted.receive_blocking() ?? return
         var tries = 0
-        while tries < 5 {
+        var written = false
+        var most = 5
+        while tries < most && !written {
             while quiet.busy.load() || time.now_ms() - quiet.idle_since.load() < QUIET_FOR_MS {
                 rest(500)
             }
-            const s = common.lock().s.copy()
-            var brain: Box<any agent.Brain> = Box.new(s.lm())
-            const busy = quiet.busy
-            match history.summarize(mut brain, job, () => busy.load(), quick: s.quick_model.len > 0) {
+            const s = common.lock().s.with_model(job.model)
+            var brain = s.helper(SUMMARY_MS, s.max_tokens, s.temperature)
+            const stop = gives_way(s, quiet.busy)
+            if s.frontier() {
+                // Each try may be charged.
+                most = 2
+            }
+            match history.summarize(mut brain, job, () => stop.load(), quick: s.quick_model.len > 0) {
                 Ok(text) => {
                     quiet.summaries.send(history.SummaryJob { name: job.name.copy(), upto: job.upto, text: text })
-                    break
+                    written = true
                 }
                 Err(e) => {
-                    log.line(log.path(), "conversation", "summary not written: {e.message}")
+                    log.line(log_file, "conversation", "summary not written: {e.message}")
                     tries += 1
+                    rest(1000 * tries)
                 }
             }
         }
+        if !written {
+            quiet.summaries.send(history.SummaryJob { name: job.name.copy() })
+        }
     }
+}
+
+/// Whether typing may warm the agent as it is: made for the settings in use (`seen`) and for the
+/// channel's own model (`brain_for`). Else it would ask a model that is no longer picked: with
+/// Together AI picked again after the model on this Mac, typing loaded that model back into
+/// memory before the command made the agent again.
+fn warms_as_is(version: i64, seen: i64, model_here: str, brain_for: str): bool {
+    return version == seen && model_here == brain_for
+}
+
+/// The most a summary may take to write.
+const SUMMARY_MS: i64 = 120000
+
+/// What stops work beside a command: a command that starts (`busy`) when the model is on this
+/// Mac, as the command needs it; nothing for one that runs elsewhere, which does both at once,
+/// and where a request cut off would be paid for again.
+fn gives_way(s: setup.Settings, busy: Atomic<bool>): Atomic<bool> {
+    return if s.frontier() { Atomic<bool>.new(false) } else { busy }
 }
 
 /// How long after a command a summary may be written.
@@ -2332,24 +2408,6 @@ fn memory_text(past: History, common: Mutex<Shared>): String {
         return Memory.load(channel_memory_path(c)).text()
     }
     return common.lock().mem.text()
-}
-
-/// The model a channel was given ("provider\tmodel"), as the planner; the app's when none.
-@blocking
-fn brain_of(s: setup.Settings, model: str): Box<any agent.Brain> {
-    const f = model.split("\t").to_list()
-    if f.len < 2 || f[1].len == 0 {
-        return s.brain()
-    }
-    var t = s.copy()
-    t.provider = f[0].copy()
-    if f[0] == "local" {
-        t.model = f[1].copy()
-        t.provider_model = String.new()
-    } else {
-        t.provider_model = f[1].copy()
-    }
-    return t.brain()
 }
 
 /// The conversation in use and the others, for the menu and the chat window: `text` is its
@@ -2510,15 +2568,6 @@ fn keep_picks(s: setup.Settings, provider: str) {
     keep(s, "{provider}_models", setup.quoted_list(s.providers_setup().picks(provider)))
 }
 
-/// Has the model on this Mac plan again: the provider that did lost its key or its model.
-@blocking
-fn plan_here(mut s: setup.Settings) {
-    s.provider = providers.LOCAL.copy()
-    s.provider_model = String.new()
-    keep(s, "provider", setup.quoted(s.provider))
-    keep(s, "provider_model", setup.quoted(""))
-}
-
 /// Tells the window what the providers are on this Mac (`providers`): Claude Code's, Codex's
 /// and the hosted ones' status, a line each; the models to plan with ("m"); Claude Code's config
 /// folders ("f"); whether an Anthropic API key is kept ("k"); the hosted providers with a key
@@ -2564,12 +2613,16 @@ fn tell_providers(common: Mutex<Shared>, events: Channel<Note>, ask: bool) {
 }
 
 /// Tells the window the server, the model and the models there are. With no model chosen, the
-/// first loaded one is used, as the server would.
+/// first loaded one is used, as the server would. `ask`: the server is asked for its models;
+/// otherwise only what the settings say is told, and the server isn't reached.
 @blocking
-fn tell_models(common: Mutex<Shared>, events: Channel<Note>, quiet: bool) {
+fn tell_models(common: Mutex<Shared>, events: Channel<Note>, quiet: bool, ask: bool) {
     const s = common.lock().s.copy()
     const h = s.host()
     events.send(Note { kind: "server", text: h.kind.copy(), items: [h.name(), s.model.copy(), s.reasoning.copy()] })
+    if !ask {
+        return
+    }
     match h.models() {
         Ok(rows) => {
             var items: List<String> = []
@@ -2584,7 +2637,10 @@ fn tell_models(common: Mutex<Shared>, events: Channel<Note>, quiet: bool) {
         }
         Err(e) => {
             events.send(Note { kind: "models", ok: false })
-            if !quiet {
+            if s.frontier() {
+                // As it should be: it is started when it is picked.
+                events.send(Note { kind: "model_note", text: "{h.name()} isn't running, and needn't be until you use this Mac.", ok: false })
+            } else if !quiet {
                 events.send(Note { kind: "model_note", text: "{h.name()} isn't answering at {h.root}: {e.message}", ok: false, items: ["failed"] })
             }
         }
@@ -2867,6 +2923,7 @@ struct Unread {
     text: String = ""
     not_before: i64 = 0
     tries: i64 = 0
+    model: String = ""
 }
 
 /// The conversation of a command's key (`suggestion_key`).
@@ -2880,11 +2937,10 @@ fn chat_of(key: str): String {
 /// keeping about you goes in the memory, and is said under the command in the chat. A
 /// reading gives way to a command that starts, and is taken up again after it; one the model
 /// couldn't do is tried once more, and its commands are read with the next ones otherwise.
-/// Every reading is in the log, with what came of it.
+/// Every reading is in the log, with what came of it. `seen_file` keeps how far each was read.
 @blocking
-fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, events: Channel<Note>, over: Atomic<bool>) {
-    const log_file = log.path()
-    var seen = notice.Seen.load("{pilot_home()}/memory-seen.json")
+fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, events: Channel<Note>, over: Atomic<bool>, seen_file: String, log_file: String) {
+    var seen = notice.Seen.load(seen_file)
     var waiting: List<Unread> = []
     // The corrections whose rule is yet to be asked for.
     var corrections: List<Job> = []
@@ -2905,12 +2961,12 @@ fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, 
             }
             const chat = chat_of(job.value)
             waiting.retain((w) => w.chat != chat)
-            waiting.push(Unread { chat: chat, key: job.value.copy(), text: job.text.copy(), not_before: history.now() + NOTICE_WAIT_MS })
+            waiting.push(Unread { chat: chat, key: job.value.copy(), text: job.text.copy(), not_before: history.now() + NOTICE_WAIT_MS, model: job.model.copy() })
         }
         // A correction first: the rule in it is wanted before the next command.
         if corrections.len > 0 && !busy.load() {
             var job = corrections.remove(0)
-            const set = common.lock().s.copy()
+            const set = common.lock().s.with_model(job.model)
             if !set.learn {
                 continue
             }
@@ -2930,8 +2986,8 @@ fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, 
             }
             const rules = common.lock().learned.rule_lines()
             const began = history.now()
-            var asked = notice.tuned(set.lm())
-            const r = notice.rule(mut asked, before, fix, rules, busy, notice.BUDGET_MS)
+            var asked = set.helper(notice.BUDGET_MS, notice.MOST_TOKENS, notice.TEMPERATURE)
+            const r = notice.rule(mut asked, before, fix, rules, gives_way(set, busy), notice.BUDGET_MS)
             const took = history.now() - began
             if r.halted || r.failed.len > 0 {
                 if !r.halted {
@@ -2970,7 +3026,7 @@ fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, 
             continue
         }
         var w = waiting.remove(at)
-        const s = common.lock().s.copy()
+        const s = common.lock().s.with_model(w.model)
         if !s.auto_memory {
             continue
         }
@@ -2986,8 +3042,8 @@ fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, 
         }
         const mem = common.lock().mem.copy()
         const started = history.now()
-        var lm = notice.tuned(s.lm())
-        const r = notice.review(mut lm, context, fresh, mem.facts, mem.declined, busy, notice.BUDGET_MS)
+        var asked = s.helper(notice.BUDGET_MS, notice.MOST_TOKENS, notice.TEMPERATURE)
+        const r = notice.review(mut asked, context, fresh, mem.facts, mem.declined, gives_way(s, busy), notice.BUDGET_MS)
         const took = history.now() - started
         if r.halted || r.failed.len > 0 {
             if !r.halted {
@@ -3022,10 +3078,12 @@ fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, 
 /// The suggestions thread: the model's, sent back for `key`, or nothing when it had none in
 /// time (the box keeps what it had).
 @blocking
-fn suggest_for(lm: Lm, entries: [history.Entry], key: str, events: Channel<Note>) {
+fn suggest_for(s: setup.Settings, entries: [history.Entry], key: str, events: Channel<Note>, log_file: str) {
     const started = time.now_ms()
-    const offers = suggest.ask(lm.copy(), entries)
-    log.line(log.path(), "suggested", if offers.len > 0 { "{offers.join(" | ")} ({time.now_ms() - started} ms)" } else { "nothing in time; the box keeps its own ({time.now_ms() - started} ms)" })
+    const budget = if s.frontier() { suggest.BUDGET_AWAY_MS } else { suggest.BUDGET_MS }
+    var asked = s.helper(budget, suggest.MOST_TOKENS, suggest.TEMPERATURE)
+    const offers = suggest.ask(mut asked, entries, budget)
+    log.line(log_file, "suggested", if offers.len > 0 { "{offers.join(" | ")} ({time.now_ms() - started} ms)" } else { "nothing in time; the box keeps its own ({time.now_ms() - started} ms)" })
     if offers.len > 0 {
         events.send(Note { kind: "suggestions", text: key.copy(), items: offers })
     }
@@ -5452,6 +5510,10 @@ pub struct Pilot implements ui.Component {
             const id = fields(row)[0].copy()
             out.push("local\t{id}\t{model_label(id)}")
         }
+        if self.models.len == 0 && self.model.len > 0 {
+            // Its server isn't asked while another provider is used: the one picked last.
+            out.push("local\t{self.model}\t{model_label(self.model)}")
+        }
         for p in providers.REMOTE {
             if self.has_frontier(p) {
                 for row in self.frontier_models {
@@ -5897,12 +5959,18 @@ pub struct Pilot implements ui.Component {
             return
         }
         self.suggest_asked = key.copy()
+        // The channel's own model does this too, rather than the app's.
+        const model = self.channel_here().model.copy()
         var lines: List<String> = []
         const from = if self.messages.len > 3 { self.messages.len - 3 } else { 0 }
         for e in self.messages[from..self.messages.len] {
             lines.push(e.to_json().to_json())
         }
-        self.model_jobs.send(Job { action: "suggest", value: key.copy(), text: lines.join("\n") })
+        // Not of a model that is paid for, about a chat only opened again.
+        const local = if model.len > 0 { model.starts_with("local\t") } else { self.provider == "local" }
+        if local || history.now() - self.messages[self.messages.len - 1].at_ms < suggest.FRESH_MS {
+            self.model_jobs.send(Job { action: "suggest", value: key.copy(), text: lines.join("\n"), model: model.copy() })
+        }
         if self.auto_memory && !self.channel_here().own_memory {
             // What in the conversation is worth remembering, on its own: its newest commands
             // go to the reader, which knows how far it read (`keep_noticing`).
@@ -5911,7 +5979,7 @@ pub struct Pilot implements ui.Component {
             for e in self.messages[first..self.messages.len] {
                 newest.push(e.to_json().to_json())
             }
-            self.noticing.send(Job { action: "notice", value: key, text: newest.join("\n") })
+            self.noticing.send(Job { action: "notice", value: key, text: newest.join("\n"), model: model })
         }
     }
 
@@ -7841,7 +7909,7 @@ pub struct Pilot implements ui.Component {
                 Canvas("Pilot", paint: (mut p) => orb(mut p, phase, 0, call), width: 32, height: 32)
                 Column(grow: 1, width: 0) {
                     Text("Pilot", weight: Semibold, wrap: false, lines: 1)
-                    Text(if self.provider != "local" { "{self.planner_label()} · {providers.label(self.provider)}" } else if self.model.len > 0 { model_label(self.model) } else { "On this Mac".copy() }, style: Caption, color: Muted, wrap: false, lines: 1)
+                    Text(if self.provider != "local" { "{self.app_model_label()} · {providers.label(self.provider)}" } else if self.model.len > 0 { model_label(self.model) } else { "On this Mac".copy() }, style: Caption, color: Muted, wrap: false, lines: 1)
                         .tooltip(if self.model.len > 0 { "On this Mac · {short(self.model)}" } else { "On this Mac" })
                 }
             }
@@ -7991,13 +8059,13 @@ pub struct Pilot implements ui.Component {
         }
         return Column(gap: 22, key: 8200) {
             // With another provider planning, what you say does leave the Mac: the page says so.
-            settings_title("Model", if self.provider == "local" { "The model on this Mac that plans what Pilot does. Nothing you say leaves it." } else { "The model on this Mac. {providers.label(self.provider)} plans now, so what you say goes to it; this model still does Pilot's memory, suggestions and summaries.".copy() })
+            settings_title("Model", if self.provider == "local" { "The model on this Mac that does Pilot's work. Nothing you say leaves it." } else { "The model on this Mac. {providers.label(self.provider)} does all of Pilot's work now, so what you say goes to it, and this one isn't loaded or asked.".copy() })
             if self.provider != "local" {
                 settings_card(8205) {
                     Row(padding_y: 12, gap: 10, align: Center) {
                         Icon(Bot, label: "", color: Muted, size: 16)
-                        Text("Pilot plans with {self.planner_label()} through {providers.label(self.provider)} now.", style: Caption, color: Muted, wrap: true, grow: 1, width: 0)
-                        Button("Plan on This Mac", on_click: (mut me) => me.use_local(), size: Small, height: 28, key: 8206)
+                        Text(if self.provider_model.len > 0 { "Pilot uses {self.app_model_label()} through {providers.label(self.provider)} now." } else { "Pilot uses {providers.label(self.provider)} now, with no model picked there." }, style: Caption, color: Muted, wrap: true, grow: 1, width: 0)
+                        Button("Use This Mac", on_click: (mut me) => me.use_local(), size: Small, height: 28, key: 8206)
                     }
                 }
             }
@@ -8519,7 +8587,7 @@ pub struct Pilot implements ui.Component {
     /// OpenRouter and Together AI, each with its key and the models picked there.
     fn settings_providers(self): ui.View<Pilot> {
         return Column(gap: 22, key: 12000) {
-            settings_title("Providers", "Where the model that plans comes from. The model on this Mac is the default. Claude and Codex run through the programs already installed and signed in on this Mac, so your own subscription is used; Pilot never signs in for you or reads their sign-in. OpenRouter and Together AI run models on their servers, with your own API key.")
+            settings_title("Providers", "Where Pilot's model comes from. The one you pick does everything; the model on this Mac, the default, is loaded only while it is the one. Claude and Codex run through the programs already installed and signed in on this Mac, so your own subscription is used; Pilot never signs in for you or reads their sign-in. OpenRouter and Together AI run models on their servers, with your own API key.")
             settings_card(12010) {
                 Row(padding_y: 12, gap: 12, align: Center) {
                     Column(grow: 1, width: 0) {
@@ -8559,7 +8627,7 @@ pub struct Pilot implements ui.Component {
             settings_card(12090) {
                 Row(padding_y: 12, gap: 10, align: Start) {
                     Icon(Info, label: "", color: Muted, size: 14)
-                    Text("With any of these but this Mac, what Pilot reads on your screen (the outline of the window, and its picture when the model gets one) and what you say leave your Mac: to Anthropic, OpenAI or Together AI, or to OpenRouter, which passes them on to a company that runs the model. The model only writes the plan: it runs no tools of its own, and Pilot still asks before anything sends, deletes, posts or pays. Pilot's memory, suggestions and summaries stay on the model on this Mac.", style: Caption, color: Muted, wrap: true, grow: 1, width: 0)
+                    Text("With any of these but this Mac, what Pilot reads on your screen (the outline of the window, and its picture when the model gets one) and what you say leave your Mac: to Anthropic, OpenAI or Together AI, or to OpenRouter, which passes them on to a company that runs the model. The model only writes the plan: it runs no tools of its own, and Pilot still asks before anything sends, deletes, posts or pays. It also does Pilot's small work after a command, as the model on this Mac would: what to remember, what you might ask next, summaries and watches.", style: Caption, color: Muted, wrap: true, grow: 1, width: 0)
                 }
             }
         }
@@ -8813,10 +8881,6 @@ pub struct Pilot implements ui.Component {
 
     fn remove_hosted_key(mut self, id: str) {
         self.providers_busy = true
-        if self.provider == id {
-            self.provider = "local".copy()
-            self.provider_model = String.new()
-        }
         self.model_jobs.send(Job { action: "hosted_key", value: "", text: id.copy() })
     }
 
@@ -8833,12 +8897,12 @@ pub struct Pilot implements ui.Component {
         }
     }
 
-    /// Takes a hosted model out of those picked; when it plans, the model on this Mac does again.
+    /// Takes a hosted model out of those picked; when it is the one in use, none is until another
+    /// is picked: the model on this Mac isn't started unasked.
     fn drop_hosted(mut self, provider: str, model: str) {
         const start = "{provider}\t{model}\t"
         self.frontier_models.retain((row) => !row.starts_with(start))
         if self.provider == provider && self.provider_model == model {
-            self.provider = "local".copy()
             self.provider_model = String.new()
         }
         self.model_jobs.send(Job { action: "hosted_drop", value: provider.copy(), text: model.copy() })
@@ -8852,11 +8916,14 @@ pub struct Pilot implements ui.Component {
         self.model_jobs.send(Job { action: "provider", value: provider.copy(), text: model.copy() })
     }
 
-    /// Plans with the model on this Mac again.
-    pub fn use_local(mut self) {
+    /// Uses the model on this Mac again: `id`, or the one picked last.
+    pub fn use_local(mut self, id: str = "") {
         self.provider = "local".copy()
         self.provider_model = String.new()
-        self.model_jobs.send(Job { action: "provider", value: "local" })
+        if id.len > 0 {
+            self.model = id.copy()
+        }
+        self.model_jobs.send(Job { action: "provider", value: "local", text: id.copy() })
     }
 
     pub fn check_providers(mut self) {
@@ -8927,6 +8994,12 @@ pub struct Pilot implements ui.Component {
             const f = here.split("\t").to_list()
             return if f.len >= 2 { f[1].copy() } else { here.copy() }
         }
+        return self.app_model_label()
+    }
+
+    /// The model Pilot uses where a channel has none of its own, by name: what Settings says is
+    /// in use, whichever channel is open.
+    fn app_model_label(self): String {
         if self.provider != "local" {
             for row in self.frontier_models {
                 const m = tab_fields(row)
@@ -9421,6 +9494,9 @@ pub struct Pilot implements ui.Component {
         if self.section == "providers" && !self.providers_busy {
             self.check_providers()
         }
+        if self.section == "model" {
+            self.look_at_models()
+        }
         if self.section == "connectors" && self.library.len == 0 && !self.library_busy {
             self.search_library()
         }
@@ -9473,6 +9549,9 @@ pub struct Pilot implements ui.Component {
         }
         if id == "permissions" {
             self.check_permissions()
+        }
+        if id == "model" {
+            self.look_at_models()
         }
         if id == "connectors" && self.library.len == 0 && !self.library_busy {
             self.search_library()
@@ -10159,12 +10238,24 @@ pub struct Pilot implements ui.Component {
 
     fn use_model(mut self, i: i64) {
         if i >= 0 && i < self.models.len && !self.model_busy {
-            // Picking a model on this Mac plans with it again.
-            if self.provider != "local" {
-                self.use_local()
-            }
             const id = fields(self.models[i])[0].copy()
-            self.ask_model("use", id, false)
+            self.use_model_here(id)
+        }
+    }
+
+    /// Picks a model on this Mac by its name, and this Mac to use.
+    fn use_model_here(mut self, id: str) {
+        if self.provider != "local" {
+            self.use_local(id)
+        }
+        self.ask_model("use", id, false)
+    }
+
+    /// Has the server on this Mac asked for its models when Settings, Model shows them, if it
+    /// wasn't yet: while another provider is used, nothing else asks it.
+    fn look_at_models(mut self) {
+        if self.provider != "local" && self.models.len == 0 && !self.model_busy {
+            self.ask_model("list", "", false)
         }
     }
 
@@ -11928,12 +12019,7 @@ pub struct Pilot implements ui.Component {
                 }
                 const f = to.split("\t").to_list()
                 if f[0] == "local" {
-                    for i in 0..self.models.len {
-                        if fields(self.models[i])[0] == f[1] {
-                            self.use_local_model(i)
-                            break
-                        }
-                    }
+                    self.use_model_here(f[1])
                 } else {
                     self.choose_frontier(f[0], f[1])
                 }
@@ -12759,10 +12845,13 @@ pub struct Pilot implements ui.Component {
             MenuItem("On this Mac", disabled: true)
             for i, row in self.models {
                 const f = fields(row)
-                MenuItem(model_label(f[0]), on_click: (mut me) => me.use_local_model(i), checked: local && f[0] == current, disabled: self.model_busy)
+                MenuItem(model_label(f[0]), on_click: (mut me) => me.use_model(i), checked: local && f[0] == current, disabled: self.model_busy)
             }
-            if self.models.len == 0 {
-                MenuItem("No models found", disabled: true)
+            if self.models.len == 0 && !local && self.model.len > 0 {
+                // Its server is left alone until it is picked.
+                MenuItem(model_label(self.model), on_click: (mut me) => me.use_local(), disabled: self.model_busy)
+            } else if self.models.len == 0 {
+                MenuItem(if local { "No models found" } else { "Pick one in Model Settings" }, disabled: true)
             }
             for p in providers.REMOTE {
                 if self.has_frontier(p) {
@@ -12797,14 +12886,6 @@ pub struct Pilot implements ui.Component {
             }
         }
         return false
-    }
-
-    /// A model on this Mac, from the chat's menu: planning goes back to this Mac with it.
-    fn use_local_model(mut self, i: i64) {
-        if self.provider != "local" {
-            self.use_local()
-        }
-        self.use_model(i)
     }
 
     /// A small bar that fills as the conversation nears where it is compacted.
@@ -14201,11 +14282,7 @@ fn keep_watch(common: Mutex<Shared>, asks: Channel<Job>, turns: Turns, busy: Ato
                 break
             }
             const at = history.now()
-            var lm = s.lm()
-            lm.in_background(120000)
-            lm.reasoning = "off"
-            lm.max_tokens = 500
-            var brain = subagents.Lane { inner: Box.new(lm), turns: turns.copy(), pilot: false }
+            var brain = subagents.Lane { inner: s.helper(120000, 500, s.temperature), turns: turns.copy(), pilot: false }
             const now_words = date.at_offset(at, off).format("%A %e %B %Y, %R").replace("  ", " ")
             const last_words = if w.last_ms > 0 { date.at_offset(w.last_ms, off).format("%A %e %B, %R").replace("  ", " ") } else { String.new() }
             const found = watch.check(mut brain, mut hub, w, now_words, last_words, history.day_of(at, off))
@@ -14253,24 +14330,37 @@ fn see_screen(on: bool, log_file: str) {
     }
 }
 
+/// Has an agent use the model of `s` for its plans and Auto's checks: a channel's own.
+@blocking
+fn plan_with(mut a: agent.Agent, s: setup.Settings, turns: Turns) {
+    a.brain = Box.new(subagents.Lane { inner: s.brain(), turns: turns.copy() })
+    a.checker.clear()
+    a.checker.push(checker_of(s))
+}
+
+/// Auto's check (`agent.Agent.check`): a call of its own to the model picked, without thinking.
+@blocking
+fn checker_of(s: setup.Settings): Box<any agent.Brain> {
+    if s.frontier() {
+        return s.helper(20000, 200, s.temperature, keep: true)
+    }
+    // Not as background work, which gives up when the server is short of memory: the command
+    // waits for this.
+    var lm = s.lm()
+    lm.reasoning = "off".copy()
+    return Box.new(lm)
+}
+
 /// Pilot's agent for the settings, planning with `model`, a channel's own ("" for the app's):
 /// made again in the middle of a command or a call (the server reconnected, the voice started
 /// again), it planned with the app's while the chat window showed the channel's.
 @blocking
 fn pilot_agent(s: setup.Settings, own person: Bridge, turns: Turns, lent: Channel<bool>, model: str): agent.Agent {
     var a = setup.agent(s, false, Box.new(person))
-    // Auto's check: a model call of its own, quick and without thinking on this Mac.
-    if s.provider == "local" {
-        var lm = s.lm()
-        lm.reasoning = "off".copy()
-        a.checker.push(Box.new(lm))
-    } else {
-        a.checker.push(s.brain())
-    }
     // A step that clicks or types in an app lends it the floating chat's keys, which come back
     // to the chat when the step is done (`Pilot.keys_back`).
     a.desktop = Box.new(subagents.Steady { inner: Box.new(Mac { lend_keys: Some(lent) }), turns: turns.copy() })
-    a.brain = Box.new(subagents.Lane { inner: brain_of(s, model), turns: turns.copy() })
+    plan_with(mut a, s.with_model(model), turns)
     // The connectors (MCP servers) and skills: here, so that an agent made again (a setting
     // changed, the voice started again) has them too; it had none until Pilot restarted.
     a.tools = Box.new(connectors.Hub {})
@@ -14639,12 +14729,12 @@ pub fn run(s: setup.Settings): Result<void> {
     var worker = spawn(() => serve(common, version, ending, jobs, events, answers, model_jobs, reconnected, Quiet { busy: busy, idle_since: idle_since, wanted: wanted, summaries: summaries }, for_worker))
     var crew_board = spawn(() => keep_subagents(common, for_board, events, jobs))
     var pictures = spawn(() => take_pictures(shots, events, pictures_on))
-    var notes = spawn(() => summarize_quietly(common, Quiet { busy: busy, idle_since: idle_since, wanted: wanted, summaries: summaries }))
-    var models = spawn(() => manage(common, version, model_jobs, events, reconnected))
+    var notes = spawn(() => summarize_quietly(common, Quiet { busy: busy, idle_since: idle_since, wanted: wanted, summaries: summaries }, log.path()))
+    var models = spawn(() => manage(common, version, model_jobs, events, reconnected, log.path()))
     const keeper_log = log.path()
     var memory_keeper = spawn(() => keep_memory(common, forgets, events, keeper_log))
     const unread = p.noticing
-    var noticer = spawn(() => keep_noticing(common, unread, busy, events, over))
+    var noticer = spawn(() => keep_noticing(common, unread, busy, events, over, "{pilot_home()}/memory-seen.json", log.path()))
     const library_jobs = p.library_jobs
     const to_worker = jobs
     var library = spawn(() => browse(library_jobs, events, to_worker))
@@ -17351,9 +17441,10 @@ test "a hosted provider's key is kept and removed, and its models found, used an
     t.root.got(hosted_note([]))
     assert t.root.frontier_models.len == 2 && t.root.planner_label() == "Acorn: Oak 2"
     t.refresh()
-    // Taken out, the model on this Mac plans again.
+    // Taken out, no other is used in its place, the one on this Mac neither, until one is picked.
     t.click(label: "Take Acorn: Oak 2 out of the list")
-    assert t.root.provider == "local" && t.root.frontier_models.len == 1
+    assert t.root.provider == "openrouter" && t.root.provider_model == "" && t.root.frontier_models.len == 1
+    assert t.root.planner_label() == "OpenRouter"
     assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "hosted_drop", value: "openrouter", text: "acorn/oak-2" }
     // One the service lists no more can still be taken out.
     t.root.got(hosted_note(["old/gone".copy()]))
@@ -17368,7 +17459,7 @@ test "a hosted provider's key is kept and removed, and its models found, used an
     assert !t.exists(label: "Find an OpenRouter model")
     while t.root.model_jobs.try_receive() != None {}
     t.root.remove_hosted_key("openrouter")
-    assert t.root.provider == "local" && (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "hosted_key", value: "", text: "openrouter" }
+    assert t.root.provider == "openrouter" && (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "hosted_key", value: "", text: "openrouter" }
     if const dir = os.env("PILOT_SHOTS") {
         t.root.providers_busy = false
         t.root.got(hosted_note(["acorn/oak-2".copy(), "pine/cone-3".copy()]))
@@ -18136,20 +18227,20 @@ test "Settings, Model waits for the server's models, names no server it doesn't 
     t.refresh()
     assert t.exists(label: "Problem")
     // With Claude planning, the page doesn't say nothing leaves the Mac.
-    t.expect_text("The model on this Mac that plans what Pilot does. Nothing you say leaves it.")
+    t.expect_text("The model on this Mac that does Pilot's work. Nothing you say leaves it.")
     t.root.choose_frontier("claude", "opus")
     t.refresh()
-    assert !t.exists(text: "The model on this Mac that plans what Pilot does. Nothing you say leaves it.")
-    t.expect_text("The model on this Mac. Claude Code plans now, so what you say goes to it; this model still does Pilot's memory, suggestions and summaries.")
+    assert !t.exists(text: "The model on this Mac that does Pilot's work. Nothing you say leaves it.")
+    t.expect_text("The model on this Mac. Claude Code does all of Pilot's work now, so what you say goes to it, and this one isn't loaded or asked.")
 }
 
 test "the planner made for a pick is the model the chat window shows, a channel's own and the app's" {
     const s = setup.Settings { server_kind: "openai", server: "http://127.0.0.1:9/v1", model: "local-1", provider: "together", provider_model: "Maker/Open-1" }
-    assert brain_of(s, "").who(false).ends_with("through Together AI's API") && brain_of(s, "").who(false).contains("Maker/Open-1")
-    assert brain_of(s, "local\tlocal-2").who(false) == "local-2, on this Mac, through its model server"
-    assert brain_of(s, "claude\topus").who(false) == "Claude Opus (opus), through Claude Code"
-    assert brain_of(s, "codex\tgpt-x").who(false) == "gpt-x, through Codex"
-    assert brain_of(s, "openrouter\tacorn/oak-2").who(false).ends_with("through OpenRouter's API")
+    assert s.with_model("").brain().who(false).ends_with("through Together AI's API") && s.with_model("").brain().who(false).contains("Maker/Open-1")
+    assert s.with_model("local\tlocal-2").brain().who(false) == "local-2, on this Mac, through its model server"
+    assert s.with_model("claude\topus").brain().who(false) == "Claude Opus (opus), through Claude Code"
+    assert s.with_model("codex\tgpt-x").brain().who(false) == "gpt-x, through Codex"
+    assert s.with_model("openrouter\tacorn/oak-2").brain().who(false).ends_with("through OpenRouter's API")
     var p = Pilot { look: "window" }
     p.provider = "together".copy()
     p.provider_model = "Maker/Open-1".copy()
@@ -18493,4 +18584,203 @@ test "a phone can't switch Auto on, and answers a subagent's question only while
     t.root.got(Note { kind: "side_note", text: "Write a time first", ok: false })
     t.root.publish()
     assert (t.root.told_phones.lock().newer("", 0) ?? "").contains("\"text\":\"Write a time first\"") && t.root.phone_word_n == 1 && !t.root.phone_word_ok
+}
+
+// ---- The model picked does all of Pilot's work, and the one on this Mac is only one to pick.
+
+/// Answers the next request that a stand-in for the model server on this Mac gets, listing one
+/// model, and gives back which it was. One that came before waits its turn, so the first seen is
+/// the first ever sent.
+@blocking
+fn asked_here(server: http.Server): String {
+    const asked = Channel<String>.new()
+    _ = server.handle_one_blocking((req) => {
+        asked.send("{req.method} {req.target}")
+        var a = http.respond(200, "\{\"data\":[\{\"id\":\"acorn-local\"\}]\}", content_type: "application/json")
+        a.set_header("connection", "close")
+        return a
+    })
+    return asked.try_receive() ?? ""
+}
+
+/// A stand-in for Claude Code, in `dir`: it answers each kind of small work as a model would, and
+/// writes down a line for each time it is asked ("suggest", "remember", "rule", "summary").
+@blocking
+fn claude_stand_in(dir: str): String {
+    const path = "{dir}/claude"
+    const script = """
+        #!/bin/sh
+        case "$1" in
+            --version) echo "0.0.1 (stand-in)"; exit;;
+            auth) echo '\{"loggedIn":true\}'; exit;;
+        esac
+        cat > "$0.last"
+        case "$*" in
+            *"suggest what the user might ask"*) kind=suggest; said='Open the build log\\nClose the other tabs';;
+            *"You keep the memory of Pilot"*) kind=remember; said='- My manager is Ana';;
+            *"You keep the rules that Pilot"*) kind=rule; said='When opening work links, use Brave';;
+            *"You keep notes of a conversation"*) kind=summary; said='The user went through invoices.';;
+            *) kind=other; said='done';;
+        esac
+        grep -q "Reply only in Pilot" "$0.last" && kind="$kind as a plan"
+        echo "$kind" >> "$0.asked"
+        printf '%s\\n' '\{"type":"assistant","message":\{"content":[\{"type":"text","text":"'"$said"'"\}]\}\}'
+        echo '\{"type":"result","usage":\{"input_tokens":1,"output_tokens":1\}\}'
+        """
+    _ = fs.write_text(path, script)
+    _ = process.command("/bin/chmod", ["+x", path.copy()]).output_blocking()
+    return path
+}
+
+/// The next note of `kind` within ten seconds, the others dropped; an empty one when none came.
+@blocking
+fn next_note(events: Channel<Note>, kind: str): Note {
+    const until = time.now_ms() + 10000
+    while time.now_ms() < until {
+        const n = (events.receive_timeout_blocking(200).ok() ?? None) ?? continue
+        if n.kind == kind {
+            return n
+        }
+    }
+    return Note { kind: "" }
+}
+
+test "with another provider picked, all of Pilot's work goes to it and the server on this Mac is never reached, until it is picked" {
+    const dir = file.temp_dir("pilot-any-model-").ok() ?? return
+    const server = http.listen(0, host: "127.0.0.1").ok() ?? return
+    const s = setup.Settings { provider: "claude", provider_model: "sonnet", claude_path: claude_stand_in(dir), codex_path: "{dir}/none", server_kind: "openai", server: "http://127.0.0.1:{server.port()}/v1", model: "acorn-local" }
+    const common = Mutex.new(Shared { s: s.copy() })
+    const version = Atomic.new(0)
+    const jobs = Channel<Job>.new()
+    const events = Channel<Note>.new()
+    const reconnected = Channel<String>.new()
+    const busy = Atomic.new(false)
+    const over = Atomic.new(false)
+    const asks = Channel<Job>.new()
+    const wanted = Channel<history.SummaryJob>.new()
+    const summaries = Channel<history.SummaryJob>.new()
+    const seen = "{dir}/seen.json"
+    // The threads Pilot runs beside its commands, as `run` starts them.
+    const manager = spawn(() => manage(common, version, jobs, events, reconnected, ""))
+    const reader = spawn(() => keep_noticing(common, asks, busy, events, over, seen.copy(), ""))
+    const writer = spawn(() => summarize_quietly(common, Quiet { busy: busy, wanted: wanted, summaries: summaries }, ""))
+    // It starts without the server, says which it is from the settings, and lists nothing.
+    assert next_note(events, "server").items == ["the server", "acorn-local", "off"]
+    // What to ask next, what to remember, the rule in a correction, and a summary.
+    const said = history.Entry { at_ms: history.now(), said: "send the build log to Ana, she's my manager", answer: "Sent." }
+    jobs.send(Job { action: "suggest", value: "Main\t1", text: said.to_json().to_json() })
+    assert next_note(events, "suggestions").items == ["Open the build log", "Close the other tabs"]
+    asks.send(Job { action: "notice", value: "Main\t1", text: said.to_json().to_json() })
+    assert next_note(events, "noticed").items == ["My manager is Ana"]
+    const fix = history.Entry { at_ms: history.now(), said: "no, always use Brave for work links" }
+    asks.send(Job { action: "rule", value: "Main", text: fix.to_json().to_json() })
+    assert next_note(events, "taught").text == "When opening work links, use Brave"
+    wanted.send(history.SummaryJob { name: "Main", upto: 3, text: "Sun 10:00 User: go through the invoices" })
+    assert ((summaries.receive_timeout_blocking(10000).ok() ?? None) ?? history.SummaryJob {}).text == "The user went through invoices."
+    // Changing a setting asks the server nothing either.
+    jobs.send(Job { action: "reasoning", value: "low" })
+    assert next_note(events, "server").items == ["the server", "acorn-local", "low"]
+    // A command that starts cuts off only what the model on this Mac writes: it needs that model.
+    assert !gives_way(s, Atomic.new(true)).load() && gives_way(setup.Settings {}, Atomic.new(true)).load()
+    assert (fs.read_text("{dir}/claude.asked").ok() ?? "") == "suggest\nremember\nrule\nsummary\n"
+    over.store(true)
+    wanted.close()
+    reader.wait()
+    writer.wait()
+    // Looked at in Settings, the server is asked for its models: the first request it ever gets.
+    jobs.send(Job { action: "list" })
+    assert asked_here(server) == "GET /v1/models" && next_note(events, "models").items.len == 1
+    // A channel with the model on this Mac uses that, for its own work alone.
+    jobs.send(Job { action: "suggest", value: "Here\t1", text: said.to_json().to_json(), model: "local\tacorn-local" })
+    assert asked_here(server) == "POST /v1/chat/completions"
+    // Picked, it is made ready, and used from then on.
+    jobs.send(Job { action: "provider", value: "local", text: "acorn-local" })
+    assert asked_here(server) == "GET /v1/models" && asked_here(server) == "GET /v1/models" && next_note(events, "models").ok
+    const now = common.lock().s.copy()
+    assert !now.frontier() && now.model == "acorn-local"
+    jobs.close()
+    manager.wait()
+    _ = file.remove_all(dir)
+}
+
+test "typing warms only the model the command will use" {
+    assert warms_as_is(3, 3, "", "")
+    assert warms_as_is(3, 3, "local\tacorn-local", "local\tacorn-local")
+    // Another model picked since the agent was made: it isn't warmed, the command makes it again.
+    assert !warms_as_is(4, 3, "", "")
+    // A channel of its own model gone to.
+    assert !warms_as_is(3, 3, "local\tacorn-local", "")
+    assert !warms_as_is(3, 3, "", "local\tacorn-local")
+}
+
+test "a summary that can't be written goes back empty, and a paid model isn't asked over and over" {
+    const dir = file.temp_dir("pilot-any-model-").ok() ?? return
+    const path = "{dir}/claude"
+    _ = fs.write_text(path, "#!/bin/sh\ncat > /dev/null\necho asked >> \"$0.asked\"\necho '\{\"type\":\"result\",\"is_error\":true,\"result\":\"usage limit\"\}'\n")
+    _ = process.command("/bin/chmod", ["+x", path.copy()]).output_blocking()
+    const common = Mutex.new(Shared { s: setup.Settings { provider: "claude", provider_model: "sonnet", claude_path: path.copy() } })
+    const wanted = Channel<history.SummaryJob>.new()
+    const summaries = Channel<history.SummaryJob>.new()
+    const writer = spawn(() => summarize_quietly(common, Quiet { wanted: wanted, summaries: summaries }, ""))
+    wanted.send(history.SummaryJob { name: "Main", upto: 3, text: "Sun 10:00 User: hi" })
+    assert (summaries.receive_timeout_blocking(15000).ok() ?? None) == Some(history.SummaryJob { name: "Main" })
+    assert (fs.read_text("{path}.asked").ok() ?? "") == "asked\nasked\n"
+    wanted.close()
+    writer.wait()
+    _ = file.remove_all(dir)
+}
+
+test "while another provider is used, the menus offer the model on this Mac last picked without asking its server" {
+    var t = chat_tester()
+    t.root.provider = "together".copy()
+    t.root.provider_model = "maker/open-1".copy()
+    t.root.model = "acorn-local".copy()
+    t.root.models = []
+    while t.root.model_jobs.try_receive() != None {}
+    assert t.root.model_choices().contains("local\tacorn-local\tacorn-local".copy())
+    t.root.use_model_here("acorn-local")
+    assert t.root.provider == "local" && t.root.provider_model == ""
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "provider", value: "local", text: "acorn-local" }
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "use", value: "acorn-local" }
+    // Its server is asked for its models once Settings, Model is opened.
+    t.root.model_busy = false
+    t.root.provider = "together".copy()
+    t.root.show_section("model")
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "list" }
+    // A chat opened again asks a paid model nothing; a command just done does, and the channel's
+    // own model goes with it.
+    const old = history.Entry { at_ms: history.now() - 3600000, said: "open Mail", answer: "Opened it." }
+    t.root.messages = [old.copy()]
+    t.root.ask_suggestions()
+    assert t.root.model_jobs.try_receive() == None
+    var fresh = old.copy()
+    fresh.at_ms = history.now()
+    t.root.messages.push(fresh)
+    for i in 0..t.root.chats.len {
+        if t.root.chats[i].name == t.root.conversation {
+            t.root.chats[i].model = "claude\tsonnet".copy()
+        }
+    }
+    t.root.ask_suggestions()
+    const asked = t.root.model_jobs.try_receive() ?? Job {}
+    assert asked.action == "suggest" && asked.model == t.root.channel_here().model
+}
+
+test "Settings names the model the app uses, not the open channel's own" {
+    var t = chat_tester()
+    t.root.provider = "together".copy()
+    t.root.provider_model = "maker/open-1".copy()
+    t.root.frontier_models = ["together\tmaker/open-1\tOpen One".copy()]
+    for i in 0..t.root.chats.len {
+        if t.root.chats[i].name == t.root.conversation {
+            t.root.chats[i].model = "claude\tsonnet".copy()
+        }
+    }
+    assert t.root.planner_label() == "sonnet" && t.root.app_model_label() == "Open One"
+    t.root.open_settings("model")
+    t.refresh()
+    t.use_window("settings")
+    t.expect_text("Pilot uses Open One through Together AI now.")
+    t.expect_text("Open One · Together AI")
+    assert !t.exists(text: "Pilot uses sonnet through Together AI now.") && !t.exists(text: "sonnet · Together AI")
 }

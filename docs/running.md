@@ -5,7 +5,10 @@ voice, and what to look at when something goes wrong.
 
 ## The model's server
 
-Pilot asks a model on your Mac for its plans, over OpenAI's chat API. Pick the server and the model in
+This is for a model on your Mac. With Claude, Codex, OpenRouter or Together AI picked in Settings › Providers,
+Pilot starts none of these servers and sends them nothing, and `--check` doesn't ask for one.
+
+Pilot asks a model on your Mac over OpenAI's chat API. Pick the server and the model in
 Settings › Model. Pilot lists the server's models and loads the one you pick.
 
 | Server | Address | Notes |
