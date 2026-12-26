@@ -1,0 +1,367 @@
+// The way in that needs nothing but Pilot: this Mac dials out to a small tunnel end on the web
+// (`relay/`, a Cloudflare Worker) and keeps that connection open. What a phone asks for there
+// comes down it, and `pilot/remote.uni` answers as if it had been asked here. No port is
+// opened, no account is needed, and nothing is installed.
+//
+// The tunnel end passes on what it can't read: the page, the public halves of keys, and sealed
+// messages. This Mac's name there is the hash of a public key it makes for that alone, and it
+// shows on every connection that it has the private half. What the tunnel end could do is hand
+// a phone another page, so now and then Pilot fetches its own page from outside, as anyone
+// would, and closes the way when it isn't the one it serves.
+//
+// The end can be anyone's: `setup.TUNNEL` is the one Pilot comes with, `remote_relay` in
+// the settings names another. With a `*` (`https://*.example.com`) each Mac has a name under it.
+//
+// Messages, after the greeting (big-endian numbers):
+//
+//   down  1 0 number length {m, p, origin, cookie, who} body    a request, answered by its number
+//         2 line number who sealed                              a message on a browser's line
+//   up    1 0 number length {s, h, cookie} body
+//         2 line number status body
+import crypto
+import encoding
+import http
+import json
+import random
+import time
+import pilot.remote
+import pilot.remote.{Call}
+import pilot.seal
+import pilot.seal.{Pair}
+
+/// How long an answer may take: a little less than the tunnel end waits for it.
+const ANSWER_MS: i64 = 38000
+/// How long nothing may come before Pilot asks whether the other end is still there.
+const PING_MS: i64 = 15000
+/// How long to wait before dialling again, at first and at most.
+const AGAIN_MS: i64 = 1000
+const AGAIN_MOST_MS: i64 = 30000
+/// How often the page is looked at from outside, about.
+const LOOK_EVERY_MS: i64 = 21600000
+/// Who asks for it then: a phone, as far as the address can tell.
+const PHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1"
+
+/// Where this Mac is reached, and where it dials.
+pub struct Place {
+    pub origin: String = ""
+    pub host: String = ""
+    pub dial: String = ""
+}
+
+/// How it stands: `up` (reached at `text`), `down` (why, in words), or `closed` (why; it stays
+/// closed until it is switched on again).
+pub struct Told {
+    pub kind: String
+    pub text: String = ""
+}
+
+/// This Mac's name at a tunnel end: the hash of its public key.
+pub fn name_of(key: [u8]): String {
+    var all = "pilot name 1".bytes().to_list()
+    all.extend(key)
+    return encoding.hex(crypto.sha256(all)[0..16])
+}
+
+/// Where the Mac called `name` is reached at the tunnel end `address`; None when that isn't an
+/// address. Only https, but for one on this computer, for tests.
+pub fn place(address: str, name: str): Place? {
+    var a = address.trim().replace("*", name)
+    while a.ends_with("/") {
+        a = a[0..a.len - 1].copy()
+    }
+    const i = a.find("://") ?? return None
+    const scheme = a[0..i].copy()
+    const host = a[i + 3..a.len].copy()
+    const only = remote.host_of(a)
+    if host.len == 0 || host.find("/") != None || host.find(" ") != None || host.find("@") != None {
+        return None
+    }
+    if scheme == "http" && (only == "localhost" || only == "127.0.0.1" || only.ends_with(".localhost")) {
+        return Some(Place { origin: a.copy(), host: host.copy(), dial: "ws://{host}/mac" })
+    }
+    if scheme != "https" || only.find(".") == None {
+        return None
+    }
+    return Some(Place { origin: a.copy(), host: host.copy(), dial: "wss://{host}/mac" })
+}
+
+fn number(n: i64): [u8; 4] {
+    return [((n >> 24) & 255) as u8, ((n >> 16) & 255) as u8, ((n >> 8) & 255) as u8, (n & 255) as u8]
+}
+
+fn number_at(b: [u8], at: i64): i64 {
+    return (b[at] as i64 << 24) + (b[at + 1] as i64 << 16) + (b[at + 2] as i64 << 8) + b[at + 3] as i64
+}
+
+/// The answer to the tunnel end's greeting: this Mac's key, and a mark that only who has the
+/// private half could make, for this host and this greeting alone.
+fn proof(me: Pair, host: str, hello: str): String? {
+    const v = json.parse(hello).ok() ?? return None
+    const theirs = encoding.base64_decode(v.get("key").as_text() ?? "").ok() ?? return None
+    const nonce = encoding.base64_decode(v.get("nonce").as_text() ?? "").ok() ?? return None
+    if nonce.len != 32 {
+        return None
+    }
+    const k = seal.derive(seal.agree(me.secret, theirs) ?? return None, nonce, "pilot tunnel 1", 32)
+    var what = "mac{host}\n".bytes().to_list()
+    what.extend(theirs)
+    what.extend(me.open)
+    return Some("\{\"key\":\"{encoding.base64url(me.open)}\",\"mark\":\"{encoding.base64url(crypto.hmac_sha256(k, what))}\"\}")
+}
+
+struct Coming {
+    line: i64
+    n: i64
+    req: http.Request
+}
+
+/// A message from the tunnel end, as the request it is: its line (0 for none), its number and
+/// the request. None for anything else.
+fn request(b: [u8]): Coming? {
+    if b.len < 11 {
+        return None
+    }
+    const line = number_at(b, 1)
+    const n = number_at(b, 5)
+    if b[0] == 2 && line != 0 && b.len >= 25 {
+        var req = http.Request { method: "POST", target: "/say", body: b[25..b.len].copy() }
+        req.headers["x-forwarded-for"] = String.from_utf8(b[9..25].copy()).ok() ?? ""
+        return Some(Coming { line: line, n: n, req: req })
+    }
+    const size = (b[9] as i64 << 8) + b[10] as i64
+    if b[0] != 1 || line != 0 || b.len < 11 + size {
+        return None
+    }
+    const v = json.parse(String.from_utf8(b[11..11 + size].copy()).ok() ?? "").ok() ?? return None
+    var req = http.Request { method: v.get("m").as_text() ?? "", target: v.get("p").as_text() ?? "", body: b[11 + size..b.len].copy() }
+    req.headers["x-forwarded-for"] = v.get("who").as_text() ?? ""
+    for (name, key) in [("origin", "origin"), ("cookie", "cookie")] {
+        const value = v.get(key).as_text() ?? ""
+        if value.len > 0 {
+            req.headers[name.copy()] = value
+        }
+    }
+    return Some(Coming { line: 0, n: n, req: req })
+}
+
+/// The answer, as the tunnel end takes it.
+fn answer(line: i64, n: i64, r: http.Response): List<u8> {
+    var out: List<u8> = [if line == 0 { 1 } else { 2 }]
+    out.extend(number(line))
+    out.extend(number(n))
+    if line != 0 {
+        out.push((r.status >> 8) as u8)
+        out.push((r.status & 255) as u8)
+    } else {
+        var v = json.object()
+        v.set("s", json.int(r.status))
+        var h = json.object()
+        for name, value in r.headers {
+            h.set(name, json.text(value))
+        }
+        v.set("h", h)
+        if r.cookies.len > 0 {
+            v.set("cookie", json.text(r.cookies[0]))
+        }
+        const head = v.to_json().bytes().to_list()
+        out.push((head.len >> 8) as u8)
+        out.push((head.len & 255) as u8)
+        out.extend(head)
+    }
+    out.extend(r.body)
+    return out
+}
+
+/// Has a request answered, and the answer sent.
+async fn pass(line: i64, n: i64, own req: http.Request, calls: Channel<Call>, up: Channel<List<u8>>) {
+    const back = Channel<http.Response>.new()
+    calls.send(Call.Web(req, back))
+    var r = http.text(503, "Pilot is busy")
+    match await back.receive_timeout(ANSWER_MS) {
+        Ok(got) => if const one = got { r = one.copy() }
+        Err(_) => {}
+    }
+    if !up.is_closed() {
+        up.send(answer(line, n, r))
+    }
+}
+
+/// Sends what is ready, one at a time.
+async fn write(s: http.WebSocket, up: Channel<List<u8>>) {
+    while const b = await up.receive() {
+        if (await s.send_bytes(b)).is_error() {
+            _ = await s.copy().close()
+            return
+        }
+    }
+}
+
+/// One connection, until it ends; why it did, in words.
+async fn once(at: Place, me: Pair, calls: Channel<Call>, told: Channel<Told>, up_now: Atomic<bool>): String {
+    var s = match await http.websocket(at.dial, timeout_ms: 15000) {
+        Ok(one) => one
+        Err(e) => return if e.message.contains(" 404") { "Your tunnel doesn't let this Mac in yet. Add this Mac's code to it." } else { "The tunnel can't be reached. Pilot keeps trying." }
+    }
+    s.ping_ms = PING_MS
+    s.max_message = 1300000
+    const lost = "The tunnel was cut. Pilot is connecting again."
+    const hello = match await s.receive() {
+        Ok(Some(Text(t))) => t.copy()
+        _ => return lost.copy()
+    }
+    const mine = proof(me, at.host, hello) ?? return "That address isn't a tunnel for Pilot."
+    if (await s.send(mine)).is_error() {
+        return lost.copy()
+    }
+    const up = Channel<List<u8>>.new()
+    defer up.close()
+    write(s, up).detach()
+    while true {
+        match await s.receive() {
+            Ok(Some(Binary(b))) => if const c = request(b) {
+                pass(c.line, c.n, c.req.copy(), calls, up).detach()
+            }
+            Ok(Some(Text(t))) => {
+                const v = json.parse(t).ok() ?? json.object()
+                if v.get("in").as_bool() ?? false {
+                    up_now.store(true)
+                    told.send(Told { kind: "up", text: at.origin.copy() })
+                } else if v.get("why").as_text() == Some("used".copy()) {
+                    return "The tunnel has passed all it may today. It opens again at midnight UTC."
+                }
+            }
+            _ => return lost.copy()
+        }
+    }
+}
+
+/// What a phone gets at `origin` that isn't what this Pilot serves, in words; empty when all of
+/// it is, and None when it couldn't be fetched, which says nothing.
+pub async fn changed(origin: str): String? {
+    var c = http.Client { total_timeout_ms: 20000, max_redirects: 0, max_body: 4000000 }
+    c.headers["user-agent"] = PHONE.copy()
+    for path in remote.FILES {
+        const p = path.copy()
+        const got = (await c.get("{origin}{path}")).ok() ?? return None
+        const own_ = await spawn(() => remote.served(p))
+        if got.status == 503 || got.status == 429 || got.status >= 520 {
+            return None
+        }
+        if got.status == 403 {
+            return Some("This tunnel doesn't know this Pilot's page. Update Pilot, or the tunnel if it is yours.")
+        }
+        if got.status != 200 || got.body != own_.body || got.header("content-security-policy") != own_.header("content-security-policy") {
+            return Some("What a phone gets at your address isn't the page this Mac serves ({path}), so Pilot closed the way in. Switch it on again only if you know why.")
+        }
+    }
+    return Some(String.new())
+}
+
+/// Looks at the page from outside, once it is reached there and then a few times a day, until
+/// it isn't this Pilot's; what is wrong then, in words.
+async fn watch(origin: String, up: Atomic<bool>): String {
+    while true {
+        if !up.load() {
+            await time.sleep(500)
+            continue
+        }
+        const why = await changed(origin)
+        if const w = why {
+            if w.len > 0 {
+                return w.copy()
+            }
+        }
+        // Not at a time anyone could know; soon again when it couldn't be seen.
+        await time.sleep(if why == None { 60000 } else { LOOK_EVERY_MS / 2 + random.int(0, LOOK_EVERY_MS) })
+    }
+}
+
+/// Dials, and dials again each time the connection ends.
+async fn dial(at: Place, me: Pair, calls: Channel<Call>, told: Channel<Told>, up: Atomic<bool>) {
+    var wait = AGAIN_MS
+    while true {
+        const why = await once(at, me, calls, told, up)
+        if up.load() {
+            wait = AGAIN_MS
+        }
+        up.store(false)
+        told.send(Told { kind: "down", text: why })
+        await time.sleep(wait + random.int(0, wait / 2))
+        wait = if wait * 2 > AGAIN_MOST_MS { AGAIN_MOST_MS } else { wait * 2 }
+    }
+}
+
+/// Keeps this Mac reachable at the tunnel end until it is cancelled. Once a phone would
+/// get another page there, it is closed and stays so.
+pub async fn keep(at: Place, me: Pair, calls: Channel<Call>, told: Channel<Told>) {
+    const up = Atomic.new(false)
+    select {
+        await dial(at, me, calls, told, up) => {}
+        const why = await watch(at.origin.copy(), up) => {
+            told.send(Told { kind: "closed", text: why })
+        }
+    }
+    // Closed, not over: whoever runs this hears it, and ends it.
+    while true {
+        await time.sleep(3600000)
+    }
+}
+
+test "a tunnel's address, with a name for each Mac or for one, and what isn't one" {
+    const name = name_of(seal.pair().open)
+    assert name.len == 32
+    const many = place(" https://*.example.com/ ", name) ?? Place {}
+    assert many.origin == "https://{name}.example.com" && many.dial == "wss://{name}.example.com/mac" && many.host == "{name}.example.com"
+    const one = place("https://pilot.me.workers.dev", name) ?? Place {}
+    assert one.origin == "https://pilot.me.workers.dev"
+    const test_ = place("http://localhost:8787", name) ?? Place {}
+    assert test_.dial == "ws://localhost:8787/mac" && test_.host == "localhost:8787"
+    for bad in ["", "example.com", "http://example.com", "https://", "https://example.com/there", "https://a@example.com", "https://localhost", "ftp://example.com"] {
+        assert place(bad, name) == None
+    }
+}
+
+test "the proof is for this greeting and this host, and needs the private half" {
+    const me = seal.pair()
+    const them = seal.pair()
+    const nonce = crypto.random_bytes(32)
+    const hello = "\{\"key\":\"{encoding.base64url(them.open)}\",\"nonce\":\"{encoding.base64url(nonce)}\"\}"
+    const v = json.parse(proof(me, "a.example.com", hello) ?? "").ok() ?? json.object()
+    const mark = encoding.base64_decode(v.get("mark").as_text() ?? "").ok() ?? []
+    // What the tunnel end works out from its own half.
+    const k = seal.derive(seal.agree(them.secret, me.open) ?? [], nonce, "pilot tunnel 1", 32)
+    const made = (host: str) => {
+        var what = "mac{host}\n".bytes().to_list()
+        what.extend(them.open)
+        what.extend(me.open)
+        return crypto.hmac_sha256(k, what)
+    }
+    assert mark == made("a.example.com") && mark != made("b.example.com")
+    const other = seal.pair()
+    assert proof(other, "a.example.com", "\{\}") == None && proof(other, "a.example.com", "nonsense") == None
+}
+
+test "what comes down the tunnel is a request, and its answer goes back by its number" {
+    const head = "\{\"m\":\"POST\",\"p\":\"/visit\",\"origin\":\"https://x\",\"cookie\":\"__Host-pilot=abc\",\"who\":\"0011\"\}".bytes().to_list()
+    var b: List<u8> = [1, 0, 0, 0, 0, 0, 0, 1, 2, 0, head.len as u8]
+    b.extend(head)
+    b.extend("body".bytes().to_list())
+    const c = request(b) ?? panic("no request")
+    const req = c.req.copy()
+    assert c.line == 0 && c.n == 258 && req.method == "POST" && req.path() == "/visit" && req.body == "body".bytes().to_list()
+    assert req.header("origin") == Some("https://x".copy()) && req.cookie("__Host-pilot") == Some("abc".copy()) && req.header("x-forwarded-for") == Some("0011".copy())
+    var s: List<u8> = [2, 0, 0, 0, 7, 0, 0, 0, 9]
+    s.extend("0123456789abcdef".bytes().to_list())
+    s.extend([1, 2, 3])
+    const d = request(s) ?? panic("no message")
+    const say = d.req.copy()
+    assert d.line == 7 && d.n == 9 && say.path() == "/say" && say.body == [1, 2, 3] && say.header("x-forwarded-for") == Some("0123456789abcdef".copy())
+    const up = answer(7, 9, http.bytes(401, [5, 6]))
+    assert up == [2, 0, 0, 0, 7, 0, 0, 0, 9, 1, 145, 5, 6]
+    // Cut short, or made up.
+    assert request([]) == None && request(s[0..20]) == None && request(b[0..30]) == None
+    b[4] = 1
+    assert request(b) == None
+    s[4] = 0
+    assert request(s) == None
+}

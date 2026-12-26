@@ -176,7 +176,8 @@ async function watching() {
   let wait = 0;
   while (!mine.signal.aborted) {
     try {
-      const got = await S.link.say({ do: 'watch', boot: S.boot, since: S.n }, null, mine.signal);
+      // Back after a gap, everything at once, not whenever there is news.
+      const got = await S.link.say({ do: 'watch', boot: S.up ? S.boot : '', since: S.n }, null, mine.signal);
       wait = 0;
       reachable(true);
       if (got.data) {

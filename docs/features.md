@@ -192,8 +192,8 @@ a yes. `/undo` goes back to before the last command.
   summarize my inbox`, `weekdays at 9 …`, `every 30m check the build`), and hooks, which are
   your own shell commands run when a command starts, finishes, fails or needs an answer.
 - *Phone*: Pilot's chat on your phone, at home or away (off by default). It goes through
-  Tailscale, sealed end to end, and only for phones you add with a QR code, Touch ID on the
-  Mac and Face ID on the phone. It has the chat's channels, plans, subagents, tasks and
+  a tunnel Pilot opens itself, or Tailscale, sealed end to end, and only for phones you add
+  with a QR code, Touch ID on the Mac and Face ID on the phone. It has the chat's channels, plans, subagents, tasks and
   commands, sends photos, videos and files, and shows the Mac's screen live. Questions before sending, deleting or paying can be answered there.
   [phone.md](phone.md) says how to set it up and how it is kept safe.
 

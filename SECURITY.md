@@ -30,6 +30,8 @@ Most useful:
 - a way into the phone page for a device that wasn't added, a way to add one without Touch ID on the Mac and the QR
   code, to read, change or repeat what is said through it, or to have a yes count for another
   question than the one it was given to
+- a way for someone else's Mac to take a Mac's name at the tunnel's end ([`relay/`](relay)), to show a page there that
+  isn't Pilot's, or to have it pass on what the owner of that end doesn't allow
 - a way for another program or user on the Mac to drive Pilot that it doesn't have already
 
 Already known, and welcome as ordinary issues or pull requests: another command line that `pilot/guard.uni` misses.
@@ -38,8 +40,12 @@ Already known, and welcome as ordinary issues or pull requests: another command 
 
 - `api_key` and `brave_key` in `settings.toml` are kept as plain text. Connector tokens and a Claude
   API key are kept in the login keychain.
-- The phone page (off by default) can be reached from outside your home, through Tailscale, by the devices you
-  added. What is said through it is sealed end to end, apart from the https connection. An added phone can answer
+- The phone page (off by default) can be reached from outside your home, through a tunnel Pilot opens or through
+  Tailscale, by the devices you added. What is said through it is sealed end to end, apart from the https connection.
+  Whoever controls the tunnel's end can't read it, but could hand a phone another page than Pilot's, and such a page
+  could read and answer. Pilot looks at its page from outside and closes the way when it differs, which catches a page
+  changed for everyone and not one changed for a single phone. Protect the Cloudflare account it runs on with
+  two-factor sign-in. An added phone can answer
   Pilot's questions with a yes and watch this Mac's screen live, with everything on it, so whoever holds it unlocked
   can too. While a phone watches, Pilot's item in the menu bar says so and can stop it; a switch in Settings › Phone
   turns it off for good. [docs/phone.md](docs/phone.md) says how it works and what it can't promise.

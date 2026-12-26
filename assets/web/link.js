@@ -73,6 +73,14 @@ export class LinkError extends Error {
   }
 }
 
+const AWAY = "Your Mac can't be reached. It may be asleep or offline.", OUT = "Your Mac can't be reached. Pilot may be closed there.";
+
+/** What a refusal says: the Mac's words if there are any. */
+function refused(status, why) {
+  const away = status >= 500 || !why;
+  return new LinkError(away ? OUT : why.trim().slice(0, 300), away ? 'away' : status === 403 ? 'gone' : 'no', status);
+}
+
 async function post(path, body, signal) {
   const sealed = body instanceof Uint8Array;
   let res;
@@ -84,14 +92,9 @@ async function post(path, body, signal) {
     });
   } catch (e) {
     if (e.name === 'AbortError') throw e;
-    throw new LinkError("Your Mac can't be reached. It may be asleep or offline.", 'away');
+    throw new LinkError(AWAY, 'away');
   }
-  if (!res.ok) {
-    const type = res.headers.get('content-type') || '';
-    const why = type.startsWith('text/plain') ? (await res.text()).trim().slice(0, 300) : '';
-    const away = res.status >= 500 || !why;
-    throw new LinkError(away ? "Your Mac can't be reached. Pilot may be closed there." : why, away ? 'away' : res.status === 403 ? 'gone' : 'no', res.status);
-  }
+  if (!res.ok) throw refused(res.status, (res.headers.get('content-type') || '').startsWith('text/plain') ? await res.text() : '');
   return res;
 }
 
@@ -208,6 +211,79 @@ export async function returning() {
   };
 }
 
+// ---- Through Pilot's own tunnel: one connection for many messages, each with a number.
+
+class Line {
+  constructor() {
+    this.waits = new Map();
+    this.n = 0;
+    this.ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/line`);
+    this.ws.binaryType = 'arraybuffer';
+    this.ready = new Promise((done, fail) => {
+      this.ws.onopen = done;
+      this.ws.onclose = this.ws.onerror = () => { this.#over(); fail(); };
+    });
+    this.ready.catch(() => {});
+    setTimeout(() => { if (this.ws.readyState === 0) this.close(); }, 10000);
+    this.ws.onmessage = ({ data }) => {
+      const v = new DataView(data), wait = this.waits.get(v.getUint32(0));
+      if (!wait) return;
+      const status = v.getUint16(4), body = new Uint8Array(data, 6);
+      if (status === 200) wait.done(body); else wait.fail(refused(status, dec.decode(body)));
+    };
+  }
+
+  close() {
+    this.#over();
+    this.ws.close();
+  }
+
+  #over() {
+    this.closed = true;
+    for (const w of [...this.waits.values()]) w.fail(new LinkError(AWAY, 'away'));
+  }
+
+  /** The answer to one message. */
+  send(message, signal) {
+    const n = this.n = (this.n + 1) >>> 0;
+    return new Promise((done, fail) => {
+      const end = (f) => (x) => { clearTimeout(late); signal?.removeEventListener('abort', stop); this.waits.delete(n); f(x); };
+      const stop = () => end(fail)(new DOMException('Stopped', 'AbortError'));
+      // The Mac answers within 38 seconds, if only to say it is busy: the line is dead.
+      const late = setTimeout(() => this.close(), 45000);
+      if (signal?.aborted) { clearTimeout(late); stop(); return; }
+      signal?.addEventListener('abort', stop);
+      this.waits.set(n, { done: end(done), fail: end(fail) });
+      const head = new Uint8Array(4);
+      new DataView(head.buffer).setUint32(0, n);
+      this.ws.send(join(head, message));
+    });
+  }
+}
+
+/** Two lines, so that a large file doesn't hold up the screen. */
+const lines = new Map();
+// A phone that slept, or changed networks, may hold a line that is dead and not know it.
+const redial = () => { for (const l of lines.values()) l.close(); lines.clear(); };
+let hid = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hid = Date.now();
+  else if (hid && Date.now() - hid > 20000) redial();
+});
+addEventListener('online', redial);
+
+/** Says a sealed message on a line; by a request of its own when none can be had. */
+async function online(which, message, signal) {
+  let line = lines.get(which);
+  if (!line || line.closed) {
+    try { line = new Line(); } catch { return null; }
+    lines.set(which, line);
+  }
+  try { await line.ready; } catch { return null; }
+  if (signal?.aborted) throw new DOMException('Stopped', 'AbortError');
+  return line.closed ? null : line.send(message, signal);
+}
+
 // ---- A visit, and what is said in it.
 
 export class Link {
@@ -229,7 +305,7 @@ export class Link {
     let word;
     try { word = dec.decode(await open(down, 0, id, unb64(a.word))); } catch { /* not the Mac's */ }
     if (word !== 'welcome') throw new LinkError("That isn't your Mac. Nothing was sent.");
-    return { id, up, down, n: 0 };
+    return { id, up, down, n: 0, line: a.line === true };
   }
 
   async #visit() {
@@ -246,16 +322,18 @@ export class Link {
     const message = bytes ? join(size, head, bytes) : join(size, head);
     for (let k = 0; ; k++) {
       const v = await this.#visit(), n = ++v.n;
-      let res;
+      let got;
       try {
-        res = await post('say', join(v.id, number(n), await seal(v.up, n, v.id, message)), signal);
+        const sealed = join(v.id, number(n), await seal(v.up, n, v.id, message));
+        this.lined = v.line;
+        got = v.line ? await online(what.do === 'look' ? 'screen' : 'chat', sealed, signal) : null;
+        got ??= new Uint8Array(await (await post('say', sealed, signal)).arrayBuffer());
       } catch (e) {
         // The visit is over (the page slept, Pilot started again): a new one, once. The Mac
         // took nothing of a message it answers so.
         if (e.status === 401 && k < 2) { if (this.at === v) this.at = null; continue; }
         throw e;
       }
-      const got = new Uint8Array(await res.arrayBuffer());
       if (got.length < 28 || !same(got.slice(0, 8), number(n))) throw new LinkError('That answer was changed on its way.');
       let data;
       try { data = await open(v.down, n, v.id, got.slice(8)); } catch { throw new LinkError('That answer was changed on its way.'); }
