@@ -7,6 +7,7 @@
 // it (`--no-session-persistence`, an ephemeral thread). What the model writes streams back as
 // plan lines, read as they come, as a local model's are; what it thinks shows as it thinks.
 import encoding
+import file
 import fs
 import json
 import process
@@ -106,6 +107,9 @@ pub struct ClaudeCode implements Brain {
     pub thought: String = ""
     tokens_in: i64 = 0
     tokens_out: i64 = 0
+    /// The model Claude Code says it runs (`claude-…`), once it has: `sonnet` is a name for the
+    /// newest one.
+    pub runs: String = ""
     pub last_error: String = ""
 
     /// The program's arguments for a round.
@@ -172,7 +176,9 @@ pub struct ClaudeCode implements Brain {
                 self.pending = self.pending[nl + 1..self.pending.len].copy()
                 const m = json.parse(line).ok() ?? continue
                 const kind = m.get("type").as_text() ?? ""
-                if kind == "stream_event" {
+                if kind == "system" && m.get("subtype").as_text() == Some("init") {
+                    self.runs = m.get("model").as_text() ?? self.runs.copy()
+                } else if kind == "stream_event" {
                     const e = m.get("event")
                     if e.get("type").as_text() == Some("content_block_delta") {
                         const d = e.get("delta")
@@ -259,6 +265,16 @@ pub struct ClaudeCode implements Brain {
         return ""
     }
 
+    pub fn who(self, quick: bool): String {
+        var label = String.new()
+        for m in providers.claude_models() {
+            if m.id == self.model {
+                label = m.label.copy()
+            }
+        }
+        return "{providers.named(label, if self.runs.len > 0 { self.runs } else { self.model })}, through Claude Code"
+    }
+
     pub fn stats(self): String {
         var out = if self.first_ms > 0 { "model's first word {self.first_ms} ms" } else { String.new() }
         if self.tokens_in > 0 {
@@ -290,6 +306,8 @@ pub struct CodexAgent implements Brain {
     pub thought: String = ""
     tokens_in: i64 = 0
     tokens_out: i64 = 0
+    /// The model Codex says the thread has, once it has: its own choice when none was picked.
+    pub runs: String = ""
 
     @blocking
     fn ready(mut self): Result<void> {
@@ -326,6 +344,7 @@ pub struct CodexAgent implements Brain {
         p.set("config", config)
         const started = self.server.request("thread/start", p, 30000)?
         self.thread = started.get("thread").get("id").as_text() ?? return error("Codex gave no thread")
+        self.runs = started.get("model").as_text() ?? self.runs.copy()
         var input = json.array()
         var t = json.object()
         t.set("type", json.text("text"))
@@ -450,6 +469,11 @@ pub struct CodexAgent implements Brain {
         return ""
     }
 
+    pub fn who(self, quick: bool): String {
+        const id = if self.runs.len > 0 { self.runs.copy() } else { self.model.copy() }
+        return if id.len > 0 { "{id}, through Codex" } else { "the model Codex uses by itself (it hasn't said which), through Codex".copy() }
+    }
+
     pub fn stats(self): String {
         var out = if self.first_ms > 0 { "model's first word {self.first_ms} ms" } else { String.new() }
         if self.tokens_in > 0 {
@@ -497,4 +521,43 @@ test "a provider's sign-in and limit errors say what to do" {
     assert hint("Failed to authenticate: OAuth session expired", "claude auth login") == ". Sign in again in Terminal (claude auth login), then Check Again in Settings, Providers."
     assert hint("You've hit your usage limit", "codex login").starts_with(". That's the subscription's usage limit")
     assert hint("model not found", "codex login") == ""
+}
+
+/// A program for the tests, in a folder of its own: a shell script.
+@blocking
+fn stand_in_program(dir: str, name: str, script: str): String {
+    const path = "{dir}/{name}"
+    _ = fs.write_text(path, "#!/bin/sh\n{script}")
+    _ = process.command("/bin/chmod", ["+x", path.copy()]).output_blocking()
+    return path
+}
+
+/// All that a brain writes in a round.
+@blocking
+fn round_of<B: Brain>(mut b: B, messages: [Message]): Result<String> {
+    b.start(messages, false)?
+    var out = String.new()
+    while const piece = b.next()? {
+        out.push(piece)
+    }
+    return out
+}
+
+test "Claude and Codex are named by the model picked, then by the one their program says it runs" {
+    const dir = file.temp_dir("pilot-frontier-").ok() ?? return
+    const msgs = [Message { role: "system", content: "You plan." }, Message { role: "user", content: "Command: which model are you" }]
+    var c = ClaudeCode { model: "sonnet" }
+    assert c.who(false) == "Claude Sonnet (sonnet), through Claude Code"
+    c.path = stand_in_program(dir, "claude", "cat > /dev/null\necho '\{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-x-1\"\}'\necho '\{\"type\":\"assistant\",\"message\":\{\"content\":[\{\"type\":\"text\",\"text\":\"done\"\}]\}\}'\necho '\{\"type\":\"result\",\"usage\":\{\}\}'\n")
+    assert round_of(mut c, msgs).ok() == Some("done")
+    assert c.who(false) == "Claude Sonnet (claude-sonnet-x-1), through Claude Code"
+    assert (ClaudeCode { model: "claude-other-1" }).who(false) == "claude-other-1, through Claude Code"
+    // Codex with no model picked uses one of its own.
+    var x = CodexAgent {}
+    assert x.who(false).ends_with(", through Codex") && (CodexAgent { model: "gpt-x" }).who(false) == "gpt-x, through Codex"
+    x.path = stand_in_program(dir, "codex", "while read -r line; do case \"$line\" in\n*'\"initialize\"'*) echo '\{\"id\":1,\"result\":\{\}\}';;\n*'\"thread/start\"'*) echo '\{\"id\":2,\"result\":\{\"thread\":\{\"id\":\"t1\"\},\"model\":\"gpt-own\"\}\}';;\n*'\"turn/start\"'*) echo '\{\"id\":3,\"result\":\{\"turn\":\{\"id\":\"u1\"\}\}\}'; echo '\{\"method\":\"item/agentMessage/delta\",\"params\":\{\"threadId\":\"t1\",\"delta\":\"done\"\}\}'; echo '\{\"method\":\"turn/completed\",\"params\":\{\"threadId\":\"t1\",\"turn\":\{\"status\":\"completed\"\}\}\}';;\nesac; done\n")
+    assert round_of(mut x, msgs).ok() == Some("done")
+    assert x.who(false) == "gpt-own, through Codex"
+    x.server.close()
+    _ = file.remove_all(dir)
 }
