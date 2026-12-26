@@ -1,0 +1,189 @@
+// The Mac's screen as live video for a phone that watches Pilot work: H.264 from the Mac's own
+// encoder (native/pilot_view.m), up to 60 pictures a second and only when something changes.
+// `pilot/remote.uni` hands the pieces to those who watch, sealed. It only shows: nothing a
+// phone does reaches the screen through it.
+
+import pilot.seal
+
+extern fn pw_start(side: i32, fps: i32, kbps: i32): i32
+extern fn pw_stop()
+extern fn pw_next(out: *u8, cap: i64, about: *i64): i64
+extern fn pw_again(whole: i32, kbps: i32)
+
+/// The picture's longer side, in pixels: a phone's own screen has fewer.
+const SIDE: i64 = 1920
+const FPS: i64 = 60
+/// The largest piece, and how often a new one is looked for.
+const MOST: i64 = 4000000
+const LOOK_MS: i64 = 4
+/// How much a second of video may take, in kilobits: at the start, and at the least and most.
+pub const START_KBPS: i64 = 5000
+const LEAST_KBPS: i64 = 400
+const MOST_KBPS: i64 = 12000
+
+/// A piece of the video: `kind` 2 tells a decoder how to read what follows, 1 is a whole
+/// picture, 0 what changed since the one before.
+pub struct Piece {
+    pub kind: i64 = 0
+    /// Its place among the pieces, and when it was on the screen.
+    pub n: i64 = 0
+    pub at_ms: i64 = 0
+    pub width: i64 = 0
+    pub height: i64 = 0
+    pub data: List<u8> = []
+}
+
+/// Pieces as they go to a phone: for each its length, kind, number, time, width and height, 8
+/// bytes each, and what it holds.
+pub fn packed(all: [Piece]): List<u8> {
+    var out: List<u8> = []
+    for p in all {
+        for n in [p.data.len, p.kind, p.n, p.at_ms, p.width, p.height] {
+            out.extend(seal.number(n))
+        }
+        out.extend(p.data)
+    }
+    return out
+}
+
+/// Shows the screen until `stop`: each piece goes to `give`. Why it couldn't be shown, or ended
+/// by itself; empty when it was stopped.
+@blocking
+pub fn run(stop: Atomic<bool>, give: fn(Piece)): String {
+    unsafe {
+        if pw_start(SIDE as i32, FPS as i32, START_KBPS as i32) == 0 {
+            return "Pilot may not record the screen yet. On your Mac, allow it in System Settings › Privacy & Security › Screen & System Audio Recording.".copy()
+        }
+    }
+    var buf = List<u8>.filled(0, MOST)
+    var about = List<i64>.filled(0, 4)
+    const tick = Channel<bool>.new()
+    var n = 0
+    var why = String.new()
+    while !stop.load() {
+        var got: i64 = 0
+        unsafe {
+            got = pw_next(&buf[0], MOST, &about[0])
+        }
+        if got < 0 {
+            why = "The Mac's screen can't be shown just now.".copy()
+            break
+        }
+        if got == 0 {
+            // A wait uni knows of, so that it can start other threads meanwhile.
+            _ = tick.receive_timeout_blocking(LOOK_MS)
+            continue
+        }
+        n += 1
+        give(Piece { kind: about[0], n: n, at_ms: about[1], width: about[2], height: about[3], data: buf[0..got].copy() })
+    }
+    unsafe {
+        pw_stop()
+    }
+    return why
+}
+
+/// Has a whole picture come next, at `kbps` from now on (0: as it is).
+pub fn again(whole: bool, kbps: i64) {
+    unsafe {
+        pw_again(if whole { 1 } else { 0 }, kbps as i32)
+    }
+}
+
+/// How much the video may take: less at once when someone falls behind, more bit by bit while
+/// all keep up.
+pub struct Pace {
+    pub kbps: i64 = START_KBPS
+    changed_ms: i64 = 0
+
+    /// Someone fell behind; the new rate, or 0 when it was only just lowered.
+    pub fn slower(mut self, now: i64): i64 {
+        if now - self.changed_ms < 800 && self.changed_ms > 0 {
+            return 0
+        }
+        self.changed_ms = now
+        const less = self.kbps * 6 / 10
+        self.kbps = if less > LEAST_KBPS { less } else { LEAST_KBPS }
+        return self.kbps
+    }
+
+    /// Everyone has everything; the new rate, or 0 to leave it.
+    pub fn well(mut self, now: i64): i64 {
+        if self.changed_ms == 0 {
+            self.changed_ms = now
+        }
+        if now - self.changed_ms < 4000 || self.kbps == MOST_KBPS {
+            return 0
+        }
+        self.changed_ms = now
+        const more = self.kbps * 5 / 4
+        self.kbps = if more < MOST_KBPS { more } else { MOST_KBPS }
+        return self.kbps
+    }
+}
+
+/// Someone who watches, and what waits for their next ask.
+pub struct Watcher {
+    pub visit: List<u8> = []
+    pub device: String = ""
+    pub queue: List<Piece> = []
+    /// Nothing makes sense to them before a whole picture.
+    pub fresh: bool = true
+    /// When they last asked, and how many answers they had: several are on the way at once, and
+    /// the number says which comes first.
+    pub asked_ms: i64 = 0
+    pub answers: i64 = 0
+
+    /// A piece for them; false when they fell too far behind: what waits is let go, and a whole
+    /// picture has to come.
+    pub fn take(mut self, p: Piece, now: i64): bool {
+        if self.fresh && p.kind == 0 {
+            return true
+        }
+        self.fresh = false
+        if self.queue.len > 0 && now - self.queue[0].at_ms > BEHIND_MS && p.kind == 0 {
+            self.queue.clear()
+            self.fresh = true
+            return false
+        }
+        self.queue.push(p.copy())
+        return true
+    }
+}
+
+/// How old what waits for someone may grow, and how long someone counts as watching after they
+/// last asked.
+const BEHIND_MS: i64 = 400
+pub const GONE_MS: i64 = 6000
+
+test "what waits for someone who falls behind is let go, up to a whole picture" {
+    var w = Watcher {}
+    const piece = (kind: i64, at: i64) => Piece { kind: kind, at_ms: at, data: [1] }
+    // Nothing before a whole picture.
+    assert w.take(piece(0, 1000), 1000) && w.queue.len == 0
+    assert w.take(piece(2, 1000), 1000) && w.take(piece(1, 1000), 1000) && w.take(piece(0, 1016), 1016) && w.queue.len == 3
+    // Too old: gone, and what changes meanwhile isn't kept either.
+    assert !w.take(piece(0, 1500), 1500) && w.queue.len == 0 && w.fresh
+    assert w.take(piece(0, 1516), 1516) && w.queue.len == 0
+    assert w.take(piece(1, 1600), 1600) && w.queue.len == 1
+}
+
+test "the rate falls at once and rises slowly, within bounds" {
+    var p = Pace {}
+    assert p.well(1000) == 0 && p.slower(2000) == 3000 && p.slower(2100) == 0 && p.slower(3000) == 1800
+    for k in 1..20 {
+        _ = p.slower(3000 + k * 1000)
+    }
+    assert p.kbps == LEAST_KBPS
+    assert p.well(23000) == 0 && p.well(26500) == 500
+    for k in 1..40 {
+        _ = p.well(26500 + k * 4000)
+    }
+    assert p.kbps == MOST_KBPS && p.well(900000) == 0
+}
+
+test "pieces go out with what a decoder needs to place them" {
+    const b = packed([Piece { kind: 1, n: 7, at_ms: 9, width: 1920, height: 1080, data: [5, 6] }, Piece { data: [8] }])
+    assert b.len == 48 * 2 + 3 && seal.number_at(b, 0) == 2 && seal.number_at(b, 8) == 1 && seal.number_at(b, 16) == 7 && seal.number_at(b, 32) == 1920
+    assert b[48] == 5 && seal.number_at(b, 50) == 1 && b[98] == 8
+}
