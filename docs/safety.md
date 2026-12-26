@@ -77,8 +77,12 @@ Auto's check is a model's judgement. It can be wrong in both directions.
   about (test: *Pilot never runs a command as root, or one that changes macOS's permissions*). There is one
   exception, a delete you said yes to that only an administrator may do: macOS then asks you for Touch ID or your
   password in its own window, and nothing is deleted without it.
-- **Give Claude or Codex its hands.** Used as the planner, they only write the plan. Claude Code runs with no
-  tools (test: *Claude Code is run with no tools, MCP servers or settings of its own*).
+- **Give Claude, Codex or a hosted model its hands.** Used as the planner, they only write the plan. Claude Code runs with no
+  tools (test: *Claude Code is run with no tools, MCP servers or settings of its own*). A model from OpenRouter or
+  Together AI isn't given any either (test: *a hosted model is sent the conversation, never a tool, and Claude's is told
+  where to cache*).
+  A model that writes a tool call in its own tags all the same gets no more than a plan line would: the same questions,
+  and the same refusals (test: *a step written as a call in tags asks first exactly as its plan line does*).
 
 ## How to stop it
 

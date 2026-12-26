@@ -55,3 +55,5 @@ Already known, and welcome as ordinary issues or pull requests: another command 
   other code from being loaded into Pilot, which holds Accessibility.
 - With `PILOT_TEST_INJECT=1` in its environment, Pilot takes test speech and a pressed hotkey from files in `/tmp`.
   Don't set it outside tests.
+- The OpenRouter and Together AI keys typed into Settings are in the login keychain too. Any program you run as yourself
+  can ask macOS's `security` tool for them, as Pilot does.

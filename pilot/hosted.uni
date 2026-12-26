@@ -1,0 +1,824 @@
+// Hosted models: OpenRouter and Together AI, web services that run many makers' models and are
+// asked with the user's own API key. Both speak OpenAI's chat completions API, as the servers
+// on this Mac do, so the asking is `llm.Lm`'s; what differs is here:
+//
+// - The key. It is kept in the login keychain (`providers.key_item`) and goes only to the
+//   service's own address, as `Authorization: Bearer`. It is never in the settings file, the
+//   log or an error (`explain` takes it out of what a service answers).
+// - Nothing is sent ahead. A local server reads the screen while the user still speaks
+//   (`warm`, `prefetch`); here that would be paid for by the user, so only a command is sent.
+// - The model list, which has hundreds: what each takes (pictures, thinking), how much it reads
+//   and what it costs. It is kept in ~/.pilot/providers, so that a start needs no request. The
+//   user picks a few, and those are what the menus list.
+// - Thinking is asked for in each service's own fields (`thinking_fields`).
+//
+// With no key for a service, Pilot never contacts it.
+//
+// The services' documentation, as read in December 2026:
+//   https://openrouter.ai/docs/api_reference/models and .../guides/best-practices/reasoning-tokens
+//   https://docs.together.ai/docs/inference/openai-compatibility and ... fs
+import file
+import fs
+import http
+import json
+import os
+import pilot.agent
+import pilot.agent.{Brain, Message}
+import pilot.frontier
+import pilot.llm.{Lm}
+import pilot.providers
+import pilot.providers.{Model, Setup, Status}
+import pilot.secrets
+
+/// The least a model must read, in tokens: Pilot's instructions, a screen, the conversation and
+/// the reply don't fit in less. A model the service says reads less isn't listed.
+pub const LEAST_CONTEXT: i64 = 24000
+
+/// The room for a reply of a model that thinks, in tokens: its thoughts count towards the same
+/// limit as the plan, and only what is used is charged. With 4,096, a model 38 rounds into a
+/// task most likely thought until it was cut, twice, and wrote nothing.
+const THINKING_ROOM: i64 = 16384
+
+/// The most a reply may take when that was too little: asked once more with it, and no more, as
+/// each try is charged. Never over half of what the model reads, which a service refuses.
+const MOST_ROOM: i64 = 32768
+
+/// How long the key check and the list may take, each request.
+const LOOK_MS: i64 = 15000
+
+/// Each service's own address, up to where `/chat/completions` goes.
+pub fn own_address(id: str): String {
+    return if id == providers.TOGETHER { "https://api.together.ai/v1".copy() } else { "https://openrouter.ai/api/v1".copy() }
+}
+
+/// The page where a user makes a key.
+pub fn key_page(id: str): String {
+    return if id == providers.TOGETHER { "https://api.together.ai/settings/api-keys".copy() } else { "https://openrouter.ai/settings/keys".copy() }
+}
+
+/// Where a service is asked: `set` when the settings give one (its address for one region, or a
+/// stand-in on this Mac for testing), else its own. The key goes there, so only over https, or
+/// to this Mac.
+pub fn address(id: str, set: str): Result<String> {
+    var a = set.trim().copy()
+    while a.ends_with("/") {
+        a = a[0..a.len - 1].copy()
+    }
+    if a.len == 0 {
+        return own_address(id)
+    }
+    if a.starts_with("https://") || a.starts_with("http://127.0.0.1:") || a.starts_with("http://localhost:") {
+        return a
+    }
+    return error("{id}_url in Pilot's settings must start with https://, as your key is sent there")
+}
+
+/// A key as it was pasted, without the spaces and line ends around it; an error when it can't be
+/// one, before it is kept.
+pub fn tidy_key(text: str): Result<String> {
+    const k = text.trim()
+    if k.len < 8 {
+        return error("That is too short to be an API key.")
+    }
+    for b in k.bytes() {
+        if b <= 32 || b > 126 {
+            return error("That isn't an API key: a key has no spaces or special letters in it.")
+        }
+    }
+    return k.copy()
+}
+
+/// What a service answered, or why it didn't, for the user: what is wrong and what to do.
+/// `why` is `Lm`'s error, or one of the same form from here. `key` is taken out of it, should a
+/// service repeat it.
+pub fn explain(id: str, key: str, why: str): String {
+    const name = providers.label(id)
+    var status = 0
+    var rest = why.copy()
+    const said = "the model's server answered "
+    if why.starts_with(said) {
+        const after = why[said.len..why.len]
+        const colon = after.find(":") ?? after.len
+        status = i64.parse(after[0..colon]) ?? 0
+        rest = if colon < after.len { after[colon + 1..after.len].trim().copy() } else { String.new() }
+    } else if why.starts_with("the model's server: ") {
+        rest = why["the model's server: ".len..why.len].copy()
+    }
+    if const v = json.parse(rest).ok() {
+        rest = v.get("error").get("message").as_text() ?? v.get("error").as_text() ?? v.get("message").as_text() ?? ""
+    } else if rest.trim().starts_with("<") {
+        // A web page in place of an answer.
+        rest = String.new()
+    }
+    rest = providers.flat(rest)
+    if key.len > 0 {
+        rest = rest.replace(key, "(your key)")
+    }
+    rest = short(rest, 240)
+    while rest.ends_with(".") {
+        rest = rest[0..rest.len - 1].copy()
+    }
+    const because = if rest.len > 0 { ": {rest}" } else { "" }
+    if status == 401 {
+        return "{name} refused the API key{because}. Put a working one in Settings, Providers."
+    }
+    if status == 402 {
+        return "{name} needs more credit in your account, or more left on this key{because}. Add some on its site, or plan on this Mac."
+    }
+    if status == 403 {
+        return "{name} didn't allow this{because}."
+    }
+    if status == 404 {
+        return "{name} can't run this model{because}. Pick another in Settings, Providers."
+    }
+    if status == 429 {
+        return "{name} is getting too many requests for this key or this model{because}. Try again in a moment, or pick another model."
+    }
+    if status == 408 || status >= 500 {
+        return "{name}, or the model there, is busy or down ({status}){because}. Try again in a moment, or pick another model."
+    }
+    if status > 0 {
+        return "{name} answered {status}{because}."
+    }
+    return "{name}{because}."
+}
+
+/// The first `most` characters of `text`, with "…" when there was more.
+fn short(text: str, most: i64): String {
+    var out = String.new()
+    var n = 0
+    for ch in text.chars() {
+        if n == most {
+            out.push("…")
+            return out
+        }
+        out.push_char(ch)
+        n += 1
+    }
+    return out
+}
+
+/// A dollar amount for a million tokens, with the cents only when there are some.
+fn dollars(v: f64): String {
+    if v > 0.0 && v < 0.01 {
+        return "under $0.01".copy()
+    }
+    const cents = (v * 100.0 + 0.5) as i64
+    if cents % 100 == 0 {
+        return "${cents / 100}"
+    }
+    return "${cents / 100}.{if cents % 100 < 10 { "0" } else { "" }}{cents % 100}"
+}
+
+/// What a model costs, from its prices for a million tokens read and written.
+pub fn price_words(read: f64, written: f64): String {
+    if read < 0.0 || written < 0.0 {
+        // OpenRouter's own mark for a router, whose price is that of the model it picks.
+        return "price varies".copy()
+    }
+    if read == 0.0 && written == 0.0 {
+        return "free".copy()
+    }
+    return "{dollars(read)} in, {dollars(written)} out per million tokens"
+}
+
+/// "128K", "1M": a context window, short.
+fn window_words(n: i64): String {
+    return if n >= 1000000 { "{n / 1000000}M" } else { "{n / 1000}K" }
+}
+
+/// What the window says under a model's name.
+pub fn detail(m: Model): String {
+    var parts: List<String> = []
+    if m.context > 0 {
+        parts.push("{window_words(m.context)} context")
+    }
+    parts.push(if m.images { "sees pictures".copy() } else { "no pictures".copy() })
+    if m.price.len > 0 {
+        parts.push(m.price.copy())
+    }
+    return parts.join(" · ")
+}
+
+/// A model of the list as a line for the window: `providers.model_line`, and `detail`.
+pub fn list_line(m: Model): String {
+    return "{providers.model_line(m)}\t{providers.flat(detail(m))}"
+}
+
+fn has_text(v: json.Value, key: str, what: str): bool {
+    for item in v.items_of(key) {
+        if item.as_text() == Some(what.copy()) {
+            return true
+        }
+    }
+    return false
+}
+
+/// OpenRouter's list of models, those that write text and read enough.
+pub fn openrouter_models(v: json.Value): List<Model> {
+    var out: List<Model> = []
+    for m in v.items_of("data") {
+        const id = m.get("id").as_text() ?? continue
+        const context = m.get("context_length").as_int() ?? 0
+        const arch = m.get("architecture")
+        if (context > 0 && context < LEAST_CONTEXT) || (arch.get("output_modalities").len() > 0 && !has_text(arch, "output_modalities", "text")) {
+            continue
+        }
+        const thinking = m.get("reasoning")
+        const prices = m.get("pricing")
+        var model = Model {
+            provider: providers.OPENROUTER.copy(),
+            id: id.copy(),
+            label: m.get("name").as_text() ?? id.copy(),
+            images: has_text(arch, "input_modalities", "image"),
+            context: context,
+            thinks: has_text(m, "supported_parameters", "reasoning") || thinking.len() > 0,
+            always_thinks: thinking.get("mandatory").as_bool() ?? false,
+            // In dollars a token, as text.
+            price: if prices.has("prompt") { price_words(amount(prices.get("prompt")) * 1000000.0, amount(prices.get("completion")) * 1000000.0) } else { "" },
+        }
+        for e in thinking.items_of("supported_efforts") {
+            model.efforts.push(e.as_text() ?? continue)
+        }
+        out.push(model)
+    }
+    return out
+}
+
+/// A price, which OpenRouter writes as text and Together AI as a number.
+fn amount(v: json.Value): f64 {
+    if const t = v.as_text() {
+        return f64.parse(t) ?? 0.0
+    }
+    return v.as_number() ?? 0.0
+}
+
+/// Together AI's list (`/v1/models`: a bare array, though an object with `data` is read too),
+/// with what its newer list (`/v2/supported-models`) says of those it runs for anyone: which
+/// they are, and whether they see pictures and think. Without the newer list (`known` empty),
+/// every chat model is listed, and pictures and thinking are tried.
+pub fn together_models(v: json.Value, known: [json.Value]): List<Model> {
+    var out: List<Model> = []
+    const rows = if v.has("data") { v.get("data") } else { v.copy() }
+    for m in rows.items() {
+        const id = m.get("id").as_text() ?? continue
+        const context = m.get("context_length").as_int() ?? 0
+        if (m.get("type").as_text() ?? "chat") != "chat" || (context > 0 && context < LEAST_CONTEXT) {
+            continue
+        }
+        var model = Model { provider: providers.TOGETHER.copy(), id: id.copy(), label: m.get("display_name").as_text() ?? id.copy(), context: context, thinks: true }
+        if known.len > 0 {
+            var found = false
+            for k in known {
+                if k.get("name").as_text() == Some(id.copy()) || k.get("id").as_text() == Some(id.copy()) {
+                    found = true
+                    model.images = has_text(k, "inputModalities", "MODALITY_IMAGE")
+                    model.thinks = has_text(k, "features", "FEATURE_REASONING")
+                    break
+                }
+            }
+            if !found {
+                continue
+            }
+        }
+        // In dollars a million tokens.
+        const prices = m.get("pricing")
+        if prices.has("input") {
+            model.price = price_words(amount(prices.get("input")), amount(prices.get("output")))
+        }
+        out.push(model)
+    }
+    return out
+}
+
+/// One request to a service, its answer read as JSON; an error in `explain`'s form.
+@blocking
+fn get(address: str, key: str): Result<json.Value> {
+    var h = Map<String, String>.new()
+    h["authorization"] = "Bearer {key}"
+    h["accept"] = "application/json".copy()
+    const client = http.Client { timeout_ms: LOOK_MS, total_timeout_ms: LOOK_MS }
+    const r = client.send_blocking("GET", address, h, List<u8>.new())?
+    if !r.is_success() {
+        return error("the model's server answered {r.status}: {r.text()}")
+    }
+    return r.json()
+}
+
+/// Checks a key with its service and reads the models it can use. Neither costs anything. The
+/// error is `get`'s: `explain` it.
+@blocking
+pub fn look(id: str, base: str, key: str): Result<List<Model>> {
+    if id == providers.TOGETHER {
+        const list = get("{base}/models", key)?
+        // The newer list is only there to say more: without it the first one does.
+        const root = if base.ends_with("/v1") { base[0..base.len - 3] } else { base }
+        var known: List<json.Value> = []
+        var after = String.new()
+        for _ in 0..10 {
+            const page = get("{root}/v2/supported-models?product=PRODUCT_SERVERLESS&limit=100{if after.len > 0 { "&after={after}" } else { "" }}", key).ok() ?? break
+            for m in page.items_of("data") {
+                known.push(m.copy())
+            }
+            after = page.get("next_cursor").as_text() ?? ""
+            if after.len == 0 {
+                break
+            }
+        }
+        const both = together_models(list, known)
+        return if both.len > 0 { both } else { together_models(list, []) }
+    }
+    // OpenRouter's list is open to all, so the key is asked about by itself.
+    _ = get("{base}/key", key)?
+    // The models this account can use, as its privacy settings leave them; else all.
+    const mine = get("{base}/models/user", key).ok()
+    const list = if const m = mine { m.copy() } else { get("{base}/models", key)? }
+    return openrouter_models(list)
+}
+
+// ---- The list, kept: ~/.pilot/providers/<service>.json, nothing private in it.
+
+@blocking
+fn list_folder(): String {
+    return "{os.home() ?? "/tmp"}/.pilot/providers"
+}
+
+fn to_json(m: Model): json.Value {
+    var o = json.object()
+    o.set("id", json.text(m.id))
+    o.set("label", json.text(m.label))
+    o.set("images", json.boolean(m.images))
+    o.set("context", json.int(m.context))
+    o.set("thinks", json.boolean(m.thinks))
+    o.set("always_thinks", json.boolean(m.always_thinks))
+    o.set("price", json.text(m.price))
+    var e = json.array()
+    for x in m.efforts {
+        e.push(json.text(x))
+    }
+    o.set("efforts", e)
+    return o
+}
+
+fn from_json(id: str, v: json.Value): Model? {
+    var m = Model {
+        provider: id.copy(),
+        id: v.get("id").as_text()?,
+        label: v.get("label").as_text() ?? "",
+        images: v.get("images").as_bool() ?? true,
+        context: v.get("context").as_int() ?? 0,
+        thinks: v.get("thinks").as_bool() ?? true,
+        always_thinks: v.get("always_thinks").as_bool() ?? false,
+        price: v.get("price").as_text() ?? "",
+    }
+    for e in v.items_of("efforts") {
+        if const t = e.as_text() {
+            m.efforts.push(t)
+        }
+    }
+    return Some(m)
+}
+
+@blocking
+pub fn keep_list(folder: str, id: str, models: [Model]) {
+    var a = json.array()
+    for m in models {
+        a.push(to_json(m))
+    }
+    _ = fs.create_dir(folder)
+    _ = fs.write_text("{folder}/{id}.json", a.to_json())
+}
+
+@blocking
+pub fn kept_list(folder: str, id: str): List<Model> {
+    var out: List<Model> = []
+    const text = fs.read_text("{folder}/{id}.json").ok() ?? return out
+    const v = json.parse(text).ok() ?? return out
+    for m in v.items() {
+        out.push(from_json(id, m) ?? continue)
+    }
+    return out
+}
+
+/// The models picked, as the list has them; one it hasn't (any more) by its name alone.
+pub fn picked(id: str, picks: [String], list: [Model]): List<Model> {
+    var out: List<Model> = []
+    for p in picks {
+        var found = Model { provider: id.copy(), id: p.copy(), label: p.copy(), thinks: true }
+        for m in list {
+            if m.id == p {
+                found = m.copy()
+                break
+            }
+        }
+        out.push(found)
+    }
+    return out
+}
+
+/// A hosted provider's status and its list of models. With `ask`, the key is checked with the
+/// service and the list read again; without, or when the service can't be reached, the list is
+/// the one kept. `signed_in` is a key that is there and wasn't refused.
+@blocking
+pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
+    var st = Status { provider: id.copy(), label: providers.label(id), installed: true }
+    const key = secrets.get(providers.key_item(id)) ?? ""
+    if key.len == 0 {
+        return (st, [])
+    }
+    st.signed_in = true
+    st.how = "Key in your keychain".copy()
+    var list = kept_list(list_folder(), id)
+    if ask || list.len == 0 {
+        const got = match address(id, setup.url_of(id)) {
+            Ok(base) => look(id, base, key)
+            Err(e) => error(e.message.copy())
+        }
+        match got {
+            Ok(models) => {
+                list = models.copy()
+                keep_list(list_folder(), id, list)
+                st.how = "Your key works · {list.len} models".copy()
+            }
+            Err(e) => {
+                st.signed_in = !e.message.starts_with("the model's server answered 401")
+                st.how = if st.signed_in { "Key in your keychain, not checked".copy() } else { "The key was refused".copy() }
+                st.note = explain(id, key, e.message)
+            }
+        }
+    }
+    st.models = picked(id, setup.picks(id), list)
+    return (st, list)
+}
+
+// ---- Asking.
+
+/// The fields that set how much a model thinks, as its service takes them. `level` is one of
+/// `llm.REASONING`. What a model is known not to take isn't sent; should one refuse them all
+/// the same, `Lm` asks again without.
+pub fn thinking_fields(m: Model, level: str): json.Value {
+    var b = json.object()
+    if m.provider == providers.OPENROUTER {
+        if !m.thinks {
+            return b
+        }
+        var levels = m.efforts.copy()
+        if levels.len == 0 {
+            levels = ["low", "medium", "high"]
+        }
+        var r = json.object()
+        // "none" is refused by a model that always thinks: its least is asked for instead.
+        r.set("effort", json.text(if level == "off" && !m.always_thinks { "none".copy() } else { providers.effort_for(level, levels) }))
+        b.set("reasoning", r)
+        return b
+    }
+    if m.id.to_lower().contains("gpt-oss") {
+        // These always think, at one of three levels.
+        b.set("reasoning_effort", json.text(providers.effort_for(level, ["low", "medium", "high"])))
+        return b
+    }
+    if !m.thinks {
+        return b
+    }
+    // The switch, and the same for the models that read it from their template.
+    var r = json.object()
+    r.set("enabled", json.boolean(level != "off"))
+    b.set("reasoning", r)
+    var k = json.object()
+    k.set("enable_thinking", json.boolean(level != "off"))
+    b.set("chat_template_kwargs", k)
+    if level != "off" {
+        b.set("reasoning_effort", json.text(level))
+    }
+    return b
+}
+
+/// A hosted model as the planner. Pilot keeps the conversation, so each round sends it whole.
+/// The model is given no tools: it only writes the plan.
+pub struct Hosted implements Brain {
+    pub id: String = "openrouter"
+    pub key: String = ""
+    /// Why it can't be asked at all; empty when it can.
+    pub wrong: String = ""
+    pub lm: Lm = Lm { kind: "hosted" }
+    /// Whether the model takes pictures: as its service says, or found out by asking.
+    pub pictures: bool = true
+
+    /// The planner for `model`, with what the kept list says of it.
+    @blocking
+    pub fn from(id: str, setup: Setup, model: str, reasoning: str, temperature: f64, top_p: f64, max_tokens: i64): Hosted {
+        const m = picked(id, [model.copy()], kept_list(list_folder(), id))[0].copy()
+        const base = address(id, setup.url_of(id))
+        const key = secrets.get(providers.key_item(id)) ?? ""
+        var h = Hosted.with(m, own_address(id), key, reasoning)
+        match base {
+            Ok(b) => h.lm.base = b.copy()
+            Err(e) => h.wrong = e.message.copy()
+        }
+        h.lm.temperature = temperature
+        h.lm.top_p = top_p
+        h.lm.max_tokens = if h.lm.max_tokens > max_tokens { h.lm.max_tokens } else { max_tokens }
+        return h
+    }
+
+    /// The planner for a model at an address, with a key.
+    pub fn with(m: Model, base: str, key: str, reasoning: str): Hosted {
+        const thinks = m.thinks && (m.always_thinks || reasoning != "off")
+        const most = if m.context > 0 && m.context / 2 < MOST_ROOM { m.context / 2 } else { MOST_ROOM }
+        return Hosted {
+            id: m.provider.copy(),
+            key: key.copy(),
+            pictures: m.images,
+            lm: Lm {
+                kind: "hosted",
+                base: base.copy(),
+                model: m.id.copy(),
+                api_key: key.copy(),
+                reasoning: reasoning.copy(),
+                max_tokens: if thinks { THINKING_ROOM } else { 0 },
+                most_tokens: most,
+                thinking_fields: Some(thinking_fields(m, reasoning)),
+                cache_system: m.provider == providers.OPENROUTER && m.id.contains("anthropic/"),
+            },
+        }
+    }
+
+    /// The conversation as it is sent: said after the newest message, that only a plan is read
+    /// (`frontier.FORMAT`); and pictures left out for a model that takes none, which is told so,
+    /// or it would answer about a picture it never got.
+    pub fn prepared(self, messages: [Message]): List<Message> {
+        var out: List<Message> = []
+        for i, m in messages {
+            var c = m.copy()
+            if !self.pictures && c.images.len > 0 {
+                c.content = "{c.content}\n\n(A picture was left out here: this model can't see pictures.)"
+                c.images.clear()
+            }
+            if i == messages.len - 1 && c.role == "user" {
+                c.content = "{c.content.trim()}\n\n{frontier.FORMAT}"
+            }
+            out.push(c)
+        }
+        return out
+    }
+
+    @blocking
+    pub fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        if self.wrong.len > 0 {
+            return error(self.wrong.copy())
+        }
+        if self.key.len == 0 {
+            return error("There is no {providers.label(self.id)} key. Put one in Settings, Providers, or plan on this Mac.")
+        }
+        if self.lm.model.len == 0 {
+            return error("No {providers.label(self.id)} model is picked. Pick one in Settings, Providers.")
+        }
+        var sent = false
+        for m in messages {
+            sent = sent || m.images.len > 0
+        }
+        const first = self.prepared(messages)
+        const tried = self.lm.start(first, false)
+        const e = tried.err() ?? return
+        // A model that takes no pictures, which its service didn't say before: asked again
+        // without them, and they aren't sent again.
+        if sent && self.pictures && refuses_pictures(e.message) {
+            self.pictures = false
+            const again = self.prepared(messages)
+            const second = self.lm.start(again, false)
+            const e2 = second.err() ?? return
+            return error(explain(self.id, self.key, e2.message))
+        }
+        return error(explain(self.id, self.key, e.message))
+    }
+
+    @blocking
+    pub fn next(mut self): Result<String?> {
+        return match self.lm.next() {
+            Ok(piece) => piece
+            Err(e) => error(explain(self.id, self.key, e.message))
+        }
+    }
+
+    @blocking
+    pub fn stop(mut self) {
+        self.lm.stop()
+    }
+
+    // Read ahead, or planned ahead, would be paid for whether it is used or not.
+    @blocking
+    pub fn warm(mut self, messages: [Message]) {}
+
+    pub fn prefetch(mut self, messages: [Message]) {}
+
+    pub fn how_ended(self): String {
+        return self.lm.how_ended()
+    }
+
+    pub fn stats(self): String {
+        return self.lm.stats()
+    }
+
+    pub fn thought_so_far(self): String {
+        return self.lm.thought_so_far()
+    }
+}
+
+/// Whether a service's refusal is of the pictures sent.
+fn refuses_pictures(why: str): bool {
+    const w = why.to_lower()
+    return why.starts_with("the model's server answered 4") && !w.starts_with("the model's server answered 401") && !w.starts_with("the model's server answered 402") && !w.starts_with("the model's server answered 429") && (w.contains("image") || w.contains("vision") || w.contains("multimodal") || w.contains("multi-modal"))
+}
+
+test "a service's list becomes models: those that write text and read enough, with what they take and cost" {
+    const v = json.parse("\{\"data\":[\{\"id\":\"maker/thinker\",\"name\":\"Maker: Thinker\",\"context_length\":200000,\"architecture\":\{\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]\},\"pricing\":\{\"prompt\":\"0.000003\",\"completion\":\"0.000015\"\},\"supported_parameters\":[\"reasoning\",\"max_tokens\"],\"reasoning\":\{\"mandatory\":true,\"supported_efforts\":[\"high\",\"medium\",\"low\"]\}\},\{\"id\":\"maker/plain:free\",\"name\":\"Maker: Plain (free)\",\"context_length\":1048576,\"architecture\":\{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]\},\"pricing\":\{\"prompt\":\"0\",\"completion\":\"0\"\},\"supported_parameters\":[\"max_tokens\"]\},\{\"id\":\"maker/small\",\"context_length\":8192\},\{\"id\":\"maker/painter\",\"context_length\":65536,\"architecture\":\{\"output_modalities\":[\"image\"]\}\}]\}").ok() ?? json.object()
+    const list = openrouter_models(v)
+    assert list.len == 2 && list[0].id == "maker/thinker" && list[1].id == "maker/plain:free"
+    assert list[0].images && list[0].always_thinks && list[0].efforts == ["high", "medium", "low"]
+    assert detail(list[0]) == "200K context · sees pictures · $3 in, $15 out per million tokens"
+    assert detail(list[1]) == "1M context · no pictures · free" && !list[1].thinks
+    assert price_words(0.15, 0.6) == "$0.15 in, $0.60 out per million tokens" && price_words(-1000000.0, -1000000.0) == "price varies"
+    // Together AI's list is a bare array; its newer one says which it runs for anyone.
+    const t = json.parse("[\{\"id\":\"Maker/Open-1\",\"type\":\"chat\",\"display_name\":\"Open 1\",\"context_length\":262144,\"pricing\":\{\"input\":0.5,\"output\":1.5\}\},\{\"id\":\"Maker/Rented\",\"type\":\"chat\",\"context_length\":131072\},\{\"id\":\"Maker/Embed\",\"type\":\"embedding\"\}]").ok() ?? json.object()
+    const known = json.parse("[\{\"id\":\"x1\",\"name\":\"Maker/Open-1\",\"inputModalities\":[\"MODALITY_TEXT\",\"MODALITY_IMAGE\"],\"features\":[\"FEATURE_REASONING\"]\}]").ok() ?? json.object()
+    const both = together_models(t, known.items())
+    assert both.len == 1 && both[0].label == "Open 1" && both[0].images && both[0].thinks
+    assert detail(both[0]) == "262K context · sees pictures · $0.50 in, $1.50 out per million tokens"
+    assert together_models(t, []).len == 2
+}
+
+test "how much a hosted model thinks is asked in its service's own fields" {
+    const or = Model { provider: "openrouter", id: "m/x", thinks: true, efforts: ["high", "low"] }
+    assert thinking_fields(or, "off").to_json() == "\{\"reasoning\":\{\"effort\":\"none\"\}\}"
+    assert thinking_fields(or, "high").to_json() == "\{\"reasoning\":\{\"effort\":\"high\"\}\}"
+    // One that always thinks refuses "none".
+    assert thinking_fields(Model { provider: "openrouter", id: "m/x", thinks: true, always_thinks: true }, "off").to_json() == "\{\"reasoning\":\{\"effort\":\"low\"\}\}"
+    assert thinking_fields(Model { provider: "openrouter", id: "m/x" }, "high").to_json() == "\{\}"
+    const tg = Model { provider: "together", id: "zai-org/GLM-5.2", thinks: true }
+    assert thinking_fields(tg, "off").to_json() == "\{\"reasoning\":\{\"enabled\":false\},\"chat_template_kwargs\":\{\"enable_thinking\":false\}\}"
+    assert thinking_fields(tg, "medium").to_json().ends_with("\"reasoning_effort\":\"medium\"\}")
+    assert thinking_fields(Model { provider: "together", id: "openai/gpt-oss-120b", thinks: true }, "off").to_json() == "\{\"reasoning_effort\":\"low\"\}"
+}
+
+test "a hosted model is sent the conversation, never a tool, and Claude's is told where to cache" {
+    const msgs = [Message { role: "system", content: "You plan." }, Message { role: "user", content: "Command: open Mail", images: ["data:image/png;base64,AAAA"] }]
+    const h = Hosted.with(Model { provider: "openrouter", id: "anthropic/claude-x", thinks: true }, "https://x/v1", "k", "off")
+    const b = h.lm.body(h.prepared(msgs), false)
+    assert b.contains("\"cache_control\":\{\"type\":\"ephemeral\"\}") && b.contains("data:image/png;base64,AAAA") && b.contains("Never plain prose.")
+    assert !b.contains("\"tools\"") && !b.contains("chat_template_kwargs")
+    // One that takes no pictures is told that there was one.
+    const blind = Hosted.with(Model { provider: "together", id: "Maker/Open-1", images: false }, "https://x/v1", "k", "off")
+    const c = blind.lm.body(blind.prepared(msgs), false)
+    assert !c.contains("base64") && c.contains("this model can't see pictures") && !c.contains("cache_control")
+    // Room to think in, whatever the setting.
+    assert Hosted.with(Model { provider: "openrouter", id: "m/x", thinks: true }, "https://x/v1", "k", "high").lm.max_tokens == THINKING_ROOM
+}
+
+test "a service's refusal says what to do, and never the key" {
+    const key = "sk-or-v1-0123456789"
+    const e = explain("openrouter", key, "the model's server answered 401: \{\"error\":\{\"code\":401,\"message\":\"No user for {key}.\"\}\}")
+    assert e == "OpenRouter refused the API key: No user for (your key). Put a working one in Settings, Providers."
+    assert explain("openrouter", key, "the model's server answered 402: \{\"error\":\{\"message\":\"Insufficient credits\"\}\}").contains("needs more credit")
+    assert explain("together", key, "the model's server answered 503: <html>busy</html>") == "Together AI, or the model there, is busy or down (503). Try again in a moment, or pick another model."
+    assert explain("together", key, "the model's server: overloaded") == "Together AI: overloaded."
+    assert explain("together", key, "the model's server answered 404: \{\"error\":\{\"message\":\"Unable to access model x\"\}\}").contains("Pick another in Settings, Providers.")
+}
+
+test "a key goes only over https, or to this Mac, and is checked before it is kept" {
+    assert address("openrouter", "").ok() == Some("https://openrouter.ai/api/v1") && address("together", " ").ok() == Some("https://api.together.ai/v1")
+    assert address("openrouter", "https://eu.openrouter.ai/api/v1/").ok() == Some("https://eu.openrouter.ai/api/v1")
+    assert address("together", "http://127.0.0.1:9911/v1").is_ok()
+    assert !address("together", "http://example.com/v1").is_ok() && !address("together", "http://127.0.0.1.example.com/v1").is_ok()
+    assert tidy_key("  sk-or-v1-abcdef\n").ok() == Some("sk-or-v1-abcdef")
+    assert !tidy_key("sk or v1").is_ok() && !tidy_key("sk").is_ok() && !tidy_key("sk-or-v1-abc\nHost: x").is_ok()
+}
+
+test "the list is kept and read back, and a model picked that is gone keeps its name" {
+    const dir = file.temp_dir("pilot-hosted-").ok() ?? return
+    const m = Model { provider: "together", id: "Maker/Open-1", label: "Open 1", images: false, efforts: ["low"], context: 262144, thinks: true, always_thinks: true, price: "free" }
+    keep_list("{dir}/new", "together", [m.copy()])
+    const back = kept_list("{dir}/new", "together")
+    assert back.len == 1 && list_line(back[0]) == list_line(m) && back[0].always_thinks && back[0].thinks && back[0].context == 262144
+    const p = picked("together", ["Maker/Gone", "Maker/Open-1"], back)
+    assert p[0].label == "Maker/Gone" && p[0].images && p[1].label == "Open 1"
+    assert kept_list(dir, "openrouter").len == 0
+    _ = file.remove_all(dir)
+}
+
+/// A stand-in for a service, for the tests: it answers `answers` in turn, one request and one
+/// connection each, and gives back what it was asked: the method, the path, the authorization and the body.
+@blocking
+fn stand_in(own server: http.Server, own answers: List<http.Response>, asked: Channel<String>) {
+    for a in answers {
+        var closing = a.copy()
+        closing.set_header("connection", "close")
+        const answer = closing.copy()
+        _ = server.handle_one_blocking((req) => {
+            asked.send("{req.method} {req.target}\n{req.header("authorization") ?? ""}\n{req.text()}")
+            return answer.copy()
+        })
+    }
+}
+
+fn json_answer(status: i64, body: str): http.Response {
+    return http.respond(status, body, content_type: "application/json")
+}
+
+@blocking
+fn all_of(mut h: Hosted): Result<String> {
+    var out = String.new()
+    while const piece = h.next()? {
+        out.push(piece)
+    }
+    return out
+}
+
+test "a plan streams from a hosted model, thinking and keep-alives left out of it" {
+    const server = http.listen(0, host: "127.0.0.1").ok() ?? return
+    const base = "http://127.0.0.1:{server.port()}/api/v1"
+    const asked = Channel<String>.new()
+    // As OpenRouter's documentation has it: comments to keep the connection, thoughts apart
+    // from the answer, and a last piece with the usage that repeats the reason it ended.
+    const stream = ": OPENROUTER PROCESSING\n\ndata: \{\"choices\":[\{\"delta\":\{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"They want Mail.\"\}\}]\}\n\n: OPENROUTER PROCESSING\n\ndata: \{\"choices\":[\{\"delta\":\{\"content\":\"open \\\"Mail\\\"\\n\"\}\}]\}\n\ndata: \{\"choices\":[\{\"delta\":\{\"content\":\"done\\n\"\},\"finish_reason\":\"stop\"\}]\}\n\ndata: \{\"choices\":[\{\"delta\":\{\},\"finish_reason\":\"stop\"\}],\"usage\":\{\"prompt_tokens\":5400,\"completion_tokens\":12\}\}\n\ndata: [DONE]\n\n"
+    var answers: List<http.Response> = []
+    // Refuses to have thinking set, then refuses the picture, then answers.
+    answers.push(json_answer(400, "\{\"error\":\{\"message\":\"Reasoning is mandatory for this endpoint\"\}\}"))
+    answers.push(json_answer(404, "\{\"error\":\{\"message\":\"No endpoints found that support image input\"\}\}"))
+    answers.push(http.respond(200, stream, content_type: "text/event-stream"))
+    // And one that fails part way.
+    answers.push(http.respond(200, "data: \{\"choices\":[\{\"delta\":\{\"content\":\"open\"\}\}]\}\n\ndata: \{\"error\":\{\"code\":502,\"message\":\"Provider disconnected\"\},\"choices\":[\{\"delta\":\{\},\"finish_reason\":\"error\"\}]\}\n\n", content_type: "text/event-stream"))
+    const seen = asked
+    const t = spawn(() => stand_in(server.copy(), answers.copy(), seen))
+    var h = Hosted.with(Model { provider: "openrouter", id: "m/x", thinks: true }, base, "test-key-1", "off")
+    h.lm.max_tokens = 600
+    const msgs = [Message { role: "system", content: "You plan." }, Message { role: "user", content: "Command: open Mail", images: ["data:image/png;base64,AAAA"] }]
+    // Nothing goes ahead of the command.
+    h.warm(msgs)
+    h.prefetch(msgs)
+    assert h.start(msgs, false).is_ok()
+    assert all_of(mut h).ok() == Some("open \"Mail\"\ndone\n")
+    assert h.thought_so_far() == "They want Mail." && !h.pictures
+    const first = asked.try_receive() ?? ""
+    const second = asked.try_receive() ?? ""
+    const third = asked.try_receive() ?? ""
+    assert first.starts_with("POST /api/v1/chat/completions\nBearer test-key-1\n") && first.contains("\"reasoning\":\{\"effort\":\"none\"\}") && first.contains("image_url")
+    assert !second.contains("\"reasoning\"") && second.contains("image_url")
+    assert !third.contains("\"reasoning\"") && !third.contains("image_url") && third.contains("can't see pictures")
+    assert h.start(msgs, false).is_ok()
+    const broken = all_of(mut h).err()
+    assert (broken?.message ?? "") == "OpenRouter: Provider disconnected."
+    t.wait()
+}
+
+test "a model that only thinks is asked once more with more room, and the log says how it ended" {
+    const server = http.listen(0, host: "127.0.0.1").ok() ?? return
+    const asked = Channel<String>.new()
+    const thinking = "data: \{\"choices\":[\{\"delta\":\{\"reasoning\":\"Hmm, secret.\"\},\"finish_reason\":\"length\"\}]\}\n\ndata: [DONE]\n\n"
+    const seen = asked
+    const answers: List<http.Response> = [http.respond(200, thinking, content_type: "text/event-stream"), http.respond(200, thinking, content_type: "text/event-stream"), http.respond(200, "data: \{\"choices\":[\{\"delta\":\{\"content\":\"done\\n\"\},\"finish_reason\":\"stop\"\}]\}\n\ndata: [DONE]\n\n", content_type: "text/event-stream")]
+    const base = "http://127.0.0.1:{server.port()}/v1"
+    const t = spawn(() => stand_in(server.copy(), answers.copy(), seen))
+    var h = Hosted.with(Model { provider: "together", id: "m/x", thinks: true, context: 1000000 }, base, "test-key-1", "low")
+    const msgs = [Message { role: "user", content: "Command: open Mail" }]
+    assert h.start(msgs, false).is_ok()
+    assert all_of(mut h).ok() == Some("") && h.stats().contains(agent.ONLY_THOUGHT)
+    assert h.how_ended() == "ended: length, 24 characters of thinking, 0 pieces written, at most {MOST_ROOM} tokens, asked 2 times"
+    assert h.start(msgs, false).is_ok() && all_of(mut h).ok() == Some("done\n")
+    assert h.how_ended().starts_with("ended: stop, 0 characters of thinking, 1 pieces written")
+    t.wait()
+    assert (asked.try_receive() ?? "").contains("\"max_tokens\":{THINKING_ROOM},") && (asked.try_receive() ?? "").contains("\"max_tokens\":{MOST_ROOM},")
+    // Never more than half of what a small model reads.
+    assert Hosted.with(Model { provider: "together", id: "m/x", thinks: true, context: 24000 }, "https://x/v1", "k", "low").lm.body(msgs, false).contains("\"max_tokens\":12000,")
+}
+
+test "a key is checked with its service, and the list read, without asking a model anything" {
+    const server = http.listen(0, host: "127.0.0.1").ok() ?? return
+    const root = "http://127.0.0.1:{server.port()}"
+    const asked = Channel<String>.new()
+    var answers: List<http.Response> = []
+    answers.push(json_answer(401, "\{\"error\":\{\"code\":401,\"message\":\"Missing Authentication header\"\}\}"))
+    answers.push(json_answer(200, "\{\"data\":\{\"label\":\"x\"\}\}"))
+    answers.push(json_answer(200, "\{\"data\":[\{\"id\":\"m/x\",\"name\":\"X\",\"context_length\":131072\}]\}"))
+    // Together AI: its list, then the newer one, in two pages.
+    answers.push(json_answer(200, "[\{\"id\":\"Maker/A\",\"type\":\"chat\"\},\{\"id\":\"Maker/B\",\"type\":\"chat\"\},\{\"id\":\"Maker/C\",\"type\":\"chat\"\}]"))
+    answers.push(json_answer(200, "\{\"data\":[\{\"name\":\"Maker/A\"\}],\"next_cursor\":\"p2\"\}"))
+    answers.push(json_answer(200, "\{\"data\":[\{\"name\":\"Maker/C\"\}],\"next_cursor\":null\}"))
+    // The newer list missing.
+    answers.push(json_answer(200, "[\{\"id\":\"Maker/A\",\"type\":\"chat\"\},\{\"id\":\"Maker/B\",\"type\":\"chat\"\}]"))
+    answers.push(json_answer(404, "\{\}"))
+    const seen = asked
+    const t = spawn(() => stand_in(server.copy(), answers.copy(), seen))
+    const bad = look("openrouter", "{root}/api/v1", "wrong-key").err()
+    assert explain("openrouter", "wrong-key", bad?.message ?? "").starts_with("OpenRouter refused the API key")
+    assert (look("openrouter", "{root}/api/v1", "good-key").ok() ?? []).len == 1
+    const both = look("together", "{root}/v1", "good-key").ok() ?? []
+    assert both.len == 2 && both[1].id == "Maker/C"
+    assert (look("together", "{root}/v1", "good-key").ok() ?? []).len == 2
+    t.wait()
+    var paths: List<String> = []
+    while const a = asked.try_receive() {
+        paths.push(a.split("\n").to_list()[0].copy())
+    }
+    assert paths[0] == "GET /api/v1/key" && paths[1] == paths[0] && paths[2] == "GET /api/v1/models/user" && paths[3] == "GET /v1/models"
+    assert paths[4] == "GET /v2/supported-models?product=PRODUCT_SERVERLESS&limit=100" && paths[5].ends_with("&after=p2")
+}

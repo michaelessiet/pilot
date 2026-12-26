@@ -313,6 +313,46 @@ and summaries stay on it whichever model plans.
 With Claude or Codex, what Pilot reads of your screen and what you say go to Anthropic or
 OpenAI; Settings › Providers says so.
 
+## Hosted models: OpenRouter and Together AI
+
+Pilot can also plan with a model that [OpenRouter](https://openrouter.ai) or
+[Together AI](https://www.together.ai) runs, asked with your own API key. They charge your account
+for what you use. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
+
+1. In Settings › Providers, press **Get a Key…**, make one on their site, paste it and press
+   **Save**. Pilot checks it with the service, which costs nothing, and says whether it works.
+2. Under it, look for a model by its name and press **Use**. Each says how much it reads, whether
+   it sees pictures, and what it costs.
+3. Those you have used are in the chat's model menu and a channel's settings. The cross takes one
+   out, and **Remove** forgets the key.
+
+- **The key** is kept in your login keychain, never in `settings.toml`, the log or what
+  `--providers` prints. It goes only to the service. With no key, Pilot never contacts it.
+- **Where it goes**: what Pilot reads of your screen, its picture when the model takes one, and
+  what you say go to the service you picked. OpenRouter passes them on to a company that runs the
+  model; which ones may, and whether they may keep it, is set in the privacy settings of your
+  account there. Pilot's memory, suggestions and summaries stay on the model on this Mac.
+- **Only commands are sent.** A model on this Mac reads your screen while you still speak, so that
+  it answers sooner. Here you would pay for that, so it isn't done, and answers start later.
+- **The planner only writes the plan**, as with Claude and Codex: it is given no tools.
+- **Thinking** follows Pilot's own setting, at the nearest level the model has. A model that always
+  thinks gets its least when it is off.
+- A model that thinks has room for about 16,000 tokens a reply, thoughts included, and is asked
+  once more with twice that when it used all of it thinking. You are charged for both.
+- Some models turn to their own way of calling tools in a long task (`<invoke name="run">`, with
+  DeepSeek's marks or without). Such a call is read as the plan line it stands for, and asks first
+  just as that line does. One that is only quoted, or cut short, isn't run.
+- Claude's models, through OpenRouter, are asked to cache Pilot's instructions, which costs less
+  from the second request on.
+- A model that reads less than 24,000 tokens isn't listed: Pilot's instructions, a screen and the
+  conversation don't fit.
+- `openrouter_url` and `together_url` in `settings.toml` are for an address of theirs for one region,
+  such as `https://eu.openrouter.ai/api/v1`. Your key goes there, so it has to be https.
+
+Tested with a stand-in for both services, written from their documentation. Together AI has also
+answered with a real key; OpenRouter hasn't been tried with one. How well these models plan hasn't
+been measured.
+
 ## App skills
 
 Pilot writes down what it finds out about each app as it works in it, and later commands start

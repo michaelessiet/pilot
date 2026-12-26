@@ -30,7 +30,8 @@ Pilot is developed with Qwen4-35B-A3B in 4 bits, on a Mac with 64 GB of memory. 
 Settings › Model library says whether a model fits your Mac's memory.
 
 Planning with Claude or Codex instead is described in
-[features.md](features.md#frontier-models-claude-and-codex).
+[features.md](features.md#frontier-models-claude-and-codex), and with a model from OpenRouter or Together AI
+[after it](features.md#hosted-models-openrouter-and-together-ai).
 
 ## Settings and permissions
 
@@ -54,7 +55,7 @@ Terminal, iTerm or Ghostty, which then has to be quit and opened again. Pilot.ap
 | `scripts/uni run . --once "open the downloads folder"` | One typed command |
 | `scripts/uni run . --dry-run --once "open a new tab"` | Reads the screen and asks the model, but only prints what it would do |
 | `scripts/uni run . --listen` | Talk at the terminal |
-| `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in |
+| `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in, and whether your OpenRouter and Together AI keys work |
 | `scripts/uni run . --bench` | Times each model server with Pilot's prompts (`--bench pilot,omlx` for only those) |
 | `scripts/uni run . --look-check 5` | Reads the screen five times and times each read |
 | `scripts/uni run . --voice-check command.wav` | Plays a recording to the voice and says what it heard |

@@ -57,6 +57,7 @@ import pilot.suggest
 import pilot.notice
 import pilot.learn
 import pilot.appskills
+import pilot.hosted
 import pilot.providers
 import pilot.secrets
 import pilot.demo
@@ -1078,7 +1079,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             brain_for = model_here.copy()
             log.line(log_file, "model", if model_here.len > 0 { "this channel's: {model_here.replace("\t", " ")}" } else { "the app's again" })
         }
-        // How much of the conversation is given: more to Claude and Codex than to the model on
+        // How much of the conversation is given: more to the other providers than to the model on
         // this Mac, which slows past about 24,000 characters. The rest, and the other chats,
         // `recall` looks back in.
         const frontier = if model_here.len > 0 { !model_here.starts_with("local") } else { s.provider != "local" }
@@ -1754,7 +1755,9 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
         }
     }
     tell_models(common, events, false)
-    tell_providers(common, events)
+    // From the lists kept: with one there, nothing is asked over the web until Settings,
+    // Providers opens.
+    tell_providers(common, events, false)
     // The model library's one download at a time, and the cancel for it.
     const getting = Atomic<bool>.new(false)
     const cancel = Atomic<bool>.new(false)
@@ -1770,16 +1773,63 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
         var said = String.new()
         var failed = false
         match job.action {
-            "providers" => tell_providers(common, events)
+            "providers" => tell_providers(common, events, true)
             "provider" => {
-                // Which model plans: one on this Mac, Claude's through Claude Code, or Codex's.
-                s.provider = if job.value == providers.CLAUDE || job.value == providers.CODEX { job.value.copy() } else { providers.LOCAL.copy() }
+                // Which model plans: one on this Mac, Claude's through Claude Code, Codex's, or a
+                // hosted one, which joins those picked.
+                s.provider = if providers.remote(job.value) { job.value.copy() } else { providers.LOCAL.copy() }
                 s.provider_model = if s.provider == providers.LOCAL { String.new() } else { job.text.copy() }
                 keep(s, "provider", setup.quoted(s.provider))
                 keep(s, "provider_model", setup.quoted(s.provider_model))
+                const (at, picked) = (s.provider.copy(), s.provider_model.copy())
+                if s.pick(at, picked, true) {
+                    keep_picks(s, s.provider)
+                }
                 changed = true
                 if s.provider != providers.LOCAL {
-                    said = "Pilot plans with {job.text} through {providers.label(s.provider)}. What it reads on your screen and what you say go to {if s.provider == providers.CLAUDE { "Anthropic" } else { "OpenAI" }}."
+                    said = "Pilot plans with {job.text} through {providers.label(s.provider)}. What it reads on your screen and what you say go to {providers.goes_to(s.provider)}."
+                }
+            }
+            "hosted_drop" => {
+                // A hosted model taken out of those picked; the one that plans, too.
+                if s.pick(job.value, job.text, false) {
+                    keep_picks(s, job.value)
+                    if s.provider == job.value && s.provider_model == job.text {
+                        plan_here(mut s)
+                    }
+                    changed = true
+                }
+            }
+            "hosted_key" => {
+                // `job.text` is the provider, `job.value` its key: kept in the login keychain,
+                // never in the settings file or the log.
+                const name = providers.label(job.text)
+                if !providers.hosted(job.text) {
+                    failed = true
+                } else if job.value.len == 0 {
+                    secrets.remove(providers.key_item(job.text))
+                    said = "The {name} API key is removed."
+                    if s.provider == job.text {
+                        plan_here(mut s)
+                        said.push(" Pilot plans on this Mac again.")
+                    }
+                } else {
+                    const kept = match hosted.tidy_key(job.value) {
+                        Ok(k) => secrets.set(providers.key_item(job.text), k)
+                        Err(e) => error(e.message.copy())
+                    }
+                    if const e = kept.err() {
+                        said = e.message.copy()
+                        failed = true
+                    } else {
+                        said = "The {name} API key is kept in your keychain."
+                    }
+                }
+                changed = true
+                common.lock().s = s.copy()
+                tell_providers(common, events, true)
+                if failed {
+                    events.send(Note { kind: "hosted_failed", text: said.copy(), items: [job.text.copy()] })
                 }
             }
             "claude_dir" => {
@@ -1787,14 +1837,14 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 keep(s, "claude_config_dir", setup.quoted(s.claude_config_dir))
                 changed = true
                 common.lock().s = s.copy()
-                tell_providers(common, events)
+                tell_providers(common, events, false)
             }
             "codex_home" => {
                 s.codex_home = job.value.trim().copy()
                 keep(s, "codex_home", setup.quoted(s.codex_home))
                 changed = true
                 common.lock().s = s.copy()
-                tell_providers(common, events)
+                tell_providers(common, events, false)
             }
             "claude_key" => {
                 // Kept in the login keychain, never in the settings file or the log.
@@ -1811,7 +1861,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                     said = "The Anthropic API key is removed."
                 }
                 changed = true
-                tell_providers(common, events)
+                tell_providers(common, events, false)
             }
             "server" => {
                 if job.value != h.kind {
@@ -2447,12 +2497,29 @@ fn keep(s: setup.Settings, key: str, value: str) {
     }
 }
 
-/// Tells the window what the providers are on this Mac (`providers`): Claude Code's and
-/// Codex's status, a line each; their models ("m"); Claude Code's config folders ("f"); and
-/// whether an Anthropic API key is kept ("k"). Passive: nothing is signed in to, and no session
-/// is opened.
+/// Keeps the models picked at a hosted provider in the settings file.
 @blocking
-fn tell_providers(common: Mutex<Shared>, events: Channel<Note>) {
+fn keep_picks(s: setup.Settings, provider: str) {
+    keep(s, "{provider}_models", setup.quoted_list(s.providers_setup().picks(provider)))
+}
+
+/// Has the model on this Mac plan again: the provider that did lost its key or its model.
+@blocking
+fn plan_here(mut s: setup.Settings) {
+    s.provider = providers.LOCAL.copy()
+    s.provider_model = String.new()
+    keep(s, "provider", setup.quoted(s.provider))
+    keep(s, "provider_model", setup.quoted(""))
+}
+
+/// Tells the window what the providers are on this Mac (`providers`): Claude Code's, Codex's
+/// and the hosted ones' status, a line each; the models to plan with ("m"); Claude Code's config
+/// folders ("f"); whether an Anthropic API key is kept ("k"); the hosted providers with a key
+/// ("h"); and every model of theirs, to pick from ("c"). Passive: nothing is signed in to, and no
+/// session is opened. `ask`: the hosted providers with a key are asked whether it works and
+/// what models there are, which costs nothing.
+@blocking
+fn tell_providers(common: Mutex<Shared>, events: Channel<Note>, ask: bool) {
     const setup = common.lock().s.providers_setup()
     var items: List<String> = []
     var models: List<String> = []
@@ -2464,7 +2531,24 @@ fn tell_providers(common: Mutex<Shared>, events: Channel<Note>) {
             }
         }
     }
+    var lists: List<String> = []
+    for id in [providers.OPENROUTER, providers.TOGETHER] {
+        const (st, list) = hosted.status(id, setup, ask)
+        items.push(providers.line(st))
+        if st.how.len > 0 {
+            lists.push("h\t{id}")
+        }
+        if st.signed_in {
+            for m in st.models {
+                models.push("m\t{providers.model_line(m)}")
+            }
+            for m in list {
+                lists.push("c\t{hosted.list_line(m)}")
+            }
+        }
+    }
     items.extend(models)
+    items.extend(lists)
     for f in providers.claude_folders() {
         items.push("f\t{f}")
     }
@@ -3296,6 +3380,9 @@ fn connector_state(state: str, tools: str): String {
 fn oauth_redirect(): String {
     return oauth.REDIRECT.copy()
 }
+
+/// The most models of a hosted provider listed at once in Settings: it has hundreds.
+const HOSTED_SHOWN = 6
 
 /// The sizes a conversation may be compacted at, in tokens; 12k is the default. Not under 8k:
 /// the system message and one screen are about 4k, and at 4k a 60-command session compacted
@@ -4451,6 +4538,17 @@ pub struct Pilot implements ui.Component {
     @state pub codex_home: String = ""
     @state pub claude_key_saved: bool = false
     @state pub claude_key_draft: String = ""
+    /// The hosted providers (`hosted`) with a key kept; all their models, a line each
+    /// (`hosted.list_line`); the keys being typed, and what is looked for among the models.
+    @state pub hosted_keys: List<String> = []
+    @state pub hosted_models: List<String> = []
+    @state pub openrouter_draft: String = ""
+    @state pub together_draft: String = ""
+    /// Why a key wasn't kept, and whose it was.
+    @state pub hosted_failed: String = ""
+    @state pub hosted_failed_for: String = ""
+    @state pub openrouter_query: String = ""
+    @state pub together_query: String = ""
     @state pub providers_busy: bool = false
     @state pub model_note: String = ""
     /// Whether `model_note` says something went wrong, to be shown as trouble.
@@ -5347,7 +5445,7 @@ pub struct Pilot implements ui.Component {
             const id = fields(row)[0].copy()
             out.push("local\t{id}\t{model_label(id)}")
         }
-        for p in ["claude", "codex"] {
+        for p in providers.REMOTE {
             if self.has_frontier(p) {
                 for row in self.frontier_models {
                     const m = tab_fields(row)
@@ -7885,7 +7983,7 @@ pub struct Pilot implements ui.Component {
             labels.push(servers.name(k))
         }
         return Column(gap: 22, key: 8200) {
-            // With Claude or Codex planning, what you say does leave the Mac: the page says so.
+            // With another provider planning, what you say does leave the Mac: the page says so.
             settings_title("Model", if self.provider == "local" { "The model on this Mac that plans what Pilot does. Nothing you say leaves it." } else { "The model on this Mac. {providers.label(self.provider)} plans now, so what you say goes to it; this model still does Pilot's memory, suggestions and summaries.".copy() })
             if self.provider != "local" {
                 settings_card(8205) {
@@ -8410,10 +8508,11 @@ pub struct Pilot implements ui.Component {
     }
 
     /// Settings, Providers: the model on this Mac, Claude Code and Codex, each with whether it
-    /// is installed and signed in, what to do when it isn't, and its models to plan with.
+    /// is installed and signed in, what to do when it isn't, and its models to plan with; and
+    /// OpenRouter and Together AI, each with its key and the models picked there.
     fn settings_providers(self): ui.View<Pilot> {
         return Column(gap: 22, key: 12000) {
-            settings_title("Providers", "Where the model that plans comes from. The model on this Mac is the default. Claude and Codex run through the programs already installed and signed in on this Mac, so your own subscription is used; Pilot never signs in for you or reads their sign-in.")
+            settings_title("Providers", "Where the model that plans comes from. The model on this Mac is the default. Claude and Codex run through the programs already installed and signed in on this Mac, so your own subscription is used; Pilot never signs in for you or reads their sign-in. OpenRouter and Together AI run models on their servers, with your own API key.")
             settings_card(12010) {
                 Row(padding_y: 12, gap: 12, align: Center) {
                     Column(grow: 1, width: 0) {
@@ -8434,7 +8533,11 @@ pub struct Pilot implements ui.Component {
             }
             for i, line in self.provider_lines {
                 settings_card(12020 + i) {
-                    self.provider_card(tab_fields(line), i)
+                    if line.starts_with("openrouter\t") || line.starts_with("together\t") {
+                        self.hosted_card(tab_fields(line), i)
+                    } else {
+                        self.provider_card(tab_fields(line), i)
+                    }
                 }
             }
             // Above the note, which is long: under it the button was past the window's foot,
@@ -8449,7 +8552,7 @@ pub struct Pilot implements ui.Component {
             settings_card(12090) {
                 Row(padding_y: 12, gap: 10, align: Start) {
                     Icon(Info, label: "", color: Muted, size: 14)
-                    Text("With Claude or Codex, what Pilot reads on your screen (the outline of the window, and its picture when the model gets one) and what you say go to Anthropic or OpenAI. The model only writes the plan: it runs no tools of its own, and Pilot still asks before anything sends, deletes, posts or pays. Pilot's memory, suggestions and summaries stay on the model on this Mac.", style: Caption, color: Muted, wrap: true, grow: 1, width: 0)
+                    Text("With any of these but this Mac, what Pilot reads on your screen (the outline of the window, and its picture when the model gets one) and what you say leave your Mac: to Anthropic, OpenAI or Together AI, or to OpenRouter, which passes them on to a company that runs the model. The model only writes the plan: it runs no tools of its own, and Pilot still asks before anything sends, deletes, posts or pays. Pilot's memory, suggestions and summaries stay on the model on this Mac.", style: Caption, color: Muted, wrap: true, grow: 1, width: 0)
                 }
             }
         }
@@ -8524,8 +8627,219 @@ pub struct Pilot implements ui.Component {
         }
     }
 
-    /// Plans with a frontier model from now on.
+    /// A hosted provider in Settings, Providers (`providers.line`'s fields): its key, and the
+    /// models picked there, or those found while something is looked for.
+    fn hosted_card(self, f: [String], i: i64): ui.View<Pilot> {
+        const id = f[0].copy()
+        const name = if f.len > 1 { f[1].copy() } else { "" }
+        const works = f.len > 5 && f[5] == "1"
+        const how = if f.len > 6 { f[6].copy() } else { "" }
+        const note = if f.len > 7 { f[7].copy() } else { "" }
+        const saved = self.hosted_keys.contains(id.copy())
+        const draft = self.hosted_draft(id)
+        const query = self.hosted_query(id)
+        const (rows, more) = self.hosted_rows(id)
+        const key = 12200 + i * 100
+        const (a, b, c, d, e, g) = (id.copy(), id.copy(), id.copy(), id.copy(), id.copy(), id.copy())
+        return Column(padding_y: 12, gap: 10, key: key) {
+            Row(gap: 12, align: Center) {
+                Icon(if saved && works { CircleCheck } else { CircleAlert }, label: "", color: if saved && works { Success } else if saved { Warning } else { Muted }, size: 16)
+                Column(grow: 1, width: 0) {
+                    Row(gap: 8, align: Center) {
+                        Text(name.copy(), weight: Medium)
+                        if self.provider == id {
+                            good_mark("In use")
+                        }
+                    }
+                    Text(if saved { how } else { "No key yet".copy() }, style: Caption, color: Muted, wrap: false, lines: 1)
+                }
+            }
+            if note.len > 0 {
+                Text(note, style: Caption, color: Muted, wrap: true)
+            } else if !saved {
+                Text(if id == "openrouter" { "Models of many makers, with one key. OpenRouter charges your account for what you use." } else { "Open models on Together AI's servers. Together AI charges your account for what you use." }, style: Caption, color: Muted, wrap: true)
+            }
+            Row(gap: 10, align: Center) {
+                Text("API key", style: Caption, color: Muted, width: 70)
+                TextField(draft, on_change: (mut me, t) => me.set_hosted_draft(a, t), label: "{name} API key", placeholder: if saved { "Kept in your keychain" } else { "Paste your key" }, kind: Password, on_submit: (mut me) => me.save_hosted_key(b), width: 220, key: key + 1)
+                Button("Save", on_click: (mut me) => me.save_hosted_key(c), size: Small, height: 28, disabled: draft.trim().len == 0, key: key + 2)
+                if saved {
+                    Button("Remove", on_click: (mut me) => me.remove_hosted_key(d), size: Small, height: 28, border: Danger, key: key + 3)
+                } else {
+                    Button("Get a Key…", on_click: (mut me) => me.model_jobs.send(Job { action: "open", value: hosted.key_page(e) }), size: Small, height: 28, key: key + 4)
+                }
+            }
+            if self.hosted_failed.len > 0 && self.hosted_failed_for == id {
+                settings_note(self.hosted_failed, true, key + 6, inset: 0)
+            }
+            if saved && works {
+                Row(gap: 10, align: Center) {
+                    Text("Models", style: Caption, color: Muted, width: 70)
+                    TextField(query, on_change: (mut me, t) => me.set_hosted_query(g, t), label: "Find {if id == "openrouter" { "an" } else { "a" }} {name} model", placeholder: "Find a model: glm, qwen, claude…", kind: Search, grow: 1, width: 0, key: key + 5)
+                }
+                if rows.len == 0 {
+                    Text(if query.trim().len > 0 { "No model here has “{query.trim()}” in its name." } else { "Find a model and press Use. Those you have used stay here and in the chat's model menu." }, style: Caption, color: Muted, wrap: true)
+                }
+                for k, row in rows {
+                    self.hosted_row(row, key + 10 + k * 4)
+                }
+                if more > 0 {
+                    Text("{more} more: type more of the name.", style: Caption, color: Muted)
+                }
+            }
+        }
+    }
+
+    /// A model of a hosted provider (`hosted.list_line`): what it is and costs, and a button to
+    /// plan with it; one picked before can be taken out.
+    fn hosted_row(self, row: str, key: i64): ui.View<Pilot> {
+        const m = tab_fields(row)
+        const which = m[0].copy()
+        const id = m[1].copy()
+        const (which2, id2) = (m[0].copy(), m[1].copy())
+        const label = if m.len > 2 { m[2].copy() } else { m[1].copy() }
+        const about = if m.len > 5 { m[5].copy() } else { m[1].copy() }
+        return Row(min_height: 40, gap: 10, align: Center, key: key) {
+            Column(grow: 1, width: 0) {
+                Text(label.copy(), wrap: false, lines: 1).tooltip(m[1])
+                Text(about, style: Caption, color: Muted, wrap: false, lines: 1)
+            }
+            if self.provider == m[0] && self.provider_model == m[1] {
+                good_mark("In use")
+            } else {
+                Button("Use", on_click: (mut me) => me.choose_frontier(which, id), size: Small, height: 28, key: key + 1)
+            }
+            if self.hosted_picked(m[0], m[1]) {
+                IconButton(Close, label: "Take {label} out of the list", on_click: (mut me) => me.drop_hosted(which2, id2), size: 24, key: key + 2)
+            }
+        }
+    }
+
+    fn hosted_draft(self, id: str): String {
+        return if id == "together" { self.together_draft.copy() } else { self.openrouter_draft.copy() }
+    }
+
+    fn set_hosted_draft(mut self, id: str, own text: String) {
+        self.hosted_failed = String.new()
+        if id == "together" {
+            self.together_draft = text
+        } else {
+            self.openrouter_draft = text
+        }
+    }
+
+    fn hosted_query(self, id: str): String {
+        return if id == "together" { self.together_query.copy() } else { self.openrouter_query.copy() }
+    }
+
+    pub fn set_hosted_query(mut self, id: str, own text: String) {
+        if id == "together" {
+            self.together_query = text
+        } else {
+            self.openrouter_query = text
+        }
+    }
+
+    /// The models a hosted provider's card lists: those picked, or, while something is looked
+    /// for, the first of those with every word of it in their name, and how many more there are.
+    fn hosted_rows(self, id: str): (List<String>, i64) {
+        var out: List<String> = []
+        var more = 0
+        const words = self.hosted_query(id).to_lower().split(" ").to_list()
+        const looking = self.hosted_query(id).trim().len > 0
+        for row in self.hosted_models {
+            if !row.starts_with("{id}\t") {
+                continue
+            }
+            const m = tab_fields(row)
+            if !looking {
+                if self.hosted_picked(id, m[1]) {
+                    out.push(row.copy())
+                }
+                continue
+            }
+            const name = "{m[1]} {if m.len > 2 { m[2].copy() } else { "" }}".to_lower()
+            var all = true
+            for w in words {
+                all = all && name.contains(w)
+            }
+            if all && out.len < HOSTED_SHOWN {
+                out.push(row.copy())
+            } else if all {
+                more += 1
+            }
+        }
+        if !looking {
+            // One the service no longer lists is still there to take out.
+            for row in self.frontier_models {
+                const m = tab_fields(row)
+                var listed = m[0] != id
+                for o in out {
+                    listed = listed || o.starts_with("{id}\t{m[1]}\t")
+                }
+                if !listed {
+                    out.push("{id}\t{m[1]}\t{m[2]}\t1\t\tNot in the service's list now")
+                }
+            }
+        }
+        return (out, more)
+    }
+
+    /// Whether a hosted model is among those picked, which the menus list.
+    fn hosted_picked(self, provider: str, model: str): bool {
+        for row in self.frontier_models {
+            if row.starts_with("{provider}\t{model}\t") {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn save_hosted_key(mut self, id: str) {
+        const draft = self.hosted_draft(id).trim().copy()
+        if draft.len > 0 {
+            self.providers_busy = true
+            self.model_jobs.send(Job { action: "hosted_key", value: draft, text: id.copy() })
+            self.set_hosted_draft(id, String.new())
+        }
+    }
+
+    fn remove_hosted_key(mut self, id: str) {
+        self.providers_busy = true
+        if self.provider == id {
+            self.provider = "local".copy()
+            self.provider_model = String.new()
+        }
+        self.model_jobs.send(Job { action: "hosted_key", value: "", text: id.copy() })
+    }
+
+    /// Puts a hosted model among those picked, unless it is there.
+    fn pick_hosted(mut self, provider: str, model: str) {
+        if !providers.hosted(provider) || self.hosted_picked(provider, model) {
+            return
+        }
+        for row in self.hosted_models {
+            if row.starts_with("{provider}\t{model}\t") {
+                self.frontier_models.push(row.copy())
+                return
+            }
+        }
+    }
+
+    /// Takes a hosted model out of those picked; when it plans, the model on this Mac does again.
+    fn drop_hosted(mut self, provider: str, model: str) {
+        const start = "{provider}\t{model}\t"
+        self.frontier_models.retain((row) => !row.starts_with(start))
+        if self.provider == provider && self.provider_model == model {
+            self.provider = "local".copy()
+            self.provider_model = String.new()
+        }
+        self.model_jobs.send(Job { action: "hosted_drop", value: provider.copy(), text: model.copy() })
+    }
+
+    /// Plans with a frontier or hosted model from now on. A hosted one joins those picked.
     pub fn choose_frontier(mut self, provider: str, model: str) {
+        self.pick_hosted(provider, model)
         self.provider = provider.copy()
         self.provider_model = model.copy()
         self.model_jobs.send(Job { action: "provider", value: provider.copy(), text: model.copy() })
@@ -10252,9 +10566,15 @@ pub struct Pilot implements ui.Component {
                 var lines: List<String> = []
                 var found: List<String> = []
                 var folders: List<String> = []
+                var keys: List<String> = []
+                var hosted_all: List<String> = []
                 for item in n.items {
                     if item.starts_with("m\t") {
                         found.push(item[2..item.len].copy())
+                    } else if item.starts_with("c\t") {
+                        hosted_all.push(item[2..item.len].copy())
+                    } else if item.starts_with("h\t") {
+                        keys.push(item[2..item.len].copy())
                     } else if item.starts_with("f\t") {
                         folders.push(item[2..item.len].copy())
                     } else if item.starts_with("k\t") {
@@ -10266,7 +10586,16 @@ pub struct Pilot implements ui.Component {
                 self.provider_lines = lines
                 self.frontier_models = found
                 self.claude_folders = folders
+                self.hosted_keys = keys
+                self.hosted_models = hosted_all
+                // One picked while the services were being asked isn't in what they came back with.
+                const (at, model) = (self.provider.copy(), self.provider_model.copy())
+                self.pick_hosted(at, model)
                 self.providers_busy = false
+            }
+            "hosted_failed" => {
+                self.hosted_failed = n.text
+                self.hosted_failed_for = if n.items.len > 0 { n.items[0].copy() } else { String.new() }
             }
             "permissions" => self.perms = n.items
             "connectors" => self.connectors = n.items
@@ -12428,7 +12757,7 @@ pub struct Pilot implements ui.Component {
             if self.models.len == 0 {
                 MenuItem("No models found", disabled: true)
             }
-            for p in ["claude", "codex"] {
+            for p in providers.REMOTE {
                 if self.has_frontier(p) {
                     Divider()
                     MenuItem(providers.label(p), disabled: true)
@@ -16931,6 +17260,125 @@ test "Settings, Providers shows each one's sign-in, and a frontier model is pick
     t.click(text: "Use")
     assert t.root.provider == "local" && (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "provider", value: "local" }
     assert folder_labels(["", "~/.claude-personal"]) == ["Claude Code's own (~/.claude)", "~/.claude-personal"] && folder_index(["", "~/.claude-personal"], "~/.claude-personal") == 1
+}
+
+/// What the worker tells of the providers, with a key kept for OpenRouter and none for Together
+/// AI, and made-up models.
+fn hosted_note(picked: [String], refused: bool = false): Note {
+    var items: List<String> = [
+        "claude\tClaude Code\t1\t/opt/homebrew/bin/claude\t2.1.311\t1\tClaude Max subscription\t",
+        "codex\tCodex\t0\t\t\t0\t\tCodex isn't installed. Install it (npm install -g @openai/codex), then sign in with codex login.",
+        if refused { "openrouter\tOpenRouter\t1\t\t\t0\tThe key was refused\tOpenRouter refused the API key: User not found. Put a working one in Settings, Providers." } else { "openrouter\tOpenRouter\t1\t\t\t1\tYour key works · 9 models\t" },
+        "together\tTogether AI\t1\t\t\t0\t\t",
+        "m\tclaude\topus\tClaude Opus\t1\tlow,medium,high,xhigh,max",
+        "h\topenrouter",
+        "f\t",
+        "k\t0",
+    ]
+    if !refused {
+        for id in picked {
+            items.push("m\topenrouter\t{id}\t{if id == "acorn/oak-2" { "Acorn: Oak 2" } else { id }}\t1\t")
+        }
+        items.push("c\topenrouter\tacorn/oak-2\tAcorn: Oak 2\t1\t\t200K context · sees pictures · $3 in, $15 out per million tokens")
+        items.push("c\topenrouter\tacorn/oak-2-mini:free\tAcorn: Oak 2 Mini (free)\t0\t\t131K context · no pictures · free")
+        for k in 1..8 {
+            items.push("c\topenrouter\tpine/cone-{k}\tPine: Cone {k}\t1\t\t262K context · sees pictures · $0.{k}0 in, $1.{k}0 out per million tokens")
+        }
+    }
+    return Note { kind: "providers", items: items }
+}
+
+test "a hosted provider's key is kept and removed, and its models found, used and taken out" {
+    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    t.root.open_settings("providers")
+    t.refresh()
+    t.use_window("settings")
+    t.root.got(hosted_note([]))
+    t.refresh()
+    while t.root.model_jobs.try_receive() != None {}
+    // Together AI has no key: no models are looked for there, and Remove isn't offered.
+    t.expect_text("No key yet")
+    assert t.exists(label: "Find an OpenRouter model") && !t.exists(label: "Find a Together AI model")
+    // Below the fold.
+    t.scroll(3000, text: "Claude Code")
+    t.settle()
+    t.type_text(label: "Together AI API key", text: "  tok-0123456789  ")
+    t.root.save_hosted_key("together")
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "hosted_key", value: "tok-0123456789", text: "together" } && t.root.together_draft == ""
+    t.root.got(hosted_note([]))
+    t.refresh()
+    // A key that couldn't be kept says why, until another is typed.
+    t.root.got(Note { kind: "hosted_failed", text: "That is too short to be an API key.", items: ["together".copy()] })
+    t.refresh()
+    t.expect_text("That is too short to be an API key.")
+    t.root.set_hosted_draft("together", String.new())
+    t.refresh()
+    assert !t.exists(text: "That is too short to be an API key.")
+    // Hundreds of models: those with every word typed in their name, six at most.
+    t.expect_text("Find a model and press Use. Those you have used stay here and in the chat's model menu.")
+    t.root.set_hosted_query("openrouter", "CONE".copy())
+    t.refresh()
+    t.expect_text("Pine: Cone 6")
+    t.expect_text("1 more: type more of the name.")
+    assert !t.exists(text: "Pine: Cone 7") && !t.exists(text: "Acorn: Oak 2")
+    t.root.set_hosted_query("openrouter", "mini oak".copy())
+    t.refresh()
+    t.expect_text("131K context · no pictures · free")
+    t.root.set_hosted_query("openrouter", "birch".copy())
+    t.refresh()
+    t.expect_text("No model here has “birch” in its name.")
+    // One used plans, and joins the menus.
+    t.root.choose_frontier("openrouter", "acorn/oak-2")
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "provider", value: "openrouter", text: "acorn/oak-2" }
+    t.root.set_hosted_query("openrouter", String.new())
+    t.refresh()
+    t.expect_text("Acorn: Oak 2")
+    assert t.root.planner_label() == "Acorn: Oak 2" && t.root.model_choices().contains("openrouter\tacorn/oak-2\tOpenRouter: Acorn: Oak 2".copy())
+    t.root.choose_frontier("openrouter", "acorn/oak-2")
+    assert t.root.frontier_models.len == 2
+    _ = t.root.model_jobs.try_receive()
+    // Picked while the services were still being asked, it stays among those picked.
+    t.root.got(hosted_note([]))
+    assert t.root.frontier_models.len == 2 && t.root.planner_label() == "Acorn: Oak 2"
+    t.refresh()
+    // Taken out, the model on this Mac plans again.
+    t.click(label: "Take Acorn: Oak 2 out of the list")
+    assert t.root.provider == "local" && t.root.frontier_models.len == 1
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "hosted_drop", value: "openrouter", text: "acorn/oak-2" }
+    // One the service lists no more can still be taken out.
+    t.root.got(hosted_note(["old/gone".copy()]))
+    t.refresh()
+    t.expect_text("Not in the service's list now")
+    // A refused key says so, and lists nothing.
+    t.root.choose_frontier("openrouter", "acorn/oak-2")
+    t.root.got(hosted_note([], refused: true))
+    t.refresh()
+    t.expect_text("The key was refused")
+    t.expect_text("OpenRouter refused the API key: User not found. Put a working one in Settings, Providers.")
+    assert !t.exists(label: "Find an OpenRouter model")
+    while t.root.model_jobs.try_receive() != None {}
+    t.root.remove_hosted_key("openrouter")
+    assert t.root.provider == "local" && (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "hosted_key", value: "", text: "openrouter" }
+    if const dir = os.env("PILOT_SHOTS") {
+        t.root.providers_busy = false
+        t.root.got(hosted_note(["acorn/oak-2".copy(), "pine/cone-3".copy()]))
+        t.root.choose_frontier("openrouter", "acorn/oak-2")
+        for dark in [false, true] {
+            t.set_appearance(dark)
+            t.refresh()
+            t.settle()
+            shot(mut t, dir, "providers-top-{dark}")
+            t.scroll(900, label: "Find an OpenRouter model")
+            t.settle()
+            shot(mut t, dir, "providers-{dark}")
+            t.root.set_hosted_query("openrouter", "cone".copy())
+            t.refresh()
+            t.settle()
+            shot(mut t, dir, "providers-find-{dark}")
+            t.root.set_hosted_query("openrouter", String.new())
+            t.refresh()
+        }
+    }
 }
 
 test "a step that worked stays done when the task stops after it; one that failed says so" {

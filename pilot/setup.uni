@@ -19,6 +19,8 @@ import pilot.mac.{Mac}
 import pilot.macros.{Macros}
 import pilot.appskills
 import pilot.frontier
+import pilot.hosted
+import pilot.hosted.{Hosted}
 import pilot.providers
 import pilot.talk.{DryRun}
 import pilot.voice
@@ -56,13 +58,20 @@ pub const EXAMPLE = """
     # own codex login). The provider's model: opus, sonnet, haiku for Claude; a name Codex lists
     # for Codex. Where each program is (empty: where its installer puts it), and the account it
     # uses: Claude Code's config folder (CLAUDE_CONFIG_DIR) and Codex's home (CODEX_HOME), empty
-    # for their own. Listed in Settings, Providers.
+    # for their own. Or "openrouter" or "together": models run by OpenRouter and Together AI, with
+    # your own API key, which Settings, Providers keeps in your keychain (never here), and which
+    # they charge. The models picked at each are what the menus list; an address is only for a
+    # region of theirs (https://eu.openrouter.ai/api/v1). All in Settings, Providers.
     provider = "local"
     provider_model = ""
     claude_path = ""
     claude_config_dir = ""
     codex_path = ""
     codex_home = ""
+    openrouter_models = []
+    openrouter_url = ""
+    together_models = []
+    together_url = ""
 
     # The live voice keeps its models loaded, hears as you speak, and answers with Kokoro from
     # the first sentence. voice_engine "auto" uses "python" when that Python is there, as it
@@ -171,14 +180,20 @@ pub struct Settings {
     pub reasoning: String = "off"
     pub mlx_python: String = ""
     pub pilot_mtp: bool = false
-    /// Where the model that plans comes from (`providers`): `local`, `claude` or `codex`; the
-    /// provider's model; where its program is and which account it uses.
+    /// Where the model that plans comes from (`providers`): `local` or one of
+    /// `providers.REMOTE`; the provider's model; where its program is and which account it uses.
     pub provider: String = "local"
     pub provider_model: String = ""
     pub claude_path: String = ""
     pub claude_config_dir: String = ""
     pub codex_path: String = ""
     pub codex_home: String = ""
+    /// The models picked at the hosted providers (`hosted`), and their addresses when not
+    /// their own.
+    pub openrouter_models: List<String> = []
+    pub openrouter_url: String = ""
+    pub together_models: List<String> = []
+    pub together_url: String = ""
     pub live_voice: bool = true
     pub voice_engine: String = "auto"
     pub voice_dir: String = ""
@@ -291,12 +306,32 @@ pub struct Settings {
 
     /// Where the providers' programs are and which accounts they use.
     pub fn providers_setup(self): providers.Setup {
-        return providers.Setup { claude_path: self.claude_path.copy(), claude_config_dir: self.claude_config_dir.copy(), codex_path: self.codex_path.copy(), codex_home: self.codex_home.copy() }
+        return providers.Setup { claude_path: self.claude_path.copy(), claude_config_dir: self.claude_config_dir.copy(), codex_path: self.codex_path.copy(), codex_home: self.codex_home.copy(), openrouter_url: self.openrouter_url.copy(), together_url: self.together_url.copy(), openrouter_models: self.openrouter_models.copy(), together_models: self.together_models.copy() }
     }
 
-    /// Whether a frontier model plans, rather than the model on this Mac.
+    /// Whether a frontier or hosted model plans, rather than the model on this Mac.
     pub fn frontier(self): bool {
-        return self.provider == providers.CLAUDE || self.provider == providers.CODEX
+        return providers.remote(self.provider)
+    }
+
+    /// Adds a model to those picked at a hosted provider, or takes it out; whether that changed
+    /// anything.
+    pub fn pick(mut self, provider: str, model: str, on: bool): bool {
+        var picks = self.providers_setup().picks(provider)
+        if !providers.hosted(provider) || model.len == 0 || picks.contains(model.copy()) == on {
+            return false
+        }
+        if on {
+            picks.push(model.copy())
+        } else {
+            picks.retain((m) => m != model)
+        }
+        if provider == providers.TOGETHER {
+            self.together_models = picks
+        } else {
+            self.openrouter_models = picks
+        }
+        return true
     }
 
     /// The model that plans what Pilot does: the provider's when one is picked, else the one on
@@ -314,6 +349,9 @@ pub struct Settings {
             const path = providers.find("codex", self.codex_path) ?? "codex"
             const efforts: List<String> = ["low", "medium", "high"]
             return Box.new(frontier.CodexAgent { path: path, home: self.codex_home.copy(), model: self.provider_model.copy(), effort: providers.effort_for(self.reasoning, efforts) })
+        }
+        if providers.hosted(self.provider) {
+            return Box.new(Hosted.from(self.provider, self.providers_setup(), self.provider_model, self.reasoning, self.temperature, self.top_p, self.max_tokens))
         }
         return Box.new(self.lm())
     }
@@ -446,7 +484,7 @@ pub fn read(file: str): Result<Settings> {
     s.overlay = if (text(t, "overlay") ?? "") == "voice" { "voice".copy() } else { "text".copy() }
     s.model = text(t, "model") ?? ""
     s.provider = text(t, "provider") ?? "local"
-    if s.provider != providers.CLAUDE && s.provider != providers.CODEX {
+    if !providers.remote(s.provider) {
         s.provider = providers.LOCAL.copy()
     }
     s.provider_model = text(t, "provider_model") ?? ""
@@ -454,6 +492,10 @@ pub fn read(file: str): Result<Settings> {
     s.claude_config_dir = text(t, "claude_config_dir") ?? ""
     s.codex_path = text(t, "codex_path") ?? ""
     s.codex_home = text(t, "codex_home") ?? ""
+    s.openrouter_models = texts(t, "openrouter_models")
+    s.openrouter_url = text(t, "openrouter_url") ?? ""
+    s.together_models = texts(t, "together_models")
+    s.together_url = text(t, "together_url") ?? ""
     s.quick_model = text(t, "quick_model") ?? ""
     s.api_key = text(t, "api_key") ?? ""
     s.whisper_model = expand(text(t, "whisper_model") ?? "")
@@ -631,6 +673,24 @@ fn text(t: toml.Value, key: str): String? {
     return t.get(key)?.as_text()
 }
 
+/// A list of texts as TOML, on one line.
+pub fn quoted_list(items: [String]): String {
+    var out: List<String> = []
+    for i in items {
+        out.push(quoted(i))
+    }
+    return "[{out.join(", ")}]"
+}
+
+fn texts(t: toml.Value, key: str): List<String> {
+    var out: List<String> = []
+    const v = t.get(key) ?? return out
+    for i in v.as_array() ?? [] {
+        out.push(i.as_text() ?? continue)
+    }
+    return out
+}
+
 /// Whether a program is on the `PATH`.
 @blocking
 fn has(program: str): bool {
@@ -800,6 +860,19 @@ test "the example settings say the web is on, with DuckDuckGo, and the agent get
     const w = Settings { web_engine: "brave", brave_key: "k" }.the_web()
     assert w.on && w.engine == "brave" && w.key == "k"
     assert !Settings { web: false }.the_web().enabled()
+}
+
+test "the models picked at a hosted provider are kept as a list, each once" {
+    var s = Settings {}
+    assert s.pick("openrouter", "z-ai/glm-5.2", true) && s.pick("openrouter", "a/b:free", true) && !s.pick("openrouter", "a/b:free", true)
+    assert s.pick("together", "Qwen/Qwen3.5-9B", true) && !s.pick("claude", "opus", true) && !s.pick("openrouter", "", true)
+    const line = set_line("", "openrouter_models", quoted_list(s.openrouter_models))
+    assert line.contains("openrouter_models = [\"z-ai/glm-5.2\", \"a/b:free\"]")
+    const t = toml.parse(line).ok() ?? return
+    assert texts(t, "openrouter_models") == s.openrouter_models && texts(t, "together_models") == []
+    assert s.pick("openrouter", "z-ai/glm-5.2", false) && s.openrouter_models == ["a/b:free"] && quoted_list([]) == "[]"
+    assert s.providers_setup().picks("together") == ["Qwen/Qwen3.5-9B"]
+    assert Settings { provider: "together" }.frontier() && !Settings {}.frontier()
 }
 
 test "instruction presets are kept as files, and an empty one is removed" {
