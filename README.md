@@ -23,14 +23,28 @@ the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way 
 > there are known ways past them. Read [what it may do and what it can get wrong](docs/safety.md) before you give it
 > Accessibility.
 >
-> **Did you build Pilot on December 24 or 25, 2026?** Pull and build it again. In Auto, and in a plan you had said yes
-> to, that code could delete something for good without asking first. That is fixed. Ask is what Pilot starts in, and
-> the mode to learn it in.
+> **Did you build Pilot on December 24 or 25, 2026?** Get the release, or pull and build again. In Auto, and in a plan
+> you had said yes to, that code could delete something for good without asking first. That is fixed.
 
 ## Get it
 
-There is no download yet: you build Pilot on your Mac, with three commands and [what is listed below](#run-it-on-your-mac).
-To see what it does first, play the tour, which can't touch anything.
+**Download it** (Apple silicon, macOS 26 or later; tried on macOS 27): `Pilot.dmg` from the
+[latest release](https://github.com/michaelessiet/pilot/releases/latest). Open it and drag Pilot to Applications.
+
+Apple hasn't checked this app: it isn't notarized, so macOS stops it the first time. If you trust it, and only if you got
+it from the page above:
+
+1. Open Pilot once. macOS stops it ("Pilot" Not Opened). Choose **Done**, not the highlighted **Move to Trash**.
+2. Within the hour, go to System Settings › Privacy & Security, scroll down to Security, and click **Open Anyway**
+   beside the line that says Pilot was blocked.
+3. Enter your login password. From then on Pilot opens as any app does.
+
+[Apple says what this skips](https://support.apple.com/102445). To see what Pilot does before you decide, play the
+tour below, which can't touch anything.
+
+**Or build it from source.** An app that you build on your own Mac opens without those steps. Pilot is written in uni, a young
+language that you don't have to know or install: a script here builds its compiler for you.
+[Build Pilot from source](docs/building.md) goes from nothing to a running app, one step at a time.
 
 ## Try it without giving it anything
 
@@ -54,11 +68,9 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
 
 ## Run it on your Mac
 
-**You need**
+**You need**, with the download or your own build
 
-- a Mac with Apple silicon. It has been tried on one Mac, with 64 GB of memory and macOS 26 or later
-- [Rust](https://rustup.rs) 1.82 or later, and Apple's command line tools (`xcode-select --install`). No Apple developer
-  account
+- a Mac with Apple silicon. It has been tried on one Mac, with 64 GB of memory and macOS 27
 - one of these to do the thinking:
   - **a model on your Mac**, in [LM Studio](https://lmstudio.ai), [oMLX](https://github.com/jundot/omlx), Pilot's own
     server (Python with `mlx-lm` and `mlx-vlm`), or anything that speaks OpenAI's chat API. The one Pilot is developed
@@ -70,17 +82,23 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
     you use. What you say and what is on your screen then goes to them, and from OpenRouter to a company that runs the model
 - about 1.8 GB of disk for the voice, downloaded the first time you use it
 
-**Build it and open it**
+Then give Pilot Accessibility, which it can't work without and doesn't ask for by itself: in Pilot, open Settings › Permissions,
+click **Open System Settings** next to Accessibility, and turn Pilot on in the list (**+** adds it if it isn't there). Pick the model in
+Settings › Model, and start in **Ask**.
+
+### Build it yourself
+
+[Build Pilot from source](docs/building.md) has every step, how to update, and what the errors mean. In short, with
+[Rust](https://rustup.rs) 1.82 or later and Apple's command line tools (`xcode-select --install`), and no Apple developer account:
 
 ```sh
 git clone https://github.com/michaelessiet/pilot && cd pilot    # unless you have it from the tour
-scripts/uni build --release --app .                    # makes Pilot.app
+scripts/uni build --release --app .                           # makes Pilot.app
 open Pilot.app
 ```
 
-Turn on Accessibility when macOS asks, pick the model in Settings › Model, and start in **Ask**. macOS
-takes each new build for a new app and asks again; [`scripts/release`](docs/running.md#building-the-app) builds one that
-keeps its permissions.
+macOS takes each new build for a new app, so you turn its permissions on again;
+[`scripts/release`](docs/running.md#building-the-app) builds one that keeps them.
 
 **Or look before it leaps**, from the terminal:
 
@@ -92,12 +110,12 @@ scripts/uni run . --dry-run --once "open a new tab"    # reads the screen and pl
 [docs/running.md](docs/running.md) has the servers, every way to run Pilot, signing so that permissions survive a rebuild,
 and what to do when something fails.
 
-### What macOS will ask, and why
+### What to allow on your Mac, and why
 
 | Permission | Why | Without it |
 |---|---|---|
-| **Accessibility** | To read the front window's elements, and to click and type | Pilot can't work |
-| **Microphone** | To hear you, only during a call or one spoken command | Type instead |
+| **Accessibility** | To read the front window's elements, and to click and type. You turn it on, from Pilot's Settings › Permissions | Pilot can't work |
+| **Microphone** | To hear you, only during a call or one spoken command. macOS asks the first time | Type instead |
 | **Screen & System Audio Recording** | To show the model a picture where the outline says little (a canvas, a game), and for the pictures in the task panel. Pilot never asks for it; you turn it on | Everything else works |
 
 You change these in System Settings › Privacy & Security. Pilot never answers a macOS prompt itself.
@@ -196,7 +214,8 @@ off screen. They can't show how well a real model does on real apps. There is no
 - Only as good as its model. Small models misread screens and long output.
 - Games and canvases work from the picture alone, which is slower and less sure. Notes are drawn on the main screen only.
 - The voice is set for English.
-- `Pilot.app` isn't notarized, so a copy sent to another Mac is stopped by Gatekeeper. Build it there instead.
+- `Pilot.app` isn't notarized, so macOS stops its first opening on another Mac until its owner allows it. An update comes
+  as a new disk image that you install yourself.
 - Not tried with real accounts: watching mail and calendars, and sending through a replayed command.
 - uni is experimental too, so Pilot is pinned to [one commit of it](docs/uni-pin.md).
 

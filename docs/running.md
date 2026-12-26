@@ -44,7 +44,8 @@ run writes `~/Library/Application Support/Pilot/settings.toml`, with a comment o
 the app changes the same file.
 
 Run from a terminal, macOS gives the permissions to the terminal, so Accessibility is turned on for
-Terminal, iTerm or Ghostty, which then has to be quit and opened again. Pilot.app asks for itself.
+Terminal, iTerm or Ghostty, which then has to be quit and opened again. Pilot.app has permissions of its own: turn
+them on from its Settings › Permissions.
 
 ## Ways to run it
 
@@ -84,6 +85,8 @@ Over the first commands of a call Pilot learns your voice, and then leaves other
 
 ## Building the app
 
+[Build Pilot from source](building.md) goes through it from the start. This is about how the app is signed.
+
 ```sh
 scripts/uni build --release --app .   # Pilot.app, signed ad hoc
 scripts/release                       # Pilot.app and Pilot.dmg, signed with one identity
@@ -95,7 +98,8 @@ own (`PILOT_SIGN` or a `.pilot-sign` file), the one Apple Development identity i
 have none, a self-signed certificate that it makes in your login keychain. No paid Apple account is needed.
 macOS may ask for the keychain's password while it does this; that is yours to type.
 
-Neither build is notarized, so a copy sent to another Mac is stopped by Gatekeeper.
+Neither build is notarized, so macOS stops its first opening on another Mac. `scripts/release --public` makes the one
+that is published, and notarizes it when there is a Developer ID to sign with: see [releasing.md](releasing.md).
 
 ## When something goes wrong
 

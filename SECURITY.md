@@ -52,7 +52,8 @@ Already known, and welcome as ordinary issues or pull requests: another command 
 - The voice kit and the models are downloaded over HTTPS. The kit's version is pinned, but its files aren't checked
   against a hash.
 - The hardened runtime is off, because Pilot loads a library that it downloads. That also means macOS doesn't stop
-  other code from being loaded into Pilot, which holds Accessibility.
+  other code from being loaded into Pilot, which holds Accessibility. A build notarized by Apple would have it on, with
+  exceptions for that library, the microphone and AppleScript (`assets/pilot.entitlements`).
 - With `PILOT_TEST_INJECT=1` in its environment, Pilot takes test speech and a pressed hotkey from files in `/tmp`.
   Don't set it outside tests.
 - The OpenRouter and Together AI keys typed into Settings are in the login keychain too. Any program you run as yourself
