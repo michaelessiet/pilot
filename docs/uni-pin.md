@@ -15,12 +15,21 @@ uni-lang, rather than a dependency:
 - A `uni` of your own can be used too: `UNI=path/to/uni scripts/release` and `scripts/demo` take one,
   and `UNI_REPO` gives `scripts/uni` another clone address.
 
+## Where it is now
+
+`uni.rev` is `c1047b6d` (December 26, 2026), uni-lang's `main` with its pull requests 143, 146, 147
+and 148. Pilot needs 148: the views that are swiped, with a trackpad or a finger, which its gestures
+are made of. Before, Pilot's gestures were pinned to that pull request's own commit, which no fork
+could rely on once it was merged or rebased.
+
 ## Moving the pin
 
 1. A change Pilot needs in uni goes to uni-lang first, as a pull request of its own. Pilot's code
    never goes into uni-lang.
 2. When it is on uni-lang's `main`, put its commit in `uni.rev`.
-3. Run `scripts/test --all`, and build and try the app on a Mac.
+3. If uni's vendored libraries or their licences changed (`compiler/third_party`), bring
+   `licences/in-the-app.txt` up to date.
+4. Run `scripts/test --all`, and build and try the app on a Mac.
 
 Once uni publishes a release with everything Pilot uses, `uni.rev` can give way to a version number and
 uni's own installer.

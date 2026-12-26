@@ -1,0 +1,482 @@
+// A reply as it is said: the chat shows its Markdown, and the voice speaks only its words. A
+// voice given `**Done**` says "asterisk asterisk done".
+//
+// - Bold, italic, struck out words, inline code and links are their words. An address is its
+//   site: `https://github.com/a/b?c=d` is "github.com".
+// - A heading and a list's item end as a sentence does, which is what makes the voice pause.
+//   Numbers of a list are said, and "Done" before a ticked box.
+// - Code in a block isn't read out: "The code is in the chat." A small table is read row by
+//   row, a large one isn't: "The table is in the chat."
+// - What isn't formatting is left alone: `5 * 3`, `my_file_name`, `#1`, `-4`, `~/Downloads`.
+//
+// A reply is also spoken while the model writes it, a few sentences at a time, so `**` can open
+// in one part and close in the next. `after` reads the whole of the reply so far each time, and
+// gives what that adds to what was said.
+import pilot.mathtext
+import pilot.md
+import pilot.md.{Block, Run}
+
+const CODE_SHOWN = "The code is in the chat."
+const TABLE_SHOWN = "The table is in the chat."
+
+/// The largest table that is read out: rows under its header, and characters in all.
+const TABLE_ROWS: i64 = 5
+const TABLE_TEXT: i64 = 300
+
+/// A line longer than this was wrapped, not ended, by whoever wrote it.
+const WRAPPED: i64 = 60
+
+/// The words of `text`, a whole reply, as they are said.
+pub fn words(text: str): String {
+    return read(text, false)
+}
+
+/// What is said next of a reply being written. `text` is the reply so far, as written, and
+/// `part` its end, which wasn't there the last time; `whole` when it is all written. What
+/// can't be told yet (a table's rows, a link whose address hasn't come) is said with a later
+/// part.
+pub fn after(text: str, part: str, whole: bool): String {
+    const all = text.trim()
+    const p = part.trim()
+    const before = read(all[0..if all.ends_with(p) { all.len - p.len } else { 0 }].trim(), true)
+    const now = read(all, !whole)
+    if now.starts_with(before) {
+        return now[before.len..now.len].trim().copy()
+    }
+    // What came changed which of the marks before it are said, or their words: on from as many
+    // letters as were said.
+    var letters = 0
+    for i in 0..before.len {
+        letters += if in_word(before[i]) { 1 } else { 0 }
+    }
+    var at = 0
+    while at < now.len && (letters > 0 || !is_space(now[at])) {
+        letters -= if in_word(now[at]) { 1 } else { 0 }
+        at += 1
+    }
+    return now[at..now.len].trim().copy()
+}
+
+/// The words of `text`; with `open`, more of it is to come.
+fn read(text: str, open: bool): String {
+    if text.trim().len == 0 {
+        return ""
+    }
+    const doc = md.document(prepared(mathtext.render(text)))
+    var out = String.new()
+    var code_told = false
+    var table_told = false
+    for i in 0..doc.blocks.len {
+        const b = doc.blocks[i]
+        const more = open && i == doc.blocks.len - 1
+        var line = String.new()
+        match b.kind {
+            Rule => {}
+            Code => if !code_told && (more || b.code.trim().len > 0) {
+                line = CODE_SHOWN.copy()
+                code_told = true
+            }
+            Table => if !more {
+                if const rows = small_table(b) {
+                    line = rows
+                } else if !table_told {
+                    line = TABLE_SHOWN.copy()
+                    table_told = true
+                }
+            }
+            _ => {
+                line = run_words(b.runs, more)
+                // A line that may be a table's header, until the next one tells.
+                if more && b.kind == Paragraph && line.starts_with("|") {
+                    line.clear()
+                }
+                // A heading written with no space after its marks (`##Results`).
+                if line.starts_with("##") {
+                    while line.starts_with("#") {
+                        line = line[1..line.len].trim().copy()
+                    }
+                    while line.ends_with("#") {
+                        line = line[0..line.len - 1].trim().copy()
+                    }
+                }
+                if line.len > 0 && b.kind == Item {
+                    if b.checked {
+                        line = "Done: {line}"
+                    }
+                    if b.number.len > 0 {
+                        line = "{b.number[0..b.number.len - 1]}. {line}"
+                    }
+                }
+            }
+        }
+        // The block before this one has ended.
+        if out.len > 0 && !ends_sentence(out) {
+            out.push(".")
+        }
+        if line.len == 0 {
+            continue
+        }
+        if out.len > 0 {
+            out.push("\n")
+        }
+        out.push(line)
+    }
+    return out
+}
+
+/// `text` with what the parser can't tell from its Markdown written so that it can: bullets
+/// typed as "•", a product (`2*3*4`), and lines that are ended rather than wrapped, which the
+/// parser joins ("Slack: 3 unread", "Mail: 2 unread"), given a full stop.
+fn prepared(text: str): String {
+    var lines: List<String> = []
+    for l in text.split("\n") {
+        lines.push(l.copy())
+    }
+    var fence = String.new()
+    for i in 0..lines.len {
+        const t = lines[i].trim().copy()
+        const mark = if t.starts_with("```") { "```" } else if t.starts_with("~~~") { "~~~" } else { "" }
+        if fence.len > 0 {
+            if mark == fence {
+                fence.clear()
+            }
+            continue
+        }
+        if mark.len > 0 {
+            fence = mark.copy()
+            continue
+        }
+        if const at = lines[i].find("• ") {
+            if lines[i][0..at].trim().len == 0 {
+                lines[i] = "{lines[i][0..at]}- {lines[i][at + "• ".len..lines[i].len]}"
+            }
+        }
+        if t.contains("*") {
+            lines[i] = products(lines[i])
+        }
+        if i + 1 < lines.len && t.len > 0 && t.len < WRAPPED && !t.contains("|") && ends_in_word(t) && starts_sentence(lines[i + 1]) {
+            lines[i] = "{lines[i][0..(lines[i].find(t) ?? 0) + t.len]}."
+        }
+    }
+    return lines.join("\n")
+}
+
+/// `line` with a `*` between two digits escaped, so that `2*3*4` isn't read as `2`, an
+/// emphasised `3` and `4`. Code in the line is left as it is.
+fn products(line: str): String {
+    var out = String.new()
+    var code = false
+    for i in 0..line.len {
+        const c = line[i]
+        if c == 96 {
+            code = !code
+        }
+        if c == 42 && !code {
+            var a = i
+            while a > 0 && line[a - 1] == 42 {
+                a -= 1
+            }
+            var b = i
+            while b + 1 < line.len && line[b + 1] == 42 {
+                b += 1
+            }
+            if a > 0 && b + 1 < line.len && is_digit(line[a - 1]) && is_digit(line[b + 1]) {
+                out.push("\\")
+            }
+        }
+        out.push(line[i..i + 1])
+    }
+    return out
+}
+
+/// The words of runs. With `open`, up to where something was opened that hasn't closed yet: a
+/// link's text or code.
+fn run_words(runs: [Run], open: bool): String {
+    var out = String.new()
+    for i in 0..runs.len {
+        const r = runs[i]
+        if r.code {
+            out.push(r.text)
+            continue
+        }
+        if r.link.len > 0 && (r.text == r.link || r.text.starts_with("http://") || r.text.starts_with("https://")) {
+            out.push(site(r.text))
+            continue
+        }
+        const next: u8 = if i + 1 < runs.len { runs[i + 1].text[0] } else { 32 }
+        if !clean(mut out, r.text, next, open) {
+            break
+        }
+    }
+    if open {
+        var at = out.len
+        while at > 0 && out[at - 1] != 91 && out[at - 1] != 93 {
+            at -= 1
+        }
+        if at > 0 && out[at - 1] == 91 {
+            out = out[0..at - 1].copy()
+        }
+    }
+    return out.trim().copy()
+}
+
+/// Adds `text` to `out` without the marks that pair with none, which the parser leaves in the
+/// text: `**` that never closes, or closes in a part that hasn't come. A mark that means
+/// something where it stands (`5 * 3`, `*.txt`, `my_file`, `~5`) stays. `next` is the character
+/// after `text`. False when it stopped at a backtick that isn't closed yet.
+fn clean(mut out: String, text: str, next: u8, open: bool): bool {
+    var i = 0
+    while i < text.len {
+        const c = text[i]
+        if c != 42 && c != 95 && c != 126 && c != 96 {
+            var j = i + 1
+            while j < text.len && text[j] != 42 && text[j] != 95 && text[j] != 126 && text[j] != 96 {
+                j += 1
+            }
+            out.push(text[i..j])
+            i = j
+            continue
+        }
+        var n = 0
+        while i + n < text.len && text[i + n] == c {
+            n += 1
+        }
+        const left: u8 = if out.len > 0 { out[out.len - 1] } else { 32 }
+        const right: u8 = if i + n < text.len { text[i + n] } else { next }
+        if c == 96 {
+            if open {
+                return false
+            }
+        } else if keeps(c, n, left, right) {
+            out.push(text[i..i + n])
+        } else if is_space(left) && is_space(right) && i + n < text.len {
+            // The space after it goes too: there is one before.
+            n += 1
+        }
+        i += n
+    }
+    return true
+}
+
+/// Whether `n` of the mark `c`, between `left` and `right`, are part of the text.
+fn keeps(c: u8, n: i64, left: u8, right: u8): bool {
+    if c == 126 {
+        return n == 1
+    }
+    if c == 95 {
+        return in_word(left) && in_word(right)
+    }
+    if n > 1 {
+        return is_digit(left) && is_digit(right)
+    }
+    // At a word's edge it is emphasis; between two words, or two spaces, it isn't.
+    return in_word(left) == in_word(right) || (!in_word(left) && !is_space(left)) || (!in_word(right) && right != 34 && right != 91 && !is_space(right) && !ends(right as char))
+}
+
+/// An address as it is said: its site, or who a letter goes to.
+fn site(url: str): String {
+    var t = url
+    for scheme in ["https://", "http://", "mailto:"] {
+        if t.starts_with(scheme) {
+            t = t[scheme.len..t.len]
+        }
+    }
+    var end = 0
+    while end < t.len && t[end] != 47 && t[end] != 63 && t[end] != 35 {
+        end += 1
+    }
+    t = t[0..end]
+    return if t.starts_with("www.") { t[4..t.len].copy() } else { t.copy() }
+}
+
+/// A small table, a sentence for each row, the header first; `None` for a large one.
+fn small_table(b: Block): String? {
+    if b.rows.len > TABLE_ROWS + 1 {
+        return None
+    }
+    var out = String.new()
+    for row in b.rows {
+        var cells: List<String> = []
+        for cell in row {
+            const t = run_words(cell, false)
+            if t.len > 0 {
+                cells.push(t)
+            }
+        }
+        if cells.len == 0 {
+            continue
+        }
+        if out.len > 0 {
+            out.push("\n")
+        }
+        out.push(cells.join(", "))
+        if !ends_sentence(out) {
+            out.push(".")
+        }
+    }
+    return if out.len > TABLE_TEXT { None } else { Some(out) }
+}
+
+/// Whether the voice pauses after `text` as it is: it ends in a full stop or the like, maybe
+/// with a quote or a bracket closed after it.
+fn ends_sentence(text: str): bool {
+    var last = ' '
+    for ch in text.chars() {
+        if !(ch == '"' || ch == '\'' || ch == ')' || ch == ']' || ch == '”' || ch == '’' || ch == '»') {
+            last = ch
+        }
+    }
+    return ends(last)
+}
+
+fn ends(ch: char): bool {
+    return ch == '.' || ch == '!' || ch == '?' || ch == ':' || ch == ';' || ch == ',' || ch == '…' || ch == '。' || ch == '！' || ch == '？' || ch == '：' || ch == '，' || ch == '؟' || ch == '।'
+}
+
+/// Whether a line ends in a word, past the marks and brackets that close there.
+fn ends_in_word(t: str): bool {
+    var i = t.len
+    while i > 0 && (t[i - 1] == 42 || t[i - 1] == 95 || t[i - 1] == 126 || t[i - 1] == 96 || t[i - 1] == 41 || t[i - 1] == 34) {
+        i -= 1
+    }
+    return i > 0 && in_word(t[i - 1]) && !ends_sentence(t[0..i])
+}
+
+/// Whether a line starts as a sentence does, with a capital letter, past its marks.
+fn starts_sentence(line: str): bool {
+    const t = line.trim()
+    var i = 0
+    while i < t.len && (t[i] == 42 || t[i] == 95 || t[i] == 126 || t[i] == 96 || t[i] == 91 || t[i] == 34) {
+        i += 1
+    }
+    return i < t.len && t[i] >= 65 && t[i] <= 90
+}
+
+fn is_digit(b: u8): bool {
+    return b >= 48 && b <= 57
+}
+
+fn is_space(b: u8): bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// A letter, a digit, or part of a character past ASCII.
+fn in_word(b: u8): bool {
+    return is_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+}
+
+test "bold, italic, struck out words, code and links are said as their words" {
+    assert words("**Done.** I *moved* the ~~old~~ file to `Archive`.") == "Done. I moved the old file to Archive."
+    assert words("***Careful***, __this__ is _final_.") == "Careful, this is final."
+    assert words("See [the **release** notes](https://example.com/notes?v=2#top).") == "See the release notes."
+    assert words("![A chart of sales](/tmp/chart.png)") == "A chart of sales"
+    assert words("Run `git log --oneline` or `` echo `date` ``.") == "Run git log --oneline or echo `date`."
+}
+
+test "an address is said as its site" {
+    assert words("It's at https://github.com/example/app/pull/12?tab=files.") == "It's at github.com."
+    assert words("Open <https://www.example.com/a_b_c> or http://localhost:3000/x") == "Open example.com or localhost:3000"
+    assert words("[https://example.com/a](https://example.com/a) is up.") == "example.com is up."
+    assert words("Write to <mailto:sam@example.com>.") == "Write to sam@example.com."
+}
+
+test "headings and items end as sentences do, so that the voice pauses" {
+    assert words("## Today\n\n- Standup at 9\n- **Lunch** with Sam!\n  - Bring the *draft*\n\nThat's all.") == "Today.\nStandup at 9.\nLunch with Sam!\nBring the draft.\nThat's all."
+    assert words("Two steps:\n1. Open Safari\n2) Press ⌘T") == "Two steps:\n1. Open Safari.\n2. Press ⌘T"
+    assert words("- [x] Book the room\n- [ ] Send the notes") == "Done: Book the room.\nSend the notes"
+    assert words("Results\n=======\nAll good") == "Results.\nAll good"
+    assert words("##Results##\n• Milk\n• Eggs\n") == "Results.\nMilk.\nEggs"
+    assert words("> She said **yes**.\n>\n> Twice\n\n---\n\nThat's it") == "She said yes.\nTwice.\nThat's it"
+    // Lines ended, not wrapped, with nothing to mark them.
+    assert words("**Slack**: 3 unread\nMail: 2 unread") == "Slack: 3 unread. Mail: 2 unread"
+    assert words("I looked through every folder you have on this Mac and in iCloud\nDrive.") == "I looked through every folder you have on this Mac and in iCloud Drive."
+}
+
+test "code in a block isn't read out, and is told of once" {
+    assert words("Save this:\n```sh\nrm -rf **/*.tmp # all\n```\nThen this:\n\n~~~\nls\n~~~\nReady?") == "Save this:\nThe code is in the chat.\nThen this:\nReady?"
+    assert words("Run it?\n```\nls") == "Run it?\nThe code is in the chat."
+}
+
+test "a small table is read row by row, a large one isn't" {
+    assert words("Here:\n\n| App | *Size* |\n|:---|---:|\n| `Slack` | 200 MB |\n| Notes | |\n\nDone.") == "Here:\nApp, Size.\nSlack, 200 MB.\nNotes.\nDone."
+    var t = "Here:\n\n| App | Size |\n|---|---|\n".copy()
+    for i in 0..9 {
+        t.push("| App {i} | {i} MB |\n")
+    }
+    assert words(t) == "Here:\nThe table is in the chat."
+}
+
+test "text that isn't formatting is said as it is" {
+    for t in [
+        "5 * 3 is 15, and 2*3*4 is 24.",
+        "2**10 is 1024.",
+        "I opened my_file_name.txt and __init__.py's folder, some_dir.",
+        "You're #1, and it's -4 outside. That's ~5 less.",
+        "It's in ~/Downloads, with *.txt and *.md files.",
+        "Sam's budget is $5 to $10 [sic], a < b, 50% off & more.",
+        "¿Quieres abrir el archivo? Sí, el año_nuevo.",
+        "ファイルを開きました。次は何をしますか？",
+        "J'ai ouvert « Notes ». C'est tout !",
+        "Opened Safari",
+        "The time is 3:45 p.m., and version 2.5 is out.",
+    ] {
+        const said = words(t)
+        if t.contains("__init__") {
+            assert said == "I opened my_file_name.txt and init.py's folder, some_dir."
+        } else {
+            assert said == t
+        }
+    }
+    assert words("  ") == ""
+    assert words("---") == ""
+}
+
+test "marks that pair with none aren't said" {
+    assert words("**Note: the file is saved.") == "Note: the file is saved."
+    assert words("The price* went up, ** note ** that.") == "The price went up, note that."
+    assert words("Use `ls to see it.") == "Use ls to see it."
+}
+
+/// `text` said in parts, cut as the agent cuts it (after a full stop and a space), a part for
+/// every `step` sentences: what each part says, joined.
+fn in_parts(text: str, step: i64): String {
+    var out: List<String> = []
+    var from = 0
+    var n = 0
+    for i in 0..text.len - 1 {
+        if (text[i] == 46 || text[i] == 33 || text[i] == 63) && text[i + 1] == 32 {
+            n += 1
+            if n % step == 0 {
+                const said = after(text[0..i + 1], text[from..i + 1].trim(), false)
+                if said.len > 0 {
+                    out.push(said)
+                }
+                from = i + 1
+            }
+        }
+    }
+    const said = after(text, text[from..text.len].trim(), true)
+    if said.len > 0 {
+        out.push(said)
+    }
+    return out.join(" ")
+}
+
+test "a reply said while it is written says the same words, each once" {
+    for t in [
+        "**Two things. First, this.** Then *that. And more.* Done.",
+        "Three steps. Ready?\n\n1. Open **Safari. Wait.**\n2. Go to [the docs. All of them](https://example.com/a). Then stop.\n3. Close it. Bye",
+        "Try this. It works.\n```sh\n# One. Two. Three.\necho hi. there\n```\nThat's it. Run it. Then:\n```\nls. x\n```\nOk.",
+        "| App | Note |\n|---|---|\n| Slack | Big. Slow. |\n| Notes | Small. |\n\nThat's all. Bye.",
+        "| a. b\n\nNot a table. Really.",
+        "Use `a. b_c **d. e` here. It's 5 * 3. See my_file. Now `x. y",
+        "- [x] Milk. Eggs\n- [ ] Tea. Two boxes. **Green.** Yes\n\n## Later. Maybe\nSee https://example.com/a. Or [this. No link. End.",
+        "$x^2$ is it. So $\\alpha$ too. It costs $5. Or $6. Fine.",
+        "Hello there. How are you? Good!",
+    ] {
+        const whole = words(t).replace("\n", " ")
+        for step in 1..5 {
+            assert in_parts(t, step).replace("\n", " ") == whole
+        }
+    }
+}

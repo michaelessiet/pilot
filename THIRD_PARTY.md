@@ -9,6 +9,7 @@ read on their publishers' pages in December 2026; go by the publisher's page if 
 | What | Licence |
 |---|---|
 | [`native/sherpa-onnx/c-api/c-api.h`](native/sherpa-onnx/c-api/c-api.h), unchanged from [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 1.13.8, © 2023 Xiaomi Corporation | Apache 2.0 |
+| [`native/bearssl`](native/bearssl), the parts of [BearSSL](https://bearssl.org) 0.6 that the phone page's keys need (P-256, AES-GCM), unchanged, © 2016 Thomas Pornin | [MIT](native/bearssl/LICENSE.txt) |
 
 The icon is drawn by [`scripts/icon.swift`](scripts/icon.swift) and is Pilot's own.
 [`assets/pilot_mlx_server.py`](assets/pilot_mlx_server.py) takes ideas, and no code, from oMLX and Splash (both Apache 2.0).
@@ -17,12 +18,14 @@ The icon is drawn by [`scripts/icon.swift`](scripts/icon.swift) and is Pilot's o
 
 The app is compiled by [uni](https://github.com/michaelessiet/uni-lang) (MIT), whose standard library brings these in.
 Their full texts are in uni's
-[`compiler/third_party`](https://github.com/michaelessiet/uni-lang/tree/main/compiler/third_party). Anyone who hands out a
-built app has to include them.
+[`compiler/third_party`](https://github.com/michaelessiet/uni-lang/tree/main/compiler/third_party), and together in
+[`licences/in-the-app.txt`](licences/in-the-app.txt), which `scripts/release` puts inside the app with Pilot's own licence
+(`Pilot.app/Contents/Resources/Licences`). Anyone who hands out a built app has to include them.
 
 | What | Licence |
 |---|---|
 | uni's standard library and runtime | MIT |
+| BearSSL, in part (see above) | MIT |
 | FreeType | FreeType Licence. *Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved.* |
 | HarfBuzz | Old MIT |
 | Noto Sans, cut down | SIL Open Font License 1.1 |
@@ -45,7 +48,8 @@ None of these is in the repository or in the app.
 | The language model (Qwen4-35B-A3B, Muse Glimmer 1.5 or your own) | You download it | Its own; those two are Apache 2.0 |
 
 Because of eSpeak NG, don't put the voice kit inside the app or its disk image without following the GPL for it. Pilot
-opens the library at run time, after each person has downloaded it, and builds and runs without it.
+opens the library at run time, after each person has downloaded it from sherpa-onnx's own releases, and builds and runs
+without it. `scripts/release` stops if any of the kit is in the app.
 
 Programs Pilot can start but doesn't bring: LM Studio, oMLX, Splash, `mlx-lm`, `mlx-vlm`, `mlx-audio`, whisper.cpp,
 SoX, Claude Code, Codex, and any connector you install. Each has its own terms.

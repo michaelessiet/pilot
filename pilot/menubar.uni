@@ -61,8 +61,9 @@ import pilot.hosted
 import pilot.providers
 import pilot.secrets
 import pilot.demo
+import pilot.devices
 import pilot.llm.{Lm}
-import pilot.subagents.{Board, Sub, SubEvent, Turns}
+import pilot.subagents.{Answer, Board, Sub, SubEvent, Turns}
 import pilot.mac
 import pilot.mac.{Mac}
 import pilot.context
@@ -73,17 +74,23 @@ import pilot.voice.{Voice}
 import pilot.web
 import pilot.artifact
 import pilot.attach
+import pilot.attach.{shrink}
 import pilot.auto
 import pilot.extras
 import pilot.mathtext
 import pilot.md
+import pilot.phone
+import pilot.qr
+import pilot.relay
 import pilot.remote
+import pilot.seal
 import pilot.session
 import pilot.slash
+import pilot.tunnel
 import pilot.update
 import pilot.watch
 import pilot.work
-import http
+@experimental import signal
 import time
 import url
 
@@ -107,6 +114,8 @@ pub struct Note {
     /// For `screen` and `tasks`, pictures of the screen, and for `tasks` the key of each.
     pub images: List<image.Image> = []
     pub keys: List<String> = []
+    /// For `ask`, which question it is (`subagents.Answer`).
+    pub n: i64 = 0
 }
 
 /// Kokoro's English voices to pick from, and how the menu names them. The rest are other
@@ -212,6 +221,8 @@ pub struct Job {
     /// Nobody gave it just now: a scheduled task's, or the phone's. Auto is for these only
     /// when "Auto for scheduled and phone tasks" is on.
     pub unattended: bool = false
+    /// Its reply is shown and never spoken: a phone sent it, and its owner isn't at the Mac.
+    pub quiet: bool = false
     /// The plan the user said yes to (Run This Plan): in it, a step that would ask is checked
     /// against the plan, as Auto checks against the request.
     pub approved: String = ""
@@ -220,13 +231,34 @@ pub struct Job {
     pub aside: String = ""
 }
 
+/// The message a phone's page named, as `keep_door` found it in the chat; None for one gone.
+fn named_entry(v: json.Value): history.Entry? {
+    const e = history.entry_from(v.get("entry").to_json()) ?? return None
+    return if e.at_ms > 0 { Some(e) } else { None }
+}
+
+/// The first `most` characters of what a phone gave for something small.
+fn few_chars(text: str, most: i64): String {
+    var out = String.new()
+    var n = 0
+    for ch in text.trim().chars() {
+        if n < most {
+            out.push_char(ch)
+        }
+        n += 1
+    }
+    return out
+}
+
 /// The person, as the window and the worker see them: what Pilot says goes to the window and
 /// is spoken; a question is spoken, and answered in the window, or out loud when the command
 /// was spoken.
 struct Bridge implements agent.Person {
     voice: Voice
     events: Channel<Note>
-    answers: Channel<bool>
+    answers: Channel<Answer>
+    /// The number of the last question.
+    asked: Atomic<i64> = Atomic.new(0)
     /// Whether the command being run was spoken, so that a yes or no may be too.
     spoken: Atomic<bool>
     /// Pilot's log file (`pilot.log`): what was heard, written, done and said.
@@ -239,10 +271,12 @@ struct Bridge implements agent.Person {
     /// window last set it, and whether the command being run came from the chat window.
     mode: Atomic<i64> = Atomic.new(SPEAK_ALWAYS)
     chat: Atomic<bool> = Atomic.new(false)
+    /// Whether a phone sent it: then nothing is spoken here.
+    quiet: Atomic<bool> = Atomic.new(false)
 
     /// Whether what Pilot says for this command is spoken, or only shown.
     fn aloud(self): bool {
-        return aloud(self.mode, self.chat)
+        return aloud(self.mode, self.chat, self.quiet)
     }
 
     @blocking
@@ -255,11 +289,11 @@ struct Bridge implements agent.Person {
     }
 
     @blocking
-    pub fn say_part(mut self, part: str) {
+    pub fn say_part(mut self, text: str, part: str) {
         // The start of the reply, for the chat window to show as it is written.
         self.events.send(Note { kind: "saying", text: part.copy() })
         if self.aloud() {
-            self.voice.speak(part, cut: false)
+            self.voice.speak_part(text, part)
         }
     }
 
@@ -268,25 +302,25 @@ struct Bridge implements agent.Person {
         log.line(self.log, "said", text)
         self.events.send(Note { kind: "said", text: text.copy() })
         if self.aloud() {
-            self.voice.speak(rest, cut: false)
+            self.voice.speak_part(text, rest, whole: true)
         }
     }
 
     @blocking
     pub fn confirm(mut self, question: str): bool {
-        // An answer clicked before this question was asked is not an answer to it.
-        while self.answers.try_receive() != None {}
+        // What answers this question names it: one meant for the question before doesn't count.
+        const n = subagents.question_number(self.asked)
         // Voice off in the chat window: asked in the window, not aloud, and not listened for.
         const out_loud = self.spoken.load() && self.aloud()
         log.line(self.log, "asked", question)
         // The hooks for a question (Settings › Automation), as a sound or a message elsewhere.
         const home = pilot_home()
         _ = auto.run_hooks(auto.load("{home}/automation.json").hooks, "ask", "", question, "", home)
-        self.events.send(Note { kind: "ask", text: question.copy(), ok: out_loud })
+        self.events.send(Note { kind: "ask", text: question.copy(), ok: out_loud, n: n })
         if out_loud {
-            self.voice.speak("{question} Say yes or no.", wait: true)
+            self.voice.speak("{question}\n\nSay yes or no.", wait: true)
             // A click while Pilot was asking out loud answers it too.
-            if const clicked = self.answers.try_receive() {
+            if const clicked = self.clicked(n, 0) {
                 return self.answered(clicked)
             }
             const heard = voice.clean(self.voice.listen() ?? "")
@@ -298,9 +332,22 @@ struct Bridge implements agent.Person {
         } else if self.aloud() {
             self.voice.speak(question)
         }
-        // Two minutes for a click; no answer is a no.
-        const got = self.answers.receive_timeout_blocking(120000) ?? None
-        return self.answered(got ?? false)
+        // Two minutes for a click, ten for a phone that has to be picked up; no answer is a no.
+        return self.answered(self.clicked(n, if self.quiet.load() { 600000 } else { 120000 }) ?? false)
+    }
+
+    /// The answer to question `n` that comes within `wait_ms`, in the window or on a phone.
+    @blocking
+    fn clicked(self, n: i64, wait_ms: i64): bool? {
+        const until = time.now_ms() + wait_ms
+        while true {
+            const left = until - time.now_ms()
+            const a = (self.answers.receive_timeout_blocking(if left > 0 { left } else { 0 }) ?? None) ?? return None
+            if a.n == n {
+                return Some(a.yes)
+            }
+        }
+        return None
     }
 
     @blocking
@@ -394,10 +441,10 @@ pub fn speak_code(mode: str): i64 {
 }
 
 /// Whether a reply is spoken: always, never, or when the command didn't come from the chat
-/// window.
-fn aloud(mode: Atomic<i64>, chat: Atomic<bool>): bool {
+/// window; and never one to a phone (`quiet`).
+fn aloud(mode: Atomic<i64>, chat: Atomic<bool>, quiet: Atomic<bool>): bool {
     const m = mode.load()
-    return m == SPEAK_ALWAYS || (m == SPEAK_OUTSIDE_CHAT && !chat.load())
+    return !quiet.load() && (m == SPEAK_ALWAYS || (m == SPEAK_OUTSIDE_CHAT && !chat.load()))
 }
 
 /// How long a call listens before it starts listening afresh (it doesn't end: only a goodbye,
@@ -689,7 +736,7 @@ fn keep_memory(common: Mutex<Shared>, forgets: Channel<String>, events: Channel<
 /// heard as nothing, and a voice that stops working don't end it: the voice is started again
 /// and the call goes on. You can talk over Pilot while it speaks: it stops, and hears you.
 @blocking
-fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs: Channel<Job>, events: Channel<Note>, answers: Channel<bool>, model_jobs: Channel<Job>, reconnected: Channel<String>, quiet: Quiet, crew: Crew) {
+fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs: Channel<Job>, events: Channel<Note>, answers: Channel<Answer>, model_jobs: Channel<Job>, reconnected: Channel<String>, quiet: Quiet, crew: Crew) {
     const spoken = Atomic.new(false)
     var s = common.lock().s.copy()
     // With recorded voices fed to the microphone (the test hook), no turn teaches Pilot the
@@ -722,6 +769,8 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
     // questions of a command typed there; and a reply to it being spoken is stopped when voice
     // in the chat is turned off (the window says so on `crew.hushes`).
     const chat_cmd = Atomic.new(false)
+    // Whether it is a phone's, whose reply is never spoken here.
+    const quiet_cmd = Atomic.new(false)
     // The voice as it is once started (a copy made before had no engine, and hushed nothing),
     // and again whenever it is started again.
     const hush_voice = Mutex.new(v.copy())
@@ -753,7 +802,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
     }
     hush_voice.lock() = v.copy()
     var seen = version.load()
-    var a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd }, crew.turns, crew.lent, "")
+    var a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent, "")
     events.send(saved(a))
     events.send(apps_note(a))
     events.send(Note { kind: "connectors", items: a.tools.states() })
@@ -883,6 +932,34 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             }
             continue
         }
+        if job.action == "mark_read" {
+            past.mark_read(job.value)
+            events.send(conversation_note(past))
+            continue
+        }
+        // Made from a phone: the Mac's window stays in the channel it is in.
+        if job.away && back_to.len == 0 && (job.action == "new_conversation" || job.action == "fork" || job.action == "clear_conversation") {
+            back_to = past.name.copy()
+        }
+        // A command for another channel: a scheduled task's, the one made in it; what is said
+        // after the hotkey, the hotkey's (Main unless another was chosen). One gone since goes
+        // to Main.
+        if job.channel.len > 0 || job.hotkey {
+            var to = if job.hotkey { past.hotkey_channel() } else { job.channel.copy() }
+            if !past.has(to) {
+                to = MAIN.copy()
+            }
+            if to != past.name {
+                if job.away && back_to.len == 0 {
+                    back_to = past.name.copy()
+                }
+                _ = past.go_to(to)
+                a.new_conversation()
+                log.line(log_file, "conversation", "to {to}{if job.hotkey { ", for the hotkey" } else if job.away { ", for a scheduled task" } else { "" }}")
+                events.send(conversation_note(past))
+                events.send(history_note(past))
+            }
+        }
         if job.action == "delete_conversation" {
             past.delete(job.value)
             a.new_conversation()
@@ -977,6 +1054,11 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 const made = past.name.copy()
                 past.paint(made, job.text)
             }
+            if job.action == "new_conversation" && job.files.len > 0 && job.files[0].len > 0 {
+                // And its icon, when both came at once (from a phone).
+                const made = past.name.copy()
+                past.set_up(made, "", "", "", false, job.files[0])
+            }
             a.new_conversation()
             log.line(log_file, "conversation", said)
             events.send(conversation_note(past))
@@ -988,28 +1070,9 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             seen = version.load()
             s = common.lock().s.copy()
             see_screen(s.see_screen, log.path())
-            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd }, crew.turns, crew.lent, "")
+            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent, "")
             brain_for.clear()
             events.send(apps_note(a))
-        }
-        // A command for another channel: a scheduled task's, the one made in it; what is said
-        // after the hotkey, the hotkey's (Main unless another was chosen). One gone since goes
-        // to Main.
-        if job.channel.len > 0 || job.hotkey {
-            var to = if job.hotkey { past.hotkey_channel() } else { job.channel.copy() }
-            if !past.has(to) {
-                to = MAIN.copy()
-            }
-            if to != past.name {
-                if job.away && back_to.len == 0 {
-                    back_to = past.name.copy()
-                }
-                _ = past.go_to(to)
-                a.new_conversation()
-                log.line(log_file, "conversation", "to {to}{if job.hotkey { ", for the hotkey" } else if job.away { ", for a scheduled task" } else { "" }}")
-                events.send(conversation_note(past))
-                events.send(history_note(past))
-            }
         }
         // The channel's own model, or the app's again.
         const model_here = past.channel().model.copy()
@@ -1045,6 +1108,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         // A command from the chat window is quiet when voice there is off; a message typed in
         // the chat during a call started elsewhere is part of that call.
         chat_cmd.store(job.chat && (job.once || !in_call))
+        quiet_cmd.store(job.quiet)
         if job.listen {
             if job.once {
                 // Voice off in the chat window, and its mic pressed: one command is heard, and
@@ -1099,9 +1163,9 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                         if v.restart_live() {
                             hush_voice.lock() = v.copy()
                             // Pilot speaks with the voice that was started again.
-                            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd }, crew.turns, crew.lent, brain_for)
+                            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent, brain_for)
                         }
-                        time.sleep_blocking(if missed < 5 { 300 * missed } else { 1500 })
+                        rest(if missed < 5 { 300 * missed } else { 1500 })
                         continue
                     }
                     missed = 0
@@ -1174,7 +1238,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             }
             a.set_memory(memory_text(past, common))
             log.line(log_file, "memory", said)
-            if aloud(crew.speak_mode, chat_cmd) {
+            if aloud(crew.speak_mode, chat_cmd, quiet_cmd) {
                 v.speak(said, cut: false)
             }
             events.send(memory_note(common.lock().mem.copy()))
@@ -1192,7 +1256,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             const said = if s.history { history.answer(mut past, ask, history.now()) } else { "Conversations are off: history = false in settings.toml." }
             a.new_conversation()
             log.line(log_file, "conversation", said)
-            if aloud(crew.speak_mode, chat_cmd) {
+            if aloud(crew.speak_mode, chat_cmd, quiet_cmd) {
                 v.speak(said, cut: false)
             }
             events.send(conversation_note(past))
@@ -1246,7 +1310,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 if back.len == 0 {
                     seen = version.load()
                     s = common.lock().s.copy()
-                    a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd }, crew.turns, crew.lent, brain_for)
+                    a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent, brain_for)
                     a.earlier = told(past, s)
                     a.past = if s.history { past.past() } else { [] }
                     log.line(log_file, "model", "reconnected; trying again")
@@ -1393,7 +1457,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         }
         // A step that went wrong is said out loud, with why, and the call goes on.
         match o {
-            Failed(why) => if aloud(crew.speak_mode, chat_cmd) {
+            Failed(why) => if aloud(crew.speak_mode, chat_cmd, quiet_cmd) {
                 v.speak(spoken_failure(why), cut: false)
             }
             _ => {}
@@ -1412,7 +1476,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             events.send(apps_note(a))
         }
         if job.listen {
-            time.sleep_blocking(50)
+            rest(50)
             const t = timing(v.answer_ms(), a.stats())
             log.line(log_file, "timing", t)
             events.send(Note { kind: "timing", text: t })
@@ -2065,6 +2129,15 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
     }
 }
 
+/// Waits, in one of Pilot's threads. Unlike `time.sleep_blocking`, the wait counts as one, so
+/// that uni starts another thread for work that is queued (`spawn` runs at most as many at once
+/// as the Mac has cores, or as many as don't wait): on a Mac with few cores, the threads that
+/// mostly sleep would else keep the later ones, the phone's among them, from ever starting.
+@blocking
+fn rest(ms: i64) {
+    _ = Channel<bool>.new().receive_timeout_blocking(ms)
+}
+
 /// Why a command failed when the model's server is to blame and reconnecting may help: its key
 /// was refused, it isn't running, or the model isn't there. `None` for any other failure.
 /// ~/.pilot, made if it is missing.
@@ -2104,7 +2177,7 @@ fn summarize_quietly(common: Mutex<Shared>, quiet: Quiet) {
         var tries = 0
         while tries < 5 {
             while quiet.busy.load() || time.now_ms() - quiet.idle_since.load() < QUIET_FOR_MS {
-                time.sleep_blocking(500)
+                rest(500)
             }
             const s = common.lock().s.copy()
             var brain: Box<any agent.Brain> = Box.new(s.lm())
@@ -2359,7 +2432,7 @@ fn bring_up(mut h: servers.Server, mut s: setup.Settings, pick: bool): Result<St
         }
         const until = time.now_ms() + 90000
         while !h.answers() && time.now_ms() < until {
-            time.sleep_blocking(500)
+            rest(500)
         }
         if !h.answers() {
             return error(still_down(h))
@@ -2869,7 +2942,7 @@ fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, 
                     corrections.push(job)
                 }
                 log.line(log_file, "learned", "the rule in “{one_line(fix.said)}” wasn't asked for ({if r.halted { "a command started".copy() } else { r.failed.copy() }}, {took} ms){if again { ": it is asked again when Pilot is idle" } else { "" }}")
-                time.sleep_blocking(if r.halted { 300 } else { 2000 })
+                rest(if r.halted { 300 } else { 2000 })
                 continue
             }
             if r.rule.len == 0 {
@@ -2893,7 +2966,7 @@ fn keep_noticing(common: Mutex<Shared>, asks: Channel<Job>, busy: Atomic<bool>, 
         }
         // Not while a command runs: the model is the command's.
         if at < 0 || busy.load() {
-            time.sleep_blocking(300)
+            rest(300)
             continue
         }
         var w = waiting.remove(at)
@@ -3441,6 +3514,30 @@ fn setting_row(title: str, hint: str, own children: List<ui.View<Pilot>>): ui.Vi
     }
 }
 
+/// The QR code a phone scans, dark on white in both appearances: cameras want it so.
+fn qr_view(c: qr.Code): ui.View<Pilot> {
+    const code = c.copy()
+    return Canvas("QR code to add a phone", width: 236, height: 236, paint: (mut p) => {
+        p.rect(0, 0, p.width, p.height, Hex("#ffffff"), radius: 14)
+        // Four modules of white around it, as a reader wants.
+        const step = p.width / ((code.size + 8) as f64)
+        for y in 0..code.size {
+            var x = 0
+            while x < code.size {
+                var n = 0
+                while code.at(x + n, y) {
+                    n += 1
+                }
+                if n > 0 {
+                    // A run as one piece, a hair taller, so that no seam shows between rows.
+                    p.rect(((x + 4) as f64) * step, ((y + 4) as f64) * step, (n as f64) * step, step + 0.35, Hex("#000000"))
+                }
+                x += n + 1
+            }
+        }
+    })
+}
+
 /// A row whose control is wide (a list to pick from with a button beside it, a field, four
 /// choices): what it sets on top, the control under it, the width of the card, so that both
 /// stay inside the card at any width of the window.
@@ -3791,6 +3888,15 @@ fn ink_on(hex: str): String {
     return if white >= 4.5 || white >= contrast(c, hex_rgba("#1d1d1f", 1)) { "#ffffff".copy() } else { "#1d1d1f".copy() }
 }
 
+/// The key of a channel's row in the sidebar, made from its name, clear of the list's others.
+fn channel_row_key(name: str): i64 {
+    var h = 7
+    for b in name.bytes() {
+        h = (h * 31 + b as i64) % 2147483647
+    }
+    return 10000000000 + h
+}
+
 /// A channel's badge: its icon on a tint of its colour, or its first letter on its colour.
 fn channel_badge(c: history.Listed): ui.View<Pilot> {
     const hex = channel_color(c.name, c.color)
@@ -4138,7 +4244,7 @@ pub struct Pilot implements ui.Component {
     /// The plugin library's: searching the registries, installing, signing in.
     pub library_jobs: Channel<Job> = Channel<Job>.new()
     pub events: Channel<Note> = Channel<Note>.new()
-    pub answers: Channel<bool> = Channel<bool>.new()
+    pub answers: Channel<Answer> = Channel<Answer>.new()
     /// The facts deleted on the Memory page, for the memory keeper (`keep_memory`).
     pub forgets: Channel<String> = Channel<String>.new()
     /// The conversations with a new command, for the reader that remembers on its own
@@ -4165,6 +4271,8 @@ pub struct Pilot implements ui.Component {
     @state pub replying: bool = false
     @state pub result: String = ""
     @state pub asking: String = ""
+    /// Which question that is (`subagents.Answer`).
+    pub ask_n: i64 = 0
     @state pub out_loud: bool = false
     @state pub saved: List<String> = []
     /// What the model has thought so far in the command being run, before it answered, and
@@ -4471,8 +4579,14 @@ pub struct Pilot implements ui.Component {
     /// started from the chat window.
     @state pub speak: String = "always"
     @state pub call_from_chat: bool = false
-    /// What the page for a phone shows, kept as the window changes.
-    pub shown: Mutex<remote.Shown> = Mutex.new(remote.Shown {})
+    /// What the phones' page shows, kept as the window changes (`publish`); what the thread
+    /// that has their keys is told (`remote.keep_door`); and the way there, opened and closed
+    /// (`keep_way`).
+    pub told_phones: Mutex<remote.Board> = Mutex.new(remote.Board {})
+    pub calls: Channel<remote.Call> = Channel<remote.Call>.new()
+    pub ways: Channel<Job> = Channel<Job>.new()
+    /// This Mac's key at a tunnel end, for `open_tunnel`.
+    pub tunnel_keys: Channel<seal.Pair> = Channel<seal.Pair>.new()
     /// The files and pictures to go with the next message; the dialogs that add them (each
     /// counted, so that it opens once); and a picture being kept from the clipboard.
     @state pub files: List<String> = []
@@ -4527,6 +4641,8 @@ pub struct Pilot implements ui.Component {
     @state pub preset: String = ""
     @state pub preset_draft: String = ""
     @state pub preset_body: String = ""
+    /// How far apart the fingers of a pinch were when it last changed the text's size.
+    @state pub pinch_at: f64 = 1
     /// The chat's text size and how close its rows sit.
     @state pub text_size: String = "medium"
     @state pub density: String = "cozy"
@@ -4546,9 +4662,39 @@ pub struct Pilot implements ui.Component {
     @state pub update_dmg: String = ""
     @state pub update_note: String = ""
     @state pub update_busy: bool = false
-    /// The page for a phone: whether it is served, and its address.
+    /// Phones (Settings › Phone): whether the page is served, how it is reached (`relay`, the
+    /// tunnel Pilot opens itself, `private`, the user's own Tailscale devices, `public`, any
+    /// browser over Tailscale, or `own`, an address of the user's),
+    /// the address once it is reached there, what stands in the way, and Tailscale's page to
+    /// turn something on.
     @state pub remote_on: bool = false
-    @state pub remote_link: String = ""
+    @state pub remote_way: String = "private"
+    @state pub remote_own: String = ""
+    /// A tunnel end of the user's own, as saved and as typed, and this Mac's code there.
+    @state pub remote_relay: String = ""
+    @state pub relay_draft: String = ""
+    @state pub relay_name: String = ""
+    @state pub remote_port: i64 = 8765
+    @state pub remote_address: String = ""
+    @state pub remote_note: String = ""
+    @state pub remote_consent: String = ""
+    /// The phones let in (`devices.Door.lines`), the QR code that is up and until when, whether
+    /// macOS is asking for Touch ID, the phone Remove was pressed for, and whether the Mac is
+    /// kept awake for them.
+    @state pub phones: List<String> = []
+    @state pub phone_code: qr.Code? = None
+    @state pub phone_until_ms: i64 = 0
+    @state pub phone_asking: bool = false
+    @state pub phone_leaving: String = ""
+    @state pub remote_awake: bool = false
+    /// Whether phones may watch the screen, and the names of those that do now.
+    @state pub remote_screen: bool = true
+    @state pub watching_now: List<String> = []
+    /// How many things a phone asked of the side workers wait for their word, and the last one.
+    pub phone_asks: i64 = 0
+    pub phone_word: String = ""
+    pub phone_word_ok: bool = true
+    pub phone_word_n: i64 = 0
     /// The workspace: its folder, what git says of it (`extras.workspace_lines`), the file
     /// whose diff is shown and the diff, the commit message, the command line and what it
     /// printed, and the checkpoint waiting for a yes to be put back.
@@ -4600,6 +4746,10 @@ pub struct Pilot implements ui.Component {
     fn view(self): ui.View<Pilot> {
         const events = self.events
         const lent = self.lent
+        const port = self.remote_port
+        const calls = self.calls
+        const tunnel_keys = self.tunnel_keys
+        const relay_end = self.relay_end()
         return App(stays_open: !self.quitting, menus: self.app_menus()) {
             if !self.quitting && self.chat_open {
                 self.chat_window()
@@ -4614,7 +4764,12 @@ pub struct Pilot implements ui.Component {
                 // status item and its menu, the hotkey, and the streams from the worker. It is
                 // never shown (`hide_host`); the chat window is Pilot's one window.
                 Window("Pilot", key: "pilot", width: 320, height: 120, theme: chat_light(), dark_theme: chat_dark(), title_bar: Transparent, focused: false, on_active: (mut me, on) => me.host_active(on), global_keys: self.global_keys(), status_items: [
-                    StatusItem(if self.in_call { "●" } else if self.busy() { "…" } else { "" }, icon: Bot, label: "Pilot") {
+                    StatusItem(if self.watching_now.len > 0 { "Screen shown" } else if self.in_call { "●" } else if self.busy() { "…" } else { "" }, icon: Bot, label: "Pilot") {
+                        if self.watching_now.len > 0 {
+                            MenuItem("{self.watching_now.join(", ")} Can See This Screen", on_click: (_) => {}, disabled: true)
+                            MenuItem("Stop Showing the Screen", on_click: (mut me) => me.stop_showing())
+                            Divider()
+                        }
                         MenuItem(if self.in_call { "End Call" } else { "Talk to Pilot" }, on_click: (mut me) => me.talk(), shortcut: if !self.text_overlay() { self.hotkey.copy() } else { String.new() })
                         MenuItem("Type a Command…", on_click: (mut me) => me.type_command(), disabled: self.busy())
                         Divider()
@@ -4636,6 +4791,13 @@ pub struct Pilot implements ui.Component {
                         // not move when the views after them come and go.
                         Stream(key: "events", run: (out) => pump(events, out), each: (mut me, n: Note) => me.got(n))
                         Stream(key: "lent", run: (out) => pump_lent(lent, out), each: (mut me, on: bool) => me.keys_back(!on))
+                        // The phones' page, for as long as it is switched on.
+                        if self.remote_on {
+                            Stream(key: "remote", run: (out) => serve_phones(port, calls, out), each: (mut me, n: Note) => me.got(n))
+                            if self.remote_way == "relay" && relay_end.len > 0 {
+                                Stream(key: "tunnel {relay_end}", run: (out) => open_tunnel(relay_end, tunnel_keys, calls, out), each: (mut me, n: Note) => me.got(n))
+                            }
+                        }
                         // The clock is here, not in the chat window, so that it runs for a
                         // subagent's window too.
                         if self.beating() {
@@ -5138,8 +5300,8 @@ pub struct Pilot implements ui.Component {
 
     /// The channels in the sidebar's order: pinned, then each folder's, then the rest; in the
     /// order put by hand once there is one, else the one used last first.
-    fn sidebar_order(self): List<history.Listed> {
-        var chats = self.shown_chats()
+    fn sidebar_order(self, all: bool = false): List<history.Listed> {
+        var chats = self.shown_chats(all: all)
         var by_hand = false
         for c in chats {
             if c.place > 0 {
@@ -5871,10 +6033,10 @@ pub struct Pilot implements ui.Component {
                 }
                 self.chat_main()
                 if self.panel {
-                    Row(shrink: 1, min_width: PANEL_MIN + 1, key: 56) {
+                    self.panel_gestures(Row(shrink: 1, min_width: PANEL_MIN + 1, key: 56) {
                         Divider()
                         self.task_panel()
-                    }
+                    })
                         .transition(SlideLeft)
                 }
             }
@@ -5921,8 +6083,8 @@ pub struct Pilot implements ui.Component {
     }
 
     /// The chats shown in the list: those whose name or last message has what is searched for.
-    fn shown_chats(self): List<history.Listed> {
-        const q = self.search.trim().to_lower()
+    fn shown_chats(self, all: bool = false): List<history.Listed> {
+        const q = if all { String.new() } else { self.search.trim().to_lower() }
         var out: List<history.Listed> = []
         for c in self.chats {
             if (q.len == 0 && c.name == MAIN) || c.archived {
@@ -6140,8 +6302,11 @@ pub struct Pilot implements ui.Component {
         const unread = !on && c.read < c.count
         const hex = channel_color(c.name, c.color)
         const target = c.name.copy()
-        const beat = self.chat_beat
-        return Pressable(on_click: (mut me) => me.use_conversation(name), selected: on, padding_x: 10, radius: 8, key: 1000 + i) {
+        const swiped = c.name.copy()
+        const put_away = c.name.copy()
+        // Known by its name, not its place, so that a row swiped to be pinned goes to its new
+        // place, and one archived doesn't leave the next one sliding back.
+        const row: ui.View<Pilot> = Pressable(on_click: (mut me) => me.use_conversation(name), selected: on, padding_x: 10, radius: 8, key: channel_row_key(c.name)) {
             Row(height: 32, gap: 10, align: Center) {
                 channel_badge(c)
                 Text(c.name.copy(), weight: if on || unread { Semibold } else { Medium }, wrap: false, lines: 1, grow: 1, width: 0)
@@ -6170,6 +6335,10 @@ pub struct Pilot implements ui.Component {
             .drag_source(text: "{CHANNEL_DRAG}{c.name}")
             .on_drop((mut me, d) => me.dropped_channel(target.copy(), d))
             .animated(curve: Snappy)
+        if main {
+            return row
+        }
+        return row.on_swipe(Right, (mut me) => me.pin_chat(swiped.copy(), !pinned), icon: Pin).on_swipe(Left, (mut me) => me.archive_channel(put_away.copy(), true), icon: Archive, color: Warning)
     }
 
     /// Pilot's own command and the subagents, the busy first: what is running now.
@@ -6286,9 +6455,9 @@ pub struct Pilot implements ui.Component {
                 // row at every build, which while Pilot works or listens is every frame: it
                 // could not be scrolled. A list made again for each command faded every
                 // message out and in again.)
-                Column(grow: 1, key: 700000 + self.jumps) {
+                self.message_gestures(Column(grow: 1, key: 700000 + self.jumps) {
                     ListView(self.turns(), row: (me, i) => me.turn_view(i), estimated_height: 120, anchor: Bottom, fade: 24, scroll_to: if time.now_ms() < self.jump_until_ms { Some(if self.jump_to >= 0 { self.jump_to } else { self.turns() - 1 }) } else { None }, grow: 1, key: 71)
-                }
+                }, false)
             }
             if self.page == "chat" {
                 self.chips()
@@ -6323,15 +6492,18 @@ pub struct Pilot implements ui.Component {
                 self.float_top()
                 Divider(key: 9601)
                 if self.messages.len == 0 && !self.live_turn() {
-                    Column(grow: 1, align: Center, justify: Center, gap: 8, padding_x: 24, key: 9602) {
+                    self.channel_swipes(Column(grow: 1, align: Center, justify: Center, gap: 8, padding_x: 24, key: 9602) {
                         Text("What can I do for you?", style: Heading, weight: Semibold, align: Center, heading: 1)
                         Text("Type or talk. Pilot sees the app you are in.", color: Muted, align: Center)
-                    }
+                    })
                         .transition(Fade)
                 } else {
-                    Column(grow: 1, key: 700000 + self.jumps) {
+                    self.message_gestures(Column(grow: 1, key: 700000 + self.jumps) {
                         ListView(self.turns(), row: (me, i) => me.turn_view(i), estimated_height: 120, anchor: Bottom, fade: 16, scroll_to: if time.now_ms() < self.jump_until_ms { Some(if self.jump_to >= 0 { self.jump_to } else { self.turns() - 1 }) } else { None }, grow: 1, key: 9603)
-                    }
+                    }, true)
+                }
+                if self.asking.len > 0 && !self.runs_here() {
+                    self.asks_elsewhere()
                 }
                 if self.asking.len > 0 && !self.runs_here() {
                     self.asks_elsewhere()
@@ -6365,7 +6537,7 @@ pub struct Pilot implements ui.Component {
         const call = self.in_call
         const title = if self.conversation == MAIN { "Everything" } else { self.conversation.copy() }
         const state = self.chat_state()
-        return Row(height: 40, padding_x: 10, gap: 6, align: Center, key: 9610) {
+        const top: ui.View<Pilot> = Row(height: 40, padding_x: 10, gap: 6, align: Center, key: 9610) {
             self.glassed(symbol: "xmark", key: 9617) {
                 Pressable(on_click: (mut me) => me.put_away_float(), width: 26, height: 26, radius: 13, background: Subtle, key: 9614) {
                     Row(grow: 1, justify: Center, align: Center) {
@@ -6417,7 +6589,7 @@ pub struct Pilot implements ui.Component {
                 .animated(curve: Snappy)
             }
         }
-            .drags_window()
+        return self.channel_swipes(top, mark: Below).drags_window()
     }
 
     /// A button of the floating chat in the system's Liquid Glass where the window has it
@@ -6515,7 +6687,7 @@ pub struct Pilot implements ui.Component {
         const painted = self.conversation.copy()
         const shelved = self.conversation.copy()
         const pinned = self.is_pinned(self.conversation)
-        return Row(height: 50, padding_x: 14, gap: 8, align: Center, key: 72) {
+        const top: ui.View<Pilot> = Row(height: 50, padding_x: 14, gap: 8, align: Center, key: 72) {
             if !self.sidebar {
                 // Room for the window's buttons, and the button where the one that hid the
                 // sidebar was, so that a second click in the same place brings it back.
@@ -6581,7 +6753,7 @@ pub struct Pilot implements ui.Component {
             IconButton(PanelRight, label: if self.panel { "Hide the task panel" } else { "Show the task panel" }, on_click: (mut me) => me.panel = !me.panel, size: 26)
                 .tooltip(if self.panel { "Hide the tasks  ⌘." } else { "Show the tasks  ⌘." })
         }
-            .drags_window()
+        return (if self.page == "chat" { self.channel_swipes(top, mark: Below) } else { top }).drags_window()
     }
 
     /// The line beside the chat's name: what Pilot is doing; that the last command didn't
@@ -6641,11 +6813,11 @@ pub struct Pilot implements ui.Component {
         const phase = self.phase
         const beat = self.chat_beat
         const call = self.in_call
-        return Column(grow: 1, align: Center, justify: Center, gap: 14, padding_x: 32, key: 74) {
+        return self.channel_swipes(Column(grow: 1, align: Center, justify: Center, gap: 14, padding_x: 32, key: 74) {
             Canvas("Pilot", animated: phase != Phase.Ready && !self.calm, paint: (mut p) => orb(mut p, phase, p.time as i64, call), width: 64, height: 64, key: 78)
             Text("What can I do for you?", style: Title, weight: Semibold, align: Center, heading: 1)
             Text("Type or talk. Pilot sees your screen, remembers this channel, and can hand longer work to subagents that work beside it.", color: Muted, align: Center, max_width: 440)
-        }
+        })
             .transition(Fade)
     }
 
@@ -6719,6 +6891,7 @@ pub struct Pilot implements ui.Component {
                         }
                             .context_menu([MenuItem("Reply", on_click: (mut me) => me.reply_to_message(i, true)), MenuItem("Copy", on_click: (mut me) => me.copy_text(words.copy())), MenuItem("Edit and Send Again", on_click: (mut me) => me.edit(i), disabled: self.busy())])
                     }
+                        .on_swipe(Right, (mut me) => me.reply_to_message(i, true), icon: Undo)
                     if e.files.len > 0 {
                         self.files_line(e.files, 5600 + i)
                     }
@@ -6760,6 +6933,7 @@ pub struct Pilot implements ui.Component {
                                 .selectable()
                                 .context_menu([MenuItem("Reply", on_click: (mut me) => me.reply_to_message(i, false)), MenuItem("Copy", on_click: (mut me) => me.copy_reply(i)), MenuItem("Ask Again", on_click: (mut me) => me.retry(i), disabled: self.busy() || e.from.len > 0), MenuItem("Branch from Here", on_click: (mut me) => me.fork_at(e.at_ms))])
                         }
+                            .on_swipe(Right, (mut me) => me.reply_to_message(i, false), icon: Undo)
                         self.reply_actions(i)
                         if e.sources.len > 0 {
                             sources_view(e.sources, 5800 + i * 8)
@@ -7552,11 +7726,12 @@ pub struct Pilot implements ui.Component {
                                     .transition(Fade)
                             }
                             if s.asking.len > 0 {
+                                const ask_n = s.ask_n
                                 Column(gap: 10, padding: 12, radius: 14, background: Elevated, border: Warning, key: 6490) {
                                     Text(s.asking.copy(), weight: Medium)
                                     Row(gap: 8) {
-                                        Button("Do it", on_click: (mut me) => me.sub_send(id, "answer", "", true), style: Primary, size: Small, radius: 14)
-                                        Button("Don't", on_click: (mut me) => me.sub_send(id, "answer", "", false), style: Outline, size: Small, radius: 14)
+                                        Button("Do it", on_click: (mut me) => me.sub_send(id, "answer", "", true, n: ask_n), style: Primary, size: Small, radius: 14)
+                                        Button("Don't", on_click: (mut me) => me.sub_send(id, "answer", "", false, n: ask_n), style: Outline, size: Small, radius: 14)
                                     }
                                 }
                                     .transition(Scale)
@@ -7891,7 +8066,6 @@ pub struct Pilot implements ui.Component {
                     self.switch(self.see_screen, "Show the model the screen", "see_screen", false, 8251)
                 }
             }
-
         }
     }
 
@@ -9168,6 +9342,12 @@ pub struct Pilot implements ui.Component {
             self.set("auto_unattended", if self.auto_unattended { "true" } else { "false" })
         } else if setting == "remote" {
             self.set_remote(!self.remote_on)
+        } else if setting == "remote_awake" {
+            self.set_remote_awake(!self.remote_awake)
+        } else if setting == "remote_screen" {
+            self.remote_screen = !self.remote_screen
+            self.set("remote_screen", if self.remote_screen { "true" } else { "false" })
+            self.calls.send(remote.Call.Screen(self.remote_screen))
         } else if setting == "see_screen" {
             self.see_screen = !self.see_screen
             self.ask_model("see_screen", "", self.see_screen)
@@ -9188,6 +9368,10 @@ pub struct Pilot implements ui.Component {
 
     /// What a segment chosen in Settings sets.
     fn choose(mut self, setting: str, value: str) {
+        if setting == "remote_way" {
+            self.set_remote_way(value)
+            return
+        }
         if setting == "text_size" {
             self.set_text_size(value)
         } else if setting == "density" {
@@ -9601,9 +9785,9 @@ pub struct Pilot implements ui.Component {
         self.sub_windows = kept
     }
 
-    /// Tells the subagents' board: `stop`, `remove`, `answer` (`yes`), `message` (`text`).
-    fn sub_send(mut self, id: i64, kind: str, text: str, yes: bool) {
-        self.board.send(SubEvent { id: id, kind: kind.copy(), text: text.copy(), ok: yes })
+    /// Tells the subagents' board: `stop`, `remove`, `answer` (`yes`, to question `n`), `message` (`text`).
+    fn sub_send(mut self, id: i64, kind: str, text: str, yes: bool, n: i64 = 0) {
+        self.board.send(SubEvent { id: id, kind: kind.copy(), text: text.copy(), ok: yes, n: n })
         if kind == "remove" {
             var kept: List<subagents.Sub> = []
             for s in self.subs {
@@ -9893,7 +10077,7 @@ pub struct Pilot implements ui.Component {
 
     pub fn answer(mut self, yes: bool) {
         if self.asking.len > 0 {
-            self.answers.send(yes)
+            self.answers.send(Answer { n: self.ask_n, yes: yes })
         }
     }
 
@@ -9905,7 +10089,7 @@ pub struct Pilot implements ui.Component {
                 self.allowed_rules.push(rule.copy())
             }
             self.side.send(Job { action: "allow_add", value: rule })
-            self.answers.send(true)
+            self.answers.send(Answer { n: self.ask_n, yes: true })
         }
     }
 
@@ -10181,6 +10365,7 @@ pub struct Pilot implements ui.Component {
             "allowed" => self.allowed_rules = n.items
             "ask" => {
                 self.asking = n.text
+                self.ask_n = n.n
                 self.out_loud = n.ok
                 self.phase = Asking
                 // With the text overlay a question is asked in the floating chat, not the bar.
@@ -10519,7 +10704,14 @@ pub struct Pilot implements ui.Component {
                     self.say_trouble(n.text)
                 }
                 self.side_ok = n.ok
-                self.side_note = n.text
+                self.side_note = n.text.copy()
+                if self.phone_asks > 0 {
+                    // What came of what a phone asked for (a schedule, a watch), for its page.
+                    self.phone_asks -= 1
+                    self.phone_word_n += 1
+                    self.phone_word_ok = n.ok
+                    self.phone_word = n.text.copy()
+                }
             }
             "attached" => self.add_file(n.text)
             "artifact" => {
@@ -10530,7 +10722,7 @@ pub struct Pilot implements ui.Component {
             }
             "plan" => self.plan_for = n.text
             "scheduled" => self.say_toast("Scheduled task: {brief(n.text, 60)}")
-            "remote_said" => self.say_toast("From your phone: {brief(n.text, 60)}")
+            "phone" => self.phone_asked(n)
             "update" => {
                 self.update_busy = false
                 self.update_version = n.text.copy()
@@ -10546,9 +10738,53 @@ pub struct Pilot implements ui.Component {
                 self.update_note = n.text
                 self.update_busy = n.ok
             }
+            "remote_port" => {
+                // The page is served on this Mac: now the way to it from outside.
+                if n.ok || self.remote_way == "relay" {
+                    // The tunnel needs no port of this Mac.
+                    self.open_way(i64.parse(n.text) ?? 0)
+                } else {
+                    self.remote_note = n.text
+                }
+            }
+            "tunnel" => if self.remote_on && self.remote_way == "relay" && n.items.len > 0 {
+                match n.items[0] {
+                    "up" => self.ways.send(Job { action: "tunnel_up", value: n.text.copy() })
+                    "closed" => {
+                        self.ways.send(Job { action: "tunnel_shut" })
+                        self.remote_address = String.new()
+                        self.remote_note = n.text
+                    }
+                    _ => self.remote_note = n.text
+                }
+            }
+            "tunnel_name" => self.relay_name = n.text
             "remote" => {
-                self.remote_on = n.ok
-                self.remote_link = n.text
+                self.remote_address = n.text
+                self.remote_note = if n.items.len > 0 { n.items[0].copy() } else { String.new() }
+                self.remote_consent = if n.items.len > 1 { n.items[1].copy() } else { String.new() }
+            }
+            "phones" => self.phones = n.items
+            "phone_asking" => self.phone_asking = true
+            "phone_code" => {
+                self.phone_asking = false
+                self.phone_code = if n.text.len > 0 { qr.code(n.text) } else { None }
+                self.phone_until_ms = if n.items.len > 0 { i64.parse(n.items[0]) ?? 0 } else { 0 }
+            }
+            "phone_added" => {
+                self.say_toast("{n.text} can use Pilot now.")
+                self.tell("{n.text} was added", "It can use Pilot on this Mac from anywhere. If that wasn't you, remove it in Settings › Phone.")
+            }
+            "screen_seen" => {
+                if self.watching_now.len == 0 && n.items.len > 0 {
+                    self.tell("{n.items[0]} can see this Mac's screen", "Pilot's menu in the menu bar stops it.")
+                }
+                self.watching_now = n.items
+            }
+            "phone_note" => {
+                self.phone_asking = false
+                self.say_trouble(n.text)
+                self.remote_note = if self.remote_address.len > 0 { n.text.copy() } else { self.remote_note.copy() }
             }
             _ => {}
         }
@@ -10561,7 +10797,7 @@ pub struct Pilot implements ui.Component {
             self.tell("Pilot needs your answer", question)
         }
         if self.remote_on {
-            self.show_remote()
+            self.publish()
         }
         // Pilot's own window shows nothing (`host_active`): it goes as soon as it is there.
         // In the window look, the chat is Pilot's window from the start.
@@ -10636,6 +10872,83 @@ pub struct Pilot implements ui.Component {
 
     fn smaller(mut self) {
         self.set_text_size(if self.text_size == "large" { "medium" } else { "small" })
+    }
+
+    // ---- Gestures: two fingers on a trackpad. Each does what a button, a menu item or a key
+    // does too, by the same function, so what asks first there asks first here; none sends,
+    // stops or answers anything. A message swiped right is replied to and a channel swiped is
+    // pinned or archived where those are drawn (`turn_row`, `chat_row`).
+
+    /// A pinch over the messages: their text a size larger or smaller for each quarter the
+    /// fingers move apart or together.
+    pub fn pinched(mut self, p: ui.Pinch) {
+        if p.phase == Began {
+            self.pinch_at = 1
+            return
+        }
+        if p.phase != Changed {
+            return
+        }
+        if p.scale >= self.pinch_at * 1.25 {
+            self.pinch_at = p.scale
+            self.bigger()
+        } else if p.scale <= self.pinch_at / 1.25 {
+            self.pinch_at = p.scale
+            self.smaller()
+        }
+    }
+
+    /// The channel `by` places on from the one in use, as the sidebar lists them under
+    /// Everything; none past either end. A new chat, not listed yet, is above them.
+    pub fn channel_beside(self, by: i64): String? {
+        const order = self.sidebar_order(all: true)
+        if self.conversation == MAIN {
+            return if by > 0 && order.len > 0 { Some(order[0].name.copy()) } else { None }
+        }
+        for i, c in order {
+            if c.name == self.conversation {
+                const to = i + by
+                return if to == -1 { Some(MAIN.copy()) } else if to >= 0 && to < order.len { Some(order[to].name.copy()) } else { None }
+            }
+        }
+        return if by < 0 { Some(MAIN.copy()) } else if order.len > 0 { Some(order[0].name.copy()) } else { None }
+    }
+
+    /// `v`, across which two fingers go to the channel before (right) or the next (left), as
+    /// across a browser's page; at an end of the list there is nothing to go to, and it doesn't
+    /// move. The top bars have it under them (`mark: Below`), clear of their buttons, which in
+    /// the floating chat are the system's own and would cover it.
+    fn channel_swipes(self, own v: ui.View<Pilot>, mark: ui.Placement = Center): ui.View<Pilot> {
+        var out = v
+        if const before = self.channel_beside(-1) {
+            out = out.on_swipe(Right, (mut me) => me.float_channel(before.copy()), icon: ChevronLeft, moves: false, mark: mark)
+        }
+        if const next = self.channel_beside(1) {
+            out = out.on_swipe(Left, (mut me) => me.float_channel(next.copy()), icon: ChevronRight, moves: false, mark: mark)
+        }
+        return out
+    }
+
+    /// The messages: pinched, their text changes size; swiped left, the tasks show at their
+    /// right, where there is a panel for them.
+    fn message_gestures(self, own v: ui.View<Pilot>, floating: bool): ui.View<Pilot> {
+        const pinches = v.on_pinch((mut me, p) => me.pinched(p))
+        if floating || self.panel {
+            return pinches
+        }
+        return pinches.on_swipe(Left, (mut me) => me.panel = true, icon: PanelRight, moves: false)
+    }
+
+    /// The task panel, swiped right: from a task back to the list, and from the list off the
+    /// window's edge. Not over a preview, which is a web page's own.
+    fn panel_gestures(self, own v: ui.View<Pilot>): ui.View<Pilot> {
+        if self.panel_view == "list" {
+            return v.on_swipe(Right, (mut me) => me.panel = false)
+        }
+        if self.panel_view == "preview" {
+            return v
+        }
+        return v.on_swipe(Right, (mut me) => me.panel_view = "list".copy(), icon: ChevronLeft, moves: false)
     }
 
     /// A word shown for a moment at the foot of the chat: something done.
@@ -10911,7 +11224,7 @@ pub struct Pilot implements ui.Component {
         }
         self.stopper.store(true)
         if self.asking.len > 0 {
-            self.answers.send(false)
+            self.answers.send(Answer { n: self.ask_n, yes: false })
         }
         if self.in_call {
             self.end_call()
@@ -11226,29 +11539,488 @@ pub struct Pilot implements ui.Component {
         }
     }
 
+    // ---- Phones.
+
     pub fn set_remote(mut self, on: bool) {
         self.remote_on = on
-        if !on {
-            self.remote_link = String.new()
+        self.remote_address = String.new()
+        self.remote_note = String.new()
+        self.remote_consent = String.new()
+        self.phone_code = None
+        self.set("remote", if on { "true" } else { "false" })
+        if on {
+            // The way it is reached stays, whatever a later Pilot would begin with.
+            const way = self.remote_way.copy()
+            self.set("remote_way", way)
+            self.publish()
+        } else {
+            self.ways.send(Job { action: "off" })
         }
-        self.side.send(Job { action: "remote", on: on })
     }
 
-    /// What the page for a phone shows now.
-    fn show_remote(self) {
-        var lines: List<String> = []
-        const from = if self.messages.len > 12 { self.messages.len - 12 } else { 0 }
-        for e in self.messages[from..self.messages.len] {
-            lines.push(e.to_json().to_json())
+    /// Who can reach the page; the way there is opened again.
+    fn set_remote_way(mut self, way: str) {
+        if way == self.remote_way {
+            return
         }
-        const live = self.live_turn()
-        self.shown.lock().phase = phase_label(self.phase)
-        self.shown.lock().chat = self.conversation.copy()
-        self.shown.lock().doing = if live { self.heard.copy() } else { String.new() }
-        self.shown.lock().reply = if live { self.reply.copy() } else { String.new() }
-        // Asked in another channel than the phone shows, it says which.
-        self.shown.lock().asking = if self.asking.len > 0 && !self.runs_here() { "In “{self.running_title()}”: {self.asking}" } else { self.asking.copy() }
-        self.shown.lock().messages = lines
+        self.remote_way = way.copy()
+        self.remote_address = String.new()
+        self.remote_note = String.new()
+        self.remote_consent = String.new()
+        self.set("remote_way", way)
+        if self.remote_on {
+            self.open_way(0)
+        }
+    }
+
+    /// Has the way the page is reached opened, to `port` of this Mac (0: the one it had).
+    fn open_way(mut self, port: i64) {
+        if self.remote_way == "relay" && self.relay_end().len == 0 {
+            self.remote_note = "Give the address of your tunnel first.".copy()
+        }
+        self.ways.send(Job { action: self.remote_way.copy(), at: port, value: self.remote_own.copy() })
+    }
+
+    /// The tunnel end in use: the user's own, or the one Pilot comes with.
+    fn relay_end(self): String {
+        return if self.remote_relay.len > 0 { self.remote_relay.copy() } else { setup.TUNNEL.copy() }
+    }
+
+    pub fn save_relay(mut self) {
+        const typed = self.relay_draft.trim().copy()
+        if typed == self.remote_relay {
+            return
+        }
+        if typed.len > 0 && relay.place(typed, "x") == None {
+            self.remote_note = "That isn't a tunnel's address. It starts with https:// and ends after the name.".copy()
+            return
+        }
+        self.remote_relay = typed.copy()
+        self.remote_address = String.new()
+        self.remote_note = String.new()
+        self.set("remote_relay", typed)
+        if self.remote_on && self.remote_way == "relay" {
+            self.open_way(0)
+        }
+    }
+
+    fn set_remote_awake(mut self, on: bool) {
+        self.remote_awake = on
+        self.set("remote_awake", if on { "true" } else { "false" })
+        self.ways.send(Job { action: "awake", on: on })
+    }
+
+    pub fn add_phone(mut self) {
+        self.remote_note = String.new()
+        self.calls.send(remote.Call.Add)
+    }
+
+    fn hide_phone_code(mut self) {
+        self.phone_code = None
+        self.calls.send(remote.Call.Hide)
+    }
+
+    /// Nobody sees the screen from here on, until a phone asks again.
+    pub fn stop_showing(mut self) {
+        self.watching_now = []
+        self.calls.send(remote.Call.ScreenEnd)
+    }
+
+    fn remove_phone(mut self, id: str) {
+        self.phone_leaving = String.new()
+        self.calls.send(remote.Call.Remove(id.copy()))
+    }
+
+    /// Puts what the phones' page shows on its board, and wakes those that wait for news.
+    fn publish(self) {
+        var steps: List<phone.Step> = []
+        for st in self.steps {
+            steps.push(phone.Step { text: st.text.copy(), mark: match st.mark { Doing => "doing", Did => "did", Missed => "missed" }, output: st.output.copy() })
+        }
+        const live = phone.Live { phase: phase_label(self.phase), busy: self.busy(), chat: if self.running_in.len > 0 { self.running_in.copy() } else { self.conversation.copy() }, said: self.heard.copy(), thought: self.thought.copy(), looking: self.looking.copy(), steps: steps, reply: self.reply.copy(), result: self.result.copy(), ok: self.phase != Failed, asking: self.asking.copy(), ask_n: self.ask_n, shots: self.live_pics.len }
+        var news = self.told_phones.lock().put("live", live.to_json())
+        var chats: List<json.Value> = []
+        for c in self.chats {
+            chats.push(phone.chat_json(c, channel_color(c.name, c.color)))
+        }
+        if self.told_phones.lock().put("chats", phone.list_json(chats)) {
+            news = true
+        }
+        if self.told_phones.lock().put("here", json.text(self.conversation).to_json()) {
+            news = true
+        }
+        for name, text in self.phone_parts() {
+            if self.told_phones.lock().put(name, text.copy()) {
+                news = true
+            }
+        }
+        if news && !self.calls.is_closed() {
+            self.calls.send(remote.Call.News)
+        }
+    }
+
+    /// Something a phone asked for: done as if it had been done here, and answered.
+    /// What else the page shows of the window: the mode and the models, what Pilot remembers,
+    /// the saved commands, what to ask next, the tasks and the subagents.
+    fn phone_parts(self): Map<String, String> {
+        var out = Map<String, String>.new()
+        var o = json.object()
+        o.set("mode", json.text(self.mode_name()))
+        o.set("auto_away", json.boolean(self.auto_unattended))
+        o.set("models", phone.words_json(self.model_choices()))
+        o.set("model", json.text(if self.provider == "local" { "local\t{self.current_model()}" } else { "{self.provider}\t{self.provider_model}" }))
+        o.set("thinking", json.text(self.reasoning))
+        var skills: List<json.Value> = []
+        for c in self.commands() {
+            if c.skill {
+                skills.push(json.text(c.name))
+            }
+        }
+        var names = json.array()
+        for x in skills {
+            names.push(x.copy())
+        }
+        o.set("skills", names)
+        out["setup".copy()] = o.to_json()
+        out["facts".copy()] = phone.words_json(self.facts).to_json()
+        var kept: List<String> = []
+        for row in self.saved {
+            kept.push(row.split("\t").to_list()[0].copy())
+        }
+        out["saved".copy()] = phone.words_json(kept).to_json()
+        // What goes with one chat: how full it is, what to ask next, and a plan's yes.
+        var next = json.object()
+        next.set("chat", json.text(self.conversation))
+        const chars = self.context_chars()
+        next.set("share", json.int((extras.context_share(chars, self.compact_at) * 100.0) as i64))
+        next.set("context", json.text(extras.context_words(chars, self.compact_at)))
+        const f = self.suggested_for.split("\t").to_list()
+        next.set("ideas_for", json.text(f[0]))
+        next.set("ideas_at", json.int(if f.len > 1 { i64.parse(f[1]) ?? 0 } else { 0 }))
+        next.set("ideas", phone.words_json(self.suggested))
+        next.set("plan", json.text(self.plan_for))
+        next.set("resume", json.text(self.resume))
+        out["next".copy()] = next.to_json()
+        var word = json.object()
+        word.set("n", json.int(self.phone_word_n))
+        word.set("ok", json.boolean(self.phone_word_ok))
+        word.set("text", json.text(self.phone_word))
+        out["word".copy()] = word.to_json()
+        var tasks: List<json.Value> = []
+        for t in self.tasks {
+            var one = json.object()
+            one.set("chat", json.text(t.chat))
+            one.set("at", json.int(t.entry.at_ms))
+            one.set("title", json.text(if t.entry.from.len > 0 { t.entry.from } else { t.entry.said }))
+            one.set("ok", json.boolean(t.entry.ok))
+            one.set("line", json.text(first_line(t.entry.answer)))
+            tasks.push(one)
+        }
+        out["tasks".copy()] = phone.list_json(tasks)
+        var subs: List<json.Value> = []
+        for s in self.subs {
+            subs.push(s.to_json(most: 20))
+        }
+        out["subs".copy()] = phone.list_json(subs)
+        return out
+    }
+
+    fn phone_asked(mut self, n: Note) {
+        const ticket = i64.parse(if n.items.len > 0 { n.items[0].copy() } else { String.new() }) ?? 0
+        const v = json.parse(n.text).ok() ?? json.object()
+        const done = self.phone_act(v)
+        match done {
+            Ok(said) => self.calls.send(remote.Call.Did(ticket, true, said.copy()))
+            Err(e) => self.calls.send(remote.Call.Did(ticket, false, e.message.copy()))
+        }
+    }
+
+    /// Does what a phone asked: what it gets back, as JSON, or why not, in words.
+    pub fn phone_act(mut self, v: json.Value): Result<String> {
+        const kind = v.get("kind").as_text() ?? ""
+        match kind {
+            "send" => {
+                const text = (v.get("text").as_text() ?? "").trim().copy()
+                const chat = v.get("chat").as_text() ?? self.conversation.copy()
+                // Paths, from the thread that took the files (`remote.Keeper.say`).
+                var files: List<String> = []
+                for f in v.items_of("files") {
+                    files.push(f.as_text() ?? continue)
+                }
+                if (text.len == 0 && files.len == 0) || text.len > phone.MOST_SAID {
+                    return error(if text.len == 0 { "There is nothing to send." } else { "That's too long for one message." })
+                }
+                if !self.has_chat(chat) {
+                    return error("“{chat}” is no longer there.")
+                }
+                if self.busy() {
+                    return error("Pilot is still working. Stop it first, or wait.")
+                }
+                var j = Job { text: if text.len > 0 { text } else { "Look at {if files.len == 1 { "this" } else { "these" }}.".copy() }, files: files, channel: chat.copy(), away: chat != self.conversation }
+                j.plan = self.plan_first || (v.get("plan").as_bool() ?? false)
+                const quoted = v.get("reply")
+                if quoted.get("at").as_int() != None {
+                    j.reply = history.quote_from(quoted)
+                }
+                if v.get("at").as_int() != None {
+                    // Edited, or asked again: in the place of the message it names, which and
+                    // what came after go, with the files that one had.
+                    const was = named_entry(v) ?? return error("That message is no longer there.")
+                    if was.from.len > 0 {
+                        return error("Only a message of yours can be sent again.")
+                    }
+                    j.action = "resend"
+                    j.at = was.at_ms
+                    for p in was.files {
+                        j.files.push(p.copy())
+                    }
+                    if j.reply == None {
+                        j.reply = was.reply.copy()
+                    }
+                    if chat == self.conversation {
+                        self.take_back(was.at_ms)
+                    }
+                }
+                self.start_from_phone(j)
+            }
+            "run_plan" => {
+                // The plan that waits for its yes, and no other text: the yes covers its steps.
+                const e = named_entry(v) ?? return error("That plan is no longer there.")
+                const chat = v.get("chat").as_text() ?? ""
+                if self.plan_for.len == 0 || e.said != self.plan_for || !self.has_chat(chat) {
+                    return error("That plan is no longer waiting.")
+                }
+                if self.busy() {
+                    return error("Pilot is still working. Stop it first, or wait.")
+                }
+                self.plan_for = String.new()
+                self.start_from_phone(Job { text: e.said.copy(), approved: e.answer.copy(), channel: chat.copy(), away: chat != self.conversation })
+            }
+            "drop_plan" => self.plan_for = String.new()
+            "resume" => {
+                const command = self.resume.copy()
+                self.resume = String.new()
+                if (v.get("go").as_bool() ?? false) && command.len > 0 && !self.busy() {
+                    self.start_from_phone(Job { text: command, channel: self.conversation.copy() })
+                }
+            }
+            "stop" => self.stop()
+            "answer" => {
+                // Only to the question the phone shows, which has to be the one that is up.
+                if self.asking.len == 0 || v.get("n").as_int() != Some(self.ask_n) {
+                    return error("That question is over. Nothing was answered.")
+                }
+                const yes = v.get("yes").as_bool() ?? return error("That isn't a yes or a no.")
+                self.answer(yes)
+            }
+            _ => return self.phone_change(kind, v)
+        }
+        return "null"
+    }
+
+    /// What a phone changes in the chats and in how Pilot works, as the window does it.
+    fn phone_change(mut self, kind: str, v: json.Value): Result<String> {
+        const chat = v.get("chat").as_text() ?? ""
+        const on = v.get("on").as_bool() ?? false
+        const text = (v.get("text").as_text() ?? "").trim().copy()
+        if text.len > phone.MOST_SAID {
+            return error("That's too long.")
+        }
+        // What names a chat needs it to be there.
+        if ["fork", "clear", "change", "archive", "delete", "pin", "folder", "seen", "new_sub"].contains(kind) && !self.has_chat(chat) {
+            return error("“{chat}” is no longer there.")
+        }
+        match kind {
+            "new" => {
+                const paint = v.get("color").as_text() ?? ""
+                self.jobs.send(Job { action: "new_conversation", value: text, text: if history.is_hex(paint) { paint } else { "" }, files: [few_chars(v.get("icon").as_text() ?? "", 8)], away: true })
+            }
+            "fork" => self.jobs.send(Job { action: "fork", at: v.get("at").as_int() ?? 0, channel: chat.copy(), away: true })
+            "clear" => {
+                if chat == self.conversation {
+                    self.messages.clear()
+                }
+                self.jobs.send(Job { action: "clear_conversation", channel: chat.copy(), away: true })
+            }
+            "change" => {
+                const model = v.get("model").as_text() ?? ""
+                if model.len > 0 && !self.is_choice(model) {
+                    return error("That model isn't on your Mac any more.")
+                }
+                const voice = v.get("voice").as_text() ?? ""
+                const paint = v.get("color").as_text() ?? ""
+                const icon = few_chars(v.get("icon").as_text() ?? "", 8)
+                const memory = (v.get("own_memory").as_bool() ?? false) && chat != MAIN
+                for i in 0..self.chats.len {
+                    if self.chats[i].name == chat {
+                        self.chats[i].instructions = text.copy()
+                        self.chats[i].model = model.copy()
+                        self.chats[i].voice = voice.copy()
+                        self.chats[i].own_memory = memory
+                        self.chats[i].icon = icon.copy()
+                        if history.is_hex(paint) && channel_color(chat, self.chats[i].color) != paint {
+                            self.chats[i].color = paint.copy()
+                            self.jobs.send(Job { action: "paint", value: chat.copy(), text: paint.copy() })
+                        }
+                    }
+                }
+                self.jobs.send(Job { action: "set_up", value: chat.copy(), text: text.copy(), files: [model.copy(), voice.copy(), icon], on: memory })
+                const name = (v.get("name").as_text() ?? "").trim().copy()
+                if chat != MAIN && name.len > 0 && name != chat {
+                    self.jobs.send(Job { action: "rename", value: chat.copy(), text: name })
+                }
+            }
+            "archive" => {
+                if chat == MAIN {
+                    return error("This one can't be archived.")
+                }
+                if on && !(v.get("sure").as_bool() ?? false) && self.tasks_words(chat).len > 0 {
+                    return json.text(self.tasks_words(chat)).to_json()
+                }
+                self.archive_for = chat.copy()
+                self.archive_channel(chat.copy(), on)
+            }
+            "delete" => {
+                if chat == MAIN {
+                    return error("This one can't be deleted, only cleared.")
+                }
+                self.delete_conversation(chat)
+            }
+            "undelete" => {
+                if self.undone_name != chat || chat.len == 0 {
+                    return error("It can't be brought back any more.")
+                }
+                self.undo_delete()
+            }
+            "pin" => self.pin_chat(chat.copy(), on)
+            "folder" => self.file_chat(chat.copy(), text)
+            "seen" => {
+                for i in 0..self.chats.len {
+                    if self.chats[i].name == chat && self.chats[i].read != self.chats[i].count {
+                        self.chats[i].read = self.chats[i].count
+                        self.jobs.send(Job { action: "mark_read", value: chat.copy() })
+                    }
+                }
+            }
+            "mode" => {
+                if text == "auto" && !self.auto_on {
+                    // It lets steps go ahead without a question: chosen at the Mac.
+                    return error("Auto can only be switched on at your Mac.")
+                }
+                if !["ask", "plan", "auto"].contains(text) {
+                    return error("There is no such mode.")
+                }
+                self.set_mode(text)
+            }
+            "think" => {
+                if !["off", "low", "medium", "high"].contains(text) {
+                    return error("Thinking is off, low, medium or high.")
+                }
+                self.set_reasoning(text)
+            }
+            "model" => {
+                const to = v.get("to").as_text() ?? ""
+                if !self.is_choice(to) {
+                    return error("That model isn't on your Mac any more.")
+                }
+                if self.model_busy {
+                    return error("Pilot is still changing its model.")
+                }
+                const f = to.split("\t").to_list()
+                if f[0] == "local" {
+                    for i in 0..self.models.len {
+                        if fields(self.models[i])[0] == f[1] {
+                            self.use_local_model(i)
+                            break
+                        }
+                    }
+                } else {
+                    self.choose_frontier(f[0], f[1])
+                }
+            }
+            "forget" => self.forget_fact(text)
+            "forget_saved" => self.forget(text)
+            "schedule" => {
+                if text.len == 0 {
+                    return error("Say when and what, like “9:00 summarize my inbox”.")
+                }
+                self.phone_asks += 1
+                self.side.send(Job { action: "auto_add", text: text, value: if self.has_chat(chat) { chat.copy() } else { MAIN.copy() } })
+            }
+            "watch" => {
+                if text.len == 0 {
+                    return error("Say what to look out for, like “mail from Ana”.")
+                }
+                self.phone_asks += 1
+                self.watching.send(Job { action: "watch_add", value: "you", text: text })
+            }
+            "new_sub" => {
+                if text.len == 0 {
+                    return error("There is nothing to do.")
+                }
+                self.board.send(SubEvent { kind: "new", chat: chat.copy(), text: text, ok: on })
+            }
+            "sub" => {
+                const id = v.get("id").as_int() ?? -1
+                const s = self.sub_of(id) ?? return error("That subagent is no longer there.")
+                match v.get("what").as_text() ?? "" {
+                    "message" => {
+                        if text.len == 0 {
+                            return error("There is nothing to send.")
+                        }
+                        self.sub_send(id, "message", text, true)
+                    }
+                    "answer" => {
+                        if s.asking.len == 0 || v.get("n").as_int() != Some(s.ask_n) {
+                            return error("That question is over. Nothing was answered.")
+                        }
+                        self.sub_send(id, "answer", "", v.get("yes").as_bool() ?? return error("That isn't a yes or a no."), n: s.ask_n)
+                    }
+                    "stop" => self.sub_send(id, "stop", "", false)
+                    "remove" => self.sub_send(id, "remove", "", false)
+                    _ => return error("This page is newer than Pilot on your Mac.")
+                }
+            }
+            _ => return error("This page is newer than Pilot on your Mac.")
+        }
+        self.publish()
+        return "null"
+    }
+
+    /// Whether `to` ("provider\tmodel") is a model that can be chosen.
+    fn is_choice(self, to: str): bool {
+        for row in self.model_choices() {
+            const f = row.split("\t").to_list()
+            if "{f[0]}\t{f[1]}" == to {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn has_chat(self, name: str): bool {
+        for c in self.chats {
+            if c.name == name {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Starts a command a phone sent: nobody is at the Mac, so its reply is shown and not
+    /// spoken there, and Auto is for it only when it is on for phone tasks.
+    fn start_from_phone(mut self, own job: Job) {
+        var j = job.copy()
+        j.unattended = true
+        j.quiet = true
+        self.live_reply = j.reply.copy()
+        self.clear_command()
+        self.heard = j.text.copy()
+        self.running_in = j.channel.copy()
+        self.phase = Thinking
+        self.thought = String.new()
+        self.jobs.send(j)
+        self.sync_bar()
     }
 
     // ---- Notifications, the first run, and what is kept for a restart.
@@ -11422,6 +12194,10 @@ pub struct Pilot implements ui.Component {
                         sheet_heading("Writing a message")
                         for k, pair in slash.OTHER_KEYS {
                             sheet_row("", pair[1], pair[0], 9660 + k)
+                        }
+                        sheet_heading("Two fingers on a trackpad")
+                        for k, pair in slash.GESTURES {
+                            sheet_row("", pair[1], pair[0], 9680 + k)
                         }
                         sheet_heading("From any app")
                         sheet_row("", if self.text_overlay() { "Open the floating chat (Settings › General changes the key)" } else { "Talk to Pilot (Settings › General changes the key)" }, agent.keys(self.hotkey.replace("-", "+")), 9670)
@@ -11939,7 +12715,11 @@ pub struct Pilot implements ui.Component {
         const back = self.archived_name.copy()
         return Row(justify: Center, padding_x: 24, key: 89) {
             Row(max_width: COLUMN, width: 0, grow: 1, gap: 8, padding_x: 10, align: Center) {
-                if self.resume.len > 0 && !self.busy() {
+                if self.watching_now.len > 0 {
+                    Icon(Eye, label: "", color: Warning, size: 13)
+                    Text("{self.watching_now.join(", ")} can see this Mac's screen.", style: Caption, wrap: false, lines: 1, grow: 1, width: 0)
+                    Button("Stop", on_click: (mut me) => me.stop_showing(), style: Outline, size: Small)
+                } else if self.resume.len > 0 && !self.busy() {
                     Icon(TriangleAlert, label: "", color: Warning, size: 13)
                     Text("Pilot stopped in the middle of “{brief(self.resume, 70)}”.", style: Caption, wrap: false, lines: 1, grow: 1, width: 0)
                     Button("Run It Again", on_click: (mut me) => me.resume_now(), style: Outline, size: Small)
@@ -12456,28 +13236,100 @@ pub struct Pilot implements ui.Component {
     }
 
     fn settings_remote(self): ui.View<Pilot> {
-        const link = self.remote_link.copy()
-        const open = self.remote_link.copy()
+        const consent = self.remote_consent.copy()
+        const missing = self.remote_on && self.remote_note.starts_with("Install Tailscale")
         return Column(gap: 22, key: 8800) {
-            settings_title("Phone", "A small page for your phone, on your own network: send Pilot something to do, watch it work, and stop it.")
-            settings_card(8810) {
-                setting_row("Serve the page", "Off until you turn it on. Anyone on your network with the link can send Pilot commands, so share it with care.") {
-                    self.switch(self.remote_on, "Serve the page", "remote", false, 8811)
-                }
-                if self.remote_on && self.remote_link.len > 0 {
-                    Divider()
-                    Column(gap: 8, padding_y: 12) {
-                        Text("Open this on your phone, on the same Wi-Fi:", style: Caption, color: Muted)
-                        Text(self.remote_link.copy(), style: Code, wrap: true).selectable()
-                        Row(gap: 8) {
-                            Button("Copy Link", on_click: (mut me) => me.copy_text(link.copy()), size: Small, height: 28, icon: Copy)
-                            Button("Open Here", on_click: (mut me) => me.side.send(Job { action: "open", value: open.copy() }), size: Small, height: 28, icon: ExternalLink)
-                            Button("New Link", on_click: (mut me) => me.side.send(Job { action: "remote", on: true, value: "new_key" }), size: Small, height: 28)
-                        }
+            settings_title("Phone", "Use Pilot from your phone, at home or away: send it things to do, files too, watch the screen, answer it and stop it. Only phones you add here get in, and what you send is sealed between the phone and this Mac.")
+            // The code to scan is all the page is about while it is up.
+            if const c = self.phone_code {
+                settings_card(8818) {
+                    Column(gap: 12, padding_y: 18, align: Center) {
+                        qr_view(c)
+                        Text("Point your phone's camera at this, then confirm with Face ID there.", weight: Medium, align: Center, wrap: true)
+                        Text("It lets one phone in, and works until {history.clock(self.phone_until_ms, self.offset_min)}.", style: Caption, color: Muted, align: Center, wrap: true)
+                        Button("Cancel", on_click: (mut me) => me.hide_phone_code(), size: Small, height: 28)
                     }
                 }
             }
-            Text("The link carries a key made on this Mac; a new link stops the old one working. The page is plain HTTP, so use it on a network you trust. Pilot's questions before it sends, deletes or pays are answered on the Mac only: the phone shows that one is waiting.", style: Caption, color: Muted, wrap: true, padding_x: 16)
+            settings_card(8810) {
+                setting_row("Use Pilot from your phone", "Off until you turn it on. The phone opens a page in its browser, and needs no app.") {
+                    self.switch(self.remote_on, "Use Pilot from your phone", "remote", false, 8811)
+                }
+                Divider()
+                setting_stack("How it is reached", if self.remote_way == "relay" { "Through a tunnel Pilot opens itself: nothing else to install, here or on the phone. What you say in it is sealed, and only phones you added get in." } else if self.remote_way == "public" { "Through Tailscale on this Mac, from any browser. Only phones you added get past the page." } else if self.remote_way == "own" { "Your own address leads to this Mac. Whoever runs it could change the page on its way." } else { "Through Tailscale, a free app on this Mac and on the phone. Only your own devices can open the page." }) {
+                    self.segmented(if self.remote_own.len > 0 { ["relay", "private", "public", "own"] } else { ["relay", "private", "public"] }, if self.remote_own.len > 0 { ["Pilot's tunnel", "Tailscale", "Tailscale, any browser", "My own address"] } else { ["Pilot's tunnel", "Tailscale", "Tailscale, any browser"] }, self.remote_way, 8812, "remote_way")
+                }
+                // Only for a tunnel end of one's own; Pilot's needs nothing said.
+                if self.remote_way == "relay" && (setup.TUNNEL.len == 0 || self.remote_relay.len > 0) {
+                    Divider()
+                    setting_row("Your tunnel's address", "The tunnel end on your own Cloudflare account.") {
+                        TextField(self.relay_draft, on_change: (mut me, t) => me.relay_draft = t, label: "Your tunnel's address", placeholder: "https://pilot.you.workers.dev", on_submit: (mut me) => me.save_relay(), on_blur: (mut me) => me.save_relay(), width: 260, key: 8831)
+                    }
+                    if self.relay_name.len > 0 {
+                        Divider()
+                        setting_row("This Mac's code", "{self.relay_name}. Your tunnel lets in the Macs whose codes you give it.") {
+                            Button("Copy", on_click: (mut me) => me.copy_text(me.relay_name.copy()), size: Small, height: 28, key: 8832)
+                        }
+                    }
+                }
+                Divider()
+                setting_row("Show this Mac's screen", if native.screen_permission() || !self.remote_screen { "A phone you added can watch the screen live, everything on it. While one does, the menu bar says so. It can't click or type there." } else { "A phone you added can watch the screen live, everything on it. First allow Pilot under Screen & System Audio Recording (Settings › Permissions)." }) {
+                    self.switch(self.remote_screen, "Show this Mac's screen", "remote_screen", false, 8814)
+                }
+                Divider()
+                setting_row("Keep this Mac awake", "A sleeping Mac can't be reached. With this on it stays awake while Pilot is open and your phone can reach it, on battery too. Closing the lid still puts it to sleep.") {
+                    self.switch(self.remote_awake, "Keep this Mac awake", "remote_awake", false, 8813)
+                }
+            }
+            if self.remote_on {
+                if self.remote_address.len > 0 {
+                    settings_note("Ready at {remote.host_of(self.remote_address)}", false, 8815)
+                } else if self.remote_note.len == 0 {
+                    settings_note("Opening the way to this Mac…", false, 8815)
+                }
+                if self.remote_note.len > 0 {
+                    settings_note(self.remote_note, true, 8816)
+                }
+                if missing {
+                    Row(padding_x: 16) {
+                        Button("Get Tailscale", on_click: (mut me) => me.open_source("https://tailscale.com/download/mac"), size: Small, height: 28, icon: ExternalLink)
+                    }
+                }
+                if consent.len > 0 {
+                    Row(padding_x: 16) {
+                        Button("Turn It On in Tailscale", on_click: (mut me) => me.open_source(consent.copy()), size: Small, height: 28, icon: ExternalLink)
+                    }
+                }
+            }
+            settings_card(8820) {
+                setting_row("Your phones", if self.phones.len == 0 { "None yet. Adding one takes {if remote.owner_check() == 2 { "this Mac's password" } else { "Touch ID" }} here, and Face ID or a fingerprint on the phone." } else { "Each can do what you can do in Pilot's chat, and answer its questions." }) {
+                    Button(if self.phone_asking { "Confirm on This Mac…" } else { "Add a Phone" }, on_click: (mut me) => me.add_phone(), size: Small, height: 28, disabled: self.remote_address.len == 0 || self.phone_asking)
+                }
+                for line in self.phones {
+                    Divider()
+                    self.phone_row(line)
+                }
+            }
+            Text("Added phones stay added until you remove them here, or until one hasn't been used for three months. While the switch is off, none of them gets in.", style: Caption, color: Muted, wrap: true, padding_x: 16)
+        }
+    }
+
+    /// A phone in Settings: its name, when it was last here, and Remove, which asks once more.
+    fn phone_row(self, line: str): ui.View<Pilot> {
+        const v = json.parse(line).ok() ?? json.object()
+        const id = v.get("id").as_text() ?? ""
+        const name = v.get("name").as_text() ?? ""
+        const seen = v.get("seen").as_int() ?? 0
+        const now = history.now()
+        const leaving = self.phone_leaving == id
+        const gone = id.copy()
+        return setting_row(name, if now - seen < 120000 { "Here now" } else { "Last here {history.day_label(seen, now, self.offset_min)}, {history.clock(seen, self.offset_min)}" }) {
+            if leaving {
+                Button("Keep", on_click: (mut me) => me.phone_leaving = String.new(), size: Small, height: 28)
+                Button("Remove {name}", on_click: (mut me) => me.remove_phone(gone), size: Small, height: 28, style: Danger)
+            } else {
+                Button("Remove", on_click: (mut me) => me.phone_leaving = gone.copy(), size: Small, height: 28)
+            }
         }
     }
 
@@ -12492,7 +13344,6 @@ pub struct Pilot implements ui.Component {
     pub fn stoppable(self): bool {
         return self.busy() && !(self.in_call && self.phase == Listening)
     }
-
 }
 
 /// Pilot's bar, for the overlay look: what it shows for where Pilot is. The bar goes when
@@ -12653,15 +13504,6 @@ pub fn phase_label(p: Phase): String {
     }
 }
 
-test "the phone page calls Pilot idle in exactly the phases it is" {
-    for p in [Phase.Ready, Phase.Finished, Phase.Failed] {
-        assert remote.IDLE_PHASES.contains(phase_label(p))
-    }
-    for p in [Phase.Listening, Phase.Thinking, Phase.Working, Phase.Asking] {
-        assert !remote.IDLE_PHASES.contains(phase_label(p))
-    }
-}
-
 /// A breath of about two seconds, in the accent colour.
 fn breath(mut p: ui.Painter, cx: f64, cy: f64, beat: i64) {
     const t = ((beat % 2000) as f64) / 2000
@@ -12705,10 +13547,9 @@ pub struct Crew {
 /// workspace (git's status, diffs, commits, checkpoints, a command line), the automation, the
 /// update check, the page for a phone, and the session kept for a restart.
 @blocking
-fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, events: Channel<Note>, jobs: Channel<Job>, stop: Atomic<bool>, shown: Mutex<remote.Shown>) {
+fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, events: Channel<Note>) {
     const home = pilot_home()
     const auto_path = "{home}/automation.json"
-    var server: http.Server? = None
     events.send(Note { kind: "machine", text: "{extras.memory_bytes()}" })
     events.send(Note { kind: "automation", items: extras.automation_lines(auto.load(auto_path)) })
     events.send(Note { kind: "allowed", items: load_allowed() })
@@ -12717,15 +13558,9 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
     if first.workspace.len > 0 {
         events.send(Note { kind: "workspace", text: first.workspace.copy(), items: extras.workspace_lines(first.workspace) })
     }
-    if first.remote && first.remote_key.len > 0 {
-        server = start_remote(first.remote_port, first.remote_key, shown, jobs, stop, events)
-    }
     while true {
         const next = side.receive_blocking()
         if next == None {
-            if const sv = server {
-                sv.stop()
-            }
             return
         }
         const job = next ?? Job {}
@@ -12943,30 +13778,6 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
                     Err(e) => events.send(Note { kind: "update_note", text: e.message.copy(), ok: false })
                 }
             }
-            "remote" => {
-                if const sv = server {
-                    sv.stop()
-                    server = None
-                }
-                var link = String.new()
-                if job.on {
-                    if s.remote_key.len == 0 || job.value == "new_key" {
-                        s.remote_key = remote.new_key()
-                        keep(s, "remote_key", setup.quoted(s.remote_key))
-                    }
-                    server = start_remote(s.remote_port, s.remote_key, shown, jobs, stop, events)
-                    if server != None {
-                        link = remote.link(remote.address(), s.remote_port, s.remote_key)
-                    } else {
-                        said = "Port {s.remote_port} is taken, so the page couldn't be served.".copy()
-                        failed = true
-                    }
-                }
-                s.remote = job.on && server != None
-                keep(s, "remote", if s.remote { "true" } else { "false" })
-                common.lock().s = s.copy()
-                events.send(Note { kind: "remote", text: link, ok: s.remote })
-            }
             _ => {}
         }
         if look_again {
@@ -13012,27 +13823,164 @@ fn ending_of(text: str, most: i64): String {
     return "…{text[from..text.len]}"
 }
 
-/// Serves the page for a phone, and hands what it asks for to the worker: a command, or a
-/// stop. None when the port is taken.
-@blocking
-fn start_remote(port: i64, key: str, shown: Mutex<remote.Shown>, jobs: Channel<Job>, stop: Atomic<bool>, events: Channel<Note>): http.Server? {
-    const sv = remote.listen(port).ok() ?? return None
-    const asked = Channel<remote.Asked>.new()
-    const k = key.copy()
-    const serving = sv.copy()
-    spawn(() => remote.serve(serving, k, shown, asked)).detach()
-    spawn(() => relay(asked, jobs, stop, events)).detach()
-    return sv
+/// Serves the phones' page on this Mac, among the window's streams, until it is switched off;
+/// the port it got, or why none, comes first.
+async fn serve_phones(port: i64, calls: Channel<remote.Call>, out: ui.Outlet<Note>) {
+    match remote.listen(port) {
+        Ok(server) => {
+            out.send(Note { kind: "remote_port", text: "{server.port()}" })
+            _ = await remote.serve(server, calls)
+        }
+        Err(e) => out.send(Note { kind: "remote_port", ok: false, text: "The page couldn't be served on this Mac: {e.message}." })
+    }
 }
 
+/// Keeps this Mac reachable at a tunnel end (`pilot/relay.uni`), until it is cancelled. The key
+/// comes from the thread that opens the ways, which reads it from the keychain.
+async fn open_tunnel(address: String, keys: Channel<seal.Pair>, calls: Channel<remote.Call>, out: ui.Outlet<Note>) {
+    const me = await keys.receive() ?? return
+    if const at = relay.place(address, relay.name_of(me.open)) {
+        const told = Channel<relay.Told>.new()
+        defer told.close()
+        pump_tunnel(told, out).detach()
+        await relay.keep(at.copy(), me, calls, told)
+    } else {
+        out.send(Note { kind: "tunnel", items: ["down".copy()], text: "That isn't a tunnel's address." })
+    }
+}
+
+async fn pump_tunnel(told: Channel<relay.Told>, out: ui.Outlet<Note>) {
+    while const t = await told.receive() {
+        out.send(Note { kind: "tunnel", items: [t.kind.copy()], text: t.text.copy() })
+    }
+}
+
+/// What the thread with the phones' keys says, as the window takes it.
+fn phone_told(t: remote.Told, events: Channel<Note>) {
+    if events.is_closed() {
+        return
+    }
+    match t.kind {
+        "devices" => events.send(Note { kind: "phones", items: t.items.copy() })
+        "asking" => events.send(Note { kind: "phone_asking" })
+        "code" => events.send(Note { kind: "phone_code", text: t.text.copy(), items: ["{t.at}"] })
+        "added" => events.send(Note { kind: "phone_added", text: t.text.copy() })
+        "screen_seen" => events.send(Note { kind: "screen_seen", items: t.items.copy() })
+        "act" => events.send(Note { kind: "phone", text: t.text.copy(), items: ["{t.at}", t.who.copy()] })
+        _ => events.send(Note { kind: "phone_note", text: t.text.copy() })
+    }
+}
+
+/// Has the phones' keys (`remote.keep_door`), in a thread of its own.
 @blocking
-fn relay(asked: Channel<remote.Asked>, jobs: Channel<Job>, stop: Atomic<bool>, events: Channel<Note>) {
-    while const a = asked.receive_blocking() {
-        if a.kind == "stop" {
-            stop.store(true)
-        } else if a.kind == "send" {
-            events.send(Note { kind: "remote_said", text: a.text.copy() })
-            jobs.send(Job { text: a.text.copy(), unattended: true })
+fn keep_phones(board: Mutex<remote.Board>, calls: Channel<remote.Call>, events: Channel<Note>, chats: String) {
+    var door = devices.open_door(pilot_home())
+    door.mac = phone.mac_name()
+    remote.keep_door(door, board, calls, (t) => phone_told(t, events), history.now, chats: chats, files: "{pilot_home()}/attachments", screens: "{pilot_home()}/screens")
+}
+
+/// Opens and closes the way from outside to the page on this Mac: Pilot's own tunnel (which runs
+/// with the window's streams, `open_tunnel`; here is its key and whether it is up), Tailscale's,
+/// or an address of the user's own that already leads here. A way that couldn't be opened is tried again now
+/// and then (Tailscale may start after Pilot does). And keeps the Mac awake for it, if asked.
+@blocking
+fn keep_way(ways: Channel<Job>, tunnel_keys: Channel<seal.Pair>, calls: Channel<remote.Call>, events: Channel<Note>, own awake_first: bool) {
+    var want = "off".copy()
+    var own_address = String.new()
+    var port: i64 = 0
+    var way: tunnel.Way? = None
+    var awake = awake_first
+    var holding: process.Child? = None
+    var open = false
+    while true {
+        const next = ways.receive_timeout_blocking(if want == "off" || want == "relay" || open { 3600000 } else { 30000 })
+        var again = false
+        var fresh = false
+        match next {
+            Ok(got) => {
+                if got == None {
+                    // Pilot quits.
+                    if const w = way {
+                        tunnel.stop(w)
+                    }
+                    if const c = holding {
+                        _ = c.kill()
+                    }
+                    return
+                }
+                const job = got ?? Job {}
+                if job.action == "awake" {
+                    awake = job.on
+                } else if job.action == "tunnel_up" {
+                    // Up again after a moment without: the visits go on.
+                    if want == "relay" && (!open || own_address != job.value) {
+                        open = true
+                        own_address = job.value.copy()
+                        calls.send(remote.Call.Tunnel(own_address.copy()))
+                    }
+                    if want == "relay" {
+                        events.send(Note { kind: "remote", text: own_address.copy() })
+                    }
+                } else if job.action == "tunnel_shut" {
+                    if want == "relay" && open {
+                        open = false
+                        calls.send(remote.Call.Site(""))
+                    }
+                } else {
+                    fresh = true
+                    want = job.action.copy()
+                    own_address = job.value.copy()
+                    if job.at > 0 {
+                        port = job.at
+                    }
+                    if const w = way {
+                        tunnel.stop(w)
+                        way = None
+                    }
+                    if open {
+                        calls.send(remote.Call.Site(""))
+                        open = false
+                    }
+                }
+            }
+            Err(_) => again = true
+        }
+        if want == "relay" {
+            if fresh {
+                const me = devices.tunnel_key(pilot_home())
+                events.send(Note { kind: "tunnel_name", text: relay.name_of(me.open) })
+                tunnel_keys.send(me)
+            }
+        } else if want != "off" && !open && port > 0 {
+            if want == "own" {
+                open = true
+                calls.send(remote.Call.Site(own_address.copy()))
+                events.send(Note { kind: "remote", text: own_address.copy() })
+            } else {
+                const ask = (link: String) => events.send(Note { kind: "remote", items: ["Tailscale wants you to allow this once, in its console.", link.copy()] })
+                match tunnel.start(port, want == "public", ask) {
+                    Ok(w) => {
+                        open = true
+                        calls.send(remote.Call.Site(w.address.copy()))
+                        events.send(Note { kind: "remote", text: w.address.copy() })
+                        way = Some(w)
+                    }
+                    Err(e) => if !again || !e.message.starts_with("Tailscale still waits") {
+                        events.send(Note { kind: "remote", items: [e.message.copy()] })
+                    }
+                }
+            }
+        }
+        // Awake only while a phone can come in, and never after Pilot is gone (-w).
+        const hold = awake && open
+        if hold && holding == None {
+            holding = process.command("/usr/bin/caffeinate", ["-i", "-s", "-w", "{signal.pid()}"]).spawn().ok()
+        } else if !hold {
+            if const c = holding {
+                _ = c.kill()
+                _ = c.wait_blocking()
+                holding = None
+            }
         }
     }
 }
@@ -13045,7 +13993,7 @@ fn tick(common: Mutex<Shared>, jobs: Channel<Job>, side: Channel<Job>, events: C
     var checked: i64 = 0
     var first = true
     while !over.load() {
-        time.sleep_blocking(if first { 5000 } else { 20000 })
+        rest(if first { 5000 } else { 20000 })
         first = false
         if over.load() {
             return
@@ -13197,13 +14145,13 @@ fn keep_watch(common: Mutex<Shared>, asks: Channel<Job>, turns: Turns, busy: Ato
         }
         const now = history.now()
         if !changed && now < next_ms {
-            time.sleep_blocking(400)
+            rest(400)
             continue
         }
         // Not while a command runs: the model and the Mac are the command's.
         if busy.load() {
             next_ms = now + 5000
-            time.sleep_blocking(400)
+            rest(400)
             continue
         }
         next_ms = now + WATCH_EVERY_MS
@@ -13406,7 +14354,7 @@ fn subagents_note(b: Board): Note {
 struct Run {
     id: i64
     inbox: Channel<String>
-    answers: Channel<bool>
+    answers: Channel<Answer>
     stop: Atomic<bool>
 }
 
@@ -13448,7 +14396,7 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
             "answer" => {
                 for r in runs {
                     if r.id == ev.id {
-                        r.answers.send(ev.ok)
+                        r.answers.send(Answer { n: ev.n, yes: ev.ok })
                     }
                 }
             }
@@ -13510,7 +14458,7 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
 fn start_run(common: Mutex<Shared>, crew: Crew, sub: Sub, mut threads: List<Task<void>>): Run {
     const s = common.lock().s.copy()
     const inbox = Channel<String>.new()
-    const answers = Channel<bool>.new()
+    const answers = Channel<Answer>.new()
     const stop = Atomic.new(false)
     const c = crew.copy()
     const mine = sub.copy()
@@ -13521,7 +14469,7 @@ fn start_run(common: Mutex<Shared>, crew: Crew, sub: Sub, mut threads: List<Task
 /// A subagent's thread: its agent reads and acts through the screen's turns, and asks the model
 /// after Pilot.
 @blocking
-fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<String>, answers: Channel<bool>, stop: Atomic<bool>) {
+fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<String>, answers: Channel<Answer>, stop: Atomic<bool>) {
     const said = Mutex.new(String.new())
     var a = setup.agent(s, false, Box.new(subagents.Asker { id: sub.id, events: crew.board, answers: answers, stop: stop, said: said }))
     a.desktop = Box.new(subagents.Steady { inner: Box.new(Mac {}), turns: crew.turns.copy(), id: sub.id, reads: sub.reads, events: crew.board, stop: stop })
@@ -13626,36 +14574,6 @@ fn read_full(key: str, events: Channel<Note>) {
     events.send(Note { kind: "full_screen", text: key.copy(), images: [img] })
 }
 
-/// The picture scaled down to at most `most` pixels wide, each pixel the mean of four.
-pub fn shrink(img: image.Image, most: i64): image.Image {
-    if img.width <= most {
-        return img.copy()
-    }
-    const w = most
-    const h = img.height * most / img.width
-    var out = image.new(w, h)
-    for y in 0..h {
-        const sy = y * img.height / h
-        const sy2 = if sy + 1 < img.height { sy + 1 } else { sy }
-        for x in 0..w {
-            const sx = x * img.width / w
-            const sx2 = if sx + 1 < img.width { sx + 1 } else { sx }
-            var c = [0, 0, 0, 0]
-            for p in [(sx, sy), (sx2, sy), (sx, sy2), (sx2, sy2)] {
-                const i = (p.1 * img.width + p.0) * 4
-                for k in 0..4 {
-                    c[k] += img.pixels[i + k] as i64
-                }
-            }
-            const o = (y * w + x) * 4
-            for k in 0..4 {
-                out.pixels[o + k] = (c[k] / 4) as u8
-            }
-        }
-    }
-    return out
-}
-
 /// Runs Pilot in the menu bar until it is quit.
 @blocking
 pub fn run(s: setup.Settings): Result<void> {
@@ -13674,6 +14592,14 @@ pub fn run(s: setup.Settings): Result<void> {
     p.onboarded = s.onboarded
     p.auto_update = s.auto_update
     p.remote_on = s.remote
+    p.remote_way = s.remote_way.copy()
+    p.remote_own = s.remote_address.copy()
+    p.remote_relay = s.remote_relay.copy()
+    p.relay_draft = s.remote_relay.copy()
+    p.remote_port = s.remote_port
+    p.remote_awake = s.remote_awake
+    p.remote_screen = s.remote_screen
+    p.calls.send(remote.Call.Screen(s.remote_screen))
     p.workspace = s.workspace.copy()
     p.plan_first = s.plan_first
     p.auto_on = s.auto
@@ -13704,7 +14630,6 @@ pub fn run(s: setup.Settings): Result<void> {
     const crew = Crew { board: p.board, stop: p.stopper, speak_mode: p.speak_mode, hushes: p.hushes, watching: p.watching, side: p.side, noticing: p.noticing, lent: p.lent }
     const side = p.side
     const stopper = p.stopper
-    const shown = p.shown
     const over = Atomic.new(false)
     const for_worker = crew.copy()
     const for_board = crew.copy()
@@ -13724,8 +14649,15 @@ pub fn run(s: setup.Settings): Result<void> {
     const to_worker = jobs
     var library = spawn(() => browse(library_jobs, events, to_worker))
     var drawer = spawn(() => draw_bars(bars))
-    const to_worker_too = jobs
-    var helper = spawn(() => assist(common, version, side, events, to_worker_too, stopper, shown))
+    var helper = spawn(() => assist(common, version, side, events))
+    const board_now = p.told_phones
+    const calls = p.calls
+    const chats_at = if s.history { conversations_dir() } else { String.new() }
+    var phones = spawn(() => keep_phones(board_now, calls, events, chats_at))
+    const ways = p.ways
+    const awake = s.remote_awake
+    const tunnel_keys = p.tunnel_keys
+    var way = spawn(() => keep_way(ways, tunnel_keys, calls, events, awake))
     const for_tick = jobs
     var ticker = spawn(() => tick(common, for_tick, side, events, over))
     const watch_asks = p.watching
@@ -13734,6 +14666,11 @@ pub fn run(s: setup.Settings): Result<void> {
     var watcher = spawn(() => keep_watch(common, watch_asks, watch_turns, busy, for_watch, events, over))
     ui.run(p)
     over.store(true)
+    // The way from outside goes with Pilot.
+    ways.close()
+    way.wait()
+    calls.close()
+    phones.detach()
     // Quit properly: nothing was cut short.
     var ended = session.load(session_file)
     ended.running = String.new()
@@ -14684,11 +15621,11 @@ test "in the chat, Pilot's question is answered by its buttons, and by Return an
     t.settle()
     t.expect_text("Send it?")
     t.click(text: "Do it")
-    assert t.root.answers.try_receive() == Some(true)
+    assert t.root.answers.try_receive()?.yes == Some(true)
     t.press("enter")
-    assert t.root.answers.try_receive() == Some(true)
+    assert t.root.answers.try_receive()?.yes == Some(true)
     t.press("escape")
-    assert t.root.answers.try_receive() == Some(false)
+    assert t.root.answers.try_receive()?.yes == Some(false)
     t.root.got(Note { kind: "answered", text: "yes" })
     t.root.got(Note { kind: "done", text: "Sent." })
     t.refresh()
@@ -15311,7 +16248,7 @@ test "the mode is picked by the message box, Always Allow is offered and listed,
     t.root.got(Note { kind: "ask", text: "I'm about to run “trash ~/old.txt”, which deletes. Should I?" })
     t.refresh()
     t.click(text: "Always Allow")
-    assert t.root.answers.try_receive() == Some(true)
+    assert t.root.answers.try_receive()?.yes == Some(true)
     const added = side_job(mut t, "allow_add")
     assert added.value == "command\ttrash\tdelete" && t.root.allowed_rules == ["command\ttrash\tdelete".copy()]
     assert rule_words("command\ttrash\tdelete") == "Running trash (deleting)" && rule_words("app\tSlack\tsend") == "Sending in Slack"
@@ -15402,7 +16339,7 @@ test "Esc puts the floating panel away, and is No while Pilot asks" {
     t.refresh()
     t.expect_text("Should I send the email to Dana?")
     t.press("escape")
-    assert t.root.answers.try_receive() == Some(false)
+    assert t.root.answers.try_receive()?.yes == Some(false)
     t.root.got(Note { kind: "answered", text: "no" })
     t.root.asking = String.new()
     t.refresh()
@@ -15842,7 +16779,9 @@ test "Settings holds text size, sampling, instructions, automation, updates and 
     assert t.root.text_size == "large" && t.root.scale() > 1.0
     t.root.got(Note { kind: "presets", items: ["Terse".copy(), "Work".copy()] })
     t.root.got(Note { kind: "automation", items: ["t\t1\t1\tEvery day at 9:00\tsummarize my inbox".copy(), "h\t0\t1\tWhen a command finishes\tafplay /System/Library/Sounds/Glass.aiff".copy()] })
-    t.root.got(Note { kind: "remote", text: "http://192.168.1.20:8765/?k=abc", ok: true })
+    t.root.remote_on = true
+    t.root.got(Note { kind: "remote", text: "https://mac.tail1a2b.ts.net" })
+    t.root.got(Note { kind: "phones", items: ["\{\"id\":\"ab\",\"name\":\"iPhone\",\"added\":1,\"seen\":1\}"] })
     t.root.got(Note { kind: "update", text: "1.2.0", items: ["https://example.com/release".copy(), "https://example.com/Pilot.dmg".copy(), "Faster replies".copy()] })
     t.refresh()
     t.expect_text("Download")
@@ -15870,8 +16809,8 @@ test "Settings holds text size, sampling, instructions, automation, updates and 
     assert added.text == "every 30m check the build"
     t.root.show_section("remote")
     t.refresh()
-    t.expect_text("http://192.168.1.20:8765/?k=abc")
-    t.expect_text("Copy Link")
+    t.expect_text("Ready at mac.tail1a2b.ts.net")
+    t.expect_text("iPhone")
     t.root.show_section("asking")
     t.refresh()
     t.expect_text("Plan before doing")
@@ -16230,7 +17169,8 @@ test "what the chat gained, as a walkthrough, when asked for" {
     t.root.got(Note { kind: "presets", items: ["Terse".copy(), "Work".copy()] })
     t.root.preset = "Terse".copy()
     t.root.got(Note { kind: "automation", items: ["t\t1\t1\tEvery day at 9:00\tsummarize my inbox".copy(), "t\t2\t1\tEvery 30 minutes\tcheck whether the build passed".copy(), "h\t0\t1\tWhen a command finishes\tafplay /System/Library/Sounds/Glass.aiff".copy()] })
-    t.root.got(Note { kind: "remote", text: "http://192.168.1.20:8765/?k=4f9a2c71", ok: true })
+    t.root.remote_on = true
+    t.root.got(Note { kind: "remote", text: "https://mac.tail1a2b.ts.net" })
     t.root.open_settings("general")
     t.refresh()
     t.use_window("settings")
@@ -16258,7 +17198,7 @@ test "what the chat gained, as a walkthrough, when asked for" {
     shot(mut t, dir, "new-settings-automation")
     t.root.show_section("remote")
     t.refresh()
-    r.caption = "A page for your phone, on your own network".copy()
+    r.caption = "Pilot from your phone, at home or away".copy()
     r.hold(mut t, 2000)
     shot(mut t, dir, "new-settings-phone")
     r.save()
@@ -16491,9 +17431,12 @@ test "voice off in the chat window: replies aren't spoken there, the mic listens
     // Turned off during a call started from the chat: the call ends, and the mic goes.
     p.toggle_chat_voice()
     assert !p.in_call && p.ending.load()
-    assert aloud(p.speak_mode, Atomic.new(false)) && !aloud(p.speak_mode, Atomic.new(true))
+    const loud = Atomic.new(false)
+    // One to a phone never is.
+    assert !aloud(p.speak_mode, Atomic.new(false), Atomic.new(true))
+    assert aloud(p.speak_mode, Atomic.new(false), loud) && !aloud(p.speak_mode, Atomic.new(true), loud)
     p.speak_mode.store(SPEAK_NEVER)
-    assert !aloud(p.speak_mode, Atomic.new(false))
+    assert !aloud(p.speak_mode, Atomic.new(false), loud)
 }
 
 test "the chat's voice switch is in the window's top bar, and Settings, Voice has the three choices" {
@@ -16638,6 +17581,238 @@ test "a message is replied to from its menu or its Reply button, the quote shows
     assert t.root.toast == "That message was deleted."
 }
 
+/// Where the bubble of the reply with `words` in it is, for a swipe over it.
+fn over_text(t: ui.Tester<Pilot>, words: str): (f64, f64) {
+    const f = t.frame_of(text: words)
+    return (f.x + 8, f.y + f.height / 2)
+}
+
+test "two fingers right on a message reply to it; a shorter swipe, or a scroll, doesn't" {
+    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    t.root.open_chat()
+    t.root.messages = [
+        history.Entry { at_ms: 1000, said: "open the Lisbon ferry page", answer: "Opened Lisbon Ferry Times in Safari." },
+        history.Entry { at_ms: 2000, said: "what's the weather in Porto", answer: "Sunny, 18°C." },
+    ]
+    t.refresh()
+    t.use_window("chat")
+    t.settle()
+    const (x, y) = over_text(t, "Opened Lisbon Ferry Times in Safari.")
+    t.trackpad_swipe_at(x, y, 40, ms: 600)
+    t.trackpad_swipe_at(x, y, 30, dy: -120)
+    t.settle()
+    assert t.root.reply_to == None
+    t.trackpad_swipe_at(x, y, 90)
+    assert t.root.reply_to == Some(history.Quote { at_ms: 1000, mine: false, text: "Opened Lisbon Ferry Times in Safari." })
+    t.settle()
+    t.expect_text("Replying to Pilot")
+    // Yours too, from anywhere across its line.
+    const (mx, my) = over_text(t, "what's the weather in Porto")
+    t.trackpad_swipe_at(mx, my, 90)
+    t.settle()
+    t.expect_text("Replying to your message")
+    // Dragging the pointer over a reply still selects its text, and replies to nothing.
+    t.root.cancel_reply()
+    t.refresh()
+    const f = t.frame_of(text: "Sunny, 18°C.")
+    t.drag(f.x + 1, f.y + f.height / 2, f.x + 90, f.y + f.height / 2)
+    assert t.root.reply_to == None
+    t.press("cmd-c")
+    assert t.clipboard().starts_with("Sunny")
+}
+
+test "two fingers across the top bar go from channel to channel, and stop at the ends" {
+    var t = chat_tester()
+    t.root.go("everything")
+    t.refresh()
+    const order = t.root.sidebar_order()
+    assert order.len >= 2
+    // Everything is the first: there is none before it.
+    t.trackpad_swipe(120, key: 72)
+    assert t.root.conversation == MAIN
+    t.trackpad_swipe(-120, key: 72)
+    assert t.root.conversation == order[0].name
+    t.trackpad_swipe(-120, key: 72)
+    assert t.root.conversation == order[1].name
+    t.trackpad_swipe(120, key: 72)
+    t.trackpad_swipe(120, key: 72)
+    assert t.root.conversation == MAIN
+    t.root.use_conversation(order[order.len - 1].name.copy())
+    t.refresh()
+    t.trackpad_swipe(-120, key: 72)
+    assert t.root.conversation == order[order.len - 1].name
+    // On another page the bar is not a channel's.
+    t.root.go("memory")
+    t.refresh()
+    t.trackpad_swipe(120, key: 72)
+    assert t.root.page == "memory" && t.root.conversation == order[order.len - 1].name
+}
+
+test "two fingers bring in the tasks, go back to their list, and push them off the edge" {
+    var t = chat_tester()
+    t.root.panel = false
+    t.refresh()
+    t.settle()
+    const f = t.frame_of(key: 71)
+    const (x, y) = (f.x + f.width / 2, f.y + f.height / 2)
+    t.trackpad_swipe_at(x, y, -90)
+    t.settle()
+    assert t.root.panel
+    t.root.open_message_task(0)
+    t.refresh()
+    t.settle()
+    assert t.root.panel_view == "task"
+    t.trackpad_swipe(90, key: 56)
+    t.settle()
+    assert t.root.panel && t.root.panel_view == "list"
+    // Off the edge it follows the fingers all the way.
+    t.trackpad_swipe(200, key: 56, lift: false)
+    const (off, runs) = t.swiped(key: 56)
+    assert math.abs(off - 200) < 0.01 && runs
+    t.trackpad_lift(0, 0)
+    assert !t.root.panel
+    t.settle()
+}
+
+test "a channel swiped right is pinned and one swiped left archived, with Undo, and one with tasks asks first" {
+    var t = chat_tester()
+    const name = "Trip to Lisbon"
+    while t.root.jobs.try_receive() != None {}
+    t.trackpad_swipe(90, key: channel_row_key(name))
+    const pin = t.root.jobs.try_receive() ?? Job {}
+    assert pin.action == "pin" && pin.value == name && pin.on && t.root.is_pinned(name)
+    t.settle()
+    t.trackpad_swipe(90, key: channel_row_key(name))
+    const unpin = t.root.jobs.try_receive() ?? Job {}
+    assert unpin.action == "pin" && !unpin.on
+    t.settle()
+    // Up and down the list, it is the list that moves.
+    t.trackpad_swipe(-30, key: channel_row_key(name), dy: 60)
+    assert t.root.jobs.try_receive() == None
+    t.trackpad_swipe(-90, key: channel_row_key(name))
+    const gone = t.root.jobs.try_receive() ?? Job {}
+    assert gone.action == "archive" && gone.value == name && gone.on && t.root.archived_name == name
+    t.settle()
+    t.expect_text("Undo")
+    // One with a task going says so first, as Archive in its menu does.
+    var busy = chat_tester()
+    while busy.root.jobs.try_receive() != None {}
+    var sub = sample_sub(1, "working")
+    sub.chat = name.copy()
+    busy.root.got(subs_note([sub]))
+    busy.refresh()
+    busy.trackpad_swipe(-90, key: channel_row_key(name))
+    busy.refresh()
+    assert busy.root.archive_for == name && busy.root.jobs.try_receive() == None
+    busy.expect_text("Archive “Trip to Lisbon”?")
+}
+
+test "pictures of the gestures, when asked for" {
+    const dir = os.env("PILOT_SHOTS") ?? return
+    var t = chat_tester()
+    t.root.panel = false
+    t.refresh()
+    t.settle()
+    const f = t.frame_of(key: 71)
+    const last = t.frame_of(text: t.root.messages[t.root.messages.len - 1].said)
+    t.trackpad_swipe_at(last.x + 8, last.y + last.height / 2, 45, lift: false)
+    shot(mut t, dir, "gesture-reply-part")
+    t.trackpad_swipe_on(40)
+    shot(mut t, dir, "gesture-reply")
+    t.trackpad_lift(0, 0)
+    t.settle()
+    shot(mut t, dir, "gesture-reply-done")
+    t.root.cancel_reply()
+    t.trackpad_swipe_at(f.x + f.width / 2, f.y + f.height - 20, -80, lift: false)
+    shot(mut t, dir, "gesture-tasks")
+    t.trackpad_lift(0, 0)
+    t.settle()
+    t.trackpad_swipe(130, key: 56, lift: false)
+    shot(mut t, dir, "gesture-tasks-away")
+    t.trackpad_lift(0, 0)
+    t.advance(60)
+    shot(mut t, dir, "gesture-tasks-leaving")
+    t.settle()
+    t.trackpad_swipe(-80, key: channel_row_key("Trip to Lisbon"), lift: false)
+    shot(mut t, dir, "gesture-archive")
+    t.trackpad_lift(0, 0, cancelled: true)
+    t.settle()
+    t.set_appearance(true)
+    t.trackpad_swipe(80, key: channel_row_key("Trip to Lisbon"), lift: false)
+    shot(mut t, dir, "gesture-pin-dark")
+    t.trackpad_lift(0, 0)
+    t.settle()
+    t.trackpad_swipe(80, key: 72, lift: false)
+    shot(mut t, dir, "gesture-channel-dark")
+    t.trackpad_lift(0, 0, cancelled: true)
+    var o = float_tester()
+    o.settle()
+    const said = o.frame_of(key: 9603)
+    o.trackpad_swipe_at(said.x + said.width / 2, said.y + said.height - 60, 80, lift: false)
+    shot(mut o, dir, "gesture-float-reply")
+    o.trackpad_lift(0, 0, cancelled: true)
+    o.settle()
+    o.trackpad_swipe(80, key: 9610, lift: false)
+    shot(mut o, dir, "gesture-float-channel")
+    o.trackpad_lift(0, 0, cancelled: true)
+    for floating in [true, false] {
+        var q = asked_tester(floating)
+        q.root.use_conversation("Trip to Lisbon")
+        q.root.got(Note { kind: "peeked", text: "Trip to Lisbon", items: main_lines() })
+        q.refresh()
+        q.settle()
+        shot(mut q, dir, if floating { "question-elsewhere-float" } else { "question-elsewhere-window" })
+        q.set_appearance(true)
+        q.settle()
+        shot(mut q, dir, if floating { "question-elsewhere-float-dark" } else { "question-elsewhere-window-dark" })
+    }
+}
+
+test "a pinch over the messages changes their text's size, a size at a time" {
+    var t = chat_tester()
+    const f = t.frame_of(key: 71)
+    const (x, y) = (f.x + f.width / 2, f.y + f.height / 2)
+    assert t.root.text_size == "medium"
+    t.trackpad_pinch(x, y, 1.1)
+    assert t.root.text_size == "medium"
+    t.trackpad_pinch(x, y, 1.3)
+    assert t.root.text_size == "large"
+    t.trackpad_pinch(x, y, 1.6)
+    assert t.root.text_size == "large"
+    t.trackpad_pinch(x, y, 0.7)
+    assert t.root.text_size == "medium"
+    t.trackpad_pinch(x, y, 0.7)
+    assert t.root.text_size == "small"
+}
+
+test "in the floating chat a message is replied to and the channel changed by two fingers, and no swipe answers Pilot" {
+    var t = float_tester()
+    const was = t.root.conversation.copy()
+    const before = t.root.channel_beside(-1)
+    const next = t.root.channel_beside(1)
+    if const n = next {
+        t.trackpad_swipe(-120, key: 9610)
+        assert t.root.conversation == n && t.root.box_focus
+    } else {
+        t.trackpad_swipe(120, key: 9610)
+        assert t.root.conversation == before!
+    }
+    assert t.root.float_open && was.len > 0
+    // While Pilot asks, every gesture leaves the question as it is.
+    var asks = float_tester()
+    asks.root.got(Note { kind: "ask", text: "Send the reply to ana@example.com?" })
+    asks.refresh()
+    asks.settle()
+    const f = asks.frame_of(key: 9600)
+    for k in 1..12 {
+        const y = f.y + f.height * k as f64 / 12.0
+        asks.trackpad_swipe_at(f.x + f.width / 2, y, 150)
+        asks.trackpad_swipe_at(f.x + f.width / 2, y, -150)
+        asks.settle()
+    }
+    assert asks.root.asking == "Send the reply to ana@example.com?" && asks.root.answers.try_receive() == None
+}
+
 /// A question asked in "Invoices for December", in the floating chat or the chat window.
 fn asked_tester(floating: bool): ui.Tester<Pilot> {
     var t = if floating { float_tester() } else { chat_tester() }
@@ -16689,7 +17864,7 @@ test "a question stays in the channel it was asked in: in another a line says wh
         t.settle()
         assert t.root.conversation == here && t.root.asks_here() && !t.exists(text: "Show")
         t.click(text: "Do it")
-        assert t.root.answers.try_receive() == Some(true)
+        assert t.root.answers.try_receive()?.yes == Some(true)
     }
 }
 
@@ -16979,4 +18154,343 @@ test "the planner made for a pick is the model the chat window shows, a channel'
     p.provider = "together".copy()
     p.provider_model = "Maker/Open-1".copy()
     assert p.planner_label() == "Maker/Open-1"
+}
+
+test "Settings, Phone: the way there, a QR code to add a phone after Touch ID, and Remove asks once more" {
+    var t = chat_tester()
+    const dir = os.env("PILOT_SHOTS") ?? ""
+    t.root.open_settings("remote")
+    t.refresh()
+    t.use_window("settings")
+    t.resize(SETTINGS_WIDTH, 760)
+    t.expect_text("Off until you turn it on. The phone opens a page in its browser, and needs no app.")
+    // Off, nothing can be added.
+    t.click(text: "Add a Phone")
+    assert t.root.calls.try_receive() == None
+    t.click(label: "Use Pilot from your phone")
+    const on = side_job(mut t, "setting")
+    assert t.root.remote_on && on.value == "remote" && on.text == "true"
+    t.root.got(Note { kind: "remote_port", text: "8766" })
+    const way = t.root.ways.try_receive() ?? Job {}
+    assert way.action == "private" && way.at == 8766
+    // Tailscale isn't there; then it wants something turned on; then the way is open.
+    t.root.got(Note { kind: "remote", items: ["Install Tailscale on this Mac first: it's free for personal use.".copy()] })
+    t.refresh()
+    t.expect_text("Get Tailscale")
+    t.root.got(Note { kind: "remote", items: ["Tailscale wants you to allow this once, in its console.".copy(), "https://login.tailscale.com/f/serve?node=x".copy()] })
+    t.refresh()
+    t.expect_text("Turn It On in Tailscale")
+    t.root.got(Note { kind: "remote", text: "https://mac.tail1a2b.ts.net" })
+    t.refresh()
+    t.expect_text("Ready at mac.tail1a2b.ts.net")
+    while t.root.calls.try_receive() != None {}
+    t.click(text: "Add a Phone")
+    match t.root.calls.try_receive() ?? remote.Call.News {
+        Add => {}
+        _ => panic("nothing asked for Touch ID")
+    }
+    t.root.got(Note { kind: "phone_asking" })
+    t.refresh()
+    t.expect_text("Confirm on This Mac…")
+    t.root.got(Note { kind: "phone_code", text: "https://mac.tail1a2b.ts.net/#pair=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", items: ["{history.now() + 300000}"] })
+    t.refresh()
+    t.expect_text("Point your phone's camera at this, then confirm with Face ID there.")
+    if dir.len > 0 {
+        t.settle()
+        shot(mut t, dir, "phone-code")
+    }
+    t.root.got(Note { kind: "phone_code" })
+    t.root.got(Note { kind: "phones", items: ["\{\"id\":\"ab\",\"name\":\"iPhone\",\"added\":1,\"seen\":{history.now()}\}", "\{\"id\":\"cd\",\"name\":\"iPad\",\"added\":1,\"seen\":{history.now() - 90000000}\}"] })
+    t.refresh()
+    t.expect_text("Here now")
+    if dir.len > 0 {
+        t.settle()
+        shot(mut t, dir, "phone-settings")
+    }
+    while t.root.calls.try_receive() != None {}
+    t.click(text: "Remove")
+    t.click(text: "Remove iPhone")
+    match t.root.calls.try_receive() ?? remote.Call.News {
+        Remove(id) => {
+            assert id == "ab"
+        }
+        _ => panic("nothing was removed")
+    }
+    // Another way there: opened anew.
+    t.click(text: "Tailscale, any browser")
+    assert t.root.remote_address.len == 0 && (t.root.ways.try_receive() ?? Job {}).action == "public"
+    t.click(label: "Use Pilot from your phone")
+    assert !t.root.remote_on && (t.root.ways.try_receive() ?? Job {}).action == "off"
+}
+
+test "Settings, Phone: Pilot's own tunnel needs an address and nothing else, and says how it stands" {
+    var t = chat_tester()
+    const dir = os.env("PILOT_SHOTS") ?? ""
+    t.root.open_settings("remote")
+    t.refresh()
+    t.use_window("settings")
+    t.resize(SETTINGS_WIDTH, 820)
+    t.click(text: "Pilot's tunnel")
+    t.click(label: "Use Pilot from your phone")
+    assert t.root.remote_way == "relay" && t.root.remote_on
+    t.root.got(Note { kind: "remote_port", text: "8765" })
+    assert (t.root.ways.try_receive() ?? Job {}).action == "relay"
+    t.root.got(Note { kind: "tunnel_name", text: "0123456789abcdef0123456789abcdef" })
+    t.refresh()
+    t.expect_text("Give the address of your tunnel first.")
+    // An address that can't be one is said, and not kept.
+    t.root.relay_draft = "pilot.example.com".copy()
+    t.root.save_relay()
+    assert t.root.remote_relay.len == 0 && t.root.remote_note.starts_with("That isn't a tunnel's address")
+    while t.root.side.try_receive() != None {}
+    t.root.relay_draft = "https://*.example.com ".copy()
+    t.root.save_relay()
+    const kept = side_job(mut t, "setting")
+    assert kept.value == "remote_relay" && kept.text == "https://*.example.com" && (t.root.ways.try_receive() ?? Job {}).action == "relay"
+    const at = "https://0123456789abcdef0123456789abcdef.example.com"
+    const told = (kind: str, text: str) => Note { kind: "tunnel", items: [kind.copy()], text: text.copy() }
+    t.root.got(told("up", at))
+    const up = t.root.ways.try_receive() ?? Job {}
+    assert up.action == "tunnel_up" && up.value == at
+    t.root.got(Note { kind: "remote", text: at.copy() })
+    t.refresh()
+    t.expect_text("Ready at 0123456789abcdef0123456789abcdef.example.com")
+    if dir.len > 0 {
+        t.settle()
+        shot(mut t, dir, "phone-tunnel")
+    }
+    // Cut for a moment: said, and a phone can still be added once it is back.
+    t.root.got(told("down", "The tunnel was cut. Pilot is connecting again."))
+    t.refresh()
+    t.expect_text("The tunnel was cut. Pilot is connecting again.")
+    assert t.root.remote_address == at
+    // Another page out there: closed.
+    t.root.got(told("closed", "What a phone gets isn't Pilot's."))
+    assert t.root.remote_address.len == 0 && (t.root.ways.try_receive() ?? Job {}).action == "tunnel_shut"
+}
+
+test "what a phone asks is done here as if by hand, in the chat it names, and why not is said" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    t.root.publish()
+    const board = t.root.told_phones.lock().newer("", 0) ?? ""
+    assert board.contains("\"chats\":[") && board.contains("\"phase\":")
+    const say = (text: String) => json.parse(text).ok() ?? json.object()
+    assert t.root.phone_act(say("\{\"kind\":\"send\",\"text\":\" \"\}")).is_error()
+    assert t.root.phone_act(say("\{\"kind\":\"send\",\"text\":\"hi\",\"chat\":\"Nowhere\"\}")).is_error()
+    assert t.root.phone_act(say("\{\"kind\":\"format the disk\"\}")).is_error()
+    while t.root.jobs.try_receive() != None {}
+    const other = t.root.chats[t.root.chats.len - 1].name.copy()
+    assert other != t.root.conversation
+    var o = json.object()
+    o.set("kind", json.text("send"))
+    o.set("text", json.text("check the build"))
+    o.set("chat", json.text(other))
+    assert t.root.phone_act(o).is_ok()
+    const j = t.root.jobs.try_receive() ?? Job {}
+    assert j.text == "check the build" && j.channel == other && j.away && j.unattended && j.quiet && !j.chat
+    assert t.root.busy()
+    // One command at a time; and Stop.
+    assert t.root.phone_act(o).is_error()
+    assert t.root.phone_act(say("\{\"kind\":\"stop\"\}")).is_ok() && t.root.stopper.load()
+    // Files alone are a message too; their paths come from the thread that took them.
+    var u = chat_tester()
+    assert u.root.phone_act(say("\{\"kind\":\"send\",\"text\":\"\",\"files\":[\"/tmp/a/IMG.jpg\"]\}")).is_ok()
+    const sent = u.root.jobs.try_receive() ?? Job {}
+    assert sent.files == ["/tmp/a/IMG.jpg".copy()] && sent.text == "Look at this."
+}
+
+test "a phone answers the question it shows, and no other" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    const say = (n: i64, yes: bool) => {
+        var o = json.object()
+        o.set("kind", json.text("answer"))
+        o.set("n", json.int(n))
+        o.set("yes", json.boolean(yes))
+        return o
+    }
+    // Nothing is asked.
+    assert t.root.phone_act(say(0, true)).is_error() && t.root.answers.try_receive() == None
+    t.root.start(Job { text: "email Dana the invoice" })
+    t.root.got(Note { kind: "ask", text: "Send it to Dana?", n: 41 })
+    t.root.publish()
+    const board = t.root.told_phones.lock().newer("", 0) ?? ""
+    assert board.contains("\"asking\":\"Send it to Dana?\"") && board.contains("\"ask\":41")
+    // The one before, one with no number, and one that says neither yes nor no.
+    assert t.root.phone_act(say(40, true)).is_error()
+    var none = json.object()
+    none.set("kind", json.text("answer"))
+    none.set("yes", json.boolean(true))
+    assert t.root.phone_act(none).is_error()
+    none.set("n", json.int(41))
+    none.set("yes", json.text("yes"))
+    assert t.root.phone_act(none).is_error() && t.root.answers.try_receive() == None
+    assert t.root.phone_act(say(41, true)).is_ok() && t.root.answers.try_receive() == Some(Answer { n: 41, yes: true })
+    // Over, it takes no answer; the next question has its own.
+    t.root.got(Note { kind: "answered", text: "yes" })
+    assert t.root.phone_act(say(41, true)).is_error()
+    t.root.got(Note { kind: "ask", text: "Delete the draft?", n: 42 })
+    assert t.root.phone_act(say(41, true)).is_error() && t.root.phone_act(say(42, false)).is_ok()
+    assert t.root.answers.try_receive() == Some(Answer { n: 42, yes: false })
+}
+
+test "an answer to an earlier question is not taken for this one" {
+    const answers = Channel<Answer>.new()
+    const events = Channel<Note>.new()
+    var b = Bridge { voice: Voice {}, events: events, answers: answers, spoken: Atomic.new(false), mode: Atomic.new(SPEAK_NEVER) }
+    // Clicked for the question before, a moment too late.
+    answers.send(Answer { n: 1, yes: true })
+    const asker = spawn(() => {
+        const n = events.receive_blocking() ?? Note { kind: "" }
+        answers.send(Answer { n: n.n - 1, yes: true })
+        answers.send(Answer { n: n.n, yes: false })
+        return n.kind.copy()
+    })
+    assert !b.confirm("Send it?")
+    assert asker.wait() == "ask"
+    // The next question has another number.
+    const second = spawn(() => {
+        while const n = events.receive_blocking() {
+            if n.kind == "ask" {
+                answers.send(Answer { n: n.n, yes: true })
+                return n.n
+            }
+        }
+        return 0
+    })
+    assert b.confirm("Send it now?") && second.wait() > 1000000
+}
+
+test "a phone that watches the screen shows in the menu bar and over the chat, and can be stopped" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    t.root.got(Note { kind: "screen_seen", items: ["Ana’s iPhone".copy()] })
+    t.refresh()
+    t.expect_text("Ana’s iPhone can see this Mac's screen.")
+    if const dir = os.env("PILOT_SHOTS") {
+        t.settle()
+        shot(mut t, dir, "screen-shown")
+    }
+    while t.root.calls.try_receive() != None {}
+    t.click(text: "Stop")
+    var ended = false
+    while const c = t.root.calls.try_receive() {
+        match c {
+            ScreenEnd => ended = true
+            _ => {}
+        }
+    }
+    assert ended && t.root.watching_now.len == 0
+    t.root.got(Note { kind: "screen_seen" })
+    // The switch: off, phones are told no.
+    t.root.flip("remote_screen")
+    assert !t.root.remote_screen
+    var off = false
+    while const c = t.root.calls.try_receive() {
+        match c {
+            Screen(on) => off = !on
+            _ => {}
+        }
+    }
+    assert off
+}
+
+/// What a phone's page sends, as the window gets it.
+fn from_phone(text: str): json.Value {
+    return json.parse(text).ok() ?? panic("not JSON: {text}")
+}
+
+test "a phone edits, asks again, plans and runs a plan, by the message the Mac has" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    while t.root.jobs.try_receive() != None {}
+    const other = t.root.chats[t.root.chats.len - 1].name.copy()
+    // In the place of the message it names, with its files, in its own channel.
+    const entry = "\{\"at\":7,\"said\":\"old words\",\"answer\":\"1. Do it\",\"files\":[\"/tmp/a.pdf\"]\}"
+    assert t.root.phone_act(from_phone("\{\"kind\":\"send\",\"text\":\"new words\",\"chat\":\"{other}\",\"at\":7,\"entry\":{entry},\"plan\":true,\"reply\":\{\"at\":3,\"mine\":false,\"text\":\"Hi\"\}\}")).is_ok()
+    const j = t.root.jobs.try_receive() ?? Job {}
+    assert j.action == "resend" && j.at == 7 && j.text == "new words" && j.channel == other && j.away && j.plan && j.unattended && j.files == ["/tmp/a.pdf".copy()]
+    assert (j.reply ?? history.Quote {}).at_ms == 3
+    t.root.got(Note { kind: "done", text: "Done.", ok: true })
+    // One that is gone, or that a subagent wrote, isn't sent again.
+    assert t.root.phone_act(from_phone("\{\"kind\":\"send\",\"text\":\"x\",\"chat\":\"{other}\",\"at\":8,\"entry\":\{\}\}")).is_error()
+    assert t.root.phone_act(from_phone("\{\"kind\":\"send\",\"text\":\"x\",\"chat\":\"{other}\",\"at\":9,\"entry\":\{\"at\":9,\"from\":\"Mail\",\"answer\":\"y\"\}\}")).is_error()
+    // A yes to a plan is for the plan that waits, not for any words.
+    const run = "\{\"kind\":\"run_plan\",\"chat\":\"{other}\",\"at\":7,\"entry\":{entry}\}"
+    assert t.root.phone_act(from_phone(run)).is_error()
+    t.root.got(Note { kind: "plan", text: "something else" })
+    assert t.root.phone_act(from_phone(run)).is_error()
+    t.root.got(Note { kind: "plan", text: "old words" })
+    assert t.root.phone_act(from_phone(run)).is_ok()
+    const p = t.root.jobs.try_receive() ?? Job {}
+    assert p.text == "old words" && p.approved == "1. Do it" && p.channel == other && t.root.plan_for.len == 0
+}
+
+test "a phone makes, changes and puts away channels, and the window stays where it is" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    while t.root.jobs.try_receive() != None {}
+    const here = t.root.conversation.copy()
+    const other = t.root.chats[t.root.chats.len - 1].name.copy()
+    assert t.root.phone_act(from_phone("\{\"kind\":\"new\",\"text\":\"Taxes\",\"color\":\"#e0a526\",\"icon\":\"🧾\"\}")).is_ok()
+    const made = t.root.jobs.try_receive() ?? Job {}
+    assert made.action == "new_conversation" && made.value == "Taxes" && made.text == "#e0a526" && made.files == ["🧾".copy()] && made.away
+    assert t.root.phone_act(from_phone("\{\"kind\":\"fork\",\"chat\":\"{other}\",\"at\":5\}")).is_ok()
+    const fork = t.root.jobs.try_receive() ?? Job {}
+    assert fork.action == "fork" && fork.at == 5 && fork.channel == other && fork.away
+    assert t.root.phone_act(from_phone("\{\"kind\":\"clear\",\"chat\":\"{other}\"\}")).is_ok()
+    const clear = t.root.jobs.try_receive() ?? Job {}
+    assert clear.action == "clear_conversation" && clear.channel == other && clear.away && t.root.messages.len > 0
+    // Its settings; a model that isn't there is refused, and nothing changes.
+    assert t.root.phone_act(from_phone("\{\"kind\":\"change\",\"chat\":\"{other}\",\"model\":\"local\\tnowhere\"\}")).is_error()
+    assert t.root.jobs.try_receive() == None
+    assert t.root.phone_act(from_phone("\{\"kind\":\"change\",\"chat\":\"{other}\",\"name\":\"Lisbon\",\"color\":\"#19808c\",\"text\":\"Prices in euros.\",\"own_memory\":true\}")).is_ok()
+    var did: List<String> = []
+    while const j = t.root.jobs.try_receive() {
+        did.push("{j.action} {j.value} {j.text}")
+    }
+    assert did == ["paint {other} #19808c".copy(), "set_up {other} Prices in euros.".copy(), "rename {other} Lisbon".copy()]
+    // Main stays; one with tasks says so first; a deleted one comes back while it can.
+    for kind in ["archive", "delete"] {
+        assert t.root.phone_act(from_phone("\{\"kind\":\"{kind}\",\"chat\":\"Main\",\"on\":true\}")).is_error()
+    }
+    t.root.subs = [subagents.Sub { id: 4, chat: other.copy(), state: "working" }]
+    assert (t.root.phone_act(from_phone("\{\"kind\":\"archive\",\"chat\":\"{other}\",\"on\":true\}")) ?? "") == "\"1 task running\""
+    assert t.root.jobs.try_receive() == None
+    assert t.root.phone_act(from_phone("\{\"kind\":\"archive\",\"chat\":\"{other}\",\"on\":true,\"sure\":true\}")).is_ok()
+    assert (t.root.jobs.try_receive() ?? Job {}) == Job { action: "archive", value: other.copy(), on: true }
+    assert t.root.phone_act(from_phone("\{\"kind\":\"undelete\",\"chat\":\"{other}\"\}")).is_error()
+    assert t.root.phone_act(from_phone("\{\"kind\":\"delete\",\"chat\":\"{other}\"\}")).is_ok()
+    assert t.root.phone_act(from_phone("\{\"kind\":\"undelete\",\"chat\":\"{other}\"\}")).is_ok()
+    assert t.root.conversation == here
+}
+
+test "a phone can't switch Auto on, and answers a subagent's question only while it is up" {
+    var t = chat_tester()
+    t.root.remote_on = true
+    assert t.root.phone_act(from_phone("\{\"kind\":\"mode\",\"text\":\"auto\"\}")).is_error() && !t.root.auto_on
+    assert t.root.phone_act(from_phone("\{\"kind\":\"mode\",\"text\":\"plan\"\}")).is_ok() && t.root.plan_first
+    t.root.set_mode("auto")
+    assert t.root.phone_act(from_phone("\{\"kind\":\"mode\",\"text\":\"ask\"\}")).is_ok() && !t.root.auto_on
+    while t.root.board.try_receive() != None {}
+    t.root.subs = [subagents.Sub { id: 4, chat: "Main", state: "asking", asking: "Send it?", ask_n: 12 }]
+    const say = (n: i64) => from_phone("\{\"kind\":\"sub\",\"id\":4,\"what\":\"answer\",\"n\":{n},\"yes\":true\}")
+    assert t.root.phone_act(say(11)).is_error() && t.root.board.try_receive() == None
+    assert t.root.phone_act(say(12)).is_ok()
+    const e = t.root.board.try_receive() ?? SubEvent {}
+    assert e.kind == "answer" && e.id == 4 && e.n == 12 && e.ok
+    assert t.root.phone_act(from_phone("\{\"kind\":\"sub\",\"id\":9,\"what\":\"stop\"\}")).is_error()
+    t.root.publish()
+    const board = t.root.told_phones.lock().newer("", 0) ?? ""
+    for part in ["setup", "facts", "saved", "next", "tasks", "subs"] {
+        assert board.contains("\"{part}\":")
+    }
+    // What came of a schedule goes to the phone that asked; the Mac's own is the Mac's.
+    t.root.got(Note { kind: "side_note", text: "Copied", ok: true })
+    assert t.root.phone_word_n == 0
+    assert t.root.phone_act(from_phone("\{\"kind\":\"schedule\",\"text\":\"blah\",\"chat\":\"Main\"\}")).is_ok()
+    t.root.got(Note { kind: "side_note", text: "Write a time first", ok: false })
+    t.root.publish()
+    assert (t.root.told_phones.lock().newer("", 0) ?? "").contains("\"text\":\"Write a time first\"") && t.root.phone_word_n == 1 && !t.root.phone_word_ok
 }

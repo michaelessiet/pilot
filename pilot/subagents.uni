@@ -17,6 +17,7 @@
 //   and each other without waiting.
 // - **The model serves Pilot first** (`Lane`): a subagent doesn't start a request while one of
 //   Pilot's own is being written, so the voice path keeps its speed.
+import date
 import fs
 import json
 import time
@@ -51,6 +52,8 @@ pub struct Sub {
     pub reply: String = ""
     /// What it asks before a step, while it waits for the answer.
     pub asking: String = ""
+    /// Which question that is (`Answer`).
+    pub ask_n: i64 = 0
     pub started_ms: i64 = 0
     pub ended_ms: i64 = 0
     /// Its conversation: the task first, then what you wrote to it.
@@ -85,6 +88,7 @@ pub struct Sub {
         o.set("steps", st)
         o.set("reply", json.text(self.reply))
         o.set("asking", json.text(self.asking))
+        o.set("ask_n", json.int(self.ask_n))
         o.set("doing", json.text(self.doing))
         o.set("started", json.int(self.started_ms))
         o.set("ended", json.int(self.ended_ms))
@@ -111,7 +115,7 @@ pub fn sub_from(v: json.Value): Sub? {
             entries.push(got)
         }
     }
-    return Sub { id: id, chat: v.get("chat").as_text() ?? "", name: v.get("name").as_text() ?? "", task: v.get("task").as_text() ?? "", reads: v.get("reads").as_bool() ?? false, state: v.get("state").as_text() ?? "done", steps: steps, reply: v.get("reply").as_text() ?? "", asking: v.get("asking").as_text() ?? "", doing: v.get("doing").as_text() ?? "", started_ms: v.get("started").as_int() ?? 0, ended_ms: v.get("ended").as_int() ?? 0, entries: entries }
+    return Sub { id: id, chat: v.get("chat").as_text() ?? "", name: v.get("name").as_text() ?? "", task: v.get("task").as_text() ?? "", reads: v.get("reads").as_bool() ?? false, state: v.get("state").as_text() ?? "done", steps: steps, reply: v.get("reply").as_text() ?? "", asking: v.get("asking").as_text() ?? "", ask_n: v.get("ask_n").as_int() ?? 0, doing: v.get("doing").as_text() ?? "", started_ms: v.get("started").as_int() ?? 0, ended_ms: v.get("ended").as_int() ?? 0, entries: entries }
 }
 
 /// What happens to a subagent, from its thread, the worker or the window: `new` (in `chat`,
@@ -126,6 +130,25 @@ pub struct SubEvent {
     pub chat: String = ""
     pub ok: bool = true
     pub items: List<String> = []
+    /// For `ask`, which question it is, and for `answer`, which it answers.
+    pub n: i64 = 0
+}
+
+/// A yes or no to question `n`. It has the question's number, so that a click or a tap meant
+/// for one question, from the Mac or from a phone that is a moment behind, is never taken for
+/// an answer to the next.
+pub struct Answer {
+    pub n: i64
+    pub yes: bool
+}
+
+/// A number for a question: no two have the same, those of an earlier start of Pilot included.
+pub fn question_number(last: Atomic<i64>): i64 {
+    const now = date.unix_ms()
+    if last.load() < now {
+        last.store(now)
+    }
+    return last.fetch_add(1) + 1
 }
 
 /// Every subagent, kept in a file (`subagents.json`) or, with no file, in memory.
@@ -244,6 +267,7 @@ pub struct Board {
             "ask" => {
                 s.state = "asking"
                 s.asking = ev.text.copy()
+                s.ask_n = ev.n
             }
             "answered" => {
                 s.state = "working"
@@ -589,10 +613,12 @@ pub struct Lane implements Brain {
 pub struct Asker implements Person {
     pub id: i64
     pub events: Channel<SubEvent>
-    pub answers: Channel<bool>
+    pub answers: Channel<Answer>
     pub stop: Atomic<bool>
     /// What it said last, for its answer.
     pub said: Mutex<String> = Mutex.new(String.new())
+    /// The number of its last question.
+    pub asked: Atomic<i64> = Atomic.new(0)
     /// The longest it waits for an answer, in milliseconds; no answer is a no.
     pub most_wait_ms: i64 = 600000
 
@@ -603,7 +629,7 @@ pub struct Asker implements Person {
     }
 
     @blocking
-    pub fn say_part(mut self, part: str) {
+    pub fn say_part(mut self, text: str, part: str) {
         self.events.send(SubEvent { id: self.id, kind: "saying", text: part.copy() })
     }
 
@@ -614,11 +640,16 @@ pub struct Asker implements Person {
 
     @blocking
     pub fn confirm(mut self, question: str): bool {
-        while self.answers.try_receive() != None {}
-        self.events.send(SubEvent { id: self.id, kind: "ask", text: question.copy() })
+        const n = question_number(self.asked)
+        self.events.send(SubEvent { id: self.id, kind: "ask", text: question.copy(), n: n })
         var waited = 0
         while waited < self.most_wait_ms && !self.stop.load() {
-            if const yes = self.answers.try_receive() {
+            if const a = self.answers.try_receive() {
+                if a.n != n {
+                    // An answer to a question that is over.
+                    continue
+                }
+                const yes = a.yes
                 self.events.send(SubEvent { id: self.id, kind: "answered", ok: yes })
                 return yes
             }
@@ -754,7 +785,7 @@ test "a subagent works through its task on its own thread, and its result comes 
     const inbox = Channel<String>.new()
     const stop = Atomic.new(false)
     const said = Mutex.new(String.new())
-    const answers = Channel<bool>.new()
+    const answers = Channel<Answer>.new()
     const sub = Sub { id: 7, chat: "Main", name: "Open a new draft", task: "Open a new draft in Mail" }
     const tt = t.copy()
     var worker = spawn(() => sub_on_desk(sub.copy(), inbox, events, tt.copy(), stop, said, answers))
@@ -781,7 +812,7 @@ test "a subagent works through its task on its own thread, and its result comes 
 
 /// A subagent on the made-up desktop, with a scripted model, for the test above.
 @blocking
-fn sub_on_desk(sub: Sub, inbox: Channel<String>, events: Channel<SubEvent>, t: Turns, stop: Atomic<bool>, said: Mutex<String>, answers: Channel<bool>) {
+fn sub_on_desk(sub: Sub, inbox: Channel<String>, events: Channel<SubEvent>, t: Turns, stop: Atomic<bool>, said: Mutex<String>, answers: Channel<Answer>) {
     var a = Agent { desktop: Box.new(Steady { inner: Box.new(Desk {}), turns: t.copy(), id: sub.id, events: events, stop: stop }), brain: Box.new(Lane { inner: Box.new(Script { plans: ["open \"Mail\"\nkey cmd+n\nsay \"The draft is open.\"\ndone\n"] }), turns: t.copy(), pilot: false }), person: Box.new(Asker { id: sub.id, events: events, answers: answers, stop: stop, said: said }) }
     a.settings.use_macros = false
     a.settings.settle_ms = 0

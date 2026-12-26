@@ -1,297 +1,1075 @@
-// Pilot from your phone: a small page served on your own network that sends Pilot a command,
-// shows what it is doing and what it said, and stops it. Off until you switch it on in
-// Settings › Remote. The page's address carries a key made on this Mac, and nothing is
-// served without it; the connection is plain HTTP, so it is for a network you trust.
-// Questions Pilot asks before it sends, deletes or pays are still answered on the Mac: the
-// phone shows that one is waiting, and can't say yes.
+// Pilot from your phone, at home or away: a chat page this Mac serves, reached through a
+// tunnel Pilot opens itself (`pilot/relay.uni`) or Tailscale (`pilot/tunnel.uni`), for the phones you let in (`pilot/devices.uni`). Off until
+// you switch it on in Settings › Phone.
+//
+// The page is files (assets/web) that anyone who has the address may read, and nothing else.
+// Everything said through it is sealed end to end between the phone's browser and this file,
+// under keys exchanged by the QR code, so neither the tunnel nor what sits between sees any of
+// it, even were the https connection opened on the way:
+//
+//   POST /pair/1, /pair/2    a phone lets itself in with the code on the Mac's screen
+//   POST /visit              the page opened: keys for this visit
+//   POST /back/1, /back/2    a phone whose browser forgot its key, by cookie and passkey
+//   POST /say                a sealed message; its answer is sealed too
+//
+// A message is JSON (`do` says what it asks), and the bytes of a file after it. What Pilot is
+// doing is kept as named parts (`Board`), each with a number that goes up when it changes; the
+// page asks for what is newer than what it has, and the answer waits until there is something
+// (`watch`). What changes something in Pilot goes to the window, which does it as if it had
+// been done there (`act`).
+//
+// One thread (`keep_door`) has the keys and the devices and answers one message at a time;
+// waiting ones cost it nothing. The server runs with the window's other streams, and only
+// passes requests on and answers back.
 
+@experimental import assets
 import crypto
 import encoding
-import file
-import fs
 import http
 import json
-import process
+import pilot.devices.{Door, Opened, Refused}
+import pilot.attach
+import pilot.inbox
+import pilot.inbox.{Inbox}
+import pilot.phone
+import pilot.view
+import pilot.view.{Pace, Piece, Watcher}
 
-/// What the page shows: what Pilot is doing, the chat, its last messages (each a line of
-/// JSON, `history.Entry`'s), and what is waiting for an answer on the Mac.
-pub struct Shown {
-    pub phase: String = "Ready"
-    pub chat: String = ""
-    pub doing: String = ""
-    pub reply: String = ""
-    pub asking: String = ""
-    pub messages: List<String> = []
+extern fn pr_owner_kind(): i32
+extern fn pr_owner_ask(reason: *u8): i32
+extern fn pr_owner_answer(): i32
+extern fn pr_owner_done()
+
+/// The largest request: a piece of a file, sealed, with its name.
+const MOST_BODY: i64 = 1100000
+/// The largest thing said before anyone is let in.
+const MOST_OPEN: i64 = 16384
+/// How long `watch` waits for news. Less than any relay on the way gives up after.
+const WATCH_MS: i64 = 25000
+/// How much of a file goes out in one answer.
+const PIECE: i64 = 1000000
+/// How long making a small picture of a file may take.
+const LOOK_MS: i64 = 30000
+/// How long the window may take over what a phone asked of it.
+const ACT_MS: i64 = 8000
+/// What isn't a sealed message, by address and in all, in a minute; more waits.
+const TRIES: i64 = 30
+const TRIES_ALL: i64 = 240
+
+/// What the page shows, in named parts of JSON, each with the number it changed at.
+pub struct Board {
+    parts: Map<String, String> = Map<String, String>.new()
+    at: Map<String, i64> = Map<String, i64>.new()
+    n: i64 = 0
+    /// This board's own name: its numbers mean nothing on the one after a restart.
+    boot: String = encoding.hex(crypto.random_bytes(6))
+
+    /// Puts up a part; whether it is new.
+    pub fn put(mut self, name: str, own text: String): bool {
+        if const was = self.parts.get(name) {
+            if was == text {
+                return false
+            }
+        }
+        self.n += 1
+        self.parts[name.copy()] = text
+        self.at[name.copy()] = self.n
+        return true
+    }
+
+    /// The parts newer than `since` on board `boot`, as JSON: `{"boot": …, "n": …, "parts":
+    /// {name: …}}`; None when there is nothing newer. All of them for another board's number.
+    pub fn newer(self, boot: str, after: i64): String? {
+        const since = if boot == self.boot { after } else { 0 }
+        if self.n <= since {
+            return None
+        }
+        var out = "\{\"boot\":\"{self.boot}\",\"n\":{self.n},\"parts\":\{".copy()
+        var first = true
+        for name, text in self.parts {
+            if (self.at.get(name) ?? 0) > since {
+                out.push("{if first { "" } else { "," }}{json.text(name).to_json()}:{text}")
+                first = false
+            }
+        }
+        out.push("\}\}")
+        return Some(out)
+    }
 }
 
-/// What the page asked for: `send` (a command, in `text`) or `stop`.
-pub struct Asked {
+/// Something for `keep_door`.
+pub enum Call {
+    /// A request from the web, and where its answer goes.
+    Web(req: http.Request, back: Channel<http.Response>)
+    /// The board changed.
+    News
+    /// The window did what ticket `n` asked: `ok`, or why not.
+    Did(n: i64, ok: bool, text: String)
+    /// A small picture of a file, for ticket `n`, or why there is none.
+    Made(n: i64, ok: bool, text: String, data: List<u8>)
+    /// A piece of the screen's video; and that the video ended by itself, and why.
+    Shown(p: Piece)
+    ShownOver(why: String)
+    /// Whether phones may see the screen; and that those who do now shouldn't any more.
+    Screen(on: bool)
+    ScreenEnd
+    /// Where the page is reached now; empty when remote access is off.
+    Site(address: String)
+    /// The same, through the tunnel, where a browser can keep one line open for all it says.
+    Tunnel(address: String)
+    /// Someone pressed Add a Phone; the code is taken down.
+    Add
+    Hide
+    Remove(id: String)
+    Rename(id: String, name: String)
+}
+
+/// Something `keep_door` tells the window.
+pub struct Told {
+    /// `devices` (lines), `code` (its picture's text, until when in `at`; empty when it is
+    /// down), `added` (a phone's name), `screen_seen` (the names of
+    /// the phones that see the screen now), `note` (what went wrong), `asking` (macOS is asking
+    /// for Touch ID), or `act`: do `text` for device `who`, and answer with ticket `at`.
     pub kind: String
     pub text: String = ""
+    pub who: String = ""
+    pub items: List<String> = []
+    pub at: i64 = 0
 }
 
-/// A new key for the page's address.
-pub fn new_key(): String {
-    return encoding.hex(crypto.random_bytes(12))
+/// A message to be answered later: a `watch`, or what the window is doing.
+struct Waiting {
+    m: Opened
+    back: Channel<http.Response>
+    boot: String = ""
+    since: i64 = 0
+    ticket: i64 = 0
+    /// Whether it waits for the screen's next pieces.
+    look: bool = false
+    until_ms: i64 = 0
 }
 
-/// This Mac's address on the network, for the page's link; `localhost` when it has none.
+/// Something a phone asked for lately, by the phone and the name it gave it: so that asking
+/// again, when the answer was lost on the way, doesn't do it twice.
+struct Asked {
+    who: String
+    ticket: i64
+    over: bool = false
+    ok: bool = false
+    text: String = ""
+}
+
+/// How often someone who isn't in yet may try.
+struct Tries {
+    from_ms: i64 = 0
+    all: i64 = 0
+    by: Map<String, i64> = Map<String, i64>.new()
+
+    fn allow(mut self, who: str, now: i64): bool {
+        if now - self.from_ms > 60000 {
+            self.from_ms = now
+            self.all = 0
+            self.by.clear()
+        }
+        self.all += 1
+        self.by.get_or_insert(who.copy(), 0) += 1
+        return self.all <= TRIES_ALL && (self.by.get(who) ?? 0) <= TRIES
+    }
+}
+
+// ---- The page's files.
+
+fn file(status: i64, data: Result<List<u8>>, kind: str): http.Response {
+    var r = http.bytes(status, data ?? [], content_type: kind)
+    r.set_header("cache-control", "no-cache")
+    return r
+}
+
+/// What a browser may do on the page: run its own script and nothing else, load nothing from
+/// elsewhere, and be put in nobody's frame.
+const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src blob:; frame-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
+
+/// A page Pilot wrote (Preview): it runs with an origin of its own, so without the phone's
+/// keys, and can reach nothing, not even this page.
+const PREVIEW_POLICY = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+
+fn guarded(own r: http.Response): http.Response {
+    var out = r
+    out.set_header("content-security-policy", POLICY)
+    out.set_header("x-content-type-options", "nosniff")
+    out.set_header("referrer-policy", "no-referrer")
+    out.set_header("cross-origin-opener-policy", "same-origin")
+    out.set_header("cross-origin-resource-policy", "same-origin")
+    out.set_header("permissions-policy", "geolocation=(), microphone=(), payment=(), usb=()")
+    return out
+}
+
+/// Every file of the page.
+pub const FILES: [str; 12] = ["/", "/app.css", "/app.js", "/link.js", "/files.js", "/screen.js", "/words.js", "/panels.js", "/more.js", "/preview", "/manifest.webmanifest", "/icon.png"]
+
+/// What a browser gets for `path`.
 @blocking
-pub fn address(): String {
-    for port in ["en0", "en1"] {
-        if const o = process.command("ipconfig", ["getifaddr", port]).timeout_ms(3000).output_blocking().ok() {
-            const a = o.text().trim().copy()
-            if a.len > 0 {
-                return a
-            }
-        }
+pub fn served(path: str): http.Response {
+    var r = guarded(page(path) ?? http.text(404, "Not found"))
+    if path == "/preview" {
+        r.set_header("content-security-policy", PREVIEW_POLICY)
     }
-    return "localhost".copy()
+    return r
 }
 
-pub fn link(host: str, port: i64, key: str): String {
-    return "http://{host}:{port}/{key}/"
-}
-
-fn state_json(s: Shown): json.Value {
-    var o = json.object()
-    o.set("phase", json.text(s.phase))
-    o.set("chat", json.text(s.chat))
-    o.set("doing", json.text(s.doing))
-    o.set("reply", json.text(s.reply))
-    o.set("asking", json.text(s.asking))
-    var m = json.array()
-    for line in s.messages {
-        if const v = json.parse(line).ok() {
-            m.push(v)
-        }
-    }
-    o.set("messages", m)
-    return o
-}
-
-/// The phases, as Pilot names them (`menubar.phase_label`), in which it is doing nothing: the
-/// page's button sends a command then, and stops Pilot otherwise. The page's script lists them.
-pub const IDLE_PHASES = ["Ready", "Done", "Didn't work"]
-
-/// Answers one request: the page at `/<key>/`, what Pilot is doing at `/<key>/state`, and a
-/// command or a stop posted to `/<key>/send` and `/<key>/stop`. Anything without the key
-/// gets nothing.
-pub fn answer(req: http.Request, key: str, shown: Mutex<Shown>, asked: Channel<Asked>): http.Response {
-    const parts = req.path().split("/").to_list()
-    // "/key/what": an empty part first.
-    if parts.len < 2 || key.len == 0 || !crypto.equal(parts[1].bytes().to_list(), key.bytes().to_list()) {
-        return http.text(404, "Not found")
-    }
-    const what = if parts.len > 2 { parts[2].copy() } else { String.new() }
-    if req.method == "GET" && what.len == 0 {
-        var r = http.html(200, PAGE)
-        r.set_header("cache-control", "no-store")
-        return r
-    }
-    if req.method == "GET" && what == "state" {
-        var r = http.json(200, state_json(shown.lock().copy()))
-        r.set_header("cache-control", "no-store")
-        return r
-    }
-    if req.method == "POST" && what == "send" {
-        const text = (req.json().ok()?.get("text").as_text() ?? "").trim().copy()
-        if text.len == 0 || text.len > 4000 {
-            return http.text(400, "Nothing to send")
-        }
-        asked.send(Asked { kind: "send", text: text })
-        return http.text(200, "ok")
-    }
-    if req.method == "POST" && what == "stop" {
-        asked.send(Asked { kind: "stop" })
-        return http.text(200, "ok")
-    }
-    return http.text(404, "Not found")
-}
-
-/// Serves the page until `server` is stopped.
+/// The page and what it is made of; None for any other path.
 @blocking
-pub fn serve(server: http.Server, key: str, shown: Mutex<Shown>, asked: Channel<Asked>) {
-    const k = key.copy()
-    _ = server.run_blocking((req) => answer(req, k, shown, asked))
+fn page(path: str): http.Response? {
+    const js = "text/javascript; charset=utf-8"
+    return match path {
+        "/" => Some(file(200, assets.read("web/index.html"), "text/html; charset=utf-8"))
+        "/app.css" => Some(file(200, assets.read("web/app.css"), "text/css; charset=utf-8"))
+        "/app.js" => Some(file(200, assets.read("web/app.js"), js))
+        "/link.js" => Some(file(200, assets.read("web/link.js"), js))
+        "/files.js" => Some(file(200, assets.read("web/files.js"), js))
+        "/screen.js" => Some(file(200, assets.read("web/screen.js"), js))
+        "/words.js" => Some(file(200, assets.read("web/words.js"), js))
+        "/panels.js" => Some(file(200, assets.read("web/panels.js"), js))
+        "/more.js" => Some(file(200, assets.read("web/more.js"), js))
+        "/preview" => Some(file(200, assets.read("web/preview.html"), "text/html; charset=utf-8"))
+        "/manifest.webmanifest" => Some(file(200, assets.read("web/manifest.webmanifest"), "application/manifest+json"))
+        "/icon.png" => Some(file(200, assets.read("web/icon.png"), "image/png"))
+        _ => None
+    }
 }
 
-/// Starts listening on `port` (0 for any free one).
+// ---- The server, among the window's streams.
+
+/// Listens on this Mac alone, on `port` or one of the next few when it is taken.
 pub fn listen(port: i64): Result<http.Server> {
-    return http.listen(port, config: http.Config { max_body: 65536, max_connections: 16 })
+    var last = error("no port")
+    for k in 0..8 {
+        match http.listen(if port == 0 { 0 } else { port + k }, config: http.Config { max_body: MOST_BODY, max_connections: 200, handler_timeout_ms: 40000, body_timeout_ms: 120000 }, host: "127.0.0.1") {
+            Ok(s) => return s
+            Err(e) => last = e.copy()
+        }
+    }
+    return last
 }
 
-const PAGE = """
-<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Pilot</title>
-<style>
-:root \{ color-scheme: light dark; --bg:#f5f5f7; --card:#fff; --fg:#1d1d1f; --mute:#6e6e73; --acc:#c8643f; --line:#d2d2d7 \}
-@media (prefers-color-scheme: dark) \{ :root \{ --bg:#161618; --card:#232326; --fg:#f2f2f4; --mute:#9a9aa1; --line:#3a3a3f \} \}
-* \{ box-sizing: border-box \}
-body \{ margin:0; font:16px/1.45 -apple-system, system-ui, sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100dvh \}
-header \{ padding:14px 16px 10px; display:flex; align-items:center; gap:10px; border-bottom:1px solid var(--line) \}
-.orb \{ width:14px; height:14px; border-radius:50%; background:var(--acc) \}
-.busy .orb \{ animation:pulse 1s infinite alternate \}
-@keyframes pulse \{ to \{ opacity:.35 \} \}
-h1 \{ font-size:17px; margin:0; flex:1 \}
-#phase \{ color:var(--mute); font-size:13px \}
-main \{ flex:1; overflow:auto; padding:14px 14px 4px; display:flex; flex-direction:column; gap:10px \}
-.you \{ align-self:flex-end; background:var(--acc); color:#fff; padding:8px 12px; border-radius:16px; max-width:85% \}
-.pilot \{ align-self:flex-start; background:var(--card); padding:8px 12px; border-radius:16px; max-width:92%; white-space:pre-wrap; overflow-wrap:anywhere \}
-.bad \{ border:1px solid #e5484d \}
-.note \{ color:var(--mute); font-size:13px; align-self:center; text-align:center \}
-.ask \{ border:1px solid #f5a524; background:var(--card); padding:10px 12px; border-radius:14px; white-space:pre-wrap \}
-form \{ display:flex; gap:8px; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); border-top:1px solid var(--line) \}
-input \{ flex:1; font:inherit; padding:10px 14px; border-radius:20px; border:1px solid var(--line); background:var(--card); color:var(--fg) \}
-button \{ font:inherit; border:0; border-radius:20px; padding:10px 16px; background:var(--acc); color:#fff \}
-button.stop \{ background:#e5484d \}
-</style></head>
-<body>
-<header><div class="orb"></div><h1 id="chat">Pilot</h1><span id="phase">Ready</span></header>
-<main id="log"></main>
-<form id="f"><input id="t" placeholder="Message Pilot" autocomplete="off" enterkeyhint="send"><button id="go">Send</button></form>
-<script>
-const log = document.getElementById('log'), t = document.getElementById('t'), go = document.getElementById('go');
-let last = '', busy = false;
-function el(cls, text) \{ const d = document.createElement('div'); d.className = cls; d.textContent = text; return d; \}
-async function load() \{
-  try \{
-    const s = await (await fetch('state', \{cache: 'no-store'\})).json();
-    busy = !["Ready", "Done", "Didn't work"].includes(s.phase);
-    document.body.className = busy ? 'busy' : '';
-    document.getElementById('chat').textContent = s.chat && s.chat !== 'Main' ? s.chat : 'Pilot';
-    document.getElementById('phase').textContent = s.phase;
-    go.textContent = busy ? 'Stop' : 'Send'; go.className = busy ? 'stop' : '';
-    const shape = JSON.stringify(s);
-    if (shape === last) return;
-    last = shape;
-    log.textContent = '';
-    for (const m of s.messages) \{
-      if (m.said) log.appendChild(el('you', m.said));
-      log.appendChild(el('pilot' + (m.ok === false ? ' bad' : ''), m.answer || 'Done.'));
-    \}
-    if (busy && s.doing) log.appendChild(el('you', s.doing));
-    if (busy && s.reply) log.appendChild(el('pilot', s.reply));
-    if (s.asking) log.appendChild(el('ask', s.asking + '\\n\\nAnswer this on your Mac.'));
-    if (!s.messages.length && !busy) log.appendChild(el('note', 'Send Pilot something to do on your Mac.'));
-    log.scrollTop = log.scrollHeight;
-  \} catch (e) \{ document.getElementById('phase').textContent = 'Not reachable'; \}
-\}
-document.getElementById('f').addEventListener('submit', async (e) => \{
-  e.preventDefault();
-  if (busy) \{ await fetch('stop', \{method: 'POST'\}); \}
-  else if (t.value.trim()) \{ await fetch('send', \{method: 'POST', headers: \{'content-type': 'application/json'\}, body: JSON.stringify(\{text: t.value\})\}); t.value = ''; \}
-  load();
-\});
-load(); setInterval(load, 1500);
-</script>
-</body></html>
-"""
-
-fn request(method: str, target: str, body: str = ""): http.Request {
-    return http.Request { method: method.copy(), target: target.copy(), body: body.bytes().to_list() }
+/// Passes every request to `keep_door`, and its answers back, until it is cancelled.
+pub async fn serve(server: http.Server, calls: Channel<Call>): Result<void> {
+    return await server.run((req) => pass(req, calls))
 }
 
-test "the page is served only with its key, and takes a command and a stop" {
-    const shown = Mutex.new(Shown { phase: "Working", chat: "Trip", doing: "find flights", messages: ["\{\"said\": \"hi\", \"answer\": \"Hello.\", \"ok\": true\}".copy(), "not json".copy()] })
-    const asked = Channel<Asked>.new()
-    const key = new_key()
-    assert key.len == 24 && new_key() != key
-    assert answer(request("GET", "/"), key, shown, asked).status == 404
-    assert answer(request("GET", "/wrong/state"), key, shown, asked).status == 404
-    assert answer(request("GET", "//state"), "", shown, asked).status == 404
-    const page = answer(request("GET", "/{key}/"), key, shown, asked)
-    assert page.status == 200 && page.text().contains("Message Pilot")
-    const state = answer(request("GET", "/{key}/state?x=1"), key, shown, asked)
-    assert state.status == 200
-    const v = json.parse(state.text()).ok() ?? return
-    assert v.get("phase").as_text() == Some("Working".copy()) && v.items_of("messages").len == 1
-    assert answer(request("POST", "/{key}/send", "\{\"text\": \" open mail \"\}"), key, shown, asked).status == 200
-    assert answer(request("POST", "/{key}/send", "\{\"text\": \"\"\}"), key, shown, asked).status == 400
-    assert answer(request("POST", "/{key}/stop"), key, shown, asked).status == 200
-    assert answer(request("POST", "/{key}/answer"), key, shown, asked).status == 404
-    const first = asked.try_receive() ?? return
-    assert first.kind == "send" && first.text == "open mail"
-    assert (asked.try_receive() ?? return).kind == "stop"
-    assert link("10.0.0.5", 8765, "abc") == "http://10.0.0.5:8765/abc/"
+async fn pass(req: http.Request, calls: Channel<Call>): http.Response {
+    const back = Channel<http.Response>.new()
+    calls.send(Call.Web(req, back))
+    match await back.receive_timeout(38000) {
+        Ok(got) => if const r = got { return r.copy() }
+        Err(_) => {}
+    }
+    return guarded(http.text(503, "Pilot is busy"))
 }
 
-/// The page's `<script>`, as it is served.
-fn page_script(page: str): String {
-    const open = page.find("<script>") ?? return String.new()
-    const rest = page[open + 8..page.len]
-    const close = rest.find("</script>") ?? return String.new()
-    return rest[0..close].copy()
-}
+// ---- Who has the keys.
 
-/// The line of the first `'…'` or `"…"` string in `js` that runs over a line end, which
-/// JavaScript doesn't allow (a `\n` written in the page's uni text becomes a real line end);
-/// None when there is none. Template literals and comments are passed over.
-fn broken_string(js: str): i64? {
-    const b = js.bytes().to_list()
-    var i = 0
-    var line = 1
-    while i < b.len {
-        const c = b[i]
-        if c == 10 {
-            line += 1
-        } else if c == 47 && i + 1 < b.len && b[i + 1] == 47 {
-            while i < b.len && b[i] != 10 {
-                i += 1
-            }
-            continue
-        } else if c == 47 && i + 1 < b.len && b[i + 1] == 42 {
-            i += 2
-            while i + 1 < b.len && !(b[i] == 42 && b[i + 1] == 47) {
-                if b[i] == 10 {
-                    line += 1
+struct Keeper {
+    door: Door
+    board: Mutex<Board>
+    tries: Tries = Tries {}
+    waiting: List<Waiting> = []
+    tickets: i64 = 0
+    /// Until when Touch ID's prompt is up; 0 when it isn't.
+    owner_until: i64 = 0
+    asked: List<Asked> = []
+    /// Where the chats are kept; empty when they aren't.
+    chats: String = ""
+    /// Where the pictures of the screen Pilot took are kept.
+    screens: String = ""
+    inbox: Inbox = Inbox {}
+    /// Whether phones may see the screen, who does, how much the video may take, and what the
+    /// thread that has it (`show_screen`) is told: a flag to stop at.
+    screen: bool = true
+    watchers: List<Watcher> = []
+    pace: Pace = Pace {}
+    views: Channel<Atomic<bool>> = Channel<Atomic<bool>>.new()
+    stop_view: Atomic<bool>? = None
+    /// Asks for small pictures of files (`make_small`).
+    looks: Channel<Look> = Channel<Look>.new()
+
+    fn sealed(self, m: Opened, status: str, data: str, own blob: List<u8> = []): http.Response {
+        // The JSON's length, the JSON, and the bytes after it.
+        const head = "\{\"status\":{json.text(status).to_json()},\"data\":{if data.len > 0 { data } else { "null" }}\}".bytes().to_list()
+        var out: List<u8> = []
+        const n = head.len
+        out.push(((n >> 24) & 255) as u8)
+        out.push(((n >> 16) & 255) as u8)
+        out.push(((n >> 8) & 255) as u8)
+        out.push((n & 255) as u8)
+        out.extend(head)
+        out.extend(blob)
+        // Not 401, at which a phone says it again: this was done.
+        const box = self.door.give(m.visit, m.n, out) ?? return refused(over())
+        return guarded(uncached(http.bytes(200, box)))
+    }
+
+    /// The page is reached somewhere else now, or nowhere.
+    fn move_to(mut self, address: str, line: bool, tell: fn(Told)) {
+        self.end_view("This Mac can't be reached that way any more.", tell)
+        self.door.site.origin = address.copy()
+        self.door.site.host = host_of(address)
+        self.door.site.line = line
+        self.door.close()
+        tell(Told { kind: "code" })
+    }
+
+    /// Answers a request, now or (true) later.
+    @blocking
+    fn web(mut self, req: http.Request, back: Channel<http.Response>, now: i64, tell: fn(Told)): bool {
+        const path = req.path()
+        if req.method == "GET" || req.method == "HEAD" {
+            back.send(served(path))
+            return false
+        }
+        if self.door.site.origin.len == 0 || req.method != "POST" {
+            back.send(guarded(http.text(404, "Not found")))
+            return false
+        }
+        // Another site's page can't send here: a browser says where a request comes from.
+        const from = req.header("origin") ?? ""
+        if from.len > 0 && from != self.door.site.origin {
+            back.send(refused(Refused { status: 403, why: "Not from this page." }))
+            return false
+        }
+        const who = (req.header("x-forwarded-for") ?? "here").split(",").to_list()
+        const caller = who[who.len - 1].trim().copy()
+        if path == "/say" {
+            match self.door.take(req.body, now) {
+                Ok(m) => return self.say(m, back, now, tell)
+                Err(e) => {
+                    // A wrong message counts as a try; an ended visit doesn't.
+                    const slow = e.status != 401 && !self.tries.allow(caller, now)
+                    back.send(refused(if slow { too_many() } else { e }))
                 }
-                i += 1
             }
-            i += 1
-        } else if c == 39 || c == 34 || c == 96 {
-            i += 1
-            while i < b.len && b[i] != c {
-                if b[i] == 92 {
-                    i += 1
-                } else if b[i] == 10 {
-                    if c != 96 {
-                        return Some(line)
+            return false
+        }
+        const v = if req.body.len <= MOST_OPEN { req.json().ok() ?? json.object() } else { json.object() }
+        // A phone that is in names itself, by a name nobody else knows: strangers who use up
+        // the tries don't keep it out.
+        const known = path == "/visit" && self.door.knows(v.get("device").as_text() ?? "")
+        if req.body.len > MOST_OPEN || (!known && !self.tries.allow(caller, now)) {
+            back.send(refused(too_many()))
+            return false
+        }
+        const cookie = req.cookie(COOKIE) ?? ""
+        match path {
+            "/pair/1" => back.send(answered(self.door.pair_start(v, now)))
+            "/pair/2" => {
+                match self.door.pair_finish(v, now) {
+                    Ok(done) => {
+                        var r = uncached(http.json(200, done.0))
+                        keep_cookie(mut r, done.1)
+                        back.send(guarded(r))
+                        tell(Told { kind: "code" })
+                        tell(Told { kind: "devices", items: self.door.lines() })
+                        tell(Told { kind: "added", text: self.door.devices[self.door.devices.len - 1].name.copy() })
                     }
-                    line += 1
+                    Err(e) => {
+                        tell(Told { kind: "note", text: e.why.copy() })
+                        back.send(refused(e))
+                    }
                 }
-                i += 1
+            }
+            "/visit" => back.send(answered(self.door.visit(v, now)))
+            "/back/1" => back.send(answered(self.door.back(cookie, now)))
+            "/back/2" => {
+                const done = self.door.back_signed(cookie, v, now)
+                var r = answered(done.copy())
+                if done.is_ok() {
+                    // A cookie lives 400 days at most: this phone's starts again.
+                    keep_cookie(mut r, cookie)
+                }
+                back.send(r)
+            }
+            _ => back.send(guarded(http.text(404, "Not found")))
+        }
+        return false
+    }
+
+    /// A message from a phone that is in.
+    @blocking
+    fn say(mut self, m: Opened, back: Channel<http.Response>, now: i64, tell: fn(Told)): bool {
+        const (v, blob) = split(m.data)
+        const what = v.get("do").as_text() ?? ""
+        match what {
+            "watch" => {
+                const since = v.get("since").as_int() ?? 0
+                const boot = v.get("boot").as_text() ?? ""
+                if const news = self.board.lock().newer(boot, since) {
+                    back.send(self.sealed(m, "ok", news))
+                    return false
+                }
+                self.waiting.push(Waiting { m: Opened { device: m.device.copy(), visit: m.visit.copy(), n: m.n }, back: back, boot: boot, since: since, until_ms: now + WATCH_MS })
+                return true
+            }
+            "messages" => {
+                match phone.messages(self.chats, v.get("chat").as_text() ?? "", v.get("before").as_int() ?? 0, screens: self.screens) {
+                    Ok(text) => back.send(self.sealed(m, "ok", text))
+                    Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                }
+            }
+            "put" => {
+                // A piece of a file. How much of it is here is the answer: the phone goes on
+                // from there.
+                match self.inbox.put(m.device, v.get("id").as_text() ?? "", v.get("name").as_text() ?? "", v.get("size").as_int() ?? -1, v.get("at").as_int() ?? -1, blob, now) {
+                    Ok(got) => back.send(self.sealed(m, "ok", "{got}"))
+                    Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                }
+            }
+            "drop" => {
+                self.inbox.drop_file(m.device, v.get("id").as_text() ?? "")
+                back.send(self.sealed(m, "ok", ""))
+            }
+            "file" => {
+                // A file that went with a message: a piece of it, or a small picture of it.
+                match phone.file_of(self.chats, v.get("chat").as_text() ?? "", v.get("at").as_int() ?? 0, v.get("k").as_int() ?? -1) {
+                    Ok(path) => {
+                        if v.get("small").as_bool() ?? false {
+                            // Read elsewhere: a large picture takes a moment, and others wait here.
+                            self.tickets += 1
+                            const n = self.tickets
+                            self.waiting.push(Waiting { m: Opened { device: m.device.copy(), visit: m.visit.copy(), n: m.n }, back: back, ticket: n, until_ms: now + LOOK_MS })
+                            self.looks.send(Look { n: n, path: path.copy() })
+                            return true
+                        }
+                        match phone.piece(path, v.get("from").as_int() ?? 0, PIECE) {
+                            Ok((head, data)) => back.send(self.sealed(m, "ok", head, blob: data))
+                            Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                        }
+                    }
+                    Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                }
+            }
+            "search" => back.send(self.sealed(m, "ok", phone.search(self.chats, v.get("q").as_text() ?? "")))
+            "markdown" => {
+                match phone.markdown(self.chats, v.get("chat").as_text() ?? "", v.get("offset").as_int() ?? 0) {
+                    Ok(text) => back.send(self.sealed(m, "ok", json.text(text).to_json()))
+                    Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                }
+            }
+            "path" => {
+                // What `@~/Doc` may become: the files of its folder, as the Mac's box offers.
+                const typed = v.get("typed").as_text() ?? ""
+                const found = if typed.starts_with("/") || typed.starts_with("~") { attach.options(typed, [], [], most: 7) } else { [] }
+                back.send(self.sealed(m, "ok", phone.words_json(found).to_json()))
+            }
+            "shot" => {
+                match phone.shot(self.screens, v.get("at").as_int() ?? -1, v.get("k").as_int() ?? -1, v.get("large").as_bool() ?? false) {
+                    Ok(data) => back.send(self.sealed(m, "ok", "null", blob: data))
+                    Err(e) => back.send(self.sealed(m, "error", json.text(e.message).to_json()))
+                }
+            }
+            "look" => {
+                if !self.screen {
+                    back.send(self.sealed(m, "error", "\"Showing the screen is switched off on your Mac (Settings › Phone).\""))
+                    return false
+                }
+                self.look(v, m, back, now, tell)
+                return true
+            }
+            "look-away" => {
+                back.send(self.sealed(m, "ok", ""))
+                self.unwatch((w) => w.visit == m.visit, tell)
+                return false
+            }
+            "now" => back.send(self.sealed(m, "ok", "{now}"))
+            "leave" => {
+                // This phone shows itself out.
+                back.send(self.sealed(m, "ok", ""))
+                self.door.remove(m.device)
+                tell(Told { kind: "devices", items: self.door.lines() })
+                return false
+            }
+            "act" => {
+                const who = "{m.device} {v.get("key").as_text() ?? "{encoding.hex(m.visit)} {m.n}"}"
+                for a in self.asked {
+                    if a.who == who {
+                        if a.over {
+                            back.send(self.sealed(m, if a.ok { "ok" } else { "error" }, a.text))
+                            return false
+                        }
+                        self.waiting.push(Waiting { m: Opened { device: m.device.copy(), visit: m.visit.copy(), n: m.n }, back: back, ticket: a.ticket, until_ms: now + ACT_MS })
+                        return true
+                    }
+                }
+                self.tickets += 1
+                self.asked.push(Asked { who: who, ticket: self.tickets })
+                while self.asked.len > 60 {
+                    _ = self.asked.remove(0)
+                }
+                self.waiting.push(Waiting { m: Opened { device: m.device.copy(), visit: m.visit.copy(), n: m.n }, back: back, ticket: self.tickets, until_ms: now + ACT_MS })
+                var ask = v.copy()
+                const files = self.inbox.take(m.device, ids_of(v))
+                if const e = files.err() {
+                    self.did(self.tickets, false, e.message)
+                    return true
+                }
+                // The window gets paths, and only those of what this phone sent.
+                var paths = json.array()
+                for p in files.ok() ?? [] {
+                    paths.push(json.text(p))
+                }
+                ask.set("files", paths)
+                // A message it names, as the Mac has it and not as the phone says.
+                const at = v.get("at").as_int() ?? 0
+                const named = if at > 0 { phone.entry_at(self.chats, v.get("chat").as_text() ?? "", at) } else { None }
+                ask.set("entry", if const e = named { e.to_json() } else { json.object() })
+                tell(Told { kind: "act", text: ask.to_json(), who: self.name_of(m.device), at: self.tickets })
+                return true
+            }
+            _ => back.send(self.sealed(m, "error", "\"This page is newer than Pilot on your Mac.\""))
+        }
+        return false
+    }
+
+    fn name_of(self, id: str): String {
+        for d in self.door.devices {
+            if d.id == id {
+                return d.name.copy()
             }
         }
-        i += 1
+        return "Phone".copy()
     }
-    return None
+
+    // ---- Watching the screen.
+
+    /// A phone asks for the screen's next pieces: what waits for it, or what comes next. The
+    /// first ask has it watch, and starts the video when nobody did.
+    fn look(mut self, v: json.Value, m: Opened, back: Channel<http.Response>, now: i64, tell: fn(Told)) {
+        var k = -1
+        for i, w in self.watchers {
+            if w.visit == m.visit {
+                k = i
+            }
+        }
+        if k < 0 {
+            k = self.watchers.len
+            self.watchers.push(Watcher { visit: m.visit.copy(), device: m.device.copy() })
+            self.say_watching(tell)
+            if self.stop_view == None {
+                const stop = Atomic.new(false)
+                self.stop_view = Some(stop)
+                self.pace = Pace {}
+                self.views.send(stop)
+            } else {
+                view.again(true, 0)
+            }
+        }
+        if v.get("again").as_bool() ?? false {
+            // An answer was lost on the way: from a whole picture on.
+            self.watchers[k].queue.clear()
+            self.watchers[k].fresh = true
+            view.again(true, 0)
+        }
+        self.watchers[k].asked_ms = now
+        self.waiting.push(Waiting { m: Opened { device: m.device.copy(), visit: m.visit.copy(), n: m.n }, back: back, look: true, until_ms: now + WATCH_MS })
+        self.hand_out()
+    }
+
+    /// Gives each ask that waits what there is for its watcher.
+    fn hand_out(mut self) {
+        for i in 0..self.watchers.len {
+            if self.watchers[i].queue.len == 0 {
+                continue
+            }
+            for j, w in self.waiting {
+                if w.look && w.m.visit == self.watchers[i].visit {
+                    w.back.send(self.sealed(w.m, "ok", "{self.watchers[i].answers}", blob: view.packed(self.watchers[i].queue)))
+                    self.watchers[i].answers += 1
+                    self.watchers[i].queue.clear()
+                    _ = self.waiting.remove(j)
+                    break
+                }
+            }
+        }
+    }
+
+    /// A piece of the video, for everyone who watches.
+    fn shown(mut self, p: Piece, now: i64) {
+        var behind = false
+        for i in 0..self.watchers.len {
+            if !self.watchers[i].take(p, now) {
+                behind = true
+            }
+        }
+        if behind {
+            view.again(true, self.pace.slower(now))
+        } else {
+            const more = self.pace.well(now)
+            if more > 0 {
+                view.again(false, more)
+            }
+        }
+        self.hand_out()
+    }
+
+    /// Those `which` says no longer watch; the video stops with the last.
+    fn unwatch(mut self, which: fn(Watcher): bool, tell: fn(Told)) {
+        const had = self.watchers.len
+        self.watchers.retain((w) => !which(w))
+        if self.watchers.len == had {
+            return
+        }
+        self.say_watching(tell)
+        if self.watchers.len == 0 {
+            if const stop = self.stop_view {
+                stop.store(true)
+            }
+            self.stop_view = None
+        }
+    }
+
+    /// Ends the watching for everyone, and says why to those who wait.
+    fn end_view(mut self, why: str, tell: fn(Told)) {
+        var left: List<Waiting> = []
+        for w in self.waiting {
+            if w.look {
+                w.back.send(self.sealed(w.m, "error", json.text(why).to_json()))
+            } else {
+                left.push(w.copy())
+            }
+        }
+        self.waiting = left
+        self.unwatch((_) => true, tell)
+    }
+
+    fn say_watching(self, tell: fn(Told)) {
+        var names: List<String> = []
+        for w in self.watchers {
+            const n = self.name_of(w.device)
+            if !names.contains(n.copy()) {
+                names.push(n)
+            }
+        }
+        tell(Told { kind: "screen_seen", items: names })
+    }
+
+    /// Answers those that waited: news for a `watch`, and nothing new when its time is up.
+    fn tend(mut self, now: i64, tell: fn(Told)) {
+        // Who stopped asking, or whose visit is over, no longer watches.
+        if self.watchers.len > 0 {
+            var gone: List<List<u8>> = []
+            for w in self.watchers {
+                if now - w.asked_ms > view.GONE_MS && !self.waits_to_look(w.visit) || !self.door.visiting(w.visit) {
+                    gone.push(w.visit.copy())
+                }
+            }
+            if gone.len > 0 {
+                self.unwatch((w) => gone.contains(w.visit.copy()), tell)
+            }
+        }
+        var left: List<Waiting> = []
+        for w in self.waiting {
+            if !self.door.visiting(w.m.visit) {
+                w.back.send(refused(if w.ticket == 0 { Refused { status: 401, why: "Open the page again." } } else { over() }))
+                continue
+            }
+            if w.ticket == 0 && !w.look {
+                if const news = self.board.lock().newer(w.boot, w.since) {
+                    w.back.send(self.sealed(w.m, "ok", news))
+                    continue
+                }
+            }
+            if now >= w.until_ms {
+                w.back.send(if w.ticket == 0 { self.sealed(w.m, "ok", "") } else { self.sealed(w.m, "error", "\"Pilot didn't answer. Look at the chat before you try again.\"") })
+                continue
+            }
+            left.push(w.copy())
+        }
+        self.waiting = left
+    }
+
+    fn waits_to_look(self, visit: [u8]): bool {
+        for w in self.waiting {
+            if w.look && w.m.visit == visit.copy() {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn did(mut self, ticket: i64, ok: bool, text: str, blob: List<u8> = []) {
+        const data = if ok { text.copy() } else { json.text(text).to_json() }
+        for i in 0..self.asked.len {
+            if self.asked[i].ticket == ticket {
+                self.asked[i].over = true
+                self.asked[i].ok = ok
+                self.asked[i].text = data.copy()
+            }
+        }
+        var left: List<Waiting> = []
+        for w in self.waiting {
+            if w.ticket == ticket {
+                w.back.send(self.sealed(w.m, if ok { "ok" } else { "error" }, data, blob: blob.copy()))
+            } else {
+                left.push(w.copy())
+            }
+        }
+        self.waiting = left
+    }
+
+    /// The code, for whom the Mac recognized.
+    fn show_code(mut self, now: i64, tell: fn(Told)) {
+        const text = self.door.show_code(now)
+        tell(Told { kind: "code", text: text, at: self.door.code_until(now) })
+    }
+
+    /// Looks whether Touch ID's prompt was answered: the code for a yes that came in time and
+    /// while the page is still reached.
+    fn owner(mut self, said: bool?, now: i64, tell: fn(Told)) {
+        if said == None && now < self.owner_until {
+            return
+        }
+        self.owner_until = 0
+        owner_done()
+        if said == Some(true) && self.door.site.origin.len > 0 {
+            self.show_code(now, tell)
+        } else {
+            tell(Told { kind: "code" })
+            tell(Told { kind: "note", text: "Not added: this Mac didn't recognize you." })
+        }
+    }
+
+    /// How long until one of those that wait has waited long enough.
+    fn patience(self, now: i64): i64 {
+        // While Touch ID's prompt is up, its answer is looked for often.
+        var least: i64 = if self.owner_until > 0 { 60 } else if self.watchers.len > 0 { 1000 } else { 60000 }
+        for w in self.waiting {
+            if w.until_ms - now < least {
+                least = w.until_ms - now
+            }
+        }
+        return if least < 1 { 1 } else { least }
+    }
 }
 
-/// Parses `path` as a script with JavaScriptCore, through osascript; it throws on a syntax
-/// error, so osascript fails.
-const JS_PARSE = "function run(argv) \{ ObjC.import('Foundation'); new Function($.NSString.stringWithContentsOfFileEncodingError(argv[0], 4, null).js); return 'parsed'; \}"
+/// A small picture wanted of a file, for ticket `n`.
+struct Look {
+    n: i64
+    path: String
+}
 
-test "the page's script parses as JavaScript" {
-    const page = answer(request("GET", "/k/"), "k", Mutex.new(Shown {}), Channel<Asked>.new()).text()
-    const js = page_script(page)
-    assert js.contains("setInterval(load")
-    for p in IDLE_PHASES {
-        assert js.contains("\"{p}\"")
+/// Makes the small pictures, in a thread of its own: a large picture takes a moment, and
+/// whoever else asks something of Pilot shouldn't wait for it.
+@blocking
+fn make_small(looks: Channel<Look>, calls: Channel<Call>) {
+    while const l = looks.receive_blocking() {
+        const made = attach.small_picture(l.path)
+        if calls.is_closed() {
+            return
+        }
+        calls.send(if const e = made.err() { Call.Made(l.n, false, e.message.copy(), []) } else { Call.Made(l.n, true, "null", made.ok() ?? []) })
     }
-    assert broken_string(js) == None
-    assert broken_string("const a = 'one\\ntwo';") == None && broken_string("let x = 1;\nconst a = 'one\n';") == Some(2)
-    // And a JavaScript parser where there is one: JavaScriptCore on a Mac, Node elsewhere.
-    const dir = file.temp_dir("pilot-remote") ?? return
-    const f = "{dir}/page.js"
-    assert fs.write_text(f, js).is_ok()
-    if fs.exists("/usr/bin/osascript") {
-        const o = process.command("/usr/bin/osascript", ["-l", "JavaScript", "-e", JS_PARSE, f]).timeout_ms(30000).output_blocking().ok() ?? return
-        assert o.status.is_success() && o.text().contains("parsed")
-    } else if const o = process.command("node", ["--check", f]).timeout_ms(30000).output_blocking().ok() {
-        assert o.status.is_success()
+}
+
+/// Has the screen's video while someone watches, in a thread of its own.
+@blocking
+fn show_screen(views: Channel<Atomic<bool>>, calls: Channel<Call>) {
+    while const stop = views.receive_blocking() {
+        const give = (p: Piece) => {
+            if !calls.is_closed() {
+                calls.send(Call.Shown(p.copy()))
+            }
+        }
+        const why = view.run(stop, give)
+        if !calls.is_closed() && !stop.load() {
+            calls.send(Call.ShownOver(why))
+        }
     }
-    _ = fs.remove(f)
+}
+
+/// The files a message goes with, as the phone names them.
+fn ids_of(v: json.Value): List<String> {
+    var out: List<String> = []
+    for one in v.items_of("files") {
+        if out.len < 12 {
+            out.push(one.as_text() ?? "")
+        }
+    }
+    return out
+}
+
+/// The page's cookie. The prefix has a browser keep it to this host and to https.
+const COOKIE = "__Host-pilot"
+
+fn keep_cookie(mut r: http.Response, value: str) {
+    r.set_cookie(COOKIE, value, max_age: 34560000, secure: true, same_site: "Strict")
+}
+
+fn uncached(own r: http.Response): http.Response {
+    var out = r
+    out.set_header("cache-control", "no-store")
+    return out
+}
+
+fn refused(e: Refused): http.Response {
+    return guarded(uncached(http.text(e.status, e.why)))
+}
+
+fn too_many(): Refused {
+    return Refused { status: 429, why: "Too many tries. Wait a minute." }
+}
+
+fn over(): Refused {
+    return Refused { status: 410, why: "Pilot didn't answer. Look at the chat before you try again." }
+}
+
+fn answered(own r: Result<json.Value, Refused>): http.Response {
+    match r {
+        Ok(v) => return guarded(uncached(http.json(200, v)))
+        Err(e) => return refused(e)
+    }
+}
+
+/// A message's JSON and the bytes after it.
+fn split(data: [u8]): (json.Value, List<u8>) {
+    if data.len < 4 {
+        return (json.object(), [])
+    }
+    const n = ((data[0] as i64) << 24) | ((data[1] as i64) << 16) | ((data[2] as i64) << 8) | (data[3] as i64)
+    if n > data.len - 4 {
+        return (json.object(), [])
+    }
+    const v = json.parse(String.from_utf8_lossy(data[4..4 + n])).ok() ?? json.object()
+    return (v, data[4 + n..data.len].copy())
+}
+
+/// How this Mac can check its owner: 1 by Touch ID, 2 by the password, 0 not at all.
+pub fn owner_check(): i64 {
+    unsafe {
+        return pr_owner_kind() as i64
+    }
+}
+
+/// How long Touch ID's prompt stays up.
+const OWNER_MS: i64 = 120000
+
+/// Has macOS ask for Touch ID (`owner_check`); false when it can't. It answers later
+/// (`owner_said`): the thread that asks has others to answer meanwhile.
+fn ask_owner(): bool {
+    const why = "let a phone control this Mac through Pilot".to_c()
+    unsafe {
+        return pr_owner_ask(why.ptr) == 1
+    }
+}
+
+/// Whether the prompt that is up was answered: yes or no; None while it waits.
+fn owner_said(): bool? {
+    unsafe {
+        const a = pr_owner_answer()
+        return if a == -2 { None } else { Some(a == 1) }
+    }
+}
+
+fn owner_done() {
+    unsafe {
+        pr_owner_done()
+    }
+}
+
+/// The name of an address: `mac.ts.net` for `https://mac.ts.net:8443`.
+pub fn host_of(address: str): String {
+    var h = address.copy()
+    if const i = h.find("://") {
+        h = h[i + 3..h.len].copy()
+    }
+    if const i = h.find("/") {
+        h = h[0..i].copy()
+    }
+    if const i = h.find(":") {
+        h = h[0..i].copy()
+    }
+    return h
+}
+
+/// Has the keys and the devices, and answers, until `calls` is closed. What phones send is kept
+/// in `files`. `made_up_owner` says yes
+/// in Touch ID's place, for tests and the page's own server (tests/page_server.uni).
+@blocking
+pub fn keep_door(own door: Door, board: Mutex<Board>, calls: Channel<Call>, tell: fn(Told), clock: fn(): i64, chats: str = "", files: str = "", screens: str = "", made_up_owner: bool = false) {
+    var k = Keeper { door: door, board: board, chats: chats.copy(), screens: screens.copy(), inbox: inbox.open_inbox(files) }
+    // There from the start: one started only when it is needed could wait long for a thread.
+    const looks = k.looks
+    spawn(() => make_small(looks, calls)).detach()
+    defer looks.close()
+    const views = k.views
+    spawn(() => show_screen(views, calls)).detach()
+    defer views.close()
+    tell(Told { kind: "devices", items: k.door.lines() })
+    while true {
+        const next = calls.receive_timeout_blocking(k.patience(clock()))
+        const now = clock()
+        match next {
+            Ok(got) => {
+                const call = got ?? return
+                match call {
+                    Web(req, back) => _ = k.web(req, back, now, tell)
+                    News => {}
+                    Did(n, ok, text) => k.did(n, ok, text)
+                    Made(n, ok, text, data) => k.did(n, ok, text, blob: data.copy())
+                    Shown(p) => k.shown(p, now)
+                    ShownOver(why) => {
+                        if k.stop_view != None && why.len > 0 {
+                            k.end_view(why, tell)
+                        }
+                    }
+                    Screen(on) => {
+                        k.screen = on
+                        if !on {
+                            k.end_view("Showing the screen was switched off on your Mac.", tell)
+                        }
+                    }
+                    ScreenEnd => k.end_view("Someone at your Mac stopped showing the screen.", tell)
+                    Site(address) => k.move_to(address, false, tell)
+                    Tunnel(address) => k.move_to(address, true, tell)
+                    Add => {
+                        if k.door.site.origin.len == 0 {
+                            tell(Told { kind: "note", text: "Switch it on first." })
+                        } else if made_up_owner {
+                            k.show_code(now, tell)
+                        } else if ask_owner() {
+                            k.owner_until = now + OWNER_MS
+                            tell(Told { kind: "asking" })
+                        } else {
+                            tell(Told { kind: "note", text: "This Mac can't check that it's you: it has no Touch ID and no password. Set a password in System Settings › Users & Groups first." })
+                        }
+                    }
+                    Hide => {
+                        k.door.hide_code()
+                        tell(Told { kind: "code" })
+                    }
+                    Remove(id) => {
+                        k.door.remove(id)
+                        tell(Told { kind: "devices", items: k.door.lines() })
+                    }
+                    Rename(id, name) => {
+                        k.door.rename(id, name)
+                        tell(Told { kind: "devices", items: k.door.lines() })
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        if k.owner_until > 0 {
+            k.owner(owner_said(), now, tell)
+        }
+        k.tend(now, tell)
+    }
+}
+
+/// A keeper with nobody let in, at a made-up address.
+fn test_keeper(): Keeper {
+    var d = Door {}
+    d.site.origin = "https://mac.example.ts.net".copy()
+    d.site.host = host_of(d.site.origin)
+    return Keeper { door: d, board: Mutex.new(Board {}) }
+}
+
+/// What the keeper answers to a request, and its status.
+@blocking
+fn test_ask(mut k: Keeper, method: str, target: str, body: str = "", headers: [(String, String)] = [], now: i64 = 1000): (i64, String) {
+    var req = http.Request { method: method.copy(), target: target.copy(), body: body.bytes().to_list() }
+    for h in headers {
+        req.headers[h.0.copy()] = h.1.copy()
+    }
+    const back = Channel<http.Response>.new()
+    _ = k.web(req, back, now, (_) => {})
+    const r = back.receive_timeout_blocking(1000).ok() ?? None
+    const got = r ?? return (0, String.new())
+    return (got.status, got.header("content-security-policy") ?? "")
+}
+
+test "a stranger gets the page's own files, and nothing else" {
+    var k = test_keeper()
+    for path in ["/", "/app.js", "/files.js", "/screen.js", "/link.js", "/words.js", "/more.js", "/panels.js", "/app.css", "/icon.png", "/manifest.webmanifest"] {
+        const (status, policy) = test_ask(mut k, "GET", path)
+        assert status == 200 && policy.contains("script-src 'self'") && policy.contains("frame-ancestors 'none'")
+    }
+    for path in ["/devices.json", "/web/app.js", "/../uni.toml", "/say", "/chats"] {
+        assert test_ask(mut k, "GET", path).0 == 404
+    }
+    assert test_ask(mut k, "PUT", "/say").0 == 404 && test_ask(mut k, "POST", "/other").0 == 404
+    // No message opens without keys, and no key is given without the code.
+    assert test_ask(mut k, "POST", "/say", body: "\{\"do\":\"act\"\}").0 == 400
+    assert test_ask(mut k, "POST", "/say", body: "0123456789012345678901234567890123456789012345").0 == 401
+    assert test_ask(mut k, "POST", "/visit", body: "\{\}").0 == 403
+    assert test_ask(mut k, "POST", "/pair/1", body: "\{\}").0 == 410 && test_ask(mut k, "POST", "/pair/2", body: "nonsense").0 == 410
+    assert test_ask(mut k, "POST", "/back/1").0 == 404
+    // From another site's page, or while it is off.
+    assert test_ask(mut k, "POST", "/visit", body: "\{\}", headers: [("origin".copy(), "https://evil.example".copy())]).0 == 403
+    k.door.site.origin = String.new()
+    assert test_ask(mut k, "POST", "/pair/1", body: "\{\}").0 == 404
+}
+
+test "strangers run out of tries, each and together, and get them back" {
+    var k = test_keeper()
+    const from = (who: String) => [("x-forwarded-for".copy(), who.copy())]
+    var last: i64 = 0
+    for _ in 0..TRIES {
+        last = test_ask(mut k, "POST", "/visit", body: "\{\}", headers: from("1.2.3.4".copy())).0
+    }
+    assert last == 403
+    assert test_ask(mut k, "POST", "/visit", body: "\{\}", headers: from("1.2.3.4".copy())).0 == 429
+    // What the caller says of itself comes before what the way in adds.
+    assert test_ask(mut k, "POST", "/visit", body: "\{\}", headers: from("9.9.9.9, 1.2.3.4".copy())).0 == 429
+    assert test_ask(mut k, "POST", "/visit", body: "\{\}", headers: from("5.6.7.8".copy())).0 == 403
+    for i in 0..TRIES_ALL {
+        last = test_ask(mut k, "POST", "/visit", body: "\{\}", headers: from("10.0.0.{i}".copy())).0
+    }
+    assert last == 429
+    assert test_ask(mut k, "POST", "/visit", body: "\{\}", headers: from("1.2.3.4".copy()), now: 70000).0 == 403
+}
+
+test "the board gives what is newer, and all of it after a restart" {
+    var b = Board {}
+    assert b.newer(b.boot, 0) == None
+    assert b.put("live", "1") && !b.put("live", "1") && b.put("chats", "[]")
+    const all = json.parse(b.newer("", 0) ?? "").ok() ?? json.object()
+    assert all.get("n").as_int() == Some(2) && all.get("parts").get("live").as_int() == Some(1)
+    assert b.newer(b.boot, 2) == None && b.newer("another", 2) != None
+    assert b.put("live", "3")
+    const news = b.newer(b.boot, 2) ?? ""
+    assert news.contains("\"live\":3") && !news.contains("chats")
+}
+
+test "a message is its JSON and the bytes after it" {
+    const (v, rest) = split([0, 0, 0, 8, 123, 34, 97, 34, 58, 32, 49, 125, 7, 8])
+    assert v.get("a").as_int() == Some(1) && rest == [7, 8]
+    assert split([0, 0, 0, 9, 123]).1.len == 0 && split([255, 255, 255, 255, 1]).1.len == 0 && split([]).1.len == 0
+    assert host_of("https://mac.ts.net:8443") == "mac.ts.net" && host_of("https://a.example/x") == "a.example"
+}
+
+test "the code shows only once the Mac recognized its owner, in time" {
+    var k = test_keeper()
+    const codes = Channel<String>.new()
+    const tell = (t: Told) => {
+        if t.kind == "code" {
+            codes.send(t.text.copy())
+        }
+    }
+    const next = () => codes.receive_timeout_blocking(0).ok() ?? None
+    k.owner_until = 5000
+    k.owner(None, 1000, tell)
+    assert next() == None && k.owner_until == 5000
+    k.owner(Some(false), 1000, tell)
+    assert next() == Some(String.new()) && k.owner_until == 0 && k.door.code_until(1000) == 0
+    k.owner_until = 5000
+    k.owner(None, 5000, tell)
+    assert next() == Some(String.new()) && k.door.code_until(5000) == 0
+    k.owner_until = 5000
+    k.owner(Some(true), 1000, tell)
+    assert (next() ?? "").contains("/#pair=") && k.door.code_until(1000) > 1000
+    // Switched off while the prompt was up: a yes comes too late.
+    k.door.hide_code()
+    k.door.site.origin = String.new()
+    k.owner_until = 5000
+    k.owner(Some(true), 1000, tell)
+    assert next() == Some(String.new()) && k.door.code_until(1000) == 0
 }

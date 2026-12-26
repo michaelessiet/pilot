@@ -1,7 +1,9 @@
 #!/bin/sh
-# Builds Pilot.app for release and its disk image, Pilot.dmg, signed with one identity that stays
-# the same from build to build:
-#   scripts/release              Pilot.app and Pilot.dmg in the project folder
+# Builds Pilot.app for release, signed with one identity that stays the same from build to build,
+# and its disk image, Pilot.dmg:
+#   scripts/release              Pilot.app and Pilot.dmg in the project folder, for this Mac
+#   scripts/release --public     the ones to publish: see "To publish" below
+#   scripts/release --try        the same, from a commit that isn't on main yet, to test and not to publish
 #   UNI=path/to/uni scripts/release   with another uni compiler than the pinned one
 #
 # macOS keeps Accessibility and Screen Recording for an app by its signature's designated
@@ -20,9 +22,31 @@
 #
 # The hardened runtime stays off: Pilot loads sherpa-onnx, downloaded on first use, which it
 # would refuse, and a development certificate can't be notarized anyway.
+#
+# To publish (docs/releasing.md has the steps around it), --public first checks that the project
+# is what is on GitHub's main, that forks can fetch the uni commit it is built with, and that the
+# version is the same in both places. The build then opens on macOS 26 and later (PILOT_MACOS
+# changes that) rather than only on the version of the Mac that built it. It is signed with:
+#   PILOT_SIGN                   if you give one
+#   a Developer ID Application   when the keychain has exactly one. With the hardened runtime, the
+#                                exceptions in assets/pilot.entitlements, and notarized by Apple:
+#                                PILOT_NOTARY names the profile kept in the keychain by
+#                                `xcrun notarytool store-credentials`
+#   "Pilot Local Signing"        otherwise; macOS then stops the first opening on other Macs
+# It never takes an Apple Development certificate, whose name shows its owner's to everyone who
+# downloads the app.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 local_name="Pilot Local Signing"
+public=0
+trying=0
+case "${1:-}" in
+    "") ;;
+    --public) public=1 ;;
+    --try) public=1; trying=1 ;;
+    *) echo "scripts/release: unknown option $1; it takes --public, --try or nothing" >&2; exit 2 ;;
+esac
+die() { echo "scripts/release: $*" >&2; exit 1; }
 
 identities() {
     security find-identity -v -p codesigning | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(.*\)"$/\1/p'
@@ -51,13 +75,27 @@ EOF
         -out "$tmp/cert.p12" -passout "pass:$pass" 2> /dev/null \
         || openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$local_name" \
             -out "$tmp/cert.p12" -passout "pass:$pass"
-    security import "$tmp/cert.p12" -k "$HOME/Library/Keychains/login.keychain-db" -P "$pass" -T /usr/bin/codesign
+    security import "$tmp/cert.p12" -k "$HOME/Library/Keychains/login.keychain-db" -P "$pass" -T /usr/bin/codesign >&2
     echo "scripts/release: made \"$local_name\" in the login keychain" >&2
+}
+
+local_identity() {
+    # Asked for by name, not among the valid identities: `find-identity -v` leaves out a
+    # self-signed certificate nobody has marked as trusted, and each build would make another.
+    security find-certificate -c "$local_name" "$HOME/Library/Keychains/login.keychain-db" > /dev/null 2>&1 || make_local
+    echo "$local_name"
 }
 
 pick() {
     if [ -n "${PILOT_SIGN:-}" ]; then
         echo "$PILOT_SIGN"
+        return
+    fi
+    if [ "$public" = 1 ]; then
+        ids=$(identities | grep '^Developer ID Application: ' || true)
+        [ -n "$ids" ] || { local_identity; return; }
+        [ "$(echo "$ids" | wc -l)" -eq 1 ] || die "more than one Developer ID; give one as PILOT_SIGN"
+        echo "$ids"
         return
     fi
     if [ -s "$root/.pilot-sign" ]; then
@@ -74,17 +112,84 @@ pick() {
         echo "$dev" | sed 's/^/  /' >&2
         exit 1
     fi
-    # Asked for by name, not among the valid identities: `find-identity -v` leaves out a
-    # self-signed certificate nobody has marked as trusted, and each build would make another.
-    security find-certificate -c "$local_name" "$HOME/Library/Keychains/login.keychain-db" > /dev/null 2>&1 || make_local
-    echo "$local_name"
+    local_identity
 }
 
-id=$(pick)
-echo "scripts/release: signing with \"$id\"" >&2
+# What must hold before a build goes to other people.
+check_public() {
+    version=$(sed -n 's/^pub const VERSION = "\(.*\)"$/\1/p' pilot/update.uni)
+    [ -n "$version" ] && [ "$(sed -n 's/^version = "\(.*\)"$/\1/p' uni.toml)" = "$version" ] \
+        || die "the version in uni.toml isn't the one in pilot/update.uni ($version)"
+    [ -s "docs/releases/$version.md" ] || die "docs/releases/$version.md, the release's notes, is missing"
+    [ -z "$(git status --porcelain)" ] || die "there are uncommitted changes"
+    [ "$trying" = 0 ] || return 0
+    git fetch --quiet origin main
+    [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "this isn't the commit on origin/main"
+    rev=$(tr -d ' \n' < uni.rev)
+    # GitHub compares the pin with uni-lang's main: the same, or main is ahead of it.
+    curl -fsS "https://api.github.com/repos/michaelessiet/uni-lang/compare/$rev...main" \
+        | grep -qE '"status": *"(ahead|identical)"' || die "uni.rev ($rev) isn't on uni-lang's main"
+}
+
 cd "$root"
+[ "$public" = 0 ] || check_public
+id=$(pick)
+# A SHA-1 gives way to its name, which the next checks read.
+name=$(security find-identity -p codesigning | sed -n "s/^ *[0-9]*) $id \"\(.*\)\".*/\1/p" | head -n 1)
+[ -z "$name" ] || id=$name
+case "$public $id" in "1 Apple Development: "*) die "that certificate shows its owner's name; use another to publish" ;; esac
+apple=0
+case "$public $id" in
+    "1 Developer ID Application: "*)
+        apple=1
+        [ -n "${PILOT_NOTARY:-}" ] || die "give notarytool's keychain profile as PILOT_NOTARY" ;;
+esac
+echo "scripts/release: signing with \"$id\"" >&2
 rm -rf Pilot.app Pilot.dmg
-# The hardened runtime is off through `uni.toml` ([app.macos] hardened_runtime = false).
-"${UNI:-$root/scripts/uni}" build --release --app --dmg --sign "$id" .
+[ "$public" = 0 ] || export MACOSX_DEPLOYMENT_TARGET="${PILOT_MACOS:-26.0}"
+# Signed here and not by uni, because the licences go in first.
+"${UNI:-$root/scripts/uni}" build --release --app .
+mkdir -p Pilot.app/Contents/Resources/Licences
+cp LICENSE licences/in-the-app.txt Pilot.app/Contents/Resources/Licences/
+[ "$public" = 0 ] || plutil -replace LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" Pilot.app/Contents/Info.plist
+# The voice kit holds GPL code and is each person's own download (THIRD_PARTY.md).
+kit=$(find Pilot.app -name '*.dylib' -o -name '*.onnx' -o -iname '*espeak*' -o -iname '*sherpa*')
+[ -z "$kit" ] || die "the app has parts of the voice kit in it: $kit"
+# Nor should it tell where it was built, which names a person.
+if [ "$public" = 1 ] && grep -qF "$HOME/" Pilot.app/Contents/MacOS/Pilot; then
+    die "the app's executable has $HOME in it"
+fi
+if [ "$apple" = 1 ]; then
+    codesign --force --timestamp --options runtime --entitlements assets/pilot.entitlements --sign "$id" Pilot.app
+else
+    codesign --force --timestamp --sign "$id" Pilot.app
+fi
 codesign --verify --strict Pilot.app
 codesign -d -r- Pilot.app 2>&1 | sed -n 's/^designated => /scripts\/release: designated requirement: /p' >&2
+
+# The disk image: the app, and a link to drag it to.
+stage=$(mktemp -d)
+ditto Pilot.app "$stage/Pilot.app"
+ln -s /Applications "$stage/Applications"
+# hdiutil fails now and then while the system indexes the new volume; a later try works.
+for try in 1 2 3; do
+    hdiutil create -quiet -volname Pilot -srcfolder "$stage" -ov -format UDZO Pilot.dmg && break
+    [ "$try" -lt 3 ] || die "hdiutil couldn't make Pilot.dmg"
+    sleep 2
+done
+rm -rf "$stage"
+# Signed only when Apple also notarizes it. macOS checks a downloaded disk image that is signed, and
+# stops one that isn't notarized before anyone sees the app; an unsigned one opens, and only the app
+# is stopped.
+if [ "$apple" = 1 ]; then
+    codesign --force --timestamp --sign "$id" Pilot.dmg
+    xcrun notarytool submit Pilot.dmg --keychain-profile "$PILOT_NOTARY" --wait
+    # notarytool can end well when Apple said no; then there is no ticket, and this fails.
+    xcrun stapler staple Pilot.dmg
+    spctl --assess --type open --context context:primary-signature --verbose Pilot.dmg
+fi
+if [ "$public" = 1 ]; then
+    echo "scripts/release: Pilot $version, for macOS $MACOSX_DEPLOYMENT_TARGET and later" >&2
+    shasum -a 256 Pilot.dmg
+    [ "$trying" = 0 ] || echo "scripts/release: a trial build, from $(git rev-parse --short HEAD): not to publish" >&2
+fi
