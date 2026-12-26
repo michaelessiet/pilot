@@ -125,9 +125,10 @@ One finger on the phone's page:
 
 | Finger | What it does | Also |
 |---|---|---|
-| Right on a message | Replies to it | A Reply button, for a keyboard or a screen reader |
-| Right or left across the top bar | The channel before, or the next | Tap its name for the list |
-| Down on the list of channels | Puts it away | Tap outside it |
+| Right on a message | Replies to it | Reply, under it |
+| Right or left across the top bar | The channel before, or the next | The list of channels |
+| Left on the list of channels | Puts it away | Tap outside it |
+| Down on a sheet | Puts it away | Its ×, or tap outside it |
 | Down on the messages while typing | Puts the keyboard away | |
 
 A channel can be changed while Pilot works. What it is doing, and what it asks, stays in the channel
