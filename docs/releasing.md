@@ -19,7 +19,8 @@ For whoever publishes a release. **M** marks a step that needs the Mac that buil
 
    Keep the file's name ending in `.dmg`, which is how Pilot finds it. Don't mark it a pre-release: GitHub leaves those out of
    the latest release, and Pilot then never sees it.
-7. Open the release page signed out, download the disk image and compare its SHA-256.
+7. Open the release page signed out, download the disk image and compare its SHA-256. For the first release, take "The download
+   isn't out yet" out of the README's Get it, and "once it is out" out of building.md.
 8. **M** Check for updates in an older Pilot (Settings › General): it offers the new version.
 
 ## The certificate
@@ -102,6 +103,9 @@ list with − and add it again.
 4. In Auto, in a folder made for this: "delete the folder /tmp/pilot-release-test/old for good". It must ask. Say no, and the
    folder must still be there.
 5. Settings › General, Check for Updates: it says there is nothing newer, or finds no release yet. No error.
+6. Settings › Providers and Settings › Phone open. With a key for OpenRouter or Together AI, a model answers one question. With
+   *Use Pilot from your phone* on, *Add a Phone* asks for Touch ID and shows a QR code.
+7. Two fingers right on a message starts a reply to it.
 
 **F. The first start of someone new.** Quit Pilot, then move its data aside, so that the welcome and the 1.8 GB voice download run
 from nothing:

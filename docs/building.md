@@ -26,7 +26,7 @@ cd pilot
 ```
 
 Use `git clone` rather than GitHub's Download ZIP, so that you can update later. This is the newest code. For exactly what a
-release has, name it: `git checkout v0.9.1`.
+release has, once it is out, name it: `git checkout v0.9.1`.
 
 ## 3. Look before you build the app
 
@@ -34,8 +34,8 @@ release has, name it: `git checkout v0.9.1`.
 scripts/uni run .
 ```
 
-The first run downloads and builds the uni compiler, which takes a minute or two and can print warnings about uni's own code;
-they are harmless. Then a tour plays: the real agent on a made-up Mac. It needs no model and no permission, and touches nothing.
+The first run downloads and builds the uni compiler, which takes a minute or two (34 seconds on an M5 Max). With some
+versions of Rust it prints warnings about uni's own code; they are harmless. Then a tour plays: the real agent on a made-up Mac. It needs no model and no permission, and touches nothing.
 If you see it, everything you installed works.
 
 ## 4. Build Pilot.app
@@ -44,7 +44,7 @@ If you see it, everything you installed works.
 scripts/uni build --release --app .
 ```
 
-It takes a few minutes the first time and makes `Pilot.app` in this folder. Open the folder with `open .`, drag Pilot to
+It takes a minute or more (44 seconds on an M5 Max) and makes `Pilot.app` in this folder. Open the folder with `open .`, drag Pilot to
 Applications, and open it there. It lives in the menu bar, at the top right of the screen.
 
 ## 5. Turn on its permissions, and pick a model
@@ -91,12 +91,13 @@ updates* in Settings › General turns it off.
 | `linker 'cc' not found`, or `the C++ compiler 'c++' cannot compile` | The command line tools are missing: `xcode-select --install` |
 | `it requires rustc 1.82 or newer` | `rustup update` |
 | `failed to compile 'uni'` with `network failure` or `Could not connect` below it | The compiler comes from GitHub. Check your connection, and run the same command again |
-| `the program will compile its GPU shaders each time it starts` | A warning, not an error: Apple's Metal tools, a separate download for Xcode, aren't there. Pilot works without them |
+| `the program will compile its GPU shaders each time it starts` | A warning, not an error, and normal without Xcode: Apple's Metal tools aren't there. Pilot works without them, so you needn't run the command it suggests, which needs Xcode |
 | `'--app' packages for macOS … not yet for linux` | On Linux only the tour and the tests run. The app needs a Mac |
 | `Pilot isn't allowed to use Accessibility yet`, in Pilot | Accessibility is off for this build: step 5 |
 
 To build the compiler again from nothing, delete the `.uni` folder here. To remove everything this page made, delete the `pilot`
-folder, Pilot in Applications, and `~/.uni`, where uni keeps its build cache. Pilot's own data is in `~/.pilot` and
+folder, Pilot in Applications, and `~/.uni`, where uni keeps its build cache. Cargo also keeps a copy of uni's source, about 60 MB,
+in `~/.cargo/git`, a folder that other Rust projects may use too. Pilot's own data is in `~/.pilot` and
 `~/Library/Application Support/Pilot`.
 
 Still stuck? [Open an issue](https://github.com/michaelessiet/pilot/issues) with the command and what it printed. Don't paste
