@@ -30,6 +30,17 @@ are left alone: `grep -rn "rm -rf" .`, `git commit -m "remove rm"` and `echo "th
 question (test: *words a command only prints, searches for or names aren't what it does*). A program Pilot
 doesn't know is judged by the words it is given, so `ssh host rm x` asks.
 
+One stop is not asked about: a screen recording (`screencapture -v`) that the same task started. Pilot notes
+the recordings each `run` starts, and a line that stops only those, by their numbers or with `pkill screencapture`
+while no other recording runs, with nothing beside it but what only reads (`kill -INT 812; sleep 1; ls
+~/Desktop/demo.mov`), runs without a question, also after a page was read. Anything else still asks: another
+program, a recorder running before the task or started by someone else, one from an earlier command, a number the
+line only works out (`kill $(cat pid)`), or a line that does something more (tests: *a line that only stops the
+task's own screen recording asks nothing; anything else still asks*, *a task stops the screen recording it started
+without asking*, *stopping anything else still asks…*). However the model stops a recording, `run` sends it an
+interrupt, so that the video is written ([`pilot/mac.uni`](../pilot/mac.uni), test: *a run stops a screen
+recording with an interrupt, so that its video is kept*).
+
 A connector's tool is judged by what its server says of it (read-only, destructive) and by its name
 (`send_message` asks, `search` doesn't).
 
