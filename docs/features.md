@@ -107,6 +107,39 @@ design tips") and from Pilot's own orb. Pictures and short GIFs of each are made
   Pilot is on a call with the window in front, so an idle window costs nothing. With Reduce
   Motion on (System Settings > Accessibility > Display), they don't run at all.
 
+### Gestures
+
+Two fingers on a trackpad, in the chat window and the floating chat:
+
+| Fingers | What it does | Also |
+|---|---|---|
+| Right on a message | Replies to it | Reply, under it and in its menu |
+| Right or left across the top bar | The channel before, or the next | ⌘1 to ⌘9, the sidebar |
+| Left on the messages | Shows the tasks (chat window) | ⌘. |
+| Right on the tasks | Back to the list, then hides them | ⌘. |
+| Right on a channel in the sidebar | Pins or unpins it | Its menu |
+| Left on a channel | Archives it, with Undo | Its menu |
+| Pinch the messages | Larger or smaller text | ⌘+ and ⌘− |
+
+One finger on the phone's page:
+
+| Finger | What it does | Also |
+|---|---|---|
+| Right on a message | Replies to it | A Reply button, for a keyboard or a screen reader |
+| Right or left across the top bar | The channel before, or the next | Tap its name for the list |
+| Down on the list of channels | Puts it away | Tap outside it |
+| Down on the messages while typing | Puts the keyboard away | |
+
+A channel can be changed while Pilot works. What it is doing, and what it asks, stays in the channel
+you asked in: in another, the top bar says where Pilot is, and a question shows as a line over the
+box with **Show**, which goes to it. Return and Escape answer it only there.
+
+What is swiped follows the fingers, with a mark that fills in once lifting them would do it; bring
+them back first and nothing happens. A swipe is never the only way to do a thing, and none sends,
+stops or answers anything: a channel with tasks still asks before it is archived. Scrolling and
+selecting text work as before. A table or a line of code that scrolls sideways scrolls first. With
+Reduce Motion on, things still follow the fingers but don't spring back.
+
 ## In the chat: replies, attachments, commands, the workspace
 
 None of this needs a permission from macOS except notifications, which macOS asks about once.
@@ -155,9 +188,11 @@ a yes. `/undo` goes back to before the last command.
 - *Automation*: commands at a time of day, on some days, once, or every so often (`9:00
   summarize my inbox`, `weekdays at 9 …`, `every 30m check the build`), and hooks, which are
   your own shell commands run when a command starts, finishes, fails or needs an answer.
-- *Phone*: a small page served on your network (off by default) to send a command, watch
-  and stop. Its link carries a key made on this Mac. Questions before sending, deleting or
-  paying are answered on the Mac only.
+- *Phone*: a small page served on your network (off by default) to send a command, reply to a
+  message, go from channel to channel, watch and stop. A channel gone to there is gone to on
+  the Mac too. Its link carries a key made on this Mac, and with it anyone can read your
+  channels' names and latest messages. Questions before sending, deleting or paying are
+  answered on the Mac only.
 
 **After a crash** Pilot opens the chat you were in with what you had typed and attached, and
 offers to run again the command that was cut short.
