@@ -32,8 +32,8 @@ Already known, and welcome as ordinary issues or pull requests: another command 
 
 ## Things to know
 
-- `api_key`, `brave_key` and `remote_key` in `settings.toml` are kept as plain text. Connector tokens and the
-  Claude, OpenRouter and Together AI API keys typed into Settings are kept in the login keychain.
+- `api_key`, `brave_key` and `remote_key` in `settings.toml` are kept as plain text. Connector tokens and a Claude
+  API key are kept in the login keychain.
 - The phone page (off by default) is plain HTTP on your network, with a key in its address. Use it only on a
   network you trust.
 - The voice kit and the models are downloaded over HTTPS. The kit's version is pinned, but its files aren't checked
@@ -42,3 +42,5 @@ Already known, and welcome as ordinary issues or pull requests: another command 
   other code from being loaded into Pilot, which holds Accessibility.
 - With `PILOT_TEST_INJECT=1` in its environment, Pilot takes test speech and a pressed hotkey from files in `/tmp`.
   Don't set it outside tests.
+- The OpenRouter and Together AI keys typed into Settings are in the login keychain too. Any program you run as yourself
+  can ask macOS's `security` tool for them, as Pilot does.
