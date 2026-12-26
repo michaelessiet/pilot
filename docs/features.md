@@ -342,6 +342,8 @@ for what you use. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
 - Some models turn to their own way of calling tools in a long task (`<invoke name="run">`, with
   DeepSeek's marks or without). Such a call is read as the plan line it stands for, and asks first
   just as that line does. One that is only quoted, or cut short, isn't run.
+- Any model, on this Mac or not, is told its own name and where it runs with each command, so that "which
+  model are you?" is answered from that, also after you change models in the middle of a chat.
 - Claude's models, through OpenRouter, are asked to cache Pilot's instructions, which costs less
   from the second request on.
 - A model that reads less than 24,000 tokens isn't listed: Pilot's instructions, a screen and the
