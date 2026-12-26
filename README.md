@@ -28,6 +28,9 @@ the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way 
 
 ## Get it
 
+> **The download isn't out yet.** Until it is, [build Pilot from source](docs/building.md): it takes a few minutes, and the steps
+> start from nothing. What follows is for the download, version 0.9.1, once it is on the releases page.
+
 **Download it** (Apple silicon, macOS 26 or later; tried on macOS 27): `Pilot.dmg` from the
 [latest release](https://github.com/michaelessiet/pilot/releases/latest). Open it and drag Pilot to Applications.
 

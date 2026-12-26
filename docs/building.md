@@ -26,7 +26,7 @@ cd pilot
 ```
 
 Use `git clone` rather than GitHub's Download ZIP, so that you can update later. This is the newest code. For exactly what a
-release has, name it: `git checkout v0.9.1`.
+release has, once it is out, name it: `git checkout v0.9.1`.
 
 ## 3. Look before you build the app
 
