@@ -415,6 +415,14 @@ pub const SYSTEM = """
       than the app's window, and never through run or the browser. Write the tool's whole
       name, connector.tool, give the arguments marked * and only the ones listed. When a
       skill fits the command, read it with skill first and do what it says.
+    - To read something long on the screen (a page's comments, a transcript, an article, a
+      long chat), first open it or scroll to it so it is on the screen, as a person would, then
+      read the element that holds it (the comments, the transcript's panel), not the whole page:
+      read e12 gives you all of its text in one step, also what is out of view, so don't scroll
+      a screenful at a time to read it. read alone reads the page.
+    - A request in parts is done in the order asked, one part at a time: finish a part, say its
+      answer, then start the next ("read the comments and summarize them, then the transcript":
+      the comments' summary is said before the transcript is opened).
     - Use run where it is quicker than the screen: finding or listing files, a setting
       (osascript -e 'set volume output volume 30'), the battery, the date, opening a file
       or folder (open ~/Downloads/a.pdf), controlling an app by AppleScript. Use the screen
@@ -578,6 +586,17 @@ pub struct Agent {
     ran_unread: bool = false
     /// The model was told this command to answer from what it read, rather than only `done`.
     answer_nudged: bool = false
+    /// How many times, this command, the model was asked to check each part of the request
+    /// before finishing (`needs_part_check`): only after more work, and a few more times than
+    /// the request has parts at most.
+    part_checks: i64 = 0
+    /// All the model said this command, in order (`said` is the latest), for the part check.
+    said_all: String = ""
+    /// The texts `read` has told the model this command, each once.
+    read_told: List<String> = []
+    /// What had been said and done (`work_done`) at the last check: saying an answer again isn't
+    /// more done, only steps that aren't `say` are.
+    checked_at: (i64, i64) = (0, 0)
     /// A reply of words cut at its length limit, up to its last whole line: the rest the model
     /// writes next is joined to it (`whole_answer`). A list of 98 tabs came back as its last
     /// part alone.
@@ -1151,6 +1170,10 @@ pub struct Agent {
         // the list of Brave's tabs it printed unsaid ("Done.").
         self.ran_unread = false
         self.answer_nudged = false
+        self.part_checks = 0
+        self.said_all.clear()
+        self.read_told.clear()
+        self.checked_at = (0, 0)
         self.answer_head.clear()
         self.local_read.clear()
         // The words as they were when the plan was asked for ahead (`speculate`), when they are
@@ -1442,6 +1465,23 @@ pub struct Agent {
                 finished = false
                 self.answer_nudged = true
             }
+            // A request that asks for an answer anywhere in it, or has several parts, isn't over
+            // at the first done: asked to open YouTube, find a video, read its comments and its
+            // transcript and summarize both, the model wrote done once YouTube was open. It is
+            // asked to check each part, twice at most, so that "Open Safari" stays one round.
+            // After a check, done alone with nothing more done or said ends it. The check is no
+            // failed step: it neither counts toward stopping nor reads as something gone wrong.
+            var check = String.new()
+            const more = self.part_checks == 0 || self.checked_at.1 != work_done(self.done_steps)
+            // A command scheduled or watched for later is checked when it runs, not now.
+            // Checked as long as the model does more work between its dones (it may write done at
+            // the end of each round), a few more times than the request has parts at most.
+            if finished && self.part_checks < request_parts(command).len + 2 && more && self.scheduling.len == 0 && self.watching.len == 0 && needs_part_check(command) {
+                finished = false
+                self.part_checks += 1
+                self.checked_at = (self.said_all.len, work_done(self.done_steps))
+                check = part_check(command, if self.said_all.len > 0 { self.said_all } else { self.said })
+            }
             // The model said it remembered something but wrote no `remember`: nothing would be
             // kept ("Remember this: …" was answered "I've remembered that", and lost). Told
             // once, it writes the line.
@@ -1494,7 +1534,7 @@ pub struct Agent {
                     self.misses += 1
                     self.last_miss = cut(off, 200)
                 }
-                const progress = words_cut || new_work || self.printed || (acted && off.len == 0 && (d.changes > 0 || d.is_big))
+                const progress = words_cut || new_work || self.printed || check.len > 0 || (acted && off.len == 0 && (d.changes > 0 || d.is_big))
                 self.stalls = if progress { 0 } else { self.stalls + 1 }
                 if const why = self.stop_reason() {
                     return Failed(self.wrap_up(why))
@@ -1503,6 +1543,8 @@ pub struct Agent {
             var told = String.new()
             if off.len > 0 {
                 told.push("That didn't go as planned: {off}\n")
+            } else if check.len > 0 {
+                told.push("Not finished yet: {check}\n")
             } else if again {
                 told.push("The screen now.\n")
             } else if unread {
@@ -2451,6 +2493,7 @@ pub struct Agent {
                 }
                 self.spoken_early.clear()
                 self.said = text.copy()
+                self.said_all = if self.said_all.len > 0 { "{self.said_all}\n{text}" } else { text.copy() }
                 self.ran_unread = false
                 self.done_steps.push(plan.write(act))
                 return Went
@@ -2485,6 +2528,7 @@ pub struct Agent {
                 self.done_steps.push(plan.write(act))
                 return Went
             }
+            ReadText(target) => return self.read_all(act, target)
             Expect(text) => {
                 if self.settings.dry {
                     // Nothing was done, so the screen won't show it: not checked.
@@ -2624,6 +2668,75 @@ pub struct Agent {
 
     /// Gives the model what a command printed, a page or a tool answered, and keeps it as what
     /// this command read (`from_read`).
+    /// `read`: all the text of an element and of what is in it, from the screen as it is now,
+    /// also what is out of view, told to the model as a command's output is. An element with
+    /// little in it (a heading, "759 Comments") stands for the part of the page it heads: the
+    /// element around it is read. With no element, the page, or else the window.
+    @blocking
+    fn read_all(mut self, act: Act, target: str): Ran {
+        const s = match self.look() {
+            Ok(s) => s
+            Err(e) => return Off("I can't see the screen: {e.message}")
+        }
+        var at = -1
+        if target.len > 0 {
+            const found = match find(s, self.planned, target) {
+                Ok(n) => n.copy()
+                Err(why) => return Off(why)
+            }
+            const path = if const n = found { n.path.copy() } else { return Off("nothing on the screen is \"{target}\"") }
+            for i, m in s.nodes {
+                if at < 0 && m.path == path {
+                    at = i
+                }
+            }
+        } else {
+            for i, m in s.nodes {
+                if at < 0 && m.role == "web page" {
+                    at = i
+                }
+            }
+        }
+        if at < 0 {
+            at = 0
+        }
+        // A small element (a comment, a heading) stands for what follows it: from it on, to the
+        // end of the part of the page it is in ("read" the first comment: all of them).
+        var lines = screen.text_under(s, at)
+        var from = false
+        if lines.len < READ_ENOUGH && target.len > 0 {
+            lines = screen.text_from(s, at)
+            from = true
+        }
+        const whole = lines.join("\n")
+        var text = cut(whole, READ_MOST)
+        if whole.len > READ_MOST {
+            text.push("\n(That is the first {READ_MOST} characters of {whole.len}: read a smaller part, or scroll on and read again.)")
+        }
+        const said = if from { "Read on from “{screen.clip(screen.line_text(s.nodes[at]), 50)}”" } else { words(act, Some(s.nodes[at].copy())) }
+        self.person.note("step: {said}")
+        self.did.push(said)
+        self.done_steps.push(plan.write(act))
+        if lines.len == 0 {
+            return Off("{plan.write(act)} found no text there")
+        }
+        // Text read already (several reads in one part of the page): told once.
+        var known = false
+        for prev in self.read_told {
+            if prev.contains(whole) {
+                known = true
+            }
+        }
+        if known {
+            self.read_in("{plan.write(act)}: the same as read already.\n")
+            return Went
+        }
+        self.read_told.push(whole.copy())
+        self.read_in("{plan.write(act)}{if from { " and what follows it" } else { "" }} holds, also what is out of view:\n{text}\n")
+        self.ran_unread = true
+        return Went
+    }
+
     fn read_in(mut self, text: str) {
         self.ran.push(text)
         if self.read_text.len < 400000 {
@@ -3956,6 +4069,87 @@ fn without_pictures(mut msgs: List<Message>) {
     }
 }
 
+/// How much `read` tells the model of an element's text, in characters, and how many lines it
+/// takes for an element to stand for itself rather than for the part of the page around it.
+const READ_MOST: i64 = 16000
+const READ_ENOUGH: i64 = 4
+
+/// Words that ask for an answer wherever they are in a request ("…, then summarize it").
+const ANSWER_WORDS = ["summarize", "summarise", "summary", "describe", "explain", "compare", "list"]
+
+/// The parts of a request, as it is said: split at sentences, commas, "then" and "once that's
+/// done"; parts of one word ("please") are left out.
+pub fn request_parts(command: str): List<String> {
+    var t = command.trim().to_lower()
+    for joint in [", and then ", ", then ", " and then ", ". ", "; ", "! ", "? ", ", ", " then ", " after that ", "once that's done", "once that is done", "when that's done"] {
+        t = t.replace(joint, "\n")
+    }
+    var out: List<String> = []
+    for raw in t.split("\n") {
+        var p = raw.trim().copy()
+        for lead in ["then ", "and "] {
+            if p.starts_with(lead) {
+                p = p[lead.len..p.len].trim().copy()
+            }
+        }
+        while p.ends_with(".") {
+            p = p[0..p.len - 1].trim().copy()
+        }
+        if bare(p).split(" ").to_list().len >= 2 {
+            out.push(p.copy())
+        }
+    }
+    return out
+}
+
+/// Whether a request is checked part by part before Pilot finishes: it has three or more parts,
+/// or two and asks for an answer (`asks_for_answer`, or an answering word in any part). "Open
+/// Safari" and a question alone ("what's on my screen?") are neither: one round, as before.
+pub fn needs_part_check(command: str): bool {
+    const parts = request_parts(command)
+    if parts.len >= 3 {
+        return true
+    }
+    if parts.len < 2 {
+        return false
+    }
+    if asks_for_answer(command) {
+        return true
+    }
+    for p in parts {
+        for w in bare(p).split(" ") {
+            if ANSWER_WORDS.contains(w.copy()) {
+                return true
+            }
+        }
+        if bare(p).contains("tell me") {
+            return true
+        }
+    }
+    return false
+}
+
+/// How many steps were done that aren't `say`: work, not words.
+fn work_done(steps: [String]): i64 {
+    var n = 0
+    for st in steps {
+        if !st.starts_with("say ") {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// What the model is told when it writes done on a request checked part by part.
+pub fn part_check(command: str, said: str): String {
+    var out = "before you finish, check the request part by part: “{command.trim()}”. Its parts:".copy()
+    for i, p in request_parts(command) {
+        out.push("\n{i + 1}. {p}")
+    }
+    out.push("\nSo far you have said: {if said.trim().len > 0 { "“{cut(said.trim(), 1500)}”" } else { "nothing" }}. Each part has to be done, and each part that asks for something to be told (a summary, a list, an answer) has to be answered in what you say. If a part isn't done or answered, do it now, in the order asked, and say its answer as soon as you have it, without saying again what you said already; if every part is, write done alone and say nothing more")
+    return out
+}
+
 /// Words a command starts with when it asks for an answer rather than for something done.
 const ASKING_WORDS = ["how", "what", "whats", "which", "who", "whos", "when", "where", "why", "is", "are", "does", "did", "list", "count", "name", "read", "summarize", "summarise", "describe"]
 
@@ -4411,6 +4605,7 @@ pub fn words(act: Act, node: Node?): String {
         Scroll(_, down, _) => if down { "Scroll down" } else { "Scroll up" }
         Wait(_) => "Wait a moment"
         Expect(text) => "Wait for “{text}”"
+        ReadText(_) => if name.len > 0 { "Read {name} in full" } else { "Read the page in full" }
         Show(_, _) => "Circle {name}"
         Point(_, _) => "Point at {name}"
         Note(_, text) => "Write “{text}”"
@@ -4715,6 +4910,14 @@ test "a command that asks for an answer is told from one that asks for something
     assert asks_for_answer("Can you tell me the time") && asks_for_answer("open the downloads folder?")
     assert !asks_for_answer("Open Safari") && !asks_for_answer("can you open signal") && !asks_for_answer("scroll up")
     assert !asks_for_answer("tell ana hi on slack") && !asks_for_answer("do the thing") && asks_for_answer("tell me about this page")
+    // Requests in parts: the demo's has four, and is checked part by part before Pilot finishes.
+    const demo = "open youtube, go the latest skydive demo, go through the first 10 comments and summarize what they're saying. Once that's done, summarize the transcript of the video for me"
+    assert request_parts(demo) == ["open youtube".copy(), "go the latest skydive demo".copy(), "go through the first 10 comments and summarize what they're saying".copy(), "summarize the transcript of the video for me".copy()]
+    assert needs_part_check(demo) && needs_part_check("open my notes, then tell me what's in the newest one")
+    assert needs_part_check("open mail, go to the inbox, then archive the first message")
+    // One part, two that ask nothing, or a question alone: finished at the first done, as before.
+    assert !needs_part_check("Open Safari") && !needs_part_check("what's on my screen?") && !needs_part_check("turn on dark mode, then open Mail")
+    assert part_check("open notes, then summarize them", "").contains("1. open notes\n2. summarize them\nSo far you have said: nothing.")
 }
 
 test "an earlier chat that touches on the command is recalled; one that doesn't isn't" {
