@@ -500,3 +500,51 @@ any machine; Parakeet transcribes the turn so far every 350 ms, so on a Mac, whe
 faster than on that Linux machine, its words come sooner. Nemotron is the better choice in a noisy room, and its
 cost doesn't grow with a long command.
 
+
+## The voice's memory (`voice_low_memory`)
+
+Settings › Voice › Memory lists each model the built-in voice holds, with whether it is loaded,
+loading or not, and the memory it takes: Silero (when you speak), Parakeet or Nemotron (your
+words as you speak), Qwen3-ASR (your words, carefully), Kokoro (Pilot's voice), CAM++ (your
+voice), and Caramel-2 when it speaks, in a process of its own.
+
+- **Low memory**, off by default. On, no model is loaded at the start; each loads when it is
+  needed and is unloaded once it hasn't been used for two minutes, never during a call or while
+  Pilot listens or speaks. A command after a quiet while takes a moment longer: the chat's line
+  and the bar say "Loading Parakeet (your words as you speak)…", and what you say meanwhile is
+  kept (the microphone opens first, and its minute-long buffer is heard once the models are
+  there), so the first words aren't lost.
+- **By hand**, with low memory off: Load or Unload beside each model. One unloaded by hand
+  stays unloaded until you load it, or a voice feature needs it (speaking needs Kokoro;
+  listening needs Silero, the words model, Qwen3-ASR and CAM++). Unload during a call waits for
+  the call to end.
+- **What fails is said.** A model that doesn't load (a file missing is named) shows why;
+  without Silero or the words model a listen ends with that error, without Qwen3-ASR the words
+  model hears the whole command, without CAM++ every voice is passed on, without Kokoro nothing
+  is said. Each is tried again the next time it is needed.
+
+Measured with `scripts/uni run . --memory-check 10` on an M5 Max (macOS 27.3), Parakeet:
+
+| | Memory | Loads again in |
+|---|---|---|
+| Silero | 11 MB | 5 ms |
+| Parakeet | 555 MB | 0.57 s |
+| Qwen3-ASR | 913 MB | 0.93 s |
+| Kokoro (with a first sentence made, not played) | 392 MB | 0.65 s |
+| CAM++ | 10 MB | 0.1 s |
+| All of them | 1.70 GB loaded, 28 MB unloaded | about 2.3 s |
+
+Over ten rounds of unloading all and loading again, Pilot took 28 to 31 MB unloaded and
+1,702 to 1,706 MB loaded: nothing is kept. That needs malloc's large cache off: macOS keeps
+the large blocks a model was freed into, so with it on, unloading Parakeet on its own left
+about 400 MB with Pilot, all of them unloaded kept 565 MB from the second round on, and loaded
+they took 2.4 GB, a little more each round. Pilot.app turns the cache off through its
+Info.plist (`LSEnvironment` in `uni.toml`), which macOS applies as it opens the app, since
+malloc reads the switch only as a program starts; Pilot then takes it out of what the programs
+it runs get. Asking malloc to give memory back after an unload gave none of it, and starting
+Pilot again with the switch cost an app opened from /Applications its place with macOS (its
+menu bar icon). Pilot run outside the app (`scripts/uni run`) keeps the cache unless it is
+started with `MallocLargeCache=0`. Models in a helper process would also give their memory
+back, but would need every frame of the microphone sent to it. The times are with the models' files in macOS's cache; from a cold
+disk they take longer. The Python voice (mlx-audio) keeps its models loaded: these settings are
+for the built-in voice.
