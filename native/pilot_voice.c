@@ -33,7 +33,10 @@
 #include <Carbon/Carbon.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include <dispatch/dispatch.h>
+#include <crt_externs.h>
 #include <libproc.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -102,6 +105,88 @@ int64_t pv_error(char *out, int64_t cap) {
     return n;
 }
 
+/* ---- Giving memory back */
+
+#ifdef __APPLE__
+/* macOS's malloc keeps large blocks that were freed for reuse, and doesn't give them back to the
+   system: a model is hundreds of them, so unloading Parakeet left 400 MB of its 490 with Pilot,
+   and loading it again took more. With its large cache off, unloading gives all but a few MB
+   back, and a loaded model takes about half as much (its file is read into blocks that are
+   freed once it is set up). malloc reads the switch as the program starts, before this runs,
+   so Pilot starts itself again with it, once, at once; and takes it out again, so that the
+   programs it runs don't get it. */
+__attribute__((constructor)) static void no_large_cache(void) {
+    if (getenv("PILOT_MALLOC_SET")) {
+        unsetenv("PILOT_MALLOC_SET");
+        unsetenv("MallocLargeCache");
+        return;
+    }
+    if (getenv("MallocLargeCache") || getenv("PILOT_KEEP_MALLOC")) return;
+    char path[4096];
+    uint32_t n = sizeof path;
+    if (_NSGetExecutablePath(path, &n) != 0) return;
+    setenv("MallocLargeCache", "0", 1);
+    setenv("PILOT_MALLOC_SET", "1", 1);
+    execv(path, *_NSGetArgv());
+    /* Not started again: on as before. */
+    unsetenv("MallocLargeCache");
+    unsetenv("PILOT_MALLOC_SET");
+}
+#endif
+
+/* How much memory Pilot takes, in bytes, as Activity Monitor and `footprint` count it. */
+int64_t pv_footprint(void) {
+#ifdef __APPLE__
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (int64_t)info.phys_footprint;
+#else
+    long pages = 0, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    if (fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0;
+    fclose(f);
+    return (int64_t)resident * sysconf(_SC_PAGESIZE);
+#endif
+}
+
+/* Every call into a model is counted while it runs, so that a quit can't pull the library out
+   from under it. Pilot crashed when it was quit while a model loaded: `exit` ran onnxruntime's
+   own clean-up (its table of operators, made when the first model loads) while the thread
+   loading the model still read that table. `pv_quit`, as Pilot quits and before `exit`, lets no
+   call start, waits for one that runs, and ends the program at once, without that clean-up, if
+   it still runs. It runs again as `exit` begins, for a program that ends another way; but that
+   comes after onnxruntime's own clean-up when the first model is still loading. */
+static volatile int32_t in_model;
+static volatile int32_t closing;
+
+static int model_enter(void) {
+    __atomic_add_fetch(&in_model, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&closing, __ATOMIC_SEQ_CST)) {
+        __atomic_sub_fetch(&in_model, 1, __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    return 1;
+}
+
+static void model_leave(void) {
+    __atomic_sub_fetch(&in_model, 1, __ATOMIC_SEQ_CST);
+}
+
+void pv_quit(void) {
+    __atomic_store_n(&closing, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 500 && __atomic_load_n(&in_model, __ATOMIC_SEQ_CST) > 0; i++) usleep(10000);
+    if (__atomic_load_n(&in_model, __ATOMIC_SEQ_CST) > 0) {
+        fflush(NULL);
+        _exit(0);
+    }
+}
+
+static void at_quit(void) {
+    pv_quit();
+}
+
 #define LOAD(name)                                          \
     p_##name = (__typeof__(p_##name))dlsym(lib, #name);     \
     if (!p_##name) {                                        \
@@ -118,6 +203,7 @@ int32_t pv_load(const char *path) {
         set_error("can't open sherpa-onnx: %s", e ? e : path);
         return 0;
     }
+    atexit(at_quit);
     LOAD(SherpaOnnxCreateVoiceActivityDetector);
     LOAD(SherpaOnnxDestroyVoiceActivityDetector);
     LOAD(SherpaOnnxVoiceActivityDetectorAcceptWaveform);
@@ -196,6 +282,12 @@ static const SherpaOnnxOfflineRecognizer *fast, *careful;
 /* The streaming model (Nemotron), when it loaded: it hears the turn as it is said, a chunk at a
    time, in place of the fast model. */
 static const SherpaOnnxOnlineRecognizer *live;
+/* The turn, as the streaming model hears it: fed as the turn grows, and decoded as its chunks
+   fill. `live_done` once the end has been asked for (silence fed, input finished); were the turn
+   to go on after that, it is heard again from its start. */
+static const SherpaOnnxOnlineStream *live_stream;
+static int64_t live_fed;
+static int live_done;
 static int careful_takes_words;
 static const SherpaOnnxOfflineTts *tts;
 static int tts_rate = 24000;
@@ -222,12 +314,15 @@ static const SherpaOnnxVoiceActivityDetector *make_vad(const char *model, float 
    they speak over Pilot (`barge`). */
 int32_t pv_vad(const char *model, double threshold, double barge) {
     if (!lib) return 0;
+    if (vad_turn && vad_barge) return 1;
     if (!exists(model)) {
         set_error("there is no %s", model);
         return 0;
     }
-    vad_turn = make_vad(model, (float)threshold);
-    vad_barge = make_vad(model, (float)barge);
+    if (!model_enter()) return 0;
+    if (!vad_turn) vad_turn = make_vad(model, (float)threshold);
+    if (!vad_barge) vad_barge = make_vad(model, (float)barge);
+    model_leave();
     if (!vad_turn || !vad_barge) {
         set_error("Silero didn't load from %s", model);
         return 0;
@@ -238,6 +333,8 @@ int32_t pv_vad(const char *model, double threshold, double barge) {
 /* The fast model, for the words as they are said: Parakeet (NeMo TDT), from its folder. */
 int32_t pv_fast(const char *dir, int32_t threads) {
     if (!lib) return 0;
+    if (fast) return 1;
+    if (!model_enter()) return 0;
     SherpaOnnxOfflineRecognizerConfig c;
     memset(&c, 0, sizeof c);
     char *enc = join(dir, "encoder.int8.onnx"), *dec = join(dir, "decoder.int8.onnx"),
@@ -253,11 +350,15 @@ int32_t pv_fast(const char *dir, int32_t threads) {
     c.model_config.num_threads = threads;
     c.model_config.provider = "cpu";
     if (exists(enc)) fast = p_SherpaOnnxCreateOfflineRecognizer(&c);
+    else set_error("there is no %s", enc);
+    model_leave();
+    int there = exists(enc);
     free(enc);
     free(dec);
     free(joi);
     free(tok);
     if (!fast) {
+        if (!there) return 0;
         set_error("Parakeet didn't load from %s", dir);
         return 0;
     }
@@ -272,6 +373,8 @@ static double live_pad_s = 0.86;
 
 int32_t pv_live(const char *dir, int32_t threads) {
     if (!lib) return 0;
+    if (live) return 1;
+    if (!model_enter()) return 0;
     SherpaOnnxOnlineRecognizerConfig c;
     memset(&c, 0, sizeof c);
     char *enc = join(dir, "encoder.int8.onnx"), *dec = join(dir, "decoder.int8.onnx"),
@@ -287,11 +390,15 @@ int32_t pv_live(const char *dir, int32_t threads) {
     c.model_config.provider = "cpu";
     c.enable_endpoint = 0;
     if (exists(enc)) live = p_SherpaOnnxCreateOnlineRecognizer(&c);
+    else set_error("there is no %s", enc);
+    model_leave();
+    int there = exists(enc);
     free(enc);
     free(dec);
     free(joi);
     free(tok);
     if (!live) {
+        if (!there) return 0;
         set_error("Nemotron didn't load from %s", dir);
         return 0;
     }
@@ -310,6 +417,8 @@ int32_t pv_live(const char *dir, int32_t threads) {
 /* The careful model, for the whole turn, told the names to expect: Qwen3-ASR, from its folder. */
 int32_t pv_careful(const char *dir, int32_t threads) {
     if (!lib) return 0;
+    if (careful) return 1;
+    if (!model_enter()) return 0;
     SherpaOnnxOfflineRecognizerConfig c;
     memset(&c, 0, sizeof c);
     char *front = join(dir, "conv_frontend.onnx"), *enc = join(dir, "encoder.int8.onnx"),
@@ -328,11 +437,15 @@ int32_t pv_careful(const char *dir, int32_t threads) {
     c.model_config.num_threads = threads;
     c.model_config.provider = "cpu";
     if (exists(enc)) careful = p_SherpaOnnxCreateOfflineRecognizer(&c);
+    else set_error("there is no %s", enc);
+    model_leave();
+    int there = exists(enc);
     free(front);
     free(enc);
     free(dec);
     free(tok);
     if (!careful) {
+        if (!there) return 0;
         set_error("Qwen3-ASR didn't load from %s", dir);
         return 0;
     }
@@ -342,8 +455,12 @@ int32_t pv_careful(const char *dir, int32_t threads) {
 
 /* Kokoro, from its folder (sherpa-onnx's kokoro-multi-lang-v1_0, or the int8 one); the number of
  * voices. */
+static pthread_mutex_t tts_lock = PTHREAD_MUTEX_INITIALIZER;
+
 int32_t pv_tts(const char *dir, const char *lexicon_name, int32_t threads) {
     if (!lib) return 0;
+    if (tts) return p_SherpaOnnxOfflineTtsNumSpeakers(tts);
+    if (!model_enter()) return 0;
     SherpaOnnxOfflineTtsConfig c;
     memset(&c, 0, sizeof c);
     char *model = join(dir, "model.onnx"), *voices = join(dir, "voices.bin"),
@@ -363,7 +480,14 @@ int32_t pv_tts(const char *dir, const char *lexicon_name, int32_t threads) {
     c.model.num_threads = threads;
     c.model.provider = "cpu";
     c.max_num_sentences = 1;
-    if (exists(model)) tts = p_SherpaOnnxCreateOfflineTts(&c);
+    const SherpaOnnxOfflineTts *made = NULL;
+    if (exists(model)) made = p_SherpaOnnxCreateOfflineTts(&c);
+    else set_error("there is no %s", model);
+    model_leave();
+    int there = exists(model);
+    pthread_mutex_lock(&tts_lock);
+    tts = made;
+    pthread_mutex_unlock(&tts_lock);
     free(model);
     free(voices);
     free(tokens);
@@ -371,7 +495,7 @@ int32_t pv_tts(const char *dir, const char *lexicon_name, int32_t threads) {
     free(lexicon);
     free(dict);
     if (!tts) {
-        set_error("Kokoro didn't load from %s", dir);
+        if (there) set_error("Kokoro didn't load from %s", dir);
         return 0;
     }
     tts_rate = p_SherpaOnnxOfflineTtsSampleRate(tts);
@@ -385,17 +509,79 @@ int32_t pv_speaker(const char *model, int32_t threads) {
         set_error("there is no %s", model);
         return 0;
     }
+    if (speaker) return p_SherpaOnnxSpeakerEmbeddingExtractorDim(speaker);
+    if (!model_enter()) return 0;
     SherpaOnnxSpeakerEmbeddingExtractorConfig c;
     memset(&c, 0, sizeof c);
     c.model = model;
     c.num_threads = threads;
     c.provider = "cpu";
     speaker = p_SherpaOnnxCreateSpeakerEmbeddingExtractor(&c);
+    model_leave();
     if (!speaker) {
         set_error("the voice model didn't load from %s", model);
         return 0;
     }
     return p_SherpaOnnxSpeakerEmbeddingExtractorDim(speaker);
+}
+
+/* Makes a first sentence with Kokoro, not played: its first is slower than the rest, and the
+   first reply shouldn't be. */
+void pv_warm(void) {
+    pthread_mutex_lock(&tts_lock);
+    if (tts && model_enter()) {
+        const SherpaOnnxGeneratedAudio *a = p_SherpaOnnxOfflineTtsGenerate(tts, "Ready.", 3, 1.0f);
+        if (a) p_SherpaOnnxDestroyOfflineTtsGeneratedAudio(a);
+        model_leave();
+    }
+    pthread_mutex_unlock(&tts_lock);
+}
+
+/* Which model `pv_unload` and `pv_loaded` mean. */
+enum { PV_VAD = 1, PV_WORDS = 2, PV_CAREFUL = 3, PV_TTS = 4, PV_SPEAKER = 5 };
+
+/* Unloads a model (`PV_VAD` to `PV_SPEAKER`; `PV_WORDS` is Parakeet and Nemotron), giving its
+   memory back; the `pv_` function that loaded it loads it again. Called from the engine's thread,
+   which is the only one to use the hearing models; Kokoro is waited for if it is making a
+   sentence. */
+void pv_unload(int32_t which) {
+    if (!lib || !model_enter()) return;
+    if (which == PV_VAD) {
+        if (vad_turn) p_SherpaOnnxDestroyVoiceActivityDetector(vad_turn);
+        if (vad_barge) p_SherpaOnnxDestroyVoiceActivityDetector(vad_barge);
+        vad_turn = vad_barge = NULL;
+    } else if (which == PV_WORDS) {
+        if (live_stream) p_SherpaOnnxDestroyOnlineStream(live_stream);
+        live_stream = NULL;
+        live_done = 0;
+        if (live) p_SherpaOnnxDestroyOnlineRecognizer(live);
+        if (fast) p_SherpaOnnxDestroyOfflineRecognizer(fast);
+        live = NULL;
+        fast = NULL;
+    } else if (which == PV_CAREFUL) {
+        if (careful) p_SherpaOnnxDestroyOfflineRecognizer(careful);
+        careful = NULL;
+        careful_takes_words = 0;
+    } else if (which == PV_TTS) {
+        pthread_mutex_lock(&tts_lock);
+        if (tts) p_SherpaOnnxDestroyOfflineTts(tts);
+        tts = NULL;
+        pthread_mutex_unlock(&tts_lock);
+    } else if (which == PV_SPEAKER) {
+        if (speaker) p_SherpaOnnxDestroySpeakerEmbeddingExtractor(speaker);
+        speaker = NULL;
+    }
+    model_leave();
+}
+
+/* Whether a model (as for `pv_unload`) is loaded. */
+int32_t pv_loaded(int32_t which) {
+    if (which == PV_VAD) return vad_turn != NULL;
+    if (which == PV_WORDS) return fast != NULL || live != NULL;
+    if (which == PV_CAREFUL) return careful != NULL;
+    if (which == PV_TTS) return tts != NULL;
+    if (which == PV_SPEAKER) return speaker != NULL;
+    return 0;
 }
 
 /* ---- The microphone: a ring of samples, written by the device, read a frame at a time */
@@ -464,6 +650,7 @@ int32_t pv_frame(double *rms) {
     frames_seen++;
     *rms = level(frame, FRAME);
     int32_t out = 1;
+    if (!model_enter()) return out;
     if (vad_turn) {
         p_SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad_turn, frame, FRAME);
         if (p_SherpaOnnxVoiceActivityDetectorDetected(vad_turn)) out |= 2;
@@ -480,6 +667,7 @@ int32_t pv_frame(double *rms) {
         if (p_SherpaOnnxVoiceActivityDetectorDetected(vad_barge)) out |= 4;
         p_SherpaOnnxVoiceActivityDetectorClear(vad_barge);
     }
+    model_leave();
     return out;
 }
 
@@ -492,12 +680,6 @@ static void turn_add(const float *s, int64_t n) {
     turn_len += n;
 }
 
-/* The turn, as the streaming model hears it: fed as the turn grows, and decoded as its chunks
-   fill. `live_done` once the end has been asked for (silence fed, input finished); were the turn
-   to go on after that, it is heard again from its start. */
-static const SherpaOnnxOnlineStream *live_stream;
-static int64_t live_fed;
-static int live_done;
 /* The careful model was asked since the turn last grew: a fast transcript asked for now is a
    stand-in for the careful one, so it is the whole turn's, with its end heard. */
 static int careful_asked;
@@ -569,10 +751,11 @@ void pv_turn_start(int32_t preroll) {
     }
     turn_add(frame, FRAME);
     careful_asked = 0;
-    if (live) {
+    if (live && model_enter()) {
         if (live_stream) p_SherpaOnnxDestroyOnlineStream(live_stream);
         live_stream = NULL;
         live_catch_up();
+        model_leave();
     }
 }
 
@@ -581,7 +764,10 @@ void pv_turn_add(void) {
     turn_add(frame, FRAME);
     careful_asked = 0;
     /* After the end was asked for, the turn is heard again only if its words are asked for. */
-    if (!live_done) live_catch_up();
+    if (!live_done && live && model_enter()) {
+        live_catch_up();
+        model_leave();
+    }
 }
 
 int64_t pv_turn_samples(void) {
@@ -625,7 +811,7 @@ void pv_language(const char *name) {
 /* What was said in the turn, into `out` (UTF-8); its length, or -1 when the model failed.
    `which` is 0 for the fast model, 1 for the careful one, which is given `words`, the names to
    expect, joined with commas. */
-int64_t pv_transcribe(int32_t which, const char *words, char *out, int64_t cap) {
+static int64_t transcribe_now(int32_t which, const char *words, char *out, int64_t cap) {
     if (live && !(which == 1 && careful)) {
         /* Nemotron: the words so far while the user speaks; the whole turn when it stands in
            for the careful model (not loaded, or asked just before and failed). */
@@ -665,9 +851,28 @@ int64_t pv_transcribe(int32_t which, const char *words, char *out, int64_t cap) 
     return n;
 }
 
+int64_t pv_transcribe(int32_t which, const char *words, char *out, int64_t cap) {
+    if (!model_enter()) {
+        set_error("%sPilot is quitting", "");
+        return -1;
+    }
+    int64_t n = transcribe_now(which, words, out, cap);
+    model_leave();
+    return n;
+}
+
+static int32_t embed_now(double *out, int32_t cap);
+
 /* The turn's voice as an embedding, into `out`; its length, or 0 when the turn is too short or
    the model isn't loaded. */
 int32_t pv_embed(double *out, int32_t cap) {
+    if (!model_enter()) return 0;
+    int32_t n = embed_now(out, cap);
+    model_leave();
+    return n;
+}
+
+static int32_t embed_now(double *out, int32_t cap) {
     if (!speaker || turn_len < MIC_RATE / 2) return 0;
     const SherpaOnnxOnlineStream *s = p_SherpaOnnxSpeakerEmbeddingExtractorCreateStream(speaker);
     if (!s) return 0;
@@ -816,7 +1021,13 @@ static void *say_worker(void *unused) {
         pthread_mutex_unlock(&say_lock);
         if (wanted) {
             const SherpaOnnxGeneratedAudio *a = NULL;
-            if (tts && s->text[0]) a = p_SherpaOnnxOfflineTtsGenerate(tts, s->text, s->voice, (float)s->speed);
+            /* Held while Kokoro makes it, so that it isn't unloaded under it. */
+            pthread_mutex_lock(&tts_lock);
+            if (tts && s->text[0] && model_enter()) {
+                a = p_SherpaOnnxOfflineTtsGenerate(tts, s->text, s->voice, (float)s->speed);
+                model_leave();
+            }
+            pthread_mutex_unlock(&tts_lock);
             pthread_mutex_lock(&say_lock);
             /* Queued under say_lock, so a hush can't come between the check and the queueing. */
             if (s->round == say_round) {
@@ -825,7 +1036,10 @@ static void *say_worker(void *unused) {
             }
             say_making = 0;
             pthread_mutex_unlock(&say_lock);
-            if (a) p_SherpaOnnxDestroyOfflineTtsGeneratedAudio(a);
+            if (a && model_enter()) {
+                p_SherpaOnnxDestroyOfflineTtsGeneratedAudio(a);
+                model_leave();
+            }
         }
         free(s->text);
         free(s);

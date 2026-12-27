@@ -787,6 +787,28 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             }
         }
     })
+    // How the voice's models are, for Settings and for showing that one is loading; and the
+    // window's word to load or unload one, given to the voice as it is then.
+    const model_news = v.models
+    _ = spawn(() => {
+        while true {
+            const h = model_news.receive_blocking() ?? return
+            events.send(Note { kind: "voice_model", items: [h.text.copy(), h.state.copy(), "{h.mb}", "{h.after_ms}", h.why.copy()] })
+        }
+    })
+    const voice_jobs = crew.voice_jobs
+    const voice_now = hush_voice
+    _ = spawn(() => {
+        while true {
+            const j = voice_jobs.receive_blocking() ?? return
+            var each = voice_now.lock().copy()
+            if j.action == "low_memory" {
+                each.set_low_memory(j.on)
+            } else {
+                each.load_model(j.value, j.action == "load")
+            }
+        }
+    })
     const got_ready = (pr: Progress) => events.send(Note { kind: "loading", text: if pr.stage == "done" { "" } else { pr.line() }, part: pr.fraction() })
     match v.start_live(got_ready) {
         Ok(_) => {
@@ -2128,6 +2150,11 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 changed = true
                 said = if job.on { "Pilot remembers what's worth keeping about you on its own." } else { "Pilot remembers only what you ask it to." }
             }
+            "voice_low_memory" => {
+                s.voice_low_memory = job.on
+                keep(s, "voice_low_memory", if job.on { "true" } else { "false" })
+                said = if job.on { "Pilot's voice loads each model when it is needed, and unloads it after two minutes unused." } else { "Pilot's voice keeps its models loaded." }
+            }
             "know_voice" => {
                 s.know_my_voice = job.on
                 keep(s, "know_my_voice", if job.on { "true" } else { "false" })
@@ -2736,6 +2763,42 @@ pub enum Phase { Ready, Listening, Thinking, Working, Asking, Finished, Failed }
 
 /// A step, as the window shows it.
 pub enum Mark { Doing, Did, Missed }
+
+/// One of the voice's models, as Settings shows it (`engine.MODELS`).
+pub struct VoiceModel {
+    pub id: String
+    /// `loaded`, `loading`, `unloaded` or `failed`.
+    pub state: String = "unloaded"
+    /// What it takes in MB (measured as it loaded, else about), how long it took, and why it
+    /// didn't load.
+    pub mb: i64 = 0
+    pub load_ms: i64 = 0
+    pub why: String = ""
+}
+
+/// What a voice model is called in Settings: what it does, as the download names it.
+fn voice_model_name(id: str, words: str): String {
+    return match id {
+        "vad" => "Silero (when you speak)".copy()
+        "words" => if words == "nemotron" { "Nemotron (your words as you speak)".copy() } else { "Parakeet (your words as you speak)".copy() }
+        "careful" => "Qwen3-ASR (your words, carefully)".copy()
+        "tts" => "Kokoro (Pilot's voice)".copy()
+        "speaker" => "CAM++ (your voice)".copy()
+        "caramel" => "Caramel-2 (Pilot's voice)".copy()
+        _ => id.copy()
+    }
+}
+
+/// How a voice model is, in a few words: "Loaded · 480 MB".
+fn voice_model_line(m: VoiceModel): String {
+    const mb = if m.id == "caramel" { "in a process of its own".copy() } else { "{m.mb} MB".copy() }
+    return match m.state {
+        "loaded" => "Loaded · {mb}"
+        "loading" => "Loading…".copy()
+        "failed" => "Didn't load: {m.why}"
+        _ => if m.id == "caramel" { "Not loaded".copy() } else { "Not loaded · about {m.mb} MB when loaded" }
+    }
+}
 
 pub struct Step {
     pub text: String
@@ -4540,6 +4603,9 @@ pub struct Pilot implements ui.Component {
     @state pub caramel_voice: String = "caramel-2-female"
     @state pub caramel_there: bool = false
     @state pub know_voice: bool = true
+    /// Low memory for the voice's models, and how each of them is, as the voice tells it.
+    @state pub voice_low_memory: bool = false
+    @state pub voice_models: List<VoiceModel> = []
     /// What the workers have told the window so far, by the kind of note (`told_kind`): a
     /// page of Settings says "none yet" only of what it has been told, and waits until then.
     @state pub told: List<String> = []
@@ -4655,6 +4721,9 @@ pub struct Pilot implements ui.Component {
     /// reply; and a word to it to stop speaking a reply to the chat now.
     pub speak_mode: Atomic<i64> = Atomic.new(SPEAK_ALWAYS)
     pub hushes: Channel<bool> = Channel<bool>.new()
+    /// Settings, Voice, Memory: a model to load or unload, or low memory on or off, for the
+    /// voice as it runs (`serve`).
+    pub voice_jobs: Channel<Job> = Channel<Job>.new()
     /// Voice in the chat window, for Settings and the chat's switch: "always", "outside_chat"
     /// (the chat neither speaks nor listens) or "never". And whether the call going on was
     /// started from the chat window.
@@ -6853,6 +6922,10 @@ pub struct Pilot implements ui.Component {
     /// A state has one name here, in the sidebar and in the panel ("Needs you", not that and
     /// "Needs input" and "Needs your answer").
     fn chat_state(self): String {
+        const loading = self.voice_loading()
+        if loading.len > 0 && (self.phase == Listening || !self.busy()) {
+            return loading
+        }
         if self.in_call && self.phase == Listening {
             return if self.hearing { "Hearing you…".copy() } else { "On a call · listening".copy() }
         }
@@ -8314,6 +8387,30 @@ pub struct Pilot implements ui.Component {
                     Button("Forget", on_click: (mut me) => me.forget_voice(), size: Small, height: 28, border: Danger, disabled: self.busy(), key: 8323)
                 }
             }
+            settings_section_label("Memory")
+            settings_card(8330) {
+                setting_row("Low memory", if self.voice_low_memory { "On: each model loads when it is needed, which takes a moment (Pilot shows it, and hears what you say meanwhile), and is unloaded after two minutes unused. Never during a call, or while Pilot listens or speaks." } else { "Off: the models load when Pilot starts and stay loaded, so the voice answers at once. Unload one below to give its memory back." }) {
+                    self.switch(self.voice_low_memory, "Low memory", "voice_low_memory", false, 8331)
+                }
+                if self.voice_models.len == 0 {
+                    Divider()
+                    setting_row("No models yet", "They show here once Pilot's built-in voice has started.") {
+                        Row(gap: 0) {}
+                    }
+                }
+                for i, m in self.voice_models {
+                    Divider(key: 8340 + i * 3)
+                    const id = m.id.copy()
+                    const loaded = m.state == "loaded"
+                    setting_row(voice_model_name(m.id, self.live_words), voice_model_line(m)) {
+                        if m.state == "loading" {
+                            Spinner(size: 16, key: 8341 + i * 3)
+                        } else if !self.voice_low_memory {
+                            Button(if loaded { "Unload" } else { "Load" }, on_click: (mut me) => me.voice_jobs.send(Job { action: if loaded { "unload" } else { "load" }, value: id.copy() }), size: Small, height: 28, key: 8342 + i * 3)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -9443,6 +9540,10 @@ pub struct Pilot implements ui.Component {
             self.model_jobs.send(Job { action: "web", on: self.web_on })
         } else if setting == "voice_only" {
             self.toggle_know_voice()
+        } else if setting == "voice_low_memory" {
+            self.voice_low_memory = !self.voice_low_memory
+            self.model_jobs.send(Job { action: "voice_low_memory", on: self.voice_low_memory })
+            self.voice_jobs.send(Job { action: "low_memory", on: self.voice_low_memory })
         } else if setting == "notify" {
             self.notify = !self.notify
             self.set("notify", if self.notify { "true" } else { "false" })
@@ -10244,6 +10345,8 @@ pub struct Pilot implements ui.Component {
     }
 
     pub fn quit(mut self) {
+        // Before the program ends, so that it doesn't end with a voice model half loaded.
+        native.quitting()
         self.ending.store(true)
         self.jobs.close()
         self.model_jobs.close()
@@ -10477,6 +10580,21 @@ pub struct Pilot implements ui.Component {
             "loading" => {
                 self.loading = n.text
                 self.loading_part = n.part
+            }
+            "voice_model" => {
+                if n.items.len >= 5 {
+                    const m = VoiceModel { id: n.items[0].copy(), state: n.items[1].copy(), mb: i64.parse(n.items[2]) ?? 0, load_ms: i64.parse(n.items[3]) ?? 0, why: n.items[4].copy() }
+                    var found = false
+                    for i in 0..self.voice_models.len {
+                        if self.voice_models[i].id == m.id {
+                            self.voice_models[i] = m.copy()
+                            found = true
+                        }
+                    }
+                    if !found {
+                        self.voice_models.push(m)
+                    }
+                }
             }
             "note" => {
                 if n.text.starts_with("step: ") {
@@ -13464,6 +13582,17 @@ pub struct Pilot implements ui.Component {
 
     // ---- What the view reads
 
+    /// "Loading Kokoro (Pilot's voice)…" while a voice model loads (when it is needed, with low
+    /// memory, or from Settings); `""` when none does.
+    pub fn voice_loading(self): String {
+        for m in self.voice_models {
+            if m.state == "loading" {
+                return "Loading {voice_model_name(m.id, self.live_words)}…"
+            }
+        }
+        return String.new()
+    }
+
     pub fn busy(self): bool {
         return self.phase == Listening || self.phase == Thinking || self.phase == Working || self.phase == Asking
     }
@@ -13481,7 +13610,11 @@ pub fn bar_of(p: Pilot): overlay.Mark {
     const key = agent.keys(p.hotkey.replace("-", "+"))
     return match p.phase {
         Listening => {
-            if p.heard.len > 0 {
+            const loading = p.voice_loading()
+            if p.heard.len == 0 && loading.len > 0 {
+                // What is said meanwhile is kept, and heard once the model is there.
+                overlay.Mark.Bar("listening", if p.in_call { "Listening. Just talk." } else { "Listening…" }, loading)
+            } else if p.heard.len > 0 {
                 overlay.Mark.Bar("listening", tail(p.heard, 90), "Listening")
             } else {
                 overlay.Mark.Bar("listening", if p.in_call { "Listening. Just talk." } else { "Listening…" }, if p.in_call { "Say “that's all” or press {key} to end" } else { "" })
@@ -13492,7 +13625,7 @@ pub fn bar_of(p: Pilot): overlay.Mark {
         Asking => overlay.Mark.Bar("asking", head(p.asking, 110), if p.out_loud { "Say yes or no, or press ↩ or ⎋" } else { "↩ is yes, ⎋ is no" })
         Finished => overlay.Mark.Bar("done", head(if p.reply.len > 0 { plain_words(p.reply) } else { "Done.".copy() }, 120), if p.in_call { "Listening for what's next" } else { head(p.timing, 120) })
         Failed => overlay.Mark.Bar("failed", head(plain_words(p.result), 120), if p.in_call { "Listening for what's next" } else { "" })
-        Ready => if p.loading.len > 0 { overlay.Mark.Bar("working", "Getting Pilot's voice ready", head(p.loading, 120)) } else { overlay.Mark.Bar("", "", "") }
+        Ready => if p.loading.len > 0 { overlay.Mark.Bar("working", "Getting Pilot's voice ready", head(p.loading, 120)) } else if p.voice_loading().len > 0 && p.in_call { overlay.Mark.Bar("working", "Getting Pilot's voice ready", p.voice_loading()) } else { overlay.Mark.Bar("", "", "") }
     }
 }
 
@@ -13660,6 +13793,8 @@ pub struct Crew {
     /// stop speaking a reply to the chat at once, when voice in the chat is turned off.
     pub speak_mode: Atomic<i64> = Atomic.new(SPEAK_ALWAYS)
     pub hushes: Channel<bool> = Channel<bool>.new()
+    /// The window's word to load or unload a voice model, or turn low memory on or off.
+    pub voice_jobs: Channel<Job> = Channel<Job>.new()
     /// Where the watches are told of one to add, take away, pause or look with now
     /// (`keep_watch`).
     pub watching: Channel<Job> = Channel<Job>.new()
@@ -14715,7 +14850,7 @@ fn read_full(key: str, events: Channel<Note>) {
 /// Runs Pilot in the menu bar until it is quit.
 @blocking
 pub fn run(s: setup.Settings): Result<void> {
-    var p = Pilot { hotkey: s.hotkey.copy(), look: if s.look == "window" { "window" } else { "overlay" }, overlay_kind: s.overlay.copy(), voice: s.kokoro_voice.copy(), live_words: if s.live_words == "nemotron" { "nemotron" } else { "parakeet" }, speech: if s.speech == "caramel" { "caramel" } else { "kokoro" }, caramel_voice: caramel.voice_of(s.caramel_voice), caramel_there: caramel.downloaded(caramel.home()), know_voice: s.know_my_voice, auto_memory: s.auto_memory, learn_on: s.learn, app_skills_on: s.app_skills, speak: setup.speak_mode(s), provider: s.provider.copy(), provider_model: s.provider_model.copy(), claude_dir: s.claude_config_dir.copy(), codex_home: s.codex_home.copy(), web_on: s.web, web_engine: s.web_engine.copy(), brave_saved: s.brave_key.len > 0, searxng_url: s.searxng_url.copy(), compact_at: s.compact_at, see_screen: s.see_screen, offset_min: date.now_local().offset_min, calm: reduce_motion() }
+    var p = Pilot { hotkey: s.hotkey.copy(), look: if s.look == "window" { "window" } else { "overlay" }, overlay_kind: s.overlay.copy(), voice: s.kokoro_voice.copy(), live_words: if s.live_words == "nemotron" { "nemotron" } else { "parakeet" }, speech: if s.speech == "caramel" { "caramel" } else { "kokoro" }, caramel_voice: caramel.voice_of(s.caramel_voice), caramel_there: caramel.downloaded(caramel.home()), know_voice: s.know_my_voice, voice_low_memory: s.voice_low_memory, auto_memory: s.auto_memory, learn_on: s.learn, app_skills_on: s.app_skills, speak: setup.speak_mode(s), provider: s.provider.copy(), provider_model: s.provider_model.copy(), claude_dir: s.claude_config_dir.copy(), codex_home: s.codex_home.copy(), web_on: s.web, web_engine: s.web_engine.copy(), brave_saved: s.brave_key.len > 0, searxng_url: s.searxng_url.copy(), compact_at: s.compact_at, see_screen: s.see_screen, offset_min: date.now_local().offset_min, calm: reduce_motion() }
     p.temperature = s.temperature
     p.speak_mode.store(speak_code(p.speak))
     p.top_p = s.top_p
@@ -14765,7 +14900,7 @@ pub fn run(s: setup.Settings): Result<void> {
     const idle_since = Atomic.new(0)
     const wanted = Channel<history.SummaryJob>.new()
     const summaries = Channel<history.SummaryJob>.new()
-    const crew = Crew { board: p.board, stop: p.stopper, speak_mode: p.speak_mode, hushes: p.hushes, watching: p.watching, side: p.side, noticing: p.noticing, lent: p.lent }
+    const crew = Crew { board: p.board, stop: p.stopper, speak_mode: p.speak_mode, hushes: p.hushes, voice_jobs: p.voice_jobs, watching: p.watching, side: p.side, noticing: p.noticing, lent: p.lent }
     const side = p.side
     const stopper = p.stopper
     const over = Atomic.new(false)
@@ -17632,6 +17767,51 @@ test "the chat's voice switch is in the window's top bar, and Settings, Voice ha
     assert t.root.speak == "never"
     t.click(text: "On")
     assert t.root.speak == "always"
+}
+
+test "Settings, Voice lists each voice model with its state and memory, and loads or unloads it" {
+    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    t.root.open_settings("voice")
+    t.refresh()
+    t.use_window("settings")
+    t.expect_text("No models yet")
+    t.root.got(Note { kind: "voice_model", items: ["words", "loaded", "480", "580", ""] })
+    t.root.got(Note { kind: "voice_model", items: ["tts", "unloaded", "265", "0", ""] })
+    t.root.got(Note { kind: "voice_model", items: ["careful", "failed", "830", "0", "there is no encoder.int8.onnx"] })
+    t.refresh()
+    t.expect_text("Parakeet (your words as you speak)")
+    t.expect_text("Loaded · 480 MB")
+    t.expect_text("Not loaded · about 265 MB when loaded")
+    t.expect_text("Didn't load: there is no encoder.int8.onnx")
+    // At the page's foot.
+    t.scroll(2000, key: 8102)
+    t.settle()
+    t.click(text: "Unload")
+    assert (t.root.voice_jobs.try_receive() ?? Job {}) == Job { action: "unload", value: "words" }
+    // A model loading shows it, there and beside the chat's name, and has no button.
+    t.root.got(Note { kind: "voice_model", items: ["tts", "loading", "265", "0", ""] })
+    t.refresh()
+    t.expect_text("Loading…")
+    assert t.root.voice_loading() == "Loading Kokoro (Pilot's voice)…"
+    assert t.root.chat_state() == "Loading Kokoro (Pilot's voice)…"
+    // Low memory: kept, and given to the voice; the models load and unload by themselves then.
+    while t.root.model_jobs.try_receive() != None {}
+    t.click(label: "Low memory")
+    assert t.root.voice_low_memory
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "voice_low_memory", on: true }
+    assert (t.root.voice_jobs.try_receive() ?? Job {}) == Job { action: "low_memory", on: true }
+    t.refresh()
+    assert !t.exists(text: "Unload") && !t.exists(text: "Load")
+}
+
+test "while a voice model loads for a call, the bar says so and listens" {
+    var p = Pilot {}
+    p.in_call = true
+    p.phase = Listening
+    p.got(Note { kind: "voice_model", items: ["vad", "loading", "4", "0", ""] })
+    assert overlay.encode(bar_of(p)).contains("Loading Silero (when you speak)…")
+    p.got(Note { kind: "voice_model", items: ["vad", "loaded", "4", "40", ""] })
+    assert !overlay.encode(bar_of(p)).contains("Loading")
 }
 
 test "in a narrow window the list and the panel give way, and the chat keeps its width and its buttons" {
