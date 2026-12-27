@@ -52,6 +52,29 @@ opens it. Typed and spoken commands go to the same chats.
   `~/.pilot/screens` and `~/.pilot/memory.md`. `history = false` in `settings.toml` turns it
   all off.
 
+### Writing to Pilot while it works
+
+A message sent while Pilot works on something in the chat goes to that work, rather than waiting for its end or
+stopping it. Write it in the chat window, the overlay or on [the phone's page](phone.md), or say it on a call.
+
+- **When it is read.** At the next step: before the next click, key or command, or at once while the model writes, whose
+  reply is ended and asked for again. A step under way is finished first; a command line that only reads is cut short
+  after ten seconds. The message says "Delivered · Pilot reads it next", then "Read".
+- **What it does.** A correction or something more to know changes what is left, and nothing already done is done again.
+  A question is answered, and the work goes on. "Stop" or "never mind" ends it, as Stop does. Something else to do
+  instead takes its place.
+- **Several at once** are read together, in the order they were sent.
+- **None is lost.** One that comes as the work ends, or after it failed, is the next command. After Stop nothing starts
+  by itself: what wasn't read goes back to the message box, and shows as not read.
+- **While Pilot asks for a yes**, "yes" or "no" by itself answers it. Anything else takes the question back: the step isn't
+  done, and Pilot asks again if it still stands. With words in the box, Return sends them and is no yes. After any
+  message, a yes given before it covers no step that is left ([safety.md](safety.md#when-pilot-asks-first)).
+
+Stop keeps its place in the box; Send comes beside it once there are words. Text in another channel's box isn't sent
+to the work: it stays there, and Pilot says where it is working. Work that was written to isn't saved as a command, nor
+learned from as one that went well by itself. It works the same with every model, and for subagents
+([`pilot/steer.uni`](../pilot/steer.uni)). A task nobody writes to sends its model nothing more than before.
+
 ### Subagents
 
 A chat can hand a piece of work to a subagent, which works on it in a conversation of its own
@@ -61,7 +84,7 @@ hands work over by itself when you ask for something long you can leave it to (`
 "task"`, or `delegate read "task"` for work that only reads), or you do: + in the box, or
 "Hand work to a subagent" in the panel's Subagents tab, with "Reads only" for one that only
 reads. Click a subagent to see its conversation in the panel, with its steps, its question
-(Do it, Don't) and a box to write to it; the arrows open it in a window of its own. Stop
+(Do it, Don't) and a box to write to it, also while it works; the arrows open it in a window of its own. Stop
 stops it; the bin removes it.
 
 There is one screen, one mouse and one model server, so they are shared (`subagents.uni`):

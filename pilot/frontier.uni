@@ -16,6 +16,7 @@ import pilot.agent
 import pilot.agent.{Brain, Message}
 import pilot.providers
 import pilot.providers.{Codex}
+import pilot.steer
 
 /// Said after the conversation: a frontier model answered a first question in plain words,
 /// not as a plan, and was asked three times more.
@@ -110,6 +111,8 @@ pub struct ClaudeCode implements Brain {
     asked_ms: i64 = 0
     first_ms: i64 = 0
     ended: bool = false
+    /// What the user sends while the task runs: it ends the reply being written.
+    mail: steer.Mail = steer.Mail {}
     streamed: bool = false
     pub thought: String = ""
     tokens_in: i64 = 0
@@ -239,8 +242,12 @@ pub struct ClaudeCode implements Brain {
                 self.stop()
                 return error("Claude Code didn't finish in {self.most_ms / 1000} seconds")
             }
+            // Ended for a message or Stop (`steer`): looked for four times a second.
+            if self.mail.rung() {
+                return error(steer.HUNG_UP.copy())
+            }
             const got = match self.child {
-                Some(c) => c.stdout.with_timeout(if left > 1000 { 1000 } else { left }).read_blocking().ok()
+                Some(c) => c.stdout.with_timeout(if left > 250 { 250 } else { left }).read_blocking().ok()
                 None => return None
             }
             if const bytes = got {
@@ -261,6 +268,10 @@ pub struct ClaudeCode implements Brain {
             _ = c.terminate_blocking(grace_ms: 500)
         }
         self.child = None
+    }
+
+    pub fn listen(mut self, mail: steer.Mail) {
+        self.mail = mail.copy()
     }
 
     @blocking
@@ -316,6 +327,8 @@ pub struct CodexAgent implements Brain {
     asked_ms: i64 = 0
     first_ms: i64 = 0
     ended: bool = false
+    /// What the user sends while the task runs: it ends the reply being written.
+    mail: steer.Mail = steer.Mail {}
     pub thought: String = ""
     tokens_in: i64 = 0
     tokens_out: i64 = 0
@@ -420,11 +433,14 @@ pub struct CodexAgent implements Brain {
                 self.stop()
                 return error("Codex didn't finish in {self.most_ms / 1000} seconds")
             }
+            if self.mail.rung() {
+                return error(steer.HUNG_UP.copy())
+            }
             var got: json.Value? = None
             if self.server.events.len > 0 {
                 got = Some(self.server.events.remove(0))
             } else {
-                got = match self.server.read(if left > 1000 { 1000 } else { left }) {
+                got = match self.server.read(if left > 250 { 250 } else { left }) {
                     Ok(m) => m
                     Err(e) => {
                         self.ended = true
@@ -476,6 +492,10 @@ pub struct CodexAgent implements Brain {
             }
         }
         return None
+    }
+
+    pub fn listen(mut self, mail: steer.Mail) {
+        self.mail = mail.copy()
     }
 
     @blocking
@@ -593,4 +613,62 @@ test "Claude and Codex are named by the model picked, then by the one their prog
     assert x.who(false) == "gpt-own, through Codex"
     x.server.close()
     _ = file.remove_all(dir)
+}
+
+/// A made-up program for the tests: it answers as `script` says and then writes nothing more, as
+/// a model that thinks for a long time does. `run` is given its path.
+@blocking
+fn slow_program(name: str, script: str): String {
+    const dir = file.temp_dir("pilot-slow-{name}").ok() ?? return String.new()
+    const path = "{dir}/{name}"
+    _ = fs.write_text(path, "#!/bin/sh\n{script}\n")
+    _ = process.command("chmod", ["+x", path.copy()]).output_blocking()
+    return path
+}
+
+/// What `brain` wrote before a message `after_ms` from now ended its reply, how that ended, and
+/// how long after the message it did.
+@blocking
+fn cut_after(own brain: Box<any Brain>, after_ms: i64): (String, String, i64) {
+    var b = brain
+    const mail = steer.Mail {}
+    mail.open()
+    b.listen(mail.copy())
+    if const e = b.start([Message { role: "user", content: "Command: tidy up" }], false).err() {
+        return (String.new(), e.message.copy(), 0)
+    }
+    const sent = Atomic<i64>.new(0)
+    const its = mail.copy()
+    const at = sent
+    const t = spawn(() => {
+        time.sleep_blocking(after_ms)
+        at.store(time.now_ms())
+        _ = its.put(steer.Update { id: 1, text: "only the paid ones" })
+    })
+    var wrote = String.new()
+    var how = "ended by itself".copy()
+    while true {
+        match b.next() {
+            Ok(piece) => wrote.push(piece ?? break)
+            Err(e) => {
+                how = e.message.copy()
+                break
+            }
+        }
+    }
+    const took = time.now_ms() - sent.load()
+    t.wait()
+    b.stop()
+    return (wrote, how, took)
+}
+
+test "a message ends the reply Claude or Codex is still thinking about" {
+    const claude = slow_program("claude", "read -r line\necho '\{\"type\":\"stream_event\",\"event\":\{\"type\":\"content_block_delta\",\"delta\":\{\"type\":\"text_delta\",\"text\":\"say \\\"On it.\\\"\"\}\}\}'\nexec sleep 6")
+    const (wrote, how, took) = cut_after(Box.new(ClaudeCode { path: claude, config_dir: "" }), 400)
+    print("claude: {took} ms")
+    assert wrote == "say \"On it.\"" && how == steer.HUNG_UP && took >= 0 && took < 1500
+    const codex = slow_program("codex", "while read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  case \"$line\" in\n    *thread/start*) echo \"\{\\\"id\\\":$id,\\\"result\\\":\{\\\"thread\\\":\{\\\"id\\\":\\\"t1\\\"\},\\\"model\\\":\\\"m\\\"\}\}\" ;;\n    *turn/start*) echo \"\{\\\"id\\\":$id,\\\"result\\\":\{\\\"turn\\\":\{\\\"id\\\":\\\"u1\\\"\}\}\}\" ;;\n    *) [ -n \"$id\" ] && echo \"\{\\\"id\\\":$id,\\\"result\\\":\{\}\}\" ;;\n  esac\ndone")
+    const (_, codex_how, codex_took) = cut_after(Box.new(CodexAgent { path: codex, once: true }), 400)
+    print("codex: {codex_took} ms")
+    assert codex_how == steer.HUNG_UP && codex_took >= 0 && codex_took < 1500
 }

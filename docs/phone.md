@@ -95,6 +95,8 @@ Phone switches it off altogether. Only one display is shown, and a locked or sle
   its keys and the network.
 - Plans, with *Run This Plan*; subagents, with their questions; tasks, saved commands, memory; the model, how much it
   thinks, and when Pilot asks.
+- A message while Pilot works in that chat, which joins the work ([features.md](features.md#writing-to-pilot-while-it-works)); the
+  red button stops it.
 - `/` for commands and skills, `@` for a channel, the Mac's clipboard, its screen or a file on it.
 - One finger: across the top bar for the next channel, right on a message to reply, down on a sheet to put it away.
   Each is a button too.

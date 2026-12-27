@@ -12,11 +12,13 @@
 // takes `reasoning: "off"`.
 import http
 import json
+import net
 import time
 import pilot.agent
 import pilot.agent.{Brain, Message}
 import pilot.plan
 import pilot.servers
+import pilot.steer
 
 /// A plan asked for ahead (`Lm.prefetch`): the request it was, and the answer as it has come.
 /// Each method is one step under the lock (`ahead.lock().add(...)`), so none sees another
@@ -180,6 +182,8 @@ pub struct Lm implements Brain {
     pub api_key: String = ""
     client: http.Client = http.Client { timeout_ms: 120000, total_timeout_ms: 120000, max_body: 0 }
     res: http.StreamingResponse? = None
+    /// What the user sends while the task runs: it ends the reply being written (`listen`).
+    mail: steer.Mail = steer.Mail {}
     /// What the model thought, which some models write before answering; kept for the log,
     /// never read as plan.
     pub thought: String = ""
@@ -420,6 +424,10 @@ pub struct Lm implements Brain {
             const body = if self.native() { self.native_body(messages, quick) } else { self.body(messages, quick) }
             const r = self.client.send_streaming_blocking("POST", url, self.headers(), body.bytes().to_list())?
             if r.is_success() {
+                // Not a warm-up's, nor one asked for ahead: a message is no reason to end those.
+                if !self.asking_ahead {
+                    self.mail.hold(r)
+                }
                 self.res = Some(r)
                 return
             }
@@ -462,8 +470,14 @@ pub struct Lm implements Brain {
             return self.next_ahead()
         }
         const r = self.res ?? return None
-        while const e = r.next_event_blocking()? {
+        var whole = false
+        while true {
+            const e = match r.next_event_blocking() {
+                Ok(got) => got.copy() ?? break
+                Err(why) => return error(if self.ended() { steer.HUNG_UP.copy() } else { why.message.copy() })
+            }
             if e.data == "[DONE]" {
+                whole = true
                 break
             }
             const v = e.json()?
@@ -540,7 +554,12 @@ pub struct Lm implements Brain {
                 self.call_args[i].push(c.get("function").get("arguments").as_text() ?? "")
             }
         }
-        self.res = None
+        // Ended for the user, not by the model: the line it was writing isn't whole.
+        if !whole && self.ended() {
+            self.res = None
+            return error(steer.HUNG_UP.copy())
+        }
+        self.let_go()
         // Cut at the length limit: more room from now on. With nothing written but thinking,
         // asked again at once with it, rather than coming back empty.
         // A warm-up asks for one token (`warm_now`): cut there, it is done, not asked again.
@@ -588,6 +607,22 @@ pub struct Lm implements Brain {
         return None
     }
 
+    /// Whether the reply was ended for a message or Stop.
+    fn ended(self): bool {
+        return !self.asking_ahead && self.mail.rung()
+    }
+
+    fn let_go(mut self) {
+        self.res = None
+        if !self.asking_ahead {
+            self.mail.let_go()
+        }
+    }
+
+    pub fn listen(mut self, mail: steer.Mail) {
+        self.mail = mail.copy()
+    }
+
     /// The next piece of the plan asked for ahead, waiting for it while it is still coming.
     @blocking
     fn next_ahead(mut self): Result<String?> {
@@ -616,6 +651,10 @@ pub struct Lm implements Brain {
             if done {
                 self.served = -1
                 return None
+            }
+            if self.ended() {
+                self.served = -1
+                return error(steer.HUNG_UP.copy())
             }
             time.sleep_blocking(5)
         }
@@ -765,7 +804,7 @@ pub struct Lm implements Brain {
         if self.res != None {
             self.last_id.clear()
         }
-        self.res = None
+        self.let_go()
     }
 }
 
@@ -900,4 +939,69 @@ test "a model on this Mac is named by its id and its server, a small one by its 
     // None picked: the server's own answer names it.
     assert (Lm {}).who(false) == "the model loaded there (its name isn't known), on this Mac, through LM Studio"
     assert (Lm { kind: "openai", runs: "loaded-1" }).who(false) == "loaded-1, on this Mac, through its model server"
+}
+
+/// A model server for the tests that is slow: it writes the reply's beginning, and nothing more
+/// for as long as the connection stays, ten seconds at most. Gives back when it was closed.
+@blocking
+fn slow_server(own l: net.Listener, first: String, closed: Atomic<i64>) {
+    defer l.close()
+    const conn = l.accept_plain_blocking(5000) ?? return
+    const c = conn.with_timeout(5000)
+    var head = String.new()
+    while !head.contains("Command: tidy up") {
+        const got = c.read_blocking() ?? return
+        if got.len == 0 {
+            return
+        }
+        head.push(String.from_utf8_lossy(got))
+    }
+    _ = c.write_blocking("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{first}")
+    _ = c.with_timeout(10000).read_blocking()
+    closed.store(time.now_ms())
+    c.close()
+}
+
+test "a message ends the reply a slow model is writing at once, and closes its connection" {
+    // After its first words, and before any.
+    for first in ["data: \{\"choices\":[\{\"delta\":\{\"content\":\"open \\\"Mail\\\"\\nkey\"\}\}]\}\n\n", ": keep-alive\n\n"] {
+        const l = net.listen("127.0.0.1", 0).ok() ?? return
+        const base = "http://127.0.0.1:{l.port}/v1"
+        const closed = Atomic<i64>.new(0)
+        const at = closed
+        const words = first.copy()
+        const server = spawn(() => slow_server(l.copy(), words.copy(), at))
+        var lm = Lm { base: base, kind: "omlx", model: "m" }
+        const mail = steer.Mail {}
+        mail.open()
+        lm.listen(mail.copy())
+        assert lm.start([Message { role: "user", content: "Command: tidy up" }], false).is_ok()
+        const sent = Atomic<i64>.new(0)
+        const when = sent
+        const its = mail.copy()
+        const t = spawn(() => {
+            time.sleep_blocking(400)
+            when.store(time.now_ms())
+            _ = its.put(steer.Update { id: 1, text: "only the paid ones" })
+        })
+        var wrote = String.new()
+        var how = "ended by itself".copy()
+        while true {
+            match lm.next() {
+                Ok(piece) => wrote.push(piece ?? break)
+                Err(e) => {
+                    how = e.message.copy()
+                    break
+                }
+            }
+        }
+        const took = time.now_ms() - sent.load()
+        t.wait()
+        lm.stop()
+        server.wait()
+        print("cut after {took} ms, closed after {closed.load() - sent.load()} ms")
+        assert how == steer.HUNG_UP && took >= 0 && took < 1000 && closed.load() - sent.load() < 1500
+        assert wrote == if first.contains("Mail") { "open \"Mail\"\nkey" } else { "" }
+        assert mail.take().len == 1
+    }
 }

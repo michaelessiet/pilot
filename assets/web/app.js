@@ -15,7 +15,7 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const wide = matchMedia('(min-width: 860px)');
 
 /** What the page knows: the Mac's parts, the chat shown, each chat's messages, what is typed. */
-const S = { link: null, sent: null, mac: 'your Mac', parts: {}, boot: '', n: 0, chat: '', msgs: new Map(), drafts: new Map(), files: new Map(), up: false, waiting: null, with: new Map(), expecting: null, hits: null, find: '', plan: false, crew: false };
+const S = { link: null, sent: null, mac: 'your Mac', parts: {}, boot: '', n: 0, chat: '', msgs: new Map(), drafts: new Map(), files: new Map(), up: false, waiting: null, with: new Map(), expecting: null, hits: null, find: '', plan: false, crew: false, adding: [] };
 
 const live = () => S.parts.live || { phase: 'Ready', steps: [], busy: false };
 const chats = () => S.parts.chats || [];
@@ -545,7 +545,14 @@ function turn(e, newest) {
   return h('article', { class: 'turn' },
     e.from ? h('p', { class: 'note' }, e.watched ? `New in ${e.from}` : `Subagent “${e.from}” finished`) : null,
     e.reply?.text ? h('button', { type: 'button', class: 'quote', 'aria-label': `In reply to: ${e.reply.text}`, onclick: () => showMessage(e.reply.at) }, e.reply.text) : null,
-    e.files?.length ? given(e.files, () => S.link, S.chat, e.at) : null, mine, answer, sources(e), newest && planned(e) ? planCard(e) : null, under(e));
+    e.files?.length ? given(e.files, () => S.link, S.chat, e.at) : null, mine, (e.added || []).flatMap((a) => added(a)), answer, sources(e), newest && planned(e) ? planCard(e) : null, under(e));
+}
+
+/** A message sent while Pilot worked, under what Pilot had said by the time it read it. */
+function added(a, live) {
+  const how = { waiting: 'Delivered · Pilot reads it next', next: 'Delivered · Pilot does it next', unread: 'Not read: Pilot was stopped first', sending: 'Sending…' }[a.state] || (live ? 'Read' : '');
+  const names = (a.files || []).map((f) => f.split('/').pop()).join(', ');
+  return [a.before ? h('div', { class: 'pilot' }, markdown(a.shown || a.before, copy)) : null, h('div', { class: 'you' }, a.text), names ? h('p', { class: 'how' }, names) : null, how ? h('p', { class: 'how', role: live ? 'status' : null }, how) : null];
 }
 
 const planned = (e) => !e.from && !live().busy && !!next().plan && next().plan === e.said;
@@ -688,6 +695,10 @@ function drawLive() {
   const words = l.busy && here || !mineNow ? l.said : S.waiting;
   const mine = S.sent && (mineNow || S.sent.words === l.said) ? S.sent.files : [];
   const kids = [mine.length ? h('ul', { class: 'given' }, mine.map((o) => h('li', {}, o.preview ? h('span', { class: 'tile' }, h('img', { src: o.preview, alt: o.name })) : h('span', { class: 'doc' }, icon('file', 18), h('span', {}, o.name))))) : null, h('div', { class: 'you' }, words)];
+  // What was sent to it since: read, over what it does now; on its way or waiting, under that.
+  const more = here && l.busy ? l.added || [] : [], held = (a) => a.state === 'waiting' || a.state === 'next';
+  if (l.busy) S.adding = S.adding.filter((a) => a.chat !== l.chat || !more.some((b) => b.text === a.text && b.at > a.after)); else S.adding = [];
+  kids.push(...more.filter((a) => !held(a)).flatMap((a) => added(a, true)));
   if (here && l.steps.length) kids.push(steps(l.steps));
   if (here && l.shots) {
     // Kept while there are no more of them, so that they stay where they were scrolled to.
@@ -699,6 +710,7 @@ function drawLive() {
   else if (here && !l.busy && l.result) kids.push(h('div', { class: 'pilot bad' }, markdown(l.result, copy)));
   else if (!l.asking) kids.push(h('div', { class: 'thinking' }, h('i'), h('i'), h('i'), h('span', {}, l.thought ? lastWords(l.thought) : l.phase === 'Working' ? '' : l.looking || '')));
   if (here && l.asking) kids.push(asked && asked.n === l.ask ? asked.card : (asked = { n: l.ask, card: asking(l) }).card);
+  kids.push(...more.filter(held).flatMap((a) => added(a, true)), ...S.adding.filter((a) => a.chat === S.chat).flatMap((a) => added(a, true)));
   box.replaceChildren(h('article', { class: 'turn' }, kids));
   if (!stay) toEnd();
 }
@@ -740,7 +752,8 @@ function composer() {
         h('button', { type: 'button', class: 'pick mode', 'aria-haspopup': 'dialog', onclick: modeMenu }, h('span'), icon('chevdown', 12)),
         h('button', { type: 'button', class: 'pick model', 'aria-haspopup': 'dialog', onclick: () => modelMenu(S.chat) }, h('span'), icon('chevdown', 12)),
         h('span', { class: 'gap' }), h('span', { class: 'full-ring', role: 'img', hidden: true }, h('i')),
-        h('button', { type: 'submit', class: 'go', 'aria-label': 'Send' }, icon('up')))));
+        h('button', { type: 'submit', class: 'go also', 'aria-label': 'Send to Pilot while it works', hidden: true }, icon('up')),
+        h('button', { type: 'submit', class: 'go main', 'aria-label': 'Send', onclick: (e) => { if (e.currentTarget.dataset.want === 'stop') { e.preventDefault(); stop(); } } }, icon('up')))));
 }
 
 function plusMenu(pick) {
@@ -940,7 +953,7 @@ function swapDraft(to) {
 const MODES = { ask: 'Ask', plan: 'Plan first', auto: 'Auto' };
 
 function drawBox() {
-  const go = $('.box .go');
+  const go = $('.box .go.main'), also = $('.box .go.also');
   if (!go) return;
   const s = setup(), mode = $('.pick.mode'), model = $('.pick.model'), ring = $('.full-ring'), n = next();
   mode.firstChild.textContent = MODES[s.mode] || 'Ask';
@@ -960,7 +973,49 @@ function drawBox() {
     go.classList.toggle('stop', stop);
     go.setAttribute('aria-label', stop ? 'Stop Pilot' : 'Send');
   }
+  // Beside Stop, which keeps its place: a tap meant to stop never sends.
+  also.hidden = !steers() || !written();
+  also.disabled = !S.up;
+  $('.box textarea').placeholder = steers() ? 'Message Pilot while it works' : 'Message Pilot';
   go.disabled = !S.up || (!stop && !$('.box textarea').value.trim() && !tray().some((o) => !o.error));
+}
+
+const written = () => !!$('.box textarea').value.trim() || tray().some((o) => !o.error);
+
+/** Whether what is written goes to the command Pilot is on: it runs in this chat. */
+const steers = () => live().busy && live().phase !== 'Listening' && live().chat === S.chat && !S.crew && !withIt().edit;
+
+function stop() {
+  if (live().busy) return act({ kind: 'stop' });
+  // Not on its way to Pilot yet: only held for its files.
+  if (S.waiting !== null) { S.waiting = null; drawLive(); drawBox(); }
+}
+
+/** Sends a message to the running command: shown at once, and back in the box if it didn't get there. */
+async function steer(text) {
+  const t = $('.box textarea'), chat = S.chat, files = tray(), w = withIt(), l = live();
+  if (files.some((o) => o.error)) { toast('Take off the file that couldn\u2019t be sent first.', true); return; }
+  const words = text || (files.length === 1 ? 'Look at this.' : 'Look at these.');
+  const one = { chat, text: words, files: files.map((o) => o.name), state: 'sending', after: (l.added || []).at(-1)?.at || 0 };
+  const what = { kind: 'send', chat, text };
+  if (l.asking) what.ask = l.ask;
+  if (w.reply) what.reply = w.reply;
+  S.adding.push(one);
+  S.with.delete(chat); S.files.delete(chat); S.drafts.delete(chat);
+  t.value = '';
+  typed(); drawTray(); drawOver();
+  atEnd = true;
+  drawLive();
+  const whole = await Promise.all(files.map((o) => o.whole));
+  what.files = files.map((o) => o.id);
+  if (whole.every(Boolean) && await act(what) !== null) return;
+  S.adding = S.adding.filter((a) => a !== one);
+  S.files.set(chat, [...files, ...(S.files.get(chat) || [])]);
+  if (w.reply) S.with.set(chat, w);
+  const now = S.drafts.get(chat);
+  S.drafts.set(chat, now ? `${text}\n${now}` : text);
+  if (S.chat === chat) { t.value = S.drafts.get(chat); typed(); drawTray(); drawOver(); }
+  drawLive();
 }
 
 async function send() {
@@ -971,9 +1026,12 @@ async function send() {
     return;
   }
   if (commanded(text)) return;
-  if (live().busy) { await act({ kind: 'stop' }); return; }
-  // Not on its way to Pilot yet: only held for its files.
-  if (S.waiting !== null) { S.waiting = null; drawLive(); drawBox(); return; }
+  if (live().busy) {
+    if (!text && !tray().length) return;
+    if (steers()) await steer(text); else toast(withIt().edit ? 'Pilot is still working. Stop it first, or wait.' : `Pilot is still working in ${title(live().chat)}. Your message stays here.`, true);
+    return;
+  }
+  if (S.waiting !== null) return;
   const chat = S.chat, files = tray(), w = withIt();
   if (!text && !files.length) return;
   if (files.some((o) => o.error)) { toast('Take off the file that couldn\u2019t be sent first.', true); return; }
@@ -1032,7 +1090,7 @@ if (window.visualViewport) {
   fit();
 }
 
-lend({ parts: () => S.parts, chats, chatOf, title, live, act, goTo, toast, copy, ago, run, question, expect, say: (what) => S.link.say(what), chat: () => S.chat,
+lend({ added, parts: () => S.parts, chats, chatOf, title, live, act, goTo, toast, copy, ago, run, question, expect, say: (what) => S.link.say(what), chat: () => S.chat,
   // A channel by another name: its words, files and place on the page go along.
   renamed: (was) => { if (S.chat === was) S.expecting = { names: new Set(chats().map((c) => c.name)), until: Date.now() + 20000 }; S.msgs.delete(was); seen.delete(was); },
   cleared: (name) => { S.msgs.set(name, { list: [], more: false }); seen.delete(name); if (S.chat === name) drawLog(true); } });

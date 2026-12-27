@@ -28,6 +28,8 @@ import pilot.history
 import pilot.plan
 import pilot.plan.{Act}
 import pilot.screen.{Node, Screen}
+import pilot.steer
+import pilot.steer.{Update}
 
 /// The screen's owner when it is Pilot itself rather than a subagent.
 pub const PILOT: i64 = -1
@@ -58,8 +60,9 @@ pub struct Sub {
     pub ended_ms: i64 = 0
     /// Its conversation: the task first, then what you wrote to it.
     pub entries: List<history.Entry> = []
-    /// What it is working on now.
+    /// What it is working on now, and what you wrote to it since.
     pub doing: String = ""
+    pub added: List<history.Added> = []
 
     pub fn busy(self): bool {
         return self.state == "queued" || self.state == "working" || self.state == "waiting" || self.state == "asking"
@@ -90,6 +93,9 @@ pub struct Sub {
         o.set("asking", json.text(self.asking))
         o.set("ask_n", json.int(self.ask_n))
         o.set("doing", json.text(self.doing))
+        if self.added.len > 0 {
+            o.set("added", history.added_json(self.added))
+        }
         o.set("started", json.int(self.started_ms))
         o.set("ended", json.int(self.ended_ms))
         var es = json.array()
@@ -115,13 +121,14 @@ pub fn sub_from(v: json.Value): Sub? {
             entries.push(got)
         }
     }
-    return Sub { id: id, chat: v.get("chat").as_text() ?? "", name: v.get("name").as_text() ?? "", task: v.get("task").as_text() ?? "", reads: v.get("reads").as_bool() ?? false, state: v.get("state").as_text() ?? "done", steps: steps, reply: v.get("reply").as_text() ?? "", asking: v.get("asking").as_text() ?? "", ask_n: v.get("ask_n").as_int() ?? 0, doing: v.get("doing").as_text() ?? "", started_ms: v.get("started").as_int() ?? 0, ended_ms: v.get("ended").as_int() ?? 0, entries: entries }
+    return Sub { id: id, chat: v.get("chat").as_text() ?? "", name: v.get("name").as_text() ?? "", task: v.get("task").as_text() ?? "", reads: v.get("reads").as_bool() ?? false, state: v.get("state").as_text() ?? "done", steps: steps, reply: v.get("reply").as_text() ?? "", asking: v.get("asking").as_text() ?? "", ask_n: v.get("ask_n").as_int() ?? 0, doing: v.get("doing").as_text() ?? "", added: history.added_from(v.items_of("added")), started_ms: v.get("started").as_int() ?? 0, ended_ms: v.get("ended").as_int() ?? 0, entries: entries }
 }
 
 /// What happens to a subagent, from its thread, the worker or the window: `new` (in `chat`,
 /// the task in `text`, `reads` in `ok`), `message` (you wrote `text` to it), `answer` (your
-/// yes or no in `ok`), `stop`, `remove`; and from its thread `working`, `waiting`, `step`,
-/// `saying`, `said`, `ask`, `done` (its entry as a JSON line in `items`, whether it worked in
+/// yes or no in `ok`), `stop`, `remove`; `update` (a message its task was given, by `n`); and from
+/// its thread `working`, `waiting`, `step`, `saying`, `said`, `ask`, `read` (the messages in
+/// `items`, after it had said `text`), `done` (its entry as a JSON line in `items`, whether it worked in
 /// `ok`).
 pub struct SubEvent {
     pub id: i64 = 0
@@ -247,6 +254,7 @@ pub struct Board {
                 s.state = "working"
                 s.doing = ev.text.copy()
                 s.steps.clear()
+                s.added.clear()
                 s.reply = String.new()
                 s.ended_ms = 0
             }
@@ -264,6 +272,23 @@ pub struct Board {
                 s.reply = ev.text.copy()
             }
             "said" => s.reply = ev.text.copy()
+            "update" => s.added.push(history.Added { at_ms: ev.n, text: ev.text.copy(), state: "waiting" })
+            "read" => {
+                var first = true
+                for k in 0..s.added.len {
+                    if ev.items.contains("{s.added[k].at_ms}") {
+                        s.added[k].state = "read"
+                        if first {
+                            s.added[k].before = ev.text.copy()
+                            first = false
+                        }
+                    }
+                }
+                // Its reply from here on comes after them.
+                if ev.text.len > 0 {
+                    s.reply = String.new()
+                }
+            }
             "ask" => {
                 s.state = "asking"
                 s.asking = ev.text.copy()
@@ -279,6 +304,7 @@ pub struct Board {
                         s.entries.push(e)
                     }
                 }
+                s.added.clear()
                 s.state = if ev.text == "stopped" { "stopped" } else if ev.ok { "done" } else { "failed" }
                 s.asking = String.new()
                 s.ended_ms = now_ms
@@ -312,6 +338,9 @@ pub fn context(s: Sub): String {
         out.push("Your conversation so far, oldest first:\n")
         for e in s.entries {
             out.push("- “{e.said}”")
+            for x in e.added {
+                out.push(", then “{x.text}”")
+            }
             if e.did.len > 0 {
                 out.push(" → {e.did.join("; ")}")
             }
@@ -585,6 +614,10 @@ pub struct Lane implements Brain {
         }
     }
 
+    pub fn listen(mut self, mail: steer.Mail) {
+        self.inner.listen(mail)
+    }
+
     @blocking
     pub fn warm(mut self, messages: [Message]) {
         self.inner.warm(messages)
@@ -626,6 +659,9 @@ pub struct Asker implements Person {
     pub asked: Atomic<i64> = Atomic.new(0)
     /// The longest it waits for an answer, in milliseconds; no answer is a no.
     pub most_wait_ms: i64 = 600000
+    /// What you write to it while it works, and those of it that answered its questions.
+    pub mail: steer.Mail = steer.Mail {}
+    pub replies: Mutex<List<Update>> = Mutex.new([])
 
     @blocking
     pub fn say(mut self, text: str) {
@@ -649,6 +685,22 @@ pub struct Asker implements Person {
         self.events.send(SubEvent { id: self.id, kind: "ask", text: question.copy(), n: n })
         var waited = 0
         while waited < self.most_wait_ms && !self.stop.load() {
+            if const got = steer.answered(self.mail, n, question) {
+                // A plain yes or no written to it is the answer; anything else is for its task.
+                const yes = match got.0 {
+                    Yes => true
+                    _ => false
+                }
+                match got.0 {
+                    More => {}
+                    _ => {
+                        self.replies.lock().push(got.1.copy())
+                        self.events.send(SubEvent { id: self.id, kind: "read", items: ["{got.1.id}"] })
+                    }
+                }
+                self.events.send(SubEvent { id: self.id, kind: "answered", ok: yes })
+                return yes
+            }
             if const a = self.answers.try_receive() {
                 if a.n != n {
                     // An answer to a question that is over.
@@ -677,6 +729,20 @@ pub struct Asker implements Person {
         return None
     }
 
+    @blocking
+    pub fn updates(mut self): List<Update> {
+        return if self.mail.waits() { self.mail.take() } else { [] }
+    }
+
+    @blocking
+    pub fn read_up(mut self, news: [Update], before: str) {
+        var ids: List<String> = []
+        for u in news {
+            ids.push("{u.id}")
+        }
+        self.events.send(SubEvent { id: self.id, kind: "read", text: before.copy(), items: ids })
+    }
+
     // A subagent's thinking isn't shown.
     @blocking
     pub fn thinking(mut self, text: str) {}
@@ -692,22 +758,38 @@ pub struct Asker implements Person {
 
 /// A subagent at work: each command in `inbox` (the task first, then what you write to it)
 /// is run by its agent, with its conversation before the screen, and what came of it is sent
-/// to the board. It ends when the inbox closes.
+/// to the board. What is written while it works goes in its `mail` and joins that task; what the
+/// task ended without reading is its next command. It ends when the inbox closes.
 @blocking
-pub fn run(mut a: Agent, own sub: Sub, inbox: Channel<String>, events: Channel<SubEvent>, turns: Turns, stop: Atomic<bool>, said: Mutex<String>) {
+pub fn run(mut a: Agent, own sub: Sub, inbox: Channel<String>, mail: steer.Mail, events: Channel<SubEvent>, turns: Turns, stop: Atomic<bool>, said: Mutex<String>, replies: Mutex<List<Update>>) {
     var mine = sub.copy()
+    var left: List<Update> = []
     while true {
-        const command = inbox.receive_blocking() ?? return
+        const command = if left.len > 0 { steer.together(left).text.copy() } else { inbox.receive_blocking() ?? return }
+        left.clear()
         stop.store(false)
+        mail.open()
+        replies.lock().clear()
         said.lock() = String.new()
         events.send(SubEvent { id: mine.id, kind: "working", text: command.copy() })
         a.earlier = context(mine)
         const o = a.run(command)
         give_back(turns, mine.id)
+        left = a.unread()
+        left.extend(mail.close())
         const words = said.lock().copy()
-        const e = entry_of(command, o, a.did, words, history.now())
+        const stopped = stop.load() || (match o {
+            Interrupted(_) => true
+            _ => false
+        })
+        var e = entry_of(command, o, a.did, words, history.now())
+        const answers = replies.lock().copy()
+        e.added = history.added_of(a.taken, answers, if stopped { left } else { [] })
+        if stopped {
+            // Nothing starts by itself after Stop.
+            left.clear()
+        }
         mine.entries.push(e.copy())
-        const stopped = stop.load()
         events.send(SubEvent { id: mine.id, kind: "done", text: if stopped { "stopped" } else { "" }, ok: e.ok, items: [e.to_json().to_json()] })
     }
 }
@@ -815,11 +897,58 @@ test "a subagent works through its task on its own thread, and its result comes 
     assert t.owner.load() == 0
 }
 
+test "what is written to a subagent at work joins its task, and is kept with it" {
+    const events = Channel<SubEvent>.new()
+    const inbox = Channel<String>.new()
+    const mail = steer.Mail {}
+    const its = mail.copy()
+    const heard: Mutex<List<String>> = Mutex.new([])
+    const told = heard
+    const sub = Sub { id: 7, chat: "Main", name: "Open a new draft", task: "Open a new draft in Mail" }
+    // Written just before its thread picks the task up.
+    mail.open()
+    assert mail.put(Update { id: 3, text: "to Ana" })
+    const worker = spawn(() => {
+        const stop = Atomic.new(false)
+        const said = Mutex.new(String.new())
+        var a = Agent { desktop: Box.new(Desk {}), brain: Box.new(Script { plans: ["open \"Mail\"\nsay \"Open.\"\ndone\n", "say \"To Ana, then.\"\ndone\n", "say \"Hello.\"\ndone\n"], heard: told }), person: Box.new(Asker { id: sub.id, events: events, answers: Channel<Answer>.new(), stop: stop, said: said, mail: its.copy() }) }
+        a.settings.use_macros = false
+        a.settings.settle_ms = 0
+        run(mut a, sub.copy(), inbox, its, events, Turns {}, stop, said, Mutex.new([]))
+    })
+    inbox.send("Open a new draft in Mail")
+    var done: SubEvent? = None
+    while done == None {
+        const ev = events.receive_blocking() ?? break
+        if ev.kind == "done" {
+            done = ev.copy()
+        }
+    }
+    const d = done ?? SubEvent {}
+    const e = history.entry_from(if d.items.len > 0 { d.items[0] } else { "" }) ?? history.Entry {}
+    assert e.added.len == 1 && e.added[0].text == "to Ana" && e.added[0].state == "read"
+    const asked = heard.lock().copy()
+    assert asked[asked.len - 1].contains("- “to Ana”")
+    inbox.close()
+    worker.wait()
+    // The board shows it, waiting and then read, and starts the next command without it.
+    var b = Board { subs: [Sub { id: 7, chat: "Main", name: "Open a new draft" }] }
+    _ = b.apply(SubEvent { id: 7, kind: "working", text: "Open a new draft in Mail" }, 1)
+    _ = b.apply(SubEvent { id: 7, kind: "update", text: "to Ana", n: 3 }, 2)
+    assert b.subs[0].added[0].state == "waiting"
+    _ = b.apply(SubEvent { id: 7, kind: "read", text: "Open.", items: ["3"] }, 3)
+    assert b.subs[0].added[0].state == "read" && b.subs[0].added[0].before == "Open."
+    const back = sub_from(b.subs[0].to_json()) ?? Sub {}
+    assert back.added.len == 1 && back.added[0].before == "Open."
+    _ = b.apply(SubEvent { id: 7, kind: "working", text: "And now?" }, 4)
+    assert b.subs[0].added.len == 0
+}
+
 /// A subagent on the made-up desktop, with a scripted model, for the test above.
 @blocking
 fn sub_on_desk(sub: Sub, inbox: Channel<String>, events: Channel<SubEvent>, t: Turns, stop: Atomic<bool>, said: Mutex<String>, answers: Channel<Answer>) {
     var a = Agent { desktop: Box.new(Steady { inner: Box.new(Desk {}), turns: t.copy(), id: sub.id, events: events, stop: stop }), brain: Box.new(Lane { inner: Box.new(Script { plans: ["open \"Mail\"\nkey cmd+n\nsay \"The draft is open.\"\ndone\n"] }), turns: t.copy(), pilot: false }), person: Box.new(Asker { id: sub.id, events: events, answers: answers, stop: stop, said: said }) }
     a.settings.use_macros = false
     a.settings.settle_ms = 0
-    run(mut a, sub.copy(), inbox, events, t.copy(), stop, said)
+    run(mut a, sub.copy(), inbox, steer.Mail {}, events, t.copy(), stop, said, Mutex.new([]))
 }

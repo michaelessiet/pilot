@@ -184,6 +184,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | [`llm.uni`](../pilot/llm.uni), [`servers.uni`](../pilot/servers.uni), [`models.uni`](../pilot/models.uni) | The model server, streamed; which servers there are; the model library |
 | [`providers.uni`](../pilot/providers.uni), [`frontier.uni`](../pilot/frontier.uni) | Claude Code and Codex as the planner |
 | [`hosted.uni`](../pilot/hosted.uni) | OpenRouter and Together AI as the planner, with the user's key |
+| [`steer.uni`](../pilot/steer.uni) | What you send while it works: where it waits, and how the model is told |
 | **What it remembers** | |
 | [`history.uni`](../pilot/history.uni), [`memory.uni`](../pilot/memory.uni), [`notice.uni`](../pilot/notice.uni) | Chats and channels; facts about you; noticing them |
 | [`learn.uni`](../pilot/learn.uni), [`appskills.uni`](../pilot/appskills.uni), [`macros.uni`](../pilot/macros.uni) | What went well, and corrections; each app's map; saved commands |
