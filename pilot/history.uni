@@ -291,6 +291,51 @@ pub fn is_hex(text: str): bool {
 }
 
 /// A conversation as `Listed.to_json` wrote it; none for anything else.
+/// Writes a file whole or not at all: to a file beside it, then in its place, so that a stop
+/// part way (Pilot quit or killed, the disk full) leaves the file as it was rather than cut short.
+@blocking
+pub fn write_safely(path: str, text: str): Result<void> {
+    const part = "{path}.writing"
+    fs.write_text(part, text)?
+    fs.rename(part, path)?
+    return
+}
+
+/// The conversations in `dir` as their files have them, for a list that couldn't be read: each
+/// `.jsonl` file, named from its file name ("garden-club.jsonl" is "Garden club"), with its count
+/// and last command.
+@blocking
+pub fn listed_from_files(dir: str): List<Listed> {
+    var out: List<Listed> = []
+    var names = fs.list_dir(dir) ?? []
+    names.sort()
+    for f in names {
+        if !f.ends_with(".jsonl") {
+            continue
+        }
+        const stem = f[0..f.len - ".jsonl".len]
+        var name = stem.replace("-", " ").trim().copy()
+        if name.len == 0 {
+            continue
+        }
+        name = "{name[0..1].to_upper()}{name[1..name.len]}"
+        var l = Listed { name: name, file: f.copy() }
+        for line in (fs.read_text("{dir}/{f}") ?? "").split("\n") {
+            if const e = entry_from(line) {
+                l.count += 1
+                l.last_ms = e.at_ms
+                l.said = e.said.copy()
+            }
+        }
+        l.read = l.count
+        out.push(l)
+    }
+    if out.len == 0 {
+        out.push(Listed { name: "Main", file: "main.jsonl" })
+    }
+    return out
+}
+
 pub fn listed_from(v: json.Value): Listed? {
     const name = v.get("name").as_text() ?? return None
     return Listed { name: name, file: v.get("file").as_text() ?? "", last_ms: v.get("last").as_int() ?? 0, count: v.get("count").as_int() ?? 0, said: v.get("said").as_text() ?? "", summary: v.get("summary").as_text() ?? "", summarized: v.get("summarized").as_int() ?? 0, pinned: v.get("pinned").as_bool() ?? false, folder: v.get("folder").as_text() ?? "", color: v.get("color").as_text() ?? "", archived: v.get("archived").as_bool() ?? false, icon: v.get("icon").as_text() ?? "", read: v.get("read").as_int() ?? v.get("count").as_int() ?? 0, instructions: v.get("instructions").as_text() ?? "", model: v.get("model").as_text() ?? "", voice: v.get("voice").as_text() ?? "", own_memory: v.get("own_memory").as_bool() ?? false, hotkey: v.get("hotkey").as_bool() ?? false, place: v.get("place").as_int() ?? 0 }
@@ -342,6 +387,9 @@ pub struct History {
     /// The conversation deleted last, its file kept aside until another is deleted or Pilot
     /// starts again, for Undo.
     deleted: Listed? = None
+    /// Whether the list of conversations couldn't be read when they were opened, and was made
+    /// again from their files (the damaged one is kept beside it).
+    pub rebuilt: bool = false
 
     /// The conversations in `dir`, with the one used last open; a "Main" one when there are
     /// none.
@@ -356,6 +404,12 @@ pub struct History {
                     _ = fs.remove("{dir}/{f}")
                 }
             }
+            // Left over from a write that didn't finish (`write_safely`): what it replaced is whole.
+            for f in fs.list_dir(dir) ?? [] {
+                if f.ends_with(".writing") {
+                    _ = fs.remove("{dir}/{f}")
+                }
+            }
             if const text = fs.read_text("{dir}/conversations.json").ok() {
                 if const v = json.parse(text).ok() {
                     for item in v.items_of("conversations") {
@@ -365,6 +419,14 @@ pub struct History {
                         }
                     }
                     h.name = v.get("current").as_text() ?? "Main"
+                } else {
+                    // A list that can't be read (a disk that filled, a file damaged): it is kept
+                    // aside, and the conversations are found again from their files, rather than
+                    // left out and then lost when the list is next written.
+                    _ = fs.rename("{dir}/conversations.json", "{dir}/conversations.json.damaged-{now()}")
+                    h.listed = listed_from_files(dir)
+                    h.rebuilt = true
+                    h.write_index()
                 }
             }
         }
@@ -416,7 +478,7 @@ pub struct History {
         var root = json.object()
         root.set("current", json.text(self.name))
         root.set("conversations", list)
-        _ = fs.write_text("{self.dir}/conversations.json", root.pretty())
+        _ = write_safely("{self.dir}/conversations.json", root.pretty())
     }
 
     /// Keeps a command of this conversation.
@@ -803,7 +865,7 @@ pub struct History {
             self.listed[i].summarized = 0
             self.listed[i].kept.clear()
             if self.dir.len > 0 {
-                _ = fs.write_text("{self.dir}/{self.listed[i].file}", "")
+                _ = write_safely("{self.dir}/{self.listed[i].file}", "")
             }
         }
         self.write_index()
@@ -949,7 +1011,7 @@ pub struct History {
             for e in self.entries {
                 text.push("{e.to_json().to_json()}\n")
             }
-            _ = fs.write_text("{self.dir}/{self.listed[i].file}", text)
+            _ = write_safely("{self.dir}/{self.listed[i].file}", text)
         }
         self.write_index()
     }
@@ -1795,6 +1857,37 @@ test "conversations are kept on disk and opened again" {
     assert again.switch("main")
     assert again.entries.len == 1 && again.entries[0].did == ["Open Slack"]
     assert History.open(dir).name == "Main"
+    _ = file.remove_all(dir)
+}
+
+test "a list of chats that can't be read is kept aside, and the chats are found again from their files" {
+    const dir = file.temp_dir("pilot-history") ?? return
+    var h = History.open(dir)
+    h.add(Entry { at_ms: 1766070000000, said: "open Slack", answer: "", ok: true })
+    h.start("Garden club", 1766070060000)
+    h.add(Entry { at_ms: 1766070120000, said: "water the roses", answer: "", ok: true })
+    h.add(Entry { at_ms: 1766070180000, said: "plant tulips", answer: "", ok: true })
+    // Cut short, as by a full disk or a quit part way through writing it.
+    const whole = fs.read_text("{dir}/conversations.json") ?? ""
+    _ = fs.write_text("{dir}/conversations.json", whole[0..whole.len / 3])
+    _ = fs.write_text("{dir}/conversations.json.writing", "[")
+    var again = History.open(dir)
+    assert again.rebuilt
+    assert again.listed.len == 2
+    assert again.switch("garden")
+    assert again.entries.len == 2 && again.entries[1].said == "plant tulips"
+    assert again.switch("main") && again.entries.len == 1
+    var kept = false
+    for f in fs.list_dir(dir) ?? [] {
+        if f.starts_with("conversations.json.damaged-") {
+            kept = true
+        }
+        assert !f.ends_with(".writing")
+    }
+    assert kept
+    // Written again whole, so the next open reads it as it is.
+    var third = History.open(dir)
+    assert !third.rebuilt && third.listed.len == 2
     _ = file.remove_all(dir)
 }
 
