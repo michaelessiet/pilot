@@ -41,6 +41,13 @@ without asking*, *stopping anything else still asks…*). However the model stop
 interrupt, so that the video is written ([`pilot/mac.uni`](../pilot/mac.uni), test: *a run stops a screen
 recording with an interrupt, so that its video is kept*).
 
+A task keeps one recording. If it starts another while its first still runs, the new one is stopped at once
+and writes nothing, and the model is told which one goes on. A line that stops the task's recording stops
+every recorder the task started, each one's video kept. When the task fails, is stopped or is said no to
+with its recording still running, Pilot stops it, keeps the video and says so; when it finishes with one
+running, the answer says the screen is still being recorded and where (tests: *a task that starts its
+recording again keeps one…*, *no recording outlives its task unnoticed…*).
+
 A connector's tool is judged by what its server says of it (read-only, destructive) and by its name
 (`send_message` asks, `search` doesn't).
 

@@ -429,7 +429,7 @@ pub const SYSTEM = """
     - To record the screen, start the recording in the background and keep its number:
       run "screencapture -v ~/Desktop/name.mov >/dev/null 2>&1 & echo $!". Stop it with
       kill and that number when the task is over; the video is written as it stops, so look
-      for the file only after that. For a set length, screencapture -v -V 60 the same way.
+      for the file only after that. Start it once: it goes on recording while you work. For a set length, screencapture -v -V 60 the same way.
     - The tabs of Brave, Chrome or Edge: run this as it is, with the browser's name, and
       nothing else (it prints a line a tab: its window, its id, its title, oldest first):
       run "osascript <<'EOF' | sort -k2,2n
@@ -743,6 +743,12 @@ pub struct Agent {
     /// The screen recordings this task started, by process number: Pilot may stop these
     /// without asking (`guard.stops_own_recording`), and only these.
     recordings: List<i64> = []
+    /// The file each of `recordings` writes, as its command line gave it.
+    recording_files: List<String> = []
+    /// The recordings of a task that ended asking the person something: the reply goes on with
+    /// that task, and they are its own still.
+    asked_recordings: List<i64> = []
+    asked_files: List<String> = []
     misses: i64 = 0
     /// Why the last step that went wrong did, for when the task stops.
     last_miss: String = ""
@@ -775,9 +781,16 @@ pub struct Agent {
         return self.planned.names()
     }
 
-    /// Does a command, said or typed.
+    /// Does a command, said or typed, and then sees to the screen recordings it started
+    /// (`end_recordings`).
     @blocking
     pub fn run(mut self, command: str): Outcome {
+        const o = self.run_task(command)
+        return self.end_recordings(o)
+    }
+
+    @blocking
+    fn run_task(mut self, command: str): Outcome {
         var heard = command.trim().copy()
         self.person.note("heard: {heard}")
         self.rounds = 0
@@ -816,7 +829,11 @@ pub struct Agent {
         self.tried.clear()
         self.stalls = 0
         self.misses = 0
-        self.recordings.clear()
+        // A reply to a question goes on with the task that asked it, and its recordings.
+        self.recordings = self.asked_recordings.copy()
+        self.recording_files = self.asked_files.copy()
+        self.asked_recordings.clear()
+        self.asked_files.clear()
         self.last_miss.clear()
         self.began_ms = time.now_ms()
         self.by_eye = false
@@ -2255,6 +2272,82 @@ pub struct Agent {
     }
 
     /// Stops the command the person spoke over, telling the model so for the next one.
+    /// " to FILE" for one of the task's recordings, or nothing when its file isn't known.
+    fn recording_place(self, pid: i64): String {
+        for i, p in self.recordings {
+            if p == pid && i < self.recording_files.len && self.recording_files[i].len > 0 {
+                return " to {self.recording_files[i]}"
+            }
+        }
+        return String.new()
+    }
+
+    /// Stops screen recorders: `keep`, with an interrupt that writes each one's video (waited
+    /// for); otherwise with a TERM, so that one started by mistake writes nothing.
+    @blocking
+    fn stop_recorders(mut self, pids: [i64], keep: bool) {
+        if pids.len == 0 || self.settings.dry {
+            return
+        }
+        match self.desktop.run_start("kill {if keep { "" } else { "-TERM " }}{guard.numbers(pids)}") {
+            Ok(_) => {}
+            Err(_) => return
+        }
+        const until = time.now_ms() + 15000
+        while time.now_ms() < until {
+            match self.desktop.run_poll(500) {
+                Ok(r) => if r.ended { return }
+                Err(_) => return
+            }
+        }
+        self.desktop.run_stop()
+    }
+
+    /// After a command: no screen recording it started outlives it unnoticed. One still running
+    /// when the task failed, was stopped or was said no to is stopped, its video kept, and that
+    /// is said; when the task finished with one still running (the person may want it to go on),
+    /// the answer says it is still recording and where. A later command that stops it asks first:
+    /// it didn't start it.
+    @blocking
+    fn end_recordings(mut self, o: Outcome): Outcome {
+        if self.recordings.len == 0 {
+            return o.copy()
+        }
+        var live: List<i64> = []
+        var places: List<String> = []
+        for p in self.desktop.recordings() {
+            if self.recordings.contains(p) {
+                live.push(p)
+                const at = self.recording_place(p)
+                if at.len > 0 && !places.contains(at) {
+                    places.push(at)
+                }
+            }
+        }
+        if live.len == 0 {
+            return o.copy()
+        }
+        const place = places.join(" and")
+        return match o.copy() {
+            Finished(said) => {
+                self.person.note("screen recording still running: {guard.numbers(live)}")
+                Finished("{said}\n\nThe screen is still being recorded{place}. Say \"stop the recording\" when you want the video saved.")
+            }
+            Asked(q) => {
+                self.asked_recordings = self.recordings.copy()
+                self.asked_files = self.recording_files.copy()
+                self.person.note("screen recording still running: {guard.numbers(live)}")
+                Asked("{q}\n\n(The screen is still being recorded{place}.)")
+            }
+            _ => {
+                self.stop_recorders(live, true)
+                self.person.note("screen recording stopped at the end of the task: {guard.numbers(live)}")
+                self.person.say("I stopped the screen recording I had started; the video is saved{place}.")
+                o.copy()
+            }
+        }
+    }
+
     fn cut_off(mut self): Outcome {
         if self.taken_over.len > 0 {
             self.heard_note = "You were stopped there: the user took over the Mac ({self.taken_over})."
@@ -2834,7 +2927,9 @@ pub struct Agent {
         // The screen recordings running before it, for those it starts to be this task's.
         const records = c.contains("screencapture")
         const recording_before = if records { self.desktop.recordings() } else { [] }
-        match self.desktop.run_start(c) {
+        // A line that stops the task's own recording is told all of the task's recorders, so
+        // that it stops every one still running and passes over any that has ended.
+        match self.desktop.run_start(if own_stop { guard.own_recordings(c, self.recordings) } else { c.copy() }) {
             Ok(_) => {}
             Err(e) => return Off("{plan.write(act)} didn't run: {e.message}")
         }
@@ -2880,10 +2975,28 @@ pub struct Agent {
             }
         }
         if records {
+            var running: List<i64> = []
+            for p in recording_before {
+                if self.recordings.contains(p) {
+                    running.push(p)
+                }
+            }
+            var fresh: List<i64> = []
             for p in self.desktop.recordings() {
                 if !recording_before.contains(p) && !self.recordings.contains(p) {
+                    fresh.push(p)
                     self.recordings.push(p)
+                    self.recording_files.push(guard.recording_path(c) ?? String.new())
                 }
+            }
+            // A second recording while the task's first still runs: the model wrote its plan
+            // from the top again. The new one is stopped at once and saves nothing, and the model
+            // is told which one goes on; one recording a task, not one more each time it starts over.
+            if running.len > 0 && fresh.len > 0 {
+                self.stop_recorders(fresh, false)
+                const first = running[0]
+                r.out = "{r.out}\n(Pilot: the screen is already being recorded by process {first}{self.recording_place(first)}, which goes on. The new recorder ({guard.numbers(fresh)}) was stopped at once and saved nothing. Stop {first} when the task is done, and don't start the recording again.)".copy()
+                self.person.note("a second screen recording was stopped at once: {first} goes on")
             }
         }
         const out = r.out.trim()
