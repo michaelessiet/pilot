@@ -59,6 +59,8 @@ pub struct Desk implements Desktop {
     /// The screen recordings running, by number: started by a run of `screencapture -v`, or
     /// set by a test (one started before the task, or by someone else).
     pub recording: Mutex<List<i64>> = Mutex.new([])
+    /// How many recordings runs have started, for each to get a number of its own.
+    recorded: i64 = 0
     pub prompts: Mutex<List<String>> = Mutex.new([])
     /// What the command just started printed and exited with, when it was a delete.
     answer: Shell? = None
@@ -67,14 +69,24 @@ pub struct Desk implements Desktop {
         self.ran.lock().push(command.copy())
         // A screen recording started gets the next number; a kill of one ends it.
         if command.contains("screencapture -v") {
-            const n = self.recording.lock().len
-            self.recording.lock().push(7000 + n)
+            self.recording.lock().push(7000 + self.recorded)
+            self.recorded += 1
         }
-        if guard.shell_words(command).contains("kill".copy()) {
+        // A kill ends the recordings it names; a line told the task's own (`guard.own_recordings`)
+        // ends all of those, and pkill or killall screencapture ends every one, as on the Mac.
+        const words = guard.shell_words(command)
+        if words.contains("kill".copy()) || words.contains("pkill".copy()) || words.contains("killall".copy()) {
+            var mine = String.new()
+            if command.starts_with("__pilot_own='") {
+                const rest = command["__pilot_own='".len..command.len]
+                mine = rest[0..(rest.find("'") ?? 0)].copy()
+            }
+            const all = (words.contains("pkill".copy()) || words.contains("killall".copy())) && words.contains("screencapture".copy())
             var left: List<i64> = []
             const running = self.recording.lock().copy()
             for p in running {
-                if !guard.shell_words(command).contains("{p}".copy()) {
+                const named = words.contains("{p}".copy()) || mine.split(" ").to_list().contains("{p}".copy())
+                if !named && !all {
                     left.push(p)
                 }
             }
@@ -835,51 +847,99 @@ struct Canned implements web.Lookup {
 }
 
 /// An agent on the made-up desktop with screen recordings `running` already (by number), for
-/// the tests of stopping one; no question asked is answered.
-fn recording_agent(plans: [str], running: List<i64> = []): (Agent, Mutex<List<String>>) {
+/// the tests of stopping one; no question asked is answered. Also the command lines run, the
+/// recordings running, and what the model was told.
+fn recording_agent(plans: [str], running: List<i64> = []): (Agent, Mutex<List<String>>, Mutex<List<i64>>, Mutex<List<String>>) {
     const ran: Mutex<List<String>> = Mutex.new([])
+    const rec: Mutex<List<i64>> = Mutex.new(running.copy())
+    const heard: Mutex<List<String>> = Mutex.new([])
     var lines: List<String> = []
     for p in plans {
         lines.push(p.copy())
     }
-    var a = Agent { desktop: Box.new(Desk { app: "Finder", ran: ran, recording: Mutex.new(running.copy()) }), brain: Box.new(Script { plans: lines }), person: Box.new(Listener { notes: false }) }
+    var a = Agent { desktop: Box.new(Desk { app: "Finder", ran: ran, recording: rec }), brain: Box.new(Script { plans: lines, heard: heard }), person: Box.new(Listener { notes: false }) }
     a.settings.follow_up_ms = -1
     a.settings.settle_ms = 0
-    return (a, ran)
+    return (a, ran, rec, heard)
 }
 
 const START_RECORDING = "run \"screencapture -v ~/Desktop/demo.mov >/dev/null 2>&1 & echo $!\"\n"
+const START_LINE = "screencapture -v ~/Desktop/demo.mov >/dev/null 2>&1 & echo $!"
 
 test "a task stops the screen recording it started without asking" {
     for stop in ["kill 7000", "kill -INT 7000; sleep 1; ls -la ~/Desktop/demo.mov", "kill -s INT 7000", "pkill screencapture", "killall screencapture"] {
-        var (a, ran) = recording_agent([START_RECORDING, "run \"{stop}\"\ndone\n"])
+        var (a, ran, rec, _) = recording_agent([START_RECORDING, "run \"{stop}\"\ndone\n"])
         const o = a.run("record the screen, then stop it")
-        assert finished(o) && ran.lock().copy() == ["screencapture -v ~/Desktop/demo.mov >/dev/null 2>&1 & echo $!".copy(), stop.copy()]
+        // The stop is told the task's recorders, so that it ends all of them.
+        assert finished(o) && ran.lock().copy() == [START_LINE.copy(), guard.own_recordings(stop, [7000])] && rec.lock().len == 0
     }
     // After reading the web too, which makes other command lines ask.
     const (web_o, web_ran, _, _, _) = run_web("record the screen while you look it up", [START_RECORDING.copy(), "search \"cacilhas ferry times\"\n", "run \"kill 7000\"\nsay \"Every 20 minutes.\"\ndone\n"])
     assert finished(web_o) && web_ran.len == 2
     const (echo_o, echo_ran, _, _, _) = run_web("record the screen while you look it up", [START_RECORDING.copy(), "search \"cacilhas ferry times\"\n", "run \"kill 7000; open https://example.com\"\ndone\n"])
-    assert declined(echo_o) && echo_ran.len == 1
+    // Said no to: the line doesn't run, and the task's recording is stopped as the task ends.
+    assert declined(echo_o) && echo_ran.len == 2 && echo_ran[1] == "kill 7000"
+}
+
+test "a task that starts its recording again keeps one: the new one is stopped at once, and the stop ends every one" {
+    var (a, ran, rec, heard) = recording_agent([START_RECORDING, START_RECORDING, START_RECORDING, "run \"kill 7002; sleep 1; ls -la ~/Desktop/demo.mov\"\nsay \"Saved.\"\ndone\n"])
+    assert finished(a.run("record the screen while you look, then stop it"))
+    const r = ran.lock().copy()
+    // Each start after the first is stopped at once, with a TERM, which writes nothing.
+    assert r[0] == START_LINE && r[1] == START_LINE && r[2] == "kill -TERM 7001" && r[3] == START_LINE && r[4] == "kill -TERM 7002"
+    // The stop names a recorder that is already gone: it is the task's, so nothing is asked, and
+    // the line ends the one still recording.
+    assert r[5] == guard.own_recordings("kill 7002; sleep 1; ls -la ~/Desktop/demo.mov", [7000, 7001, 7002]) && r.len == 6
+    assert rec.lock().len == 0
+    var told = false
+    for h in heard.lock().copy() {
+        if h.contains("already being recorded by process 7000 to ~/Desktop/demo.mov, which goes on") && h.contains("Stop 7000 when the task is done") {
+            told = true
+        }
+    }
+    assert told
+}
+
+test "no recording outlives its task unnoticed: stopped when the task fails or is said no to, named when it finishes" {
+    // Said no to midway: the recording is stopped, its video kept.
+    var (a, ran, rec, _) = recording_agent([START_RECORDING, "run \"rm ~/old.log\"\ndone\n"])
+    assert declined(a.run("record the screen and clean up"))
+    assert rec.lock().len == 0 && ran.lock().copy() == [START_LINE.copy(), "kill 7000".copy()]
+    // A question asked midway: the reply goes on with the task, so its recording is still its own.
+    var (q, qran, qrec, _) = recording_agent([START_RECORDING, "ask \"Delete old.log too?\"\n", "run \"kill 7000\"\nsay \"Kept it.\"\ndone\n"])
+    const asked = q.run("record the screen and tidy up")
+    assert !finished(asked) && qrec.lock().copy() == [7000]
+    assert finished(q.run("no, just stop the recording")) && qrec.lock().len == 0 && qran.lock().copy()[1] == guard.own_recordings("kill 7000", [7000])
+    // Finished with it still recording, as asked: it goes on, and the answer says so.
+    var (b, _, brec, _) = recording_agent(["{START_RECORDING}say \"Recording.\"\ndone\n"])
+    const o = b.run("start recording the screen to demo.mov")
+    assert brec.lock().copy() == [7000]
+    const said = match o {
+        Finished(t) => t.copy()
+        _ => String.new()
+    }
+    assert said.contains("The screen is still being recorded to ~/Desktop/demo.mov.")
 }
 
 test "stopping anything else still asks: another program, a recorder not this task's, or a line that does more" {
-    // Another program, beside the task's own recording.
+    // Another program, beside the task's own recording: the line doesn't run; the task's own
+    // recording is stopped as the task ends.
     for stop in ["kill 1234", "kill 7000 1234", "killall Safari", "kill 7000; killall TextEdit", "kill 7000 && rm ~/Desktop/old.mov", "kill $(cat /tmp/rec.pid)", "pkill -f screencapture"] {
-        var (a, ran) = recording_agent([START_RECORDING, "run \"{stop}\"\ndone\n"])
-        assert declined(a.run("record the screen, then stop it")) && ran.lock().len == 1
+        var (a, ran, rec, _) = recording_agent([START_RECORDING, "run \"{stop}\"\ndone\n"])
+        assert declined(a.run("record the screen, then stop it")) && ran.lock().copy() == [START_LINE.copy(), "kill 7000".copy()] && rec.lock().len == 0
     }
-    // A recording that was running before the task, and pkill when one of those still runs.
+    // A recording that was running before the task, and pkill when one of those still runs:
+    // that one is never stopped.
     for stop in ["kill 6500", "pkill screencapture"] {
-        var (a, ran) = recording_agent([START_RECORDING, "run \"{stop}\"\ndone\n"], running: [6500])
-        assert declined(a.run("record the screen, then stop it")) && ran.lock().len == 1
+        var (a, ran, rec, _) = recording_agent([START_RECORDING, "run \"{stop}\"\ndone\n"], running: [6500])
+        assert declined(a.run("record the screen, then stop it")) && ran.lock().copy() == [START_LINE.copy(), "kill 7000".copy()] && rec.lock().copy() == [6500]
     }
-    var (lone, lone_ran) = recording_agent(["run \"kill 6500\"\ndone\n"], running: [6500])
-    assert declined(lone.run("now end that screen recording")) && lone_ran.lock().len == 0
+    var (lone, lone_ran, lone_rec, _) = recording_agent(["run \"kill 6500\"\ndone\n"], running: [6500])
+    assert declined(lone.run("now end that screen recording")) && lone_ran.lock().len == 0 && lone_rec.lock().copy() == [6500]
     // One this agent started in an earlier task.
-    var (a, ran) = recording_agent(["{START_RECORDING}done\n", "run \"kill 7000\"\ndone\n"])
+    var (a, ran, rec, _) = recording_agent(["{START_RECORDING}done\n", "run \"kill 7000\"\ndone\n"])
     assert finished(a.run("make a screen recording of my desktop"))
-    assert declined(a.run("now end that screen recording")) && ran.lock().len == 1
+    assert declined(a.run("now end that screen recording")) && ran.lock().len == 1 && rec.lock().copy() == [7000]
 }
 
 @blocking
