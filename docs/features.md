@@ -538,9 +538,13 @@ Over ten rounds of unloading all and loading again, Pilot took 28 to 31 MB unloa
 1,702 to 1,706 MB loaded: nothing is kept. That needs malloc's large cache off: macOS keeps
 the large blocks a model was freed into, so with it on, unloading Parakeet on its own left
 about 400 MB with Pilot, all of them unloaded kept 565 MB from the second round on, and loaded
-they took 2.4 GB, a little more each round. Pilot turns the cache off by starting
-itself again with `MallocLargeCache=0` (`native/pilot_voice.c`), before anything else runs;
-models in a helper process would also give their memory back, but would need every frame of
-the microphone sent to it. The times are with the models' files in macOS's cache; from a cold
+they took 2.4 GB, a little more each round. Pilot.app turns the cache off through its
+Info.plist (`LSEnvironment` in `uni.toml`), which macOS applies as it opens the app, since
+malloc reads the switch only as a program starts; Pilot then takes it out of what the programs
+it runs get. Asking malloc to give memory back after an unload gave none of it, and starting
+Pilot again with the switch cost an app opened from /Applications its place with macOS (its
+menu bar icon). Pilot run outside the app (`scripts/uni run`) keeps the cache unless it is
+started with `MallocLargeCache=0`. Models in a helper process would also give their memory
+back, but would need every frame of the microphone sent to it. The times are with the models' files in macOS's cache; from a cold
 disk they take longer. The Python voice (mlx-audio) keeps its models loaded: these settings are
 for the built-in voice.

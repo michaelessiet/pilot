@@ -33,9 +33,7 @@
 #include <Carbon/Carbon.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include <dispatch/dispatch.h>
-#include <crt_externs.h>
 #include <libproc.h>
-#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #endif
@@ -107,30 +105,21 @@ int64_t pv_error(char *out, int64_t cap) {
 
 /* ---- Giving memory back */
 
-#ifdef __APPLE__
-/* macOS's malloc keeps large blocks that were freed for reuse, and doesn't give them back to the
+/* macOS's malloc keeps the large blocks it frees for reuse, and doesn't give them back to the
    system: a model is hundreds of them, so unloading Parakeet left 400 MB of its 490 with Pilot,
    and loading it again took more. With its large cache off, unloading gives all but a few MB
-   back, and a loaded model takes about half as much (its file is read into blocks that are
-   freed once it is set up). malloc reads the switch as the program starts, before this runs,
-   so Pilot starts itself again with it, once, at once; and takes it out again, so that the
-   programs it runs don't get it. */
-__attribute__((constructor)) static void no_large_cache(void) {
+   back. malloc reads the switch only as the program starts, so it comes from Pilot.app's
+   Info.plist (LSEnvironment in uni.toml), which macOS applies when it opens the app. (Pilot
+   started itself again with it before; opened from /Applications, it then lost its place with
+   macOS: its bundle id and its menu bar icon.) Read by then, it is taken out again here, so
+   that the programs Pilot runs don't get it. Asking malloc to give memory back after an unload
+   (malloc_zone_pressure_relief) gave none of it. */
+#ifdef __APPLE__
+__attribute__((constructor)) static void large_cache_read(void) {
     if (getenv("PILOT_MALLOC_SET")) {
         unsetenv("PILOT_MALLOC_SET");
         unsetenv("MallocLargeCache");
-        return;
     }
-    if (getenv("MallocLargeCache") || getenv("PILOT_KEEP_MALLOC")) return;
-    char path[4096];
-    uint32_t n = sizeof path;
-    if (_NSGetExecutablePath(path, &n) != 0) return;
-    setenv("MallocLargeCache", "0", 1);
-    setenv("PILOT_MALLOC_SET", "1", 1);
-    execv(path, *_NSGetArgv());
-    /* Not started again: on as before. */
-    unsetenv("MallocLargeCache");
-    unsetenv("PILOT_MALLOC_SET");
 }
 #endif
 
