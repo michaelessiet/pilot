@@ -20,8 +20,8 @@ the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way 
 <!-- Demo video: put its link or player here once it is published. -->
 
 > **Pilot is version 0.9 and it controls your Mac.** Its rules about asking first are a seat belt, not a sandbox, and
-> there are known ways past them. Read [what it may do and what it can get wrong](docs/safety.md) before you give it
-> Accessibility.
+> there are known ways past them. Read [what it may do and what it can get wrong](docs/safety.md) before you let it
+> control your Mac.
 >
 > **Did you build Pilot on December 24 or 25, 2026?** Get the release, or pull and build again. In Auto, and in a plan
 > you had said yes to, that code could delete something for good without asking first. That is fixed.
@@ -88,9 +88,32 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
   needed
 - about 1.8 GB of disk for the voice, downloaded the first time you use it
 
-Then give Pilot Accessibility, which it can't work without and doesn't ask for by itself: in Pilot, open Settings › Permissions,
-click **Open System Settings** next to Accessibility, and turn Pilot on in the list (**+** adds it if it isn't there). Pick the model in
-Settings › Model, and start in **Ask**.
+Then [let Pilot control your Mac](#let-pilot-control-your-mac), pick the model in Settings › Model, and start in **Ask**.
+
+### Let Pilot control your Mac
+
+Pilot can't work without this, and doesn't ask for it by itself. In Pilot, open Settings › Permissions and click **Open System
+Settings** next to Accessibility. What comes then depends on your macOS, because Apple has renamed this permission twice.
+
+**On macOS 27.3 or later** it is *Privacy & Security › System & App Protection Override*:
+
+1. Click **+**, pick Pilot under Recently Requested, or else in Applications.
+2. macOS offers two ways:
+   - **Override System Protections** (Apple's support page calls it Bypass System Protections). Pilot can work in every app, which
+     is what it is made for. macOS warns you in red and has you click **OK** on each of five lines. They are true of any app you
+     allow this way: it can read, change and delete what is on your Mac, and act as you on websites.
+   - **Choose Apps**, which macOS suggests. Pilot can then work only in the apps you pick, and what it does in any other fails.
+     With *Ask First*, macOS asks you about each app, and a yes lasts until the next day.
+3. Click **Allow System & App Protection Override**, enter your password, and click **Modify Settings**.
+
+While Pilot controls another app, macOS shows that in the menu bar. To take the permission back, select Pilot in the same list and
+click **−**. [Apple's page about it](https://support.apple.com/en-us/149699).
+
+**On macOS 27.0 to 27.2** it is *Device Control and Data Access*, and **on macOS 26** *Accessibility*: turn Pilot on in the list
+(**+** adds it if it isn't there).
+
+If you allowed Pilot before you updated to 27.3, it stays allowed. These steps for 27.3 follow Apple's pages and what others report;
+they haven't been tried with Pilot from nothing yet.
 
 ### Build it yourself
 
@@ -120,7 +143,7 @@ and what to do when something fails.
 
 | Permission | Why | Without it |
 |---|---|---|
-| **Accessibility** | To read the front window's elements, and to click and type. You turn it on, from Pilot's Settings › Permissions | Pilot can't work |
+| **Accessibility**; from macOS 27.3, **System & App Protection Override** | To read the front window's elements, and to click and type. [You turn it on](#let-pilot-control-your-mac) | Pilot can't work |
 | **Microphone** | To hear you, only during a call or one spoken command. macOS asks the first time | Type instead |
 | **Screen & System Audio Recording** | To show the model a picture where the outline says little (a canvas, a game), and for the pictures in the task panel. Pilot never asks for it; you turn it on | Everything else works |
 

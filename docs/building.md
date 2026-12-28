@@ -49,8 +49,9 @@ Applications, and open it there. It lives in the menu bar, at the top right of t
 
 ## 5. Turn on its permissions, and pick a model
 
-1. In Pilot, open Settings › Permissions, click **Open System Settings** next to Accessibility, and turn Pilot on in the list
-   (**+** adds it if it isn't there). Pilot can't work without it and doesn't ask for it by itself.
+1. In Pilot, open Settings › Permissions, click **Open System Settings** next to Accessibility, and allow Pilot there. On macOS 27.3
+   and later that takes a few more clicks, and one choice:
+   [the README has each of them](../README.md#let-pilot-control-your-mac). Pilot can't work without it and doesn't ask for it by itself.
 2. In Settings › Model, pick the model that does the thinking. [The README](../README.md#run-it-on-your-mac) says which ones work.
 3. Start in **Ask**, and read [what Pilot may do and what it can get wrong](safety.md).
 
@@ -93,7 +94,8 @@ updates* in Settings › General turns it off.
 | `failed to compile 'uni'` with `network failure` or `Could not connect` below it | The compiler comes from GitHub. Check your connection, and run the same command again |
 | `the program will compile its GPU shaders each time it starts` | A warning, not an error, and normal without Xcode: Apple's Metal tools aren't there. Pilot works without them, so you needn't run the command it suggests, which needs Xcode |
 | `'--app' packages for macOS … not yet for linux` | On Linux only the tour and the tests run. The app needs a Mac |
-| `Pilot isn't allowed to use Accessibility yet`, in Pilot | Accessibility is off for this build: step 5 |
+| `Pilot isn't allowed to use Accessibility yet`, in Pilot | The permission is off for this build: step 5. macOS 27.3 and later call it System & App Protection Override |
+| Pilot says it is allowed, but nothing happens in some apps | On macOS 27.3 and later, it was allowed with **Choose Apps**. Remove it from the list with **−** and add it again with **Override System Protections**, or add the app |
 
 To build the compiler again from nothing, delete the `.uni` folder here. To remove everything this page made, delete the `pilot`
 folder, Pilot in Applications, and `~/.uni`, where uni keeps its build cache. Cargo also keeps a copy of uni's source, about 60 MB,

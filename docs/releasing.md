@@ -34,7 +34,7 @@ It never signs with an Apple Development certificate, because anyone can read it
 
 ## Trying the download
 
-The app has one id, whoever signed it, and macOS keeps Accessibility and Screen Recording for that id and one signature. So the
+The app has one id, whoever signed it, and macOS keeps Accessibility (System & App Protection Override from 27.3) and Screen Recording for that id and one signature. So the
 download **takes the place of the Pilot on this Mac**, and its permissions have to be turned on again. Two steps are the Mac's owner's
 own: Open Anyway, which takes their password, and turning the permissions on.
 
@@ -95,6 +95,19 @@ If macOS says the app is **damaged**, or shows no Open Anyway, stop: the README'
 **E. Use it.** Pilot doesn't ask for Accessibility by itself. The owner turns it on from Pilot's Settings › Permissions, with Open
 System Settings, and allows the microphone at the first call. If it was on for the old copy and doesn't take, remove Pilot from the
 list with − and add it again.
+
+On macOS 27.3 the permission is System & App Protection Override. Permissions given before 27.3 stay, and so may one for a build with the
+same signature, so this Mac doesn't show what a new user meets. Look first: is Pilot in the list, and as what? Then, only if the owner
+agrees to give the permission again, take Pilot out of the list with **−** and go through it from nothing:
+
+- Open System Settings, in Pilot's Settings › Permissions, must open that page. Compare each click, name and button with the README's
+  "Let Pilot control your Mac", and take a picture of each. Apple's page says Bypass System Protections, people report Override
+  System Protections: write down which it is.
+- First **Choose Apps**, with TextEdit only and *At Any Time*. "Type hello" in TextEdit, then "open the downloads folder". Write down
+  what Pilot does in each, what it says when it fails, and what Settings › Permissions shows: probably Allowed, which misleads.
+- Then remove it and choose **Override System Protections**. Do both commands again without quitting Pilot, and if typing does nothing,
+  quit it, open it and try once more: whether that is needed belongs in the README.
+- Leave it on Override System Protections, and take "haven't been tried with Pilot" out of the README if every step was right.
 
 1. Settings › General shows the new version, and the old chats and settings are there.
 2. Typed: "open the downloads folder". Spoken: the same.

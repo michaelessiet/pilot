@@ -46,9 +46,9 @@ scripts/uni run . --check
 run writes `~/Library/Application Support/Pilot/settings.toml`, with a comment on every setting; Settings in
 the app changes the same file.
 
-Run from a terminal, macOS gives the permissions to the terminal, so Accessibility is turned on for
-Terminal, iTerm or Ghostty, which then has to be quit and opened again. Pilot.app has permissions of its own: turn
-them on from its Settings › Permissions.
+Run from a terminal, macOS gives the permissions to the terminal, so Accessibility (from macOS 27.3, System & App
+Protection Override) is turned on for Terminal, iTerm or Ghostty, which then has to be quit and opened again.
+Pilot.app has permissions of its own: turn them on from its Settings › Permissions.
 
 ## Ways to run it
 
