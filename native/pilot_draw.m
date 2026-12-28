@@ -694,6 +694,37 @@ void pd_more(int64_t id_) {
     if (now_drawing) ((PilotDrawing *)now_drawing)->began = CACurrentMediaTime();
 }
 
+static void finish(CALayer *l) {
+    [l removeAllAnimations];
+    for (CALayer *s in l.sublayers) finish(s);
+}
+
+/* All that is still being drawn is there at once, whole. When "stop" is said, so that no shape is
+   left as it was that moment; and after the last stroke, in case the screen stopped showing the
+   steps before their end (seen on a Mac: a fill that stood half faded for as long as the picture
+   did). */
+void pd_settle(void) {
+    @autoreleasepool {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        for (PilotDrawing *d in drawings.allValues) {
+            if (!d->holder) continue;
+            finish(d->lines->under);
+            finish(d->lines->over);
+            /* A change of its own, which has the whole of it shown again. */
+            d->lines->over.zPosition = d->lines->over.zPosition > 0 ? 0 : 1;
+            [NSAnimationContext beginGrouping];
+            NSAnimationContext.currentContext.duration = 0;
+            for (NSView *v in d->holder.subviews) {
+                if (v.alphaValue < 1) v.animator.alphaValue = 1;
+            }
+            [NSAnimationContext endGrouping];
+        }
+        [CATransaction commit];
+        [CATransaction flush];
+    }
+}
+
 /* One shape of a picture. `path` holds its lines one after the other, `lens` how many points each
    has (a start, then three for each curve). `look`: the line's colour (red, green, blue, alpha),
    the fill's, how wide the line is, 1 where a line in another is a hole, and how high words

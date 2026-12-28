@@ -1852,6 +1852,7 @@ void pd_begin(int64_t id, int32_t sheet, double x, double y, double w, double h)
 void pd_piece(int32_t kind, int32_t tone, const double *path, int32_t points, const double *frame, double size, const char *text, int32_t bold, int32_t after, int32_t takes) {
     (void)kind, (void)tone, (void)path, (void)points, (void)frame, (void)size, (void)text, (void)bold, (void)after, (void)takes;
 }
+void pd_settle(void) {}
 void pd_more(int64_t id) {
     (void)id;
 }

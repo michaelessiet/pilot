@@ -32,6 +32,38 @@ static BOOL is_letter(NSString *s, NSUInteger at) {
     return at < s.length && [NSCharacterSet.alphanumericCharacterSet characterIsMember:[s characterAtIndex:at]];
 }
 
+static BOOL bounds_of(AXUIElementRef of, NSRange r, CGRect *out) {
+    CFRange range = CFRangeMake(r.location, r.length);
+    AXValueRef ask = AXValueCreate(kAXValueTypeCFRange, &range);
+    CFTypeRef bounds = NULL;
+    AXUIElementCopyParameterizedAttributeValue(of, kAXBoundsForRangeParameterizedAttribute, ask, &bounds);
+    CFRelease(ask);
+    BOOL ok = bounds && AXValueGetValue(bounds, kAXValueTypeCGRect, out) && out->size.width > 1 && out->size.height > 1;
+    if (bounds) CFRelease(bounds);
+    return ok;
+}
+
+/* Whether the place an app gives for a word is a band over all the lines of its text: Preview's is,
+   for a PDF. It has the word's own left and right, and is as high as the whole paragraph. */
+static BOOL is_band(AXUIElementRef of, NSString *text, NSRange r, CGRect b, CGRect whole) {
+    /* No letters are this much higher than they are wide. */
+    double wide = b.size.width / r.length;
+    if (b.size.height > wide * 10) return YES;
+    /* As high as the text it is in, which has more than one line. */
+    double lines = text.length * wide / fmax(1, whole.size.width);
+    if (b.size.height > whole.size.height * 0.9 && (lines > 1.3 || [text rangeOfString:@"\n"].location != NSNotFound)) return YES;
+    /* A word of the line before or after is at the same height. */
+    NSUInteger end = r.location + r.length;
+    NSRange after = [text rangeOfString:@"\n" options:0 range:NSMakeRange(end, text.length - end)];
+    NSRange before = [text rangeOfString:@"\n" options:NSBackwardsSearch range:NSMakeRange(0, r.location)];
+    NSUInteger other = NSNotFound;
+    if (after.location != NSNotFound && is_letter(text, after.location + 1)) other = after.location + 1;
+    else if (before.location != NSNotFound && before.location > 0 && is_letter(text, before.location - 1)) other = before.location - 1;
+    CGRect o = CGRectZero;
+    if (other == NSNotFound || !bounds_of(of, NSMakeRange(other, 1), &o)) return NO;
+    return fabs(o.origin.y - b.origin.y) < 1 && fabs(o.size.height - b.size.height) < 1;
+}
+
 /* Where `want` is in the text at (x, y) of the app `pid`, by asking the app: the first place in
    view, a whole word before a part of one. In points from the top left of the main display, into
    `box` (x, y, width, height): 1, or 0 when the text isn't there or the app can't say. It takes
@@ -60,20 +92,20 @@ int32_t pw_text(int32_t pid, double x, double y, const char *want, double *box) 
                 if (seen && AXValueGetValue(seen, kAXValueTypeCFRange, &in_view) && in_view.location + in_view.length > (CFIndex)text.length) in_view = CFRangeMake(0, text.length);
                 if (seen) CFRelease(seen);
                 NSUInteger from = in_view.location, end = in_view.location + in_view.length;
-                BOOL whole = NO;
-                for (int tries = 0; tries < 200 && from < end && !whole; tries++) {
+                BOOL whole = NO, banded = NO;
+                for (int tries = 0; tries < 200 && !banded && from < end && !whole; tries++) {
                     NSRange r = [text rangeOfString:said options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch range:NSMakeRange(from, end - from)];
                     if (r.location == NSNotFound) break;
                     from = r.location + r.length;
                     BOOL word = !(r.location > 0 && is_letter(text, r.location - 1)) && !is_letter(text, r.location + r.length);
                     if (found && !word) continue;
-                    CFRange range = CFRangeMake(r.location, r.length);
-                    AXValueRef ask = AXValueCreate(kAXValueTypeCFRange, &range);
-                    CFTypeRef bounds = NULL;
-                    AXUIElementCopyParameterizedAttributeValue(at, kAXBoundsForRangeParameterizedAttribute, ask, &bounds);
-                    CFRelease(ask);
                     CGRect b = CGRectZero;
-                    if (bounds && AXValueGetValue(bounds, kAXValueTypeCGRect, &b) && b.size.width > 1 && b.size.height > 1 && CGRectContainsPoint(view, CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b)))) {
+                    if (bounds_of(at, r, &b) && CGRectContainsPoint(view, CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b)))) {
+                        /* An app that can't say is one that the picture is read of instead. */
+                        if (is_band(at, text, r, b, view)) {
+                            banded = YES;
+                            break;
+                        }
                         box[0] = b.origin.x;
                         box[1] = b.origin.y;
                         box[2] = b.size.width;
@@ -81,7 +113,6 @@ int32_t pw_text(int32_t pid, double x, double y, const char *want, double *box) 
                         found = 1;
                         whole = word;
                     }
-                    if (bounds) CFRelease(bounds);
                 }
             }
             if (value) CFRelease(value);
@@ -139,7 +170,17 @@ int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, dou
             CGRect at = line.boundingBox;
             double cost = 0;
             if (looked) {
-                NSRange r = [text.string rangeOfString:said options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch];
+                /* A word of its own before a part of one: "Harbour", and not "Harbourtown". */
+                NSString *has = text.string;
+                NSRange r = NSMakeRange(NSNotFound, 0);
+                BOOL word = NO;
+                for (NSUInteger from = 0; from < has.length && !word;) {
+                    NSRange n = [has rangeOfString:said options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch range:NSMakeRange(from, has.length - from)];
+                    if (n.location == NSNotFound) break;
+                    word = !(n.location > 0 && is_letter(has, n.location - 1)) && !is_letter(has, n.location + n.length);
+                    if (word || r.location == NSNotFound) r = n;
+                    from = n.location + n.length;
+                }
                 BOOL whole = r.location != NSNotFound;
                 if (!whole && [plain(text.string) rangeOfString:looked].location == NSNotFound) continue;
                 if (whole) {
@@ -148,7 +189,7 @@ int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, dou
                     if (part && part.boundingBox.size.width > 0) at = part.boundingBox;
                 }
                 /* A line that says just this comes before one that has it among other words. */
-                cost = (double)text.string.length - (double)said.length + (whole ? 0 : 20);
+                cost = (double)text.string.length - (double)said.length + (whole ? 0 : 20) + (whole && !word ? 1e6 : 0);
             }
             /* Vision counts from the bottom left, in parts of the whole. */
             double x = at.origin.x * w, y = (1 - at.origin.y - at.size.height) * h, bw = at.size.width * w, bh = at.size.height * h;
