@@ -2,7 +2,7 @@
 
 Pilot is written in [uni](https://github.com/michaelessiet/uni-lang), a small language that compiles to C. The agent,
 the plan reader, the windows, the MCP client and the tests are all uni, about 50,000 lines of it; C and Objective-C are
-used only for the microphone, the speech models and the screen stream. If you know TypeScript, Python, Go or Rust you
+used only for the microphone, the speech models and pictures of the screen. If you know TypeScript, Python, Go or Rust you
 can read most of it now. This tour goes through real files in the order that teaches the most.
 
 Useful beside it: uni's [first program](https://github.com/michaelessiet/uni-lang/blob/main/website/src/content/docs/start/first-program.md),
@@ -178,7 +178,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | [`agent.uni`](../pilot/agent.uni) | The loop: plan, run, check, plan again; what is asked; saved commands |
 | [`plan.uni`](../pilot/plan.uni), [`guard.uni`](../pilot/guard.uni), [`shell.uni`](../pilot/shell.uni) | The plan language; what needs a yes; how a command line is split |
 | [`screen.uni`](../pilot/screen.uni), [`mac.uni`](../pilot/mac.uni), [`front.uni`](../pilot/front.uni) | The outline the model reads; this Mac; which app to read |
-| [`stream.uni`](../pilot/stream.uni), [`look.uni`](../pilot/look.uni), [`overlay.uni`](../pilot/overlay.uni) | The live picture of the screen; pictures; what is drawn over it |
+| [`stream.uni`](../pilot/stream.uni), [`look.uni`](../pilot/look.uni), [`overlay.uni`](../pilot/overlay.uni) | Pictures of the screen, and what changed since the last; pictures; what is drawn over it |
 | [`drawing.uni`](../pilot/drawing.uni), [`sketch.uni`](../pilot/sketch.uni), [`canvas.uni`](../pilot/canvas.uni) | Where the lines, labels and boxes of a drawing go; a picture's shapes, read from an SVG; the agent's way to draw |
 | [`context.uni`](../pilot/context.uni), [`apps.uni`](../pilot/apps.uni) | What the model is told of the Mac; app names, misheard ones too |
 | [`subagents.uni`](../pilot/subagents.uni) | Work handed off, and turns at the one screen |
