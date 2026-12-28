@@ -291,7 +291,7 @@ what to mark, or writes a diagram as a few lines of text or a picture as simple 
 
 Labels and the sheet are Liquid Glass on macOS 26 and later, and the system's older material before that or with
 `UNI_UI_GLASS=off`. With Reduce Motion on, nothing is drawn stroke by stroke. A mark doesn't follow a window that you move,
-and a diagram or a picture can't be resized. Run twice on a real Mac (macOS 26, one display); what the second run found is
+and a diagram or a picture can't be resized. Run twice on a real Mac, with one display; what the second run found is
 fixed and not yet tried there.
 
 ## Pilot in the background
