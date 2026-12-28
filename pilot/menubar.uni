@@ -63,6 +63,8 @@ import pilot.providers
 import pilot.secrets
 import pilot.demo
 import pilot.devices
+import pilot.browser
+import pilot.browser.{Browser}
 import pilot.subagents.{Answer, Board, Sub, SubEvent, Turns}
 import pilot.mac
 import pilot.mac.{Mac}
@@ -1548,6 +1550,10 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         for h in a.handed {
             crew.board.send(SubEvent { kind: "new", chat: past.name.copy(), text: h.0.copy(), ok: h.1 })
         }
+        // And what it left to research.
+        for task in a.researching {
+            crew.board.send(SubEvent { kind: "new", chat: past.name.copy(), text: task.copy(), web: true })
+        }
         // What the model said to keep an eye on from now on.
         for w in a.watching {
             crew.watching.send(Job { action: "watch_add", value: "model", text: w.0.copy(), at: w.1 })
@@ -2310,6 +2316,12 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 keep(s, "web", if job.on { "true" } else { "false" })
                 changed = true
                 said = if job.on { "Pilot looks things up on the web when it needs to." } else { "Pilot answers from what it knows, without the web." }
+            }
+            "research" => {
+                s.research = job.on
+                keep(s, "research", if job.on { "true" } else { "false" })
+                changed = true
+                said = if job.on { "Pilot may research in the background, in a browser of its own." } else { "Pilot looks things up only as it answers." }
             }
             "web_engine" => {
                 if web.ENGINES.contains(job.value) {
@@ -3387,6 +3399,8 @@ pub struct TaskRow {
     pub key: i64 = 0
     pub live: bool = false
     pub sub: i64 = 0
+    /// A subagent that researches.
+    pub web: bool = false
     pub title: String = ""
     pub tone: Tone = Done
     pub summary: String = ""
@@ -3462,7 +3476,7 @@ fn sub_added(x: history.Added, ink: str, most: f64, live: bool): ui.View<Pilot> 
 /// What a subagent is doing, in a few words.
 fn sub_detail(s: subagents.Sub): String {
     if s.state == "waiting" {
-        return "Waiting · for the screen".copy()
+        return "Waiting · {waits_for(s)}"
     }
     if s.state == "queued" {
         return "Waiting · to start".copy()
@@ -3473,7 +3487,15 @@ fn sub_detail(s: subagents.Sub): String {
     if s.steps.len > 0 {
         return "Working · step {s.steps.len}"
     }
-    return "Working · {if s.reads { "reading" } else { "planning" }}"
+    return "Working · {if s.web { "looking it up" } else if s.reads { "reading" } else { "planning" }}"
+}
+
+/// What a waiting subagent waits for.
+fn waits_for(s: subagents.Sub): String {
+    if s.yours {
+        return "you have its page open".copy()
+    }
+    return if s.web { "for another research's page".copy() } else { "for the screen".copy() }
 }
 
 /// The words of a detail after its first: "Working · step 2" is "step 2".
@@ -3489,7 +3511,7 @@ fn after_word(detail: str): String {
 fn sub_row(s: subagents.Sub, offset_min: i64): TaskRow {
     const now = history.now()
     const at = if s.ended_ms > 0 { s.ended_ms } else { s.started_ms }
-    return TaskRow { key: 50000 + s.id, sub: s.id, title: s.name.copy(), tone: sub_tone(s), summary: if s.busy() { after_word(sub_detail(s)) } else { first_line(s.result()) }, at_ms: at, group: if s.busy() { "Now".copy() } else { history.age_group(at, now, offset_min) }, chat: s.chat.copy() }
+    return TaskRow { key: 50000 + s.id, sub: s.id, web: s.web, title: s.name.copy(), tone: sub_tone(s), summary: if s.busy() { after_word(sub_detail(s)) } else { first_line(s.result()) }, at_ms: at, group: if s.busy() { "Now".copy() } else { history.age_group(at, now, offset_min) }, chat: s.chat.copy() }
 }
 
 fn group_count(rows: [TaskRow], group: str): i64 {
@@ -4644,6 +4666,8 @@ pub struct Pilot implements ui.Component {
     pub bars: Channel<overlay.Mark> = Channel<overlay.Mark>.new()
     /// Where the chat window starts a subagent, writes to one, answers or stops it.
     pub board: Channel<SubEvent> = Channel<SubEvent>.new()
+    /// Pilot's own browser, where subagents research.
+    pub browser: Browser = Browser {}
     /// The key that calls Pilot from any app, as `ui` writes chords: `alt-space`.
     @state pub hotkey: String = "alt-space"
     @state pub phase: Phase = Ready
@@ -4677,6 +4701,7 @@ pub struct Pilot implements ui.Component {
     /// Settings, Web: whether the model may use the web, where it searches, whether Brave's key
     /// is saved (never shown), what is typed for it, and the SearXNG address.
     @state pub web_on: bool = true
+    @state pub research_on: bool = true
     @state pub web_engine: String = "duckduckgo"
     @state pub brave_saved: bool = false
     @state pub brave_draft: String = ""
@@ -4806,6 +4831,8 @@ pub struct Pilot implements ui.Component {
     @state pub sub_windows: List<i64> = []
     @state pub sub_draft: String = ""
     @state pub to_sub: bool = false
+    /// Whether that subagent researches on websites, in Pilot's own browser.
+    @state pub to_web: bool = false
     /// Whether a call is on: Pilot keeps listening between commands.
     @state pub in_call: bool = false
     /// How quick the last spoken command was.
@@ -6218,7 +6245,7 @@ pub struct Pilot implements ui.Component {
             // + was on: the message is a subagent's work, and Pilot goes on.
             self.draft = String.new()
             self.to_sub = false
-            self.new_sub(text, false)
+            self.new_sub(text, false, web: self.to_web)
             return
         }
         // A message that is one of Pilot's own commands is done at once, without the model.
@@ -7765,7 +7792,8 @@ pub struct Pilot implements ui.Component {
                                 MenuItem("Attach from Clipboard", on_click: (mut me) => me.plus_do("paste"), shortcut: "cmd-shift-v")
                                 Divider()
                                 MenuItem("Plan First", on_click: (mut me) => me.plus_do("plan"), shortcut: "cmd-shift-p", checked: self.plan_next || self.plan_first)
-                                MenuItem("Give This to a Subagent", on_click: (mut me) => me.plus_do("sub"), checked: self.to_sub)
+                                MenuItem("Give This to a Subagent", on_click: (mut me) => me.plus_do("sub"), checked: self.to_sub && !self.to_web)
+                                MenuItem("Research in the Background", on_click: (mut me) => me.plus_do("research"), checked: self.to_sub && self.to_web)
                             }
                                 .tooltip("Attach, plan first, or hand to a subagent")
                         }
@@ -7779,8 +7807,8 @@ pub struct Pilot implements ui.Component {
                 if self.to_sub {
                     Row(height: COMPOSER_LINE, align: Center, key: 84) {
                         Row(gap: 5, padding_x: 8, padding_y: 3, radius: 10, background: Subtle, align: Center) {
-                            Icon(Bot, label: "", color: Accent, size: 12)
-                            Text("Subagent", style: Caption, weight: Medium)
+                            Icon(if self.to_web { Globe } else { Bot }, label: "", color: Accent, size: 12)
+                            Text(if self.to_web { "Research" } else { "Subagent" }, style: Caption, weight: Medium)
                         }
                     }
                         .transition(Scale)
@@ -7802,7 +7830,7 @@ pub struct Pilot implements ui.Component {
                             .tooltip(if self.plan_first { "Plan first: Pilot writes the steps, and one yes runs them all" } else if self.auto_on { "Auto: steps you plainly asked for run; payments, deleting for good, public posts and anything a page asked for still ask" } else { "Ask: Pilot asks before it sends, deletes, posts or pays" })
                     }
                 }
-                TextArea(self.draft, on_change: (mut me, t) => me.drafting(t), label: "Message Pilot", placeholder: if self.to_sub { "Describe the work for a subagent" } else if working && self.phase == Listening { "Listening…" } else if steering { if floating { "Message Pilot" } else { "Message Pilot while it works" } } else if working { "Pilot is working…" } else if floating { "Message Pilot" } else { "Message Pilot   / for commands   @ for files and channels" }, rows: 6, min_rows: 1, enter_sends: true, bordered: false, on_submit: (mut me) => if floating { me.float_send() } else { me.chat_send() }, autofocus: true, focused: floating && self.box_focus, padding_x: 6, padding_y: 7, grow: 1, key: 81)
+                TextArea(self.draft, on_change: (mut me, t) => me.drafting(t), label: "Message Pilot", placeholder: if self.to_sub && self.to_web { "What should Pilot find out?" } else if self.to_sub { "Describe the work for a subagent" } else if working && self.phase == Listening { "Listening…" } else if steering { if floating { "Message Pilot" } else { "Message Pilot while it works" } } else if working { "Pilot is working…" } else if floating { "Message Pilot" } else { "Message Pilot   / for commands   @ for files and channels" }, rows: 6, min_rows: 1, enter_sends: true, bordered: false, on_submit: (mut me) => if floating { me.float_send() } else { me.chat_send() }, autofocus: true, focused: floating && self.box_focus, padding_x: 6, padding_y: 7, grow: 1, key: 81)
                 const mic_on = self.in_call || self.phase == Listening
                 // While Pilot works Send comes in its place, so that nothing else moves; on a call it
                 // stays, being what ends that.
@@ -8034,7 +8062,9 @@ pub struct Pilot implements ui.Component {
                         // Among Pilot's own tasks a subagent's row has its robot, as its
                         // conversation does: beside Pilot's task of the same words, the two rows
                         // looked alike.
-                        if r.sub > 0 && self.panel_tab != 2 {
+                        if r.web {
+                            Icon(Globe, label: "Research", color: Muted, size: 13)
+                        } else if r.sub > 0 && self.panel_tab != 2 {
                             Icon(Bot, label: "Subagent", color: Muted, size: 13)
                         }
                         Text(r.title.copy(), weight: Medium, wrap: false, lines: 1, grow: 1, width: 0)
@@ -8227,7 +8257,7 @@ pub struct Pilot implements ui.Component {
         return Column(grow: 1, key: 440 + id) {
             Row(gap: 10, padding_x: 18, padding_y: 6, align: Start) {
                 Row(width: 30, height: 30, radius: 15, background: Subtle, justify: Center, align: Center) {
-                    Icon(Bot, label: "", color: Accent, size: 16)
+                    Icon(if s.web { Globe } else { Bot }, label: "", color: Accent, size: 16)
                 }
                 Column(grow: 1, width: 0, gap: 2) {
                     Text(s.name.copy(), weight: Semibold, wrap: false, lines: 1)
@@ -8236,8 +8266,12 @@ pub struct Pilot implements ui.Component {
                         // "Needs you" and "Didn't finish" on one line: in the panel they
                         // broke in two, and the chat's name beside them is what gives way.
                         Text(tone_word(tone), style: Caption, weight: Medium, color: tone_color(tone), wrap: false)
-                        Text("· {if s.reads { "reads only · " } else { "" }}in {if s.chat == MAIN { "Everything" } else { s.chat }}", style: Caption, color: Muted, wrap: false, lines: 1, grow: 1, width: 0)
+                        Text("· {if s.web { "on the web · " } else if s.reads { "reads only · " } else { "" }}in {if s.chat == MAIN { "Everything" } else { s.chat }}", style: Caption, color: Muted, wrap: false, lines: 1, grow: 1, width: 0)
                     }
+                }
+                if s.busy() && s.page {
+                    IconButton(ExternalLink, label: "Show Page", on_click: (mut me) => me.sub_send(id, "show", "", false), size: 26)
+                        .tooltip("Opens the page it is on, for you to look, sign in or help; it waits until you give it back")
                 }
                 if s.busy() {
                     Button("Stop", on_click: (mut me) => me.sub_send(id, "stop", "", false), style: Outline, size: Small, radius: 12)
@@ -8268,6 +8302,9 @@ pub struct Pilot implements ui.Component {
                                     md.Markdown(mathtext.render(expand_tabs(e.answer)), selectable: true)
                                 }
                                     .selectable()
+                            }
+                            if e.sources.len > 0 {
+                                sources_view(e.sources, 6700 + k * 8)
                             }
                         }
                     }
@@ -8321,7 +8358,7 @@ pub struct Pilot implements ui.Component {
                             if s.state == "waiting" {
                                 Row(gap: 8, align: Center, padding_x: 4, key: 6480) {
                                     Canvas("", paint: (mut p) => ring(mut p, Tone.Waiting, p.time as i64), width: 13, height: 13)
-                                    Text("Waiting for its turn on the screen", style: Caption, color: Muted)
+                                    Text(if s.web { "Waiting {if s.yours { "while you have its page open" } else { waits_for(s) }}" } else { "Waiting for its turn on the screen" }, style: Caption, color: Muted)
                                 }
                                     .transition(Fade)
                             }
@@ -8894,8 +8931,21 @@ pub struct Pilot implements ui.Component {
                     self.switch(self.web_on, "Search the web", "web", false, 9706)
                 }
                 Divider(key: 9707)
+                setting_row("Research in the background", "Pilot reads websites in a small browser of its own, live on a card in the corner, while you both go on. It never buys, sends or signs up, and it is signed in only where you signed in there.") {
+                    self.switch(self.research_on && self.web_on, "Research in the background", "research", !self.web_on, 9709)
+                }
+                Divider(key: 9704)
                 setting_stack("Search with", "DuckDuckGo needs nothing. Brave Search needs a key of yours. SearXNG is a search of your own, on this Mac or your network.") {
                     self.segmented(["duckduckgo", "brave", "searxng"], ["DuckDuckGo", "Brave", "SearXNG"], self.web_engine, 9708, "web_engine")
+                }
+            }
+            const known = self.browser.sites()
+            if known.len > 0 {
+                settings_card(9720) {
+                    setting_row("Sites you used in Pilot's browser", "{known.join(", ")}. What Pilot reads there isn't given to another site without your yes.") {
+                        Button("Forget Them", on_click: (mut me) => me.forget_sites(), size: Small, height: 28, border: Danger, key: 9721)
+                            .tooltip("Signs Pilot's browser out everywhere and deletes what sites kept in it")
+                    }
                 }
             }
             if self.web_engine == "brave" {
@@ -8915,6 +8965,11 @@ pub struct Pilot implements ui.Component {
                 }
             }
         }
+    }
+
+    /// Signs Pilot's own browser out everywhere: its cookies and what it kept of sites go.
+    pub fn forget_sites(mut self) {
+        self.board.send(SubEvent { kind: "forget_sites" })
     }
 
     /// Gives Brave Search's key typed to the worker, and forgets it here.
@@ -9954,6 +10009,9 @@ pub struct Pilot implements ui.Component {
         } else if setting == "web" {
             self.web_on = !self.web_on
             self.model_jobs.send(Job { action: "web", on: self.web_on })
+        } else if setting == "research" {
+            self.research_on = !self.research_on
+            self.model_jobs.send(Job { action: "research", on: self.research_on })
         } else if setting == "voice_only" {
             self.toggle_know_voice()
         } else if setting == "voice_low_memory" {
@@ -10455,11 +10513,16 @@ pub struct Pilot implements ui.Component {
     }
 
     /// Hands `task` to a new subagent of the chat in use, and shows the chat's subagents.
-    pub fn new_sub(mut self, task: str, reads: bool) {
+    /// One that researches (`web`) reads websites in Pilot's own browser.
+    pub fn new_sub(mut self, task: str, reads: bool, web: bool = false) {
         if task.trim().len == 0 {
             return
         }
-        self.board.send(SubEvent { kind: "new", chat: self.conversation.copy(), text: task.trim().copy(), ok: reads })
+        if web && !browser.here() {
+            self.say_trouble("Pilot's own browser is only on a Mac")
+            return
+        }
+        self.board.send(SubEvent { kind: "new", chat: self.conversation.copy(), text: task.trim().copy(), ok: reads || web, web: web })
         self.show_panel("list", 2)
     }
 
@@ -11219,6 +11282,13 @@ pub struct Pilot implements ui.Component {
                     self.thumbs = kept
                 }
             }
+            "sites_forgotten" => {
+                if n.ok {
+                    self.say_toast(n.text)
+                } else {
+                    self.say_trouble(n.text)
+                }
+            }
             "subagents" => {
                 var list: List<subagents.Sub> = []
                 for item in n.items {
@@ -11834,6 +11904,14 @@ pub struct Pilot implements ui.Component {
                     self.send_text(rest.copy())
                 } else {
                     self.plan_next = !self.plan_next
+                }
+            }
+            "research" => {
+                if rest.len > 0 {
+                    self.new_sub(rest, true, web: true)
+                } else {
+                    self.to_sub = true
+                    self.to_web = true
                 }
             }
             "model" => self.use_model_named(rest)
@@ -13304,7 +13382,7 @@ pub struct Pilot implements ui.Component {
     fn plus_view(self): ui.View<Pilot> {
         return Row(justify: Center, padding_x: 24, key: 87) {
             Column(max_width: COLUMN, width: 0, grow: 1, gap: 1, padding: 6, radius: 14, background: Elevated, border: Border) {
-                for k, row in [["attach", "Attach files or pictures…", "⌘O", ""], ["paste", "Attach from the clipboard", "⇧⌘V", ""], ["plan", "Plan first", "⇧⌘P", if self.plan_next || self.plan_first { "1" } else { "" }], ["sub", "Give this to a subagent", "", if self.to_sub { "1" } else { "" }], ["palette", "All commands…", "⌘K", ""]] {
+                for k, row in [["attach", "Attach files or pictures…", "⌘O", ""], ["paste", "Attach from the clipboard", "⇧⌘V", ""], ["plan", "Plan first", "⇧⌘P", if self.plan_next || self.plan_first { "1" } else { "" }], ["sub", "Give this to a subagent", "", if self.to_sub && !self.to_web { "1" } else { "" }], ["research", "Research in the background", "", if self.to_sub && self.to_web { "1" } else { "" }], ["palette", "All commands…", "⌘K", ""]] {
                     const what = row[0].copy()
                     Pressable(on_click: (mut me) => me.plus_do(what), padding_x: 10, radius: 8, key: 8780 + k) {
                         Row(height: 30, gap: 10, align: Center) {
@@ -13343,7 +13421,14 @@ pub struct Pilot implements ui.Component {
             "attach" => self.attach()
             "paste" => self.paste()
             "plan" => self.plan_next = !self.plan_next
-            "sub" => self.to_sub = !self.to_sub
+            "sub" => {
+                self.to_sub = !self.to_sub || self.to_web
+                self.to_web = false
+            }
+            "research" => {
+                self.to_sub = !self.to_sub || !self.to_web
+                self.to_web = true
+            }
             "palette" => self.open_palette()
             _ => {}
         }
@@ -14270,6 +14355,8 @@ pub struct Crew {
     pub noticing: Channel<Job> = Channel<Job>.new()
     /// True when a step lends an app the floating chat's keys, false when it is done.
     pub lent: Channel<bool> = Channel<bool>.new()
+    /// Pilot's own browser, where subagents research (pilot/browser.uni).
+    pub browser: Browser = Browser {}
 }
 
 /// The worker for what isn't a command and mustn't hold one up: files written (an export, a
@@ -15011,6 +15098,7 @@ fn pilot_agent(s: setup.Settings, own person: Bridge, turns: Turns, lent: Channe
     // A step that clicks or types in an app lends it the floating chat's keys, which come back
     // to the chat when the step is done (`Pilot.keys_back`).
     a.desktop = Box.new(subagents.Steady { inner: Box.new(Mac { lend_keys: Some(lent) }), turns: turns.copy() })
+    a.can_research = s.researches()
     plan_with(mut a, s.with_model(model), turns, mail)
     // The connectors (MCP servers) and skills: here, so that an agent made again (a setting
     // changed, the voice started again) has them too; it had none until Pilot restarted.
@@ -15114,7 +15202,7 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
         const ev = crew.board.receive_blocking() ?? break
         match ev.kind {
             "new" => {
-                const sub = board.add(ev.chat, ev.text, ev.ok, history.now())
+                const sub = board.add(ev.chat, ev.text, ev.ok, history.now(), web: ev.web)
                 log.line(log.path(), "subagent", "{sub.id} for {sub.chat}: {sub.task}")
                 runs.push(start_run(common, crew, sub, mut threads))
                 runs[runs.len - 1].inbox.send(sub.task.copy())
@@ -15169,8 +15257,28 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                         i += 1
                     }
                 }
+                crew.browser.finish(ev.id, true)
                 board.remove(ev.id)
                 board.save()
+            }
+            "forget_sites" => {
+                const its = crew.browser.copy()
+                const says = events
+                spawn(() => {
+                    const r = its.forget()
+                    says.send(Note { kind: "sites_forgotten", text: match r {
+                        Ok(_) => "Pilot's browser is signed out everywhere".copy()
+                        Err(e) => "Pilot's browser couldn't forget its sites: {e.message}"
+                    }, ok: r.is_ok() })
+                }).detach()
+            }
+            "show" => {
+                const at = ev.id
+                const its = crew.browser.copy()
+                // Not here: the browser may take a moment to answer.
+                spawn(() => {
+                    _ = its.show(at)
+                }).detach()
             }
             _ => {
                 const before = board.get(ev.id)
@@ -15192,6 +15300,7 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                 }
             }
         }
+        show_card(crew.browser, mut board, ev)
         events.send(subagents_note(board))
     }
     for r in runs {
@@ -15201,6 +15310,43 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
     while threads.len > 0 {
         var t = threads.remove(0)
         t.detach()
+    }
+}
+
+/// Keeps a research's card as its subagent is: what it does, what it asks, and what it found,
+/// which stays a moment before the card goes.
+@blocking
+fn show_card(b: Browser, mut board: Board, ev: SubEvent) {
+    const s = board.get(ev.id) ?? return
+    if !s.web {
+        return
+    }
+    match ev.kind {
+        "working" | "step" | "answered" | "resumed" => {
+            b.card(s.id, s.name, "working", if s.steps.len > 0 { s.steps[s.steps.len - 1].copy() } else { "Getting started".copy() })
+        }
+        "ask" => b.card(s.id, s.name, "asking", s.asking, n: s.ask_n)
+        "done" => {
+            b.card(s.id, s.name, s.state, if s.state == "stopped" { "Stopped".copy() } else { plain_words(first_line(s.result())) })
+            b.finish(s.id, s.state == "stopped")
+        }
+        _ => {}
+    }
+    board.set_page(s.id, b.has_page(s.id))
+}
+
+/// What you do on a research's card, or with its page, for the board: Stop, an answer to its
+/// question, and having the page open.
+@blocking
+fn keep_browser(b: Browser, board: Channel<SubEvent>) {
+    while true {
+        const ev = b.events.receive_blocking() ?? break
+        match ev.kind {
+            "stop" => board.send(SubEvent { id: ev.page, kind: "stop" })
+            "answer" => board.send(SubEvent { id: ev.page, kind: "answer", ok: ev.on, n: ev.ask })
+            "hand" => board.send(SubEvent { id: ev.page, kind: "hand", ok: ev.on })
+            _ => {}
+        }
     }
 }
 
@@ -15226,7 +15372,20 @@ fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<String>, mail
     const said = Mutex.new(String.new())
     const replies: Mutex<List<Update>> = Mutex.new([])
     var a = setup.agent(s, false, Box.new(subagents.Asker { id: sub.id, events: crew.board, answers: answers, stop: stop, said: said, mail: mail.copy(), replies: replies }))
-    a.desktop = Box.new(subagents.Steady { inner: Box.new(Mac {}), turns: crew.turns.copy(), id: sub.id, reads: sub.reads, events: crew.board, stop: stop })
+    if sub.web {
+        // A page in Pilot's own browser is its desktop: it needs no turn on the screen.
+        const site = browser.Site { browser: crew.browser.copy(), id: sub.id, name: sub.name.copy(), stop: stop, told: Some(crew.board) }
+        a.desktop = Box.new(site.copy())
+        a.place = [Box.new(site)]
+        a.live = false
+        a.settings.learn = false
+        a.settings.app_skills = false
+        // Pages change under it and say no more often than apps do.
+        a.settings.max_misses = 14
+        a.settings.max_stalls = 4
+    } else {
+        a.desktop = Box.new(subagents.Steady { inner: Box.new(Mac {}), turns: crew.turns.copy(), id: sub.id, reads: sub.reads, events: crew.board, stop: stop })
+    }
     a.brain = Box.new(subagents.Lane { inner: s.brain(), turns: crew.turns.copy(), pilot: false })
     a.brain.listen(mail)
     a.settings.use_macros = false
@@ -15332,7 +15491,7 @@ fn read_full(key: str, events: Channel<Note>) {
 /// Runs Pilot in the menu bar until it is quit.
 @blocking
 pub fn run(s: setup.Settings): Result<void> {
-    var p = Pilot { hotkey: s.hotkey.copy(), look: if s.look == "window" { "window" } else { "overlay" }, overlay_kind: s.overlay.copy(), voice: s.kokoro_voice.copy(), live_words: if s.live_words == "nemotron" { "nemotron" } else { "parakeet" }, speech: if s.speech == "caramel" { "caramel" } else { "kokoro" }, caramel_voice: caramel.voice_of(s.caramel_voice), caramel_there: caramel.downloaded(caramel.home()), know_voice: s.know_my_voice, voice_low_memory: s.voice_low_memory, auto_memory: s.auto_memory, learn_on: s.learn, app_skills_on: s.app_skills, speak: setup.speak_mode(s), provider: s.provider.copy(), provider_model: s.provider_model.copy(), claude_dir: s.claude_config_dir.copy(), codex_home: s.codex_home.copy(), web_on: s.web, web_engine: s.web_engine.copy(), brave_saved: s.brave_key.len > 0, searxng_url: s.searxng_url.copy(), compact_at: s.compact_at, see_screen: s.see_screen, offset_min: date.now_local().offset_min, calm: reduce_motion() }
+    var p = Pilot { hotkey: s.hotkey.copy(), look: if s.look == "window" { "window" } else { "overlay" }, overlay_kind: s.overlay.copy(), voice: s.kokoro_voice.copy(), live_words: if s.live_words == "nemotron" { "nemotron" } else { "parakeet" }, speech: if s.speech == "caramel" { "caramel" } else { "kokoro" }, caramel_voice: caramel.voice_of(s.caramel_voice), caramel_there: caramel.downloaded(caramel.home()), know_voice: s.know_my_voice, voice_low_memory: s.voice_low_memory, auto_memory: s.auto_memory, learn_on: s.learn, app_skills_on: s.app_skills, speak: setup.speak_mode(s), provider: s.provider.copy(), provider_model: s.provider_model.copy(), claude_dir: s.claude_config_dir.copy(), codex_home: s.codex_home.copy(), web_on: s.web, research_on: s.research, browser: Browser.open(if s.history { pilot_home() } else { "" }), web_engine: s.web_engine.copy(), brave_saved: s.brave_key.len > 0, searxng_url: s.searxng_url.copy(), compact_at: s.compact_at, see_screen: s.see_screen, offset_min: date.now_local().offset_min, calm: reduce_motion() }
     p.temperature = s.temperature
     p.speak_mode.store(speak_code(p.speak))
     p.top_p = s.top_p
@@ -15382,7 +15541,7 @@ pub fn run(s: setup.Settings): Result<void> {
     const idle_since = Atomic.new(0)
     const wanted = Channel<history.SummaryJob>.new()
     const summaries = Channel<history.SummaryJob>.new()
-    const crew = Crew { board: p.board, stop: p.stopper, mail: p.mail.copy(), speak_mode: p.speak_mode, hushes: p.hushes, voice_jobs: p.voice_jobs, watching: p.watching, side: p.side, noticing: p.noticing, lent: p.lent }
+    const crew = Crew { board: p.board, stop: p.stopper, mail: p.mail.copy(), speak_mode: p.speak_mode, hushes: p.hushes, voice_jobs: p.voice_jobs, watching: p.watching, side: p.side, noticing: p.noticing, lent: p.lent, browser: p.browser.copy() }
     const side = p.side
     const stopper = p.stopper
     const over = Atomic.new(false)
@@ -15393,6 +15552,10 @@ pub fn run(s: setup.Settings): Result<void> {
     const pictures_on = s.history
     var worker = spawn(() => serve(common, version, ending, jobs, events, answers, model_jobs, reconnected, Quiet { busy: busy, idle_since: idle_since, wanted: wanted, summaries: summaries }, for_worker))
     var crew_board = spawn(() => keep_subagents(common, for_board, events, jobs))
+    const own_browser = p.browser.copy()
+    const for_browser = p.browser.copy()
+    const its_board = crew.board
+    var pages = spawn(() => keep_browser(for_browser, its_board))
     var pictures = spawn(() => take_pictures(shots, events, pictures_on))
     var notes = spawn(() => summarize_quietly(common, Quiet { busy: busy, idle_since: idle_since, wanted: wanted, summaries: summaries }, log.path()))
     var models = spawn(() => manage(common, version, model_jobs, events, reconnected, log.path()))
@@ -15425,6 +15588,9 @@ pub fn run(s: setup.Settings): Result<void> {
     // as Qwen3-ASR loaded, Pilot crashed in onnxruntime's clean-up.)
     native.quitting()
     over.store(true)
+    own_browser.close()
+    own_browser.events.close()
+    pages.detach()
     // The way from outside goes with Pilot.
     ways.close()
     way.wait()
@@ -16081,6 +16247,98 @@ test "a subagent is started from the chat, shown in the panel, written to, and o
     assert t.windows().contains("sub-2")
 }
 
+test "a research is asked for from the box, waits while you have its page, and says where it read" {
+    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    for n in sample_chat() {
+        t.root.got(n.copy())
+    }
+    t.root.open_chat()
+    t.refresh()
+    t.use_window("chat")
+    t.click(label: "Attach, plan first, or hand to a subagent")
+    t.click(text: "Research in the background")
+    assert t.root.to_sub && t.root.to_web
+    t.refresh()
+    t.expect_text("Research")
+    // A subagent instead, then a research again.
+    t.root.plus_do("sub")
+    assert t.root.to_sub && !t.root.to_web
+    t.root.plus_do("research")
+    assert t.root.to_sub && t.root.to_web
+    t.root.plus_do("research")
+    assert !t.root.to_sub
+    t.root.got(subs_note([sample_research("working")]))
+    t.root.open_sub(9)
+    t.refresh()
+    t.settle()
+    t.expect_text("Open https://shop.example/kettles")
+    t.click(label: "Show Page")
+    assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { id: 9, kind: "show", ok: false }
+    var held = sample_research("waiting")
+    held.yours = true
+    t.root.got(subs_note([held.copy()]))
+    t.refresh()
+    t.expect_text("Waiting while you have its page open")
+    assert sub_detail(held) == "Waiting · you have its page open"
+    t.root.got(subs_note([sample_research("done")]))
+    t.refresh()
+    t.settle()
+    assert !t.exists(label: "Show Page")
+    t.expect_text("shop.example")
+    // Off in Settings, and when the web is off.
+    t.root.open_settings("web")
+    t.refresh()
+    t.settle()
+    while t.root.model_jobs.try_receive() != None {}
+    t.click(label: "Research in the background")
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "research", on: false }
+}
+
+test "a research from start to end: its own browser, its own rules, and its answer in the chat it works for" {
+    const port = 8766
+    const model = process.command("python3", ["tests/model_fake.py", "{port}", "url \"https://shop.example/\"", "click \"Add to cart\"", "click \"Kettles\"\\nread", "say \"The steel one, $29.\"\\ndone"]).stdout(process.Stdio.Null).stderr(process.Stdio.Null).spawn() ?? return
+    time.sleep_blocking(600)
+    var mine = Browser.open("")
+    mine.program = ["python3".copy(), "tests/browser_fake.py".copy()]
+    const s = setup.Settings { history: false, server: "http://127.0.0.1:{port}/v1", model: "made-up" }
+    const common = Mutex.new(Shared { s: s, mem: Memory.load(""), learned: learn.Learned {} })
+    const crew = Crew { browser: mine.copy() }
+    const board = crew.board
+    const events = Channel<Note>.new()
+    const jobs = Channel<Job>.new()
+    const for_board = crew.copy()
+    const for_pages = mine.copy()
+    var keeper = spawn(() => keep_subagents(common, for_board, events, jobs))
+    var pages = spawn(() => keep_browser(for_pages, board))
+    board.send(SubEvent { kind: "new", chat: "Kettles", text: "Which kettle is cheapest at shop.example?", web: true })
+    const job = (jobs.receive_timeout_blocking(20000) ?? None) ?? Job {}
+    assert job.action == "sub_result" && job.value == "Kettles"
+    const e = history.entry_from(job.text) ?? history.Entry {}
+    assert e.answer == "The steel one, $29." && e.ok
+    assert e.sources == [web.source_line("Kettles", "https://shop.example/kettles")]
+    assert e.did.contains("Open https://shop.example/".copy()) && !e.did.join(" ").contains("Add to cart")
+    // The window saw it as a research, with a page while it worked and none after.
+    var had_page = false
+    var last = subagents.Sub {}
+    while true {
+        const n = events.try_receive() ?? break
+        for item in n.items {
+            last = subagents.sub_from(json.parse(item).ok() ?? json.object()) ?? continue
+            had_page = had_page || last.page
+        }
+    }
+    assert last.web && last.state == "done" && had_page && !last.page
+    // Stop on its card stops it.
+    mine.events.send(browser.Event { kind: "answer", page: 1, on: true, ask: 7 })
+    mine.events.send(browser.Event { kind: "stop", page: 1 })
+    mine.events.close()
+    pages.wait()
+    board.close()
+    keeper.wait()
+    mine.close()
+    _ = model.kill()
+}
+
 test "overlay mode is switched from the chat window" {
     var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
@@ -16110,6 +16368,20 @@ fn sample_sub(id: i64, state: str): subagents.Sub {
     if state == "done" {
         s.ended_ms = now - 60000
         s.entries = [history.Entry { at_ms: now - 60000, said: s.task.copy(), did: ["Open Safari", "Search “hotels by the Tagus”", "Open the first three"], answer: "**Casa do Rio** is the best value: €142 a night, 4 minutes from the river." }]
+    }
+    return s
+}
+
+/// A research, as the board has it.
+fn sample_research(state: str): subagents.Sub {
+    const now = history.now()
+    const task = "Which kettle is cheapest at shop.example?"
+    var s = subagents.Sub { id: 9, chat: "Invoices for December", name: task.copy(), task: task.copy(), reads: true, web: true, page: state != "done", state: state.copy(), started_ms: now - 60000, doing: task.copy() }
+    s.steps = ["Search the web for “cheapest kettle”", "Open https://shop.example/kettles", "Click “Show more offers”"]
+    if state == "done" {
+        s.ended_ms = now - 20000
+        s.entries = [history.Entry { at_ms: now - 20000, said: task.copy(), did: s.steps.copy(), answer: "The **steel kettle** is cheapest, at $29. The copper one is $42.", sources: [web.source_line("Kettles", "https://shop.example/kettles")] }]
+        s.steps = []
     }
     return s
 }
@@ -16320,6 +16592,35 @@ test "the chat window's pictures and a walkthrough, when asked for" {
     t.refresh()
     t.settle()
     shot(mut t, dir, "subagent-dark")
+    t.root.got(subs_note([sample_research("working"), sample_sub(1, "working"), sample_sub(3, "done")]))
+    t.root.show_panel("list", 2)
+    t.refresh()
+    t.settle()
+    shot(mut t, dir, "research-list-dark")
+    t.root.open_sub(9)
+    t.refresh()
+    t.settle()
+    shot(mut t, dir, "research-dark")
+    t.set_appearance(false)
+    t.root.got(subs_note([sample_research("done")]))
+    t.refresh()
+    t.settle()
+    shot(mut t, dir, "research-done-light")
+    t.set_appearance(true)
+    t.root.plus_do("research")
+    t.root.show_panel("list", 2)
+    t.refresh()
+    t.settle()
+    shot(mut t, dir, "research-box-dark")
+    t.root.plus_do("research")
+    t.root.open_settings("web")
+    t.refresh()
+    t.use_window("settings")
+    t.settle()
+    shot(mut t, dir, "research-settings-dark")
+    t.root.close_settings()
+    t.refresh()
+    t.use_window("chat")
     // The walkthrough, from Everything.
     const reel_dir = "{dir}/reel"
     _ = fs.create_dir(reel_dir)

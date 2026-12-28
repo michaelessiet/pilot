@@ -101,7 +101,38 @@ There is one screen, one mouse and one model server, so they are shared (`subage
   own is being written, so the voice path keeps its speed.
 
 Not yet: subagents don't stop when you move the mouse (Stop in the window stops them), and
-they read files and web pages only through the screen, as Pilot does.
+they read files and web pages only through the screen, as Pilot does, apart from research:
+
+### Research in the background
+
+Ask for something that takes a few websites to answer ("research which e-bikes under €2,000 have a
+belt drive"), and Pilot can leave it to a subagent that browses, while you and Pilot go on. Or start
+one yourself: `/research` and the question, or + in the box, *Research in the Background*. The
+answer comes back to the chat, with the pages it used under it.
+
+It has a small browser of its own (`browser.uni`, `native/pilot_browser.m`), apart from yours, with
+Safari's engine. Your mouse, your keyboard and the app you are in are never touched, and it needs no
+permission from macOS.
+
+- **You see what it does.** The page it is on is live on a small card in the corner, on every Space,
+  with the step it is on. Drag it anywhere, make it small, or stop it there. When the answer is found
+  the card says so and goes after 12 seconds.
+- **You can step in.** Click the card, or *Show Page* in the panel, and the page opens in a window:
+  look, sign in, get past a question the site asks. The research waits while it is open, and goes on
+  from where you left it when you press *Give Back to Pilot*.
+- **It reads pages as text**, their headings, words, links, fields and filters, as Pilot reads a
+  window. That is quick, works with every model, and costs little. A picture is sent only when a
+  page's text says too little.
+- **It only reads.** It opens pages, follows links, types in a site's search box, and presses
+  filters, tabs, "Show more" and "Reject all". It never buys, books, posts, sends a form, signs up,
+  deletes or agrees to terms: those are refused in Pilot itself, whatever the model or a page says
+  ([docs/safety.md](safety.md#research-on-websites)).
+- **Three at once.** Another waits for one to be done. One that finds its answer in the search
+  results or in a page's text never opens a browser at all.
+
+It is signed in nowhere until you sign in there yourself, in its window. Settings › Web lists the
+sites you used in it and forgets them all with a button, and turns research off. It isn't kept if
+Pilot quits in the middle: write to it in the panel to start it again.
 
 ### How the chat window moves
 

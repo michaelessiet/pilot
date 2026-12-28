@@ -111,9 +111,33 @@ Auto's check is a model's judgement. It can be wrong in both directions.
   A model that writes a tool call in its own tags all the same gets no more than a plan line would: the same questions,
   and the same refusals (test: *a step written as a call in tags asks first exactly as its plan line does*).
 
+- **Buy, send or sign up in a research.** See the next part.
+
+## Research on websites
+
+A research ([docs/features.md](features.md#research-in-the-background)) reads websites in a browser of Pilot's own.
+What it may do there is decided by `pilot/browser.uni`, not by the model, and the same in Ask and Auto:
+
+- **Allowed:** opening pages, following links, typing in a search box and sending it, choosing from a menu that
+  sorts or filters, ticking a filter, tabs, "Show more", closing a banner and refusing cookies.
+- **Refused:** a button or link that says it buys, orders, books, pays, subscribes, posts, sends, deletes, signs
+  up, signs in, agrees or accepts, in ten languages; every button that sends a form other than a search; typing in any
+  field that asks who you are, or for a password, a card or a code; a download (tests: *what a research may press*,
+  *a step that would buy is refused in the middle of a research, and the model told why*).
+- **Refused by the browser too**, if a page tries another way: a form sent by the page's own code, a file, the
+  camera, the microphone, and any address of your Mac or the network it is on, wherever a link or a redirect leads.
+- **Asked first:** once it has read a site you are signed in to in its browser, any words it would give to another
+  site, in an address, a search or a field, unless you wrote those words yourself (test: *what a site shows only you
+  isn't carried to another without a yes*).
+
+What gets past: a button that does something its words don't say ("Continue"), when it sends no form the browser can
+see. A site can change something at a click, such as a cart or a "like", with a request of its own that looks like any
+other. So can a link that acts when it is opened, like "unsubscribe". Sign in there only where you'd mind neither. A page can
+also mislead the answer itself: look at the sources.
+
 ## How to stop it
 
-Esc twice stops Pilot anywhere. Stop in the window stops it, and so does "stop" or
+Esc twice stops Pilot anywhere; a subagent or a research has a Stop of its own, in the panel and on its card. Stop in the window stops it, and so does "stop" or
 "never mind", written to it or said over it on a call; anything else said over it goes to its work. In the
 overlay look, moving the mouse stops it too; with the chat window it doesn't, so that you can use your Mac
 beside it. A command line that hangs is stopped at its time limit: 30 seconds, or longer for one that only

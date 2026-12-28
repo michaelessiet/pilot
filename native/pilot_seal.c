@@ -91,8 +91,8 @@ int32_t pr_open(const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, in
 }
 
 #ifndef __APPLE__
-/* What only a Mac has: Touch ID (native/pilot_touch.m) AVFoundation (pilot_frames.m)
-   and the screen (pilot_view.m). */
+/* What only a Mac has: Touch ID (native/pilot_touch.m) AVFoundation (pilot_frames.m),
+   the screen (pilot_view.m) and WebKit (pilot_browser.m). */
 int32_t pr_owner_kind(void) {
     return 0;
 }
@@ -139,5 +139,9 @@ int64_t pw_next(uint8_t *out, int64_t cap, int64_t *about) {
 void pw_again(int32_t whole, int32_t kbps) {
     (void)whole;
     (void)kbps;
+}
+
+int32_t pb_serve(void) {
+    return 1;
 }
 #endif
