@@ -71,6 +71,8 @@ pub enum Mark {
     ClearMarks
     /// Takes every mark and the diagram away. It leaves the bar.
     Clear
+    /// The pen stops: the picture's shapes that aren't begun are dropped.
+    Halt
     /// Pilot's bar, a dark pill at the foot of the screen that is Pilot in the overlay look:
     /// `state` colours its dot (`listening`, `thinking`, `working`, `asking`, `done`,
     /// `failed`); `top` is what was heard or said, and `bottom` what Pilot is doing. An empty
@@ -96,6 +98,7 @@ pub fn encode(m: Mark): String {
         Keep => "keep".copy()
         ClearMarks => "clear marks".copy()
         Clear => "clear".copy()
+        Halt => "halt".copy()
         Bar(state, top, bottom) => "bar\t{escape(state)}\t{escape(top)}\t{escape(bottom)}"
     }
 }
@@ -113,6 +116,7 @@ pub fn decode(line: str): Mark? {
     if f.len == 1 {
         return match kind {
             "clear" => Some(Mark.Clear)
+            "halt" => Some(Mark.Halt)
             "clear marks" => Some(Mark.ClearMarks)
             "keep" => Some(Mark.Keep)
             _ => None
@@ -293,8 +297,17 @@ pub struct Overlay {
         }
     }
 
-    /// What has gone from the screen since this was last asked: `marks`, `diagram`. When the
-    /// overlay has ended, both have.
+    /// Stops the pen, if the overlay is there.
+    @blocking
+    pub fn halt(mut self) {
+        if self.running() {
+            _ = self.write("{encode(Mark.Halt)}\n")
+        }
+    }
+
+    /// What has gone from the screen since this was last asked: `marks`, `diagram`, and `picture`
+    /// with how many of its tags are left when it was stopped. When the overlay has ended, both
+    /// have.
     @blocking
     pub fn gone(mut self): List<String> {
         var out: List<String> = []
@@ -419,6 +432,12 @@ const DIAGRAM_WORD_MS = 1500
 const DIAGRAM_MOST_MS = 120000
 /// A picture stays as long after its last shape.
 const PICTURE_MS = 60000
+/// A shape is put on the screen this long before its turn, in milliseconds, and no sooner: one
+/// that is there can't be taken back when the user says stop. Looked at every tenth of a second.
+const PEN_AHEAD = 250
+/// How long the place of what was cleared is kept for what is drawn next: "draw it again in blue"
+/// clears it first.
+const PLACE_MS = 60000
 /// How far the pen may be behind the model, in milliseconds, before it hurries, and at most.
 const PEN_BEHIND = 900
 const PEN_FAR_BEHIND = 2500
@@ -459,6 +478,15 @@ enum Do {
     Gone(what: String)
 }
 
+/// A shape that waits for the pen: when its turn comes, how long it takes, and which tag of the
+/// picture it is.
+struct Waiting {
+    ink: Ink
+    at: i64
+    takes: i64
+    tag: i64
+}
+
 /// What the overlay shows. It decides, and says what to do on the screen (`Do`), so that it can
 /// be tested without one.
 struct Shown {
@@ -476,12 +504,18 @@ struct Shown {
     sheet: Frame? = None
     sheet_until: i64 = 0
     kept: bool = false
+    /// Where the sheet was that was cleared, and when.
+    was: Frame? = None
+    was_at: i64 = 0
     /// The picture there: what reads it, its title and where it was asked for, its paper once
-    /// that is on the screen, and when the pen has done what it was given.
+    /// that is on the screen, how many tags of it came, the shapes that wait for the pen, and when
+    /// the pen has done what it was given.
     pen: Pen = Pen {}
     picture: String = ""
     picture_at: Frame = Frame {}
     paper: Frame? = None
+    tags: i64 = 0
+    waiting: List<Waiting> = []
     pen_free: i64 = 0
 
     fn take(mut self, m: Mark, now: i64, displays: [Display], measure: Measure): List<Do> {
@@ -516,7 +550,7 @@ struct Shown {
                 const free = display_of(displays, there).free
                 const s = drawing.lay_out(d, measure, free.w * SHEET_SHARE, free.h * SHEET_SHARE, if self.sheet == None { [] } else { self.names })
                 // Changed, it stays where it was, or where it was moved to.
-                const at = if const old = self.sheet {
+                const at = if const old = self.place(now) {
                     Frame { x: old.mid_x() - s.w / 2, y: old.mid_y() - s.h / 2, w: s.w, h: s.h }.within(display_of(displays, old).free.grown(-8, -8))
                 } else {
                     Frame { x: free.mid_x() - s.w / 2, y: free.mid_y() - s.h / 2, w: s.w, h: s.h }
@@ -527,6 +561,7 @@ struct Shown {
                 }
                 self.sheet = Some(at.copy())
                 self.paper = None
+                self.waiting.clear()
                 self.kept = false
                 var words = "{title} ".copy()
                 for p in s.pieces {
@@ -542,11 +577,14 @@ struct Shown {
                 } else {
                     self.pen = Pen {}
                     self.paper = None
+                    self.waiting.clear()
+                    self.tags = 0
                     self.picture = title.copy()
                     self.picture_at = Frame { x: x, y: y }
                 }
             }
             Stroke(tag) => {
+                self.tags += 1
                 const ink = self.pen.take(tag)
                 if self.paper == None && (ink != None || tag.starts_with("<svg")) {
                     self.open_paper(now, displays, measure, mut out)
@@ -557,12 +595,13 @@ struct Shown {
                     const it = sketch.placed(k.copy(), self.pen.view, paper)
                     const whole = sketch.takes_ms(it)
                     const takes = if behind > PEN_FAR_BEHIND { 40 } else if behind > PEN_BEHIND { whole / 2 } else { whole }
-                    out.push(Do.Add(it, behind, takes))
+                    self.waiting.push(Waiting { ink: it, at: now + behind, takes: takes, tag: self.tags })
                     // The next starts before this one is quite done.
                     self.pen_free = now + behind + takes * 4 / 5
                     if self.sheet_until > 0 {
                         self.sheet_until = self.pen_free + PICTURE_MS
                     }
+                    self.begin(now, mut out)
                 }
             }
             Move(to) => {
@@ -578,7 +617,22 @@ struct Shown {
                 self.sheet_until = 0
             }
             ClearMarks => self.drop_marks(150, mut out)
+            Halt => {
+                if self.waiting.len > 0 {
+                    out.push(Do.Gone("picture {self.waiting[0].tag - 1}"))
+                    self.tags = self.waiting[0].tag - 1
+                    self.waiting.clear()
+                    self.pen_free = now
+                    if self.sheet_until > 0 {
+                        self.sheet_until = now + PICTURE_MS
+                    }
+                }
+            }
             Clear => {
+                if self.sheet != None {
+                    self.was = self.sheet.copy()
+                    self.was_at = now
+                }
                 self.drop_marks(150, mut out)
                 self.drop_sheet(150, mut out)
             }
@@ -587,11 +641,25 @@ struct Shown {
         return out
     }
 
+    /// The shapes whose turn is about to come go on the screen.
+    fn begin(mut self, now: i64, mut out: List<Do>) {
+        while self.waiting.len > 0 && self.waiting[0].at <= now + PEN_AHEAD {
+            const w = self.waiting.remove(0)
+            out.push(Do.Add(w.ink, if w.at > now { w.at - now } else { 0 }, w.takes))
+        }
+    }
+
+    /// Where the sheet is, or was when it was cleared a moment ago.
+    fn place(self, now: i64): Frame? {
+        return if self.sheet != None { self.sheet.copy() } else if now - self.was_at < PLACE_MS { self.was.copy() } else { None }
+    }
+
     /// A picture's sheet, with its paper white: where the one before was, or in the middle.
     fn open_paper(mut self, now: i64, displays: [Display], measure: Measure, mut out: List<Do>) {
-        const free = display_of(displays, self.sheet ?? self.picture_at).free
+        const before = self.place(now)
+        const free = display_of(displays, before ?? self.picture_at).free
         const (size, paper, pieces) = sketch.sheet(self.pen.view, self.picture, measure, free.w * SHEET_SHARE, free.h * SHEET_SHARE)
-        const old = self.sheet ?? free
+        const old = before ?? free
         const at = Frame { x: old.mid_x() - size.w / 2, y: old.mid_y() - size.h / 2, w: size.w, h: size.h }.within(free.grown(-8, -8))
         self.names.clear()
         self.sheet = Some(at.copy())
@@ -648,6 +716,7 @@ struct Shown {
         }
         self.sheet = None
         self.paper = None
+        self.waiting.clear()
         self.names.clear()
         self.sheet_until = 0
         out.push(Do.Remove(SHEET_ID, ms))
@@ -668,6 +737,7 @@ struct Shown {
         if closed {
             self.drop_sheet(0, mut out)
         }
+        self.begin(now, mut out)
         if self.any_marks() && self.marks_until > 0 {
             const moved_on = moved_ms >= 0 && now - moved_ms > self.marks_at + SETTLE_MS && self.marks.len > 0
             if now >= self.marks_until || moved_on {
@@ -1004,8 +1074,8 @@ pub fn serve(): Result<void> {
         // A display added, taken away or set to another resolution: the panel covers the
         // main screen again.
         apple.NSNotificationCenter.defaultCenter().addObserver_selector_name_object(view.as_NSObject(), apple.selector("pilotScreensChanged:"), apple.ns_string(NS_SCREENS_CHANGED), None)
-        // Shown without making the application active.
-        panel.orderFrontRegardless()
+        // It comes with the bar (`bar_changed`): an empty window over the whole screen is one too
+        // many.
         pd_open()
         // The lines come on a thread of their own; the view is reached from it by its
         // address, and only to ask the main thread to look at the board again.
@@ -1121,6 +1191,17 @@ objc class BarView: apple.NSView {
     /// The bar changed: drawn again.
     @selector("pilotBarChanged:")
     fn bar_changed(self, sender: apple.NSObject?) {
+        const up = self.board.lock().bar != None
+        unsafe {
+            if const w = self.object().as_NSView().window() {
+                // Shown without making the application active.
+                if up {
+                    w.orderFrontRegardless()
+                } else {
+                    w.orderOut(None)
+                }
+            }
+        }
         self.draw_again()
     }
 
@@ -1520,6 +1601,7 @@ test "marks go through a line and back" {
         Mark.Keep,
         Mark.ClearMarks,
         Mark.Clear,
+        Mark.Halt,
         Mark.Bar("listening", "Open Safari\tand search", ""),
         Mark.Bar("", "", ""),
     ]
@@ -1668,15 +1750,17 @@ test "a picture's sheet opens with its first tag, and each shape is drawn after 
     const (top, after, takes) = drawn(s.take(Mark.Stroke("<circle cx='200' cy='150' r='150' fill='orange'/>"), 1200, two(), drawing.about))
     // The top of the circle is the top of the paper, in its middle; the pen starts at once.
     assert after == 0 && takes > 200 && math.abs(top.y - paper.y) < 1 && math.abs(top.x - paper.mid_x()) < 1
-    const (_, next, _) = drawn(s.take(Mark.Stroke("<circle cx='20' cy='20' r='5'/>"), 1210, two(), drawing.about))
-    assert next > takes / 2 && next < takes
+    // The next waits for its turn, and is put on the screen shortly before it.
+    assert drawn(s.take(Mark.Stroke("<circle cx='20' cy='20' r='5'/>"), 1210, two(), drawing.about)).1 == -1
+    const turn = s.waiting[0].at
+    assert turn > 1200 + takes / 2 && turn < 1200 + takes
+    assert drawn(s.tick(turn - PEN_AHEAD - 50, false, -1)).1 == -1
+    assert drawn(s.tick(turn - PEN_AHEAD + 50, false, -1)).1 == PEN_AHEAD - 50 && s.waiting.len == 0
     // Far behind the model, the pen hurries: it is never more than a few seconds late.
-    var late = 0
     for i in 0..200 {
-        const (_, a, _) = drawn(s.take(Mark.Stroke("<circle cx='200' cy='150' r='150' fill='red'/>"), 1220, two(), drawing.about))
-        late = if a > late { a } else { late }
+        _ = s.take(Mark.Stroke("<circle cx='200' cy='150' r='150' fill='red'/>"), 1220, two(), drawing.about)
     }
-    assert late < 11000
+    assert s.pen_free < 1220 + 11000
     // Added to, it is the same sheet; it goes with a clear, and a mark's going leaves it.
     assert s.take(Mark.Sketch(0, 0, "a hat", true), 30000, two(), drawing.about).len == 0 && s.sheet == Some(at)
     const (_, now, _) = drawn(s.take(Mark.Stroke("<rect x='0' y='0' width='9' height='9'/>"), 30000, two(), drawing.about))
@@ -1687,6 +1771,36 @@ test "a picture's sheet opens with its first tag, and each shape is drawn after 
     assert second.len == 2 && math.abs((s.sheet ?? Frame {}).mid_x() - at.mid_x()) < 2
     _ = s.take(Mark.Diagram(0, 0, "", "A -> B"), 32000, two(), drawing.about)
     assert s.paper == None && gone(s.take(Mark.Clear, 33000, two(), drawing.about)) == ["diagram"]
+}
+
+test "stop drops the shapes that aren't begun, and what is drawn after a clear is where that was" {
+    var s = Shown {}
+    _ = s.take(Mark.Sketch(700, 400, "A harbour", false), 1000, two(), drawing.about)
+    _ = s.take(Mark.Stroke("<svg viewBox='0 0 400 300'>"), 1000, two(), drawing.about)
+    for i in 0..30 {
+        _ = s.take(Mark.Stroke("<circle cx='200' cy='150' r='140' fill='red'/>"), 1000, two(), drawing.about)
+    }
+    const before = 31 - s.waiting.len
+    assert before == 2
+    // Only the shapes that are there are told of, and nothing more comes by itself.
+    assert gone(s.take(Mark.Halt, 1100, two(), drawing.about)) == ["picture {before}"]
+    assert s.waiting.len == 0 && s.tick(4000, false, -1).len == 0 && s.sheet != None
+    assert s.take(Mark.Halt, 1200, two(), drawing.about).len == 0
+    // The rest, asked for: the pen starts at once, and the count goes on.
+    _ = s.take(Mark.Sketch(0, 0, "the rest", true), 5000, two(), drawing.about)
+    assert s.take(Mark.Stroke("<rect width='9' height='9'/>"), 5000, two(), drawing.about).len == 1 && s.tags == before + 1
+    // "Draw it again in blue", cleared first by the model: it comes back where it was moved to.
+    _ = s.take(Mark.Move("top right"), 6000, two(), drawing.about)
+    const at = s.sheet ?? Frame {}
+    _ = s.take(Mark.Clear, 7000, two(), drawing.about)
+    _ = s.take(Mark.Sketch(700, 400, "A harbour", false), 9000, two(), drawing.about)
+    _ = s.take(Mark.Stroke("<svg viewBox='0 0 400 300'>"), 9000, two(), drawing.about)
+    assert math.abs((s.sheet ?? Frame {}).mid_x() - at.mid_x()) < 2
+    // Long after, it is in the middle again.
+    _ = s.take(Mark.Clear, 10000, two(), drawing.about)
+    _ = s.take(Mark.Sketch(700, 400, "A dog", false), 10000 + PLACE_MS, two(), drawing.about)
+    _ = s.take(Mark.Stroke("<svg viewBox='0 0 400 300'>"), 10000 + PLACE_MS, two(), drawing.about)
+    assert math.abs((s.sheet ?? Frame {}).mid_x() - 720) < 2
 }
 
 test "marks are drawn on the display their target is on" {

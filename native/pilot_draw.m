@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* As pilot/overlay.uni numbers them (`kind_number`, `tone_number`). */
 enum { LINE, FILL, WASH, CARD, WORDS, PILL, PAPER };
@@ -26,6 +27,9 @@ static NSMutableArray *panels;
 static id now_drawing;
 static int32_t closed;
 static double moved_at = -1;
+/* The window in front at the last look (`look_in_front`). */
+static uint64_t front;
+static BOOL front_known;
 
 static double now_ms(void) {
     return CACurrentMediaTime() * 1000;
@@ -669,7 +673,7 @@ void pd_piece(int32_t kind, int32_t tone, const double *path, int32_t points, co
                 /* An arrow's words, on the sheet: the line stops behind them. */
                 PilotTopDown *back = [[[PilotTopDown alloc] initWithFrame:r] autorelease];
                 back.wantsLayer = YES;
-                back.layer.backgroundColor = cg([NSColor.windowBackgroundColor colorWithAlphaComponent:0.94], look);
+                back.layer.backgroundColor = cg([NSColor.windowBackgroundColor colorWithAlphaComponent:1], look);
                 back.layer.cornerRadius = MIN(r.size.height / 2, 9);
                 [back addSubview:w];
                 v = back;
@@ -780,9 +784,44 @@ static double ago_ms(CGEventType type) {
     return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, type) * 1000;
 }
 
+/* The window in front that isn't Pilot's, and where it is, as one number. A tiling window manager
+   (AeroSpace) moves windows off the screen to change its workspace, and tells nobody. */
+static uint64_t front_window(void) {
+    uint64_t it = 0;
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return 0;
+    for (NSDictionary *w in (NSArray *)list) {
+        pid_t pid = [w[(NSString *)kCGWindowOwnerPID] intValue];
+        if ([w[(NSString *)kCGWindowLayer] intValue] != 0 || pid == getpid() || pid == getppid()) continue;
+        CGRect r = CGRectZero;
+        CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)w[(NSString *)kCGWindowBounds], &r);
+        it = [w[(NSString *)kCGWindowNumber] unsignedLongLongValue];
+        for (int i = 0; i < 4; i++) it = it * 1000003 + (uint64_t)(int64_t)(i == 0 ? r.origin.x : i == 1 ? r.origin.y : i == 2 ? r.size.width : r.size.height);
+        break;
+    }
+    CFRelease(list);
+    return it;
+}
+
+/* While a mark is up, whether the window in front is another one or has moved since the last look. */
+static void look_in_front(void) {
+    BOOL marks = NO;
+    for (PilotDrawing *d in drawings.allValues) marks |= d->sheet == nil;
+    if (!marks) {
+        front_known = NO;
+        return;
+    }
+    uint64_t now = front_window();
+    if (front_known && now != front) moved_at = now_ms();
+    front = now;
+    front_known = YES;
+}
+
 /* How long ago what is under the marks last moved on, in ms: a click, a scroll, another app or
-   Space. Asking when the last click was needs no permission, and says nothing of where. */
+   Space, another window in front. Asking when the last click was needs no permission, and says
+   nothing of where. */
 double pd_moved_ms(void) {
+    look_in_front();
     double least = moved_at < 0 ? 1e12 : now_ms() - moved_at;
     least = MIN(least, ago_ms(kCGEventLeftMouseDown));
     least = MIN(least, ago_ms(kCGEventRightMouseDown));

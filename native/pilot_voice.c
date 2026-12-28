@@ -1882,6 +1882,11 @@ void pd_hand(double *out) {
     out[0] = out[1] = 1e12;
     out[2] = out[3] = 0;
 }
+int32_t pw_text(int32_t pid, double x, double y, const char *want, double *box) {
+    (void)pid, (void)x, (void)y, (void)want, (void)box;
+    return 0;
+}
+void pw_warm(void) {}
 int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, double *box) {
     (void)rgba, (void)w, (void)h, (void)want, (void)px, (void)py, (void)box;
     return 0;

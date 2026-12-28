@@ -6,6 +6,8 @@
 @experimental import apple
 @experimental import screen
 @experimental import image
+import process
+import time
 import pilot.agent
 import pilot.agent.{Canvas, Hand}
 import pilot.drawing
@@ -17,6 +19,8 @@ import pilot.plan.{Act}
 import pilot.screen.{Node, Rect}
 
 extern fn pd_hand(out: *f64)
+extern fn pw_text(pid: i32, x: f64, y: f64, want: *u8, box: *f64): i32
+extern fn pw_warm()
 extern fn pw_find(rgba: *u8, w: i32, h: i32, want: *u8, px: f64, py: f64, box: *f64): i32
 
 /// The marks told of at most: the newest.
@@ -55,6 +59,13 @@ pub struct Live implements Canvas {
     }
 
     @blocking
+    pub fn halt(mut self) {
+        if self.told.picture.len > 0 {
+            self.marks.halt()
+        }
+    }
+
+    @blocking
     pub fn drawn(mut self): String {
         if self.told.empty() {
             return String.new()
@@ -70,6 +81,17 @@ pub struct Live implements Canvas {
         }
         // The window alone, at the display's own sharpness, without what is drawn over it.
         const w = front_window(window) ?? return None
+        if words.len > 0 && x >= w.frame.x && y >= w.frame.y {
+            // In a text that is known, the app says where its words are: at once, and exactly.
+            var at = List<f64>.filled(0, 4)
+            const want = words.to_c()
+            unsafe {
+                const f = w.frame
+                if pw_text(w.pid as i32, x, y, want.ptr, &at[0]) != 0 && at[0] >= f.x && at[1] >= f.y && at[0] + at[2] <= f.x + f.width + 2 && at[1] + at[3] <= f.y + f.height + 2 {
+                    return Some(Rect { x: at[0], y: at[1], w: at[2], h: at[3] })
+                }
+            }
+        }
         const img = screen.window(w.id, 1500).ok() ?? return None
         if img.width <= 0 || img.height <= 0 || w.frame.width <= 0 {
             return None
@@ -77,7 +99,7 @@ pub struct Live implements Canvas {
         const k = img.width as f64 / w.frame.width
         var box = List<f64>.filled(0, 4)
         const want = words.to_c()
-        const at_point = x >= w.frame.x && y >= w.frame.y && words.len == 0
+        const at_point = x >= w.frame.x && y >= w.frame.y
         unsafe {
             if pw_find(&img.pixels[0], img.width as i32, img.height as i32, want.ptr, if at_point { (x - w.frame.x) * k } else { -1.0 }, if at_point { (y - w.frame.y) * k } else { -1.0 }, &box[0]) == 0 {
                 return None
@@ -100,6 +122,28 @@ pub struct Live implements Canvas {
         }
         return Hand { click_ms: out[0], key_ms: out[1], x: out[2], y: out[3] }
     }
+}
+
+/// What `--warm-words` does, in a process of its own.
+@blocking
+pub fn warm() {
+    unsafe {
+        pw_warm()
+    }
+}
+
+/// Has the Mac load its text recognition, so that the first mark on words in a picture doesn't
+/// wait for it: about 25 s, once each time the Mac has started, and a moment after that. In a
+/// process that ends, so that none of its memory stays with Pilot.
+@blocking
+pub fn warm_ahead() {
+    if !apple.available() || !screen.is_allowed() {
+        return
+    }
+    // Not while Pilot itself starts.
+    time.sleep_blocking(20000)
+    var c = process.command(overlay.own_path(), ["--warm-words"]).spawn() ?? return
+    _ = c.wait_blocking()
 }
 
 /// The window the outline was read from: the first in front whose frame is the same.
@@ -151,8 +195,9 @@ struct Told {
     marks: List<String> = []
     title: String = ""
     diagram: String = ""
-    /// The picture there, as its SVG was written.
+    /// The picture there, as its SVG was written, and how long that was after each tag.
     picture: String = ""
+    cuts: List<i64> = []
 
     fn empty(self): bool {
         return self.marks.len == 0 && self.diagram.len == 0 && self.picture.len == 0
@@ -165,6 +210,17 @@ struct Told {
             } else if g == "diagram" {
                 self.diagram.clear()
                 self.picture.clear()
+            } else if g.starts_with("picture ") {
+                // Stopped: only so many of its tags are on the screen.
+                const n = i64.parse(g["picture ".len..g.len].trim()) ?? continue
+                if n >= 0 && n < self.cuts.len {
+                    const end = if n > 0 { self.cuts[n - 1] } else { 0 }
+                    self.picture = self.picture[0..end].copy()
+                    self.cuts = self.cuts[0..n].copy()
+                    if self.picture.len == 0 {
+                        self.picture = " ".copy()
+                    }
+                }
             }
         }
     }
@@ -187,6 +243,7 @@ struct Told {
                 if !more || self.picture.len == 0 {
                     self.title = title.copy()
                     self.picture = " ".copy()
+                    self.cuts.clear()
                 }
                 self.diagram.clear()
             }
@@ -194,6 +251,7 @@ struct Told {
                 if self.picture.len > 0 && !tag.starts_with("</svg") && !(tag.starts_with("<svg") && self.picture.len > 1) {
                     self.picture.push("{tag.trim()}\n")
                 }
+                self.cuts.push(self.picture.len)
             }
             Clear => {
                 self.marks.clear()
@@ -257,6 +315,9 @@ test "what is drawn is told in words until it has gone" {
     t.drew(Stroke("<svg viewBox='0 0 9 9'>"), None, None)
     t.drew(Stroke("<path d='M0 0L3 3'/>"), None, None)
     assert t.words() == "the picture \"A cat\", drawn as:\n<svg viewBox='0 0 9 9'>\n<circle r='5'/>\n<path d='M0 0L3 3'/>"
+    // Stopped after its first shape, that is all there is: "draw the rest" is the rest of that.
+    t.went(["picture 3"])
+    assert t.words() == "the picture \"A cat\", drawn as:\n<svg viewBox='0 0 9 9'>\n<circle r='5'/>"
     for _ in 0..400 {
         t.drew(Stroke("<circle cx='1' cy='1' r='5'/>"), None, None)
     }

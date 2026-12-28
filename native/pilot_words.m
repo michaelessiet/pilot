@@ -4,11 +4,15 @@
    mark's place isn't known any other way. pilot/canvas.uni is the only caller. Written without
    ARC, as the rest of the native part has no flags. */
 
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <Vision/Vision.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
+
+int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, double *box);
 
 /* How far from words a point may be and still mean them, in lines of their height. */
 static const double NEAR = 0.8;
@@ -17,6 +21,89 @@ static const double NEAR = 0.8;
 static NSString *plain(NSString *s) {
     NSString *f = [s stringByFoldingWithOptions:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch | NSWidthInsensitiveSearch locale:nil];
     return [[f componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@" "];
+}
+
+static CFTypeRef attribute(AXUIElementRef of, CFStringRef name) {
+    CFTypeRef v = NULL;
+    return AXUIElementCopyAttributeValue(of, name, &v) == kAXErrorSuccess ? v : NULL;
+}
+
+static BOOL is_letter(NSString *s, NSUInteger at) {
+    return at < s.length && [NSCharacterSet.alphanumericCharacterSet characterIsMember:[s characterAtIndex:at]];
+}
+
+/* Where `want` is in the text at (x, y) of the app `pid`, by asking the app: the first place in
+   view, a whole word before a part of one. In points from the top left of the main display, into
+   `box` (x, y, width, height): 1, or 0 when the text isn't there or the app can't say. It takes
+   some milliseconds, and reads nothing but the text it is asked about. */
+int32_t pw_text(int32_t pid, double x, double y, const char *want, double *box) {
+    int32_t found = 0;
+    @autoreleasepool {
+        NSString *said = want ? [NSString stringWithUTF8String:want] : nil;
+        if (said.length == 0) return 0;
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        AXUIElementSetMessagingTimeout(app, 0.5);
+        AXUIElementRef at = NULL;
+        AXUIElementCopyElementAtPosition(app, (float)x, (float)y, &at);
+        CFRelease(app);
+        /* The element there, or one it is in. */
+        for (int up = 0; at && up < 4 && !found; up++) {
+            CFTypeRef value = attribute(at, kAXValueAttribute), place = attribute(at, kAXPositionAttribute), size = attribute(at, kAXSizeAttribute);
+            CGPoint o = CGPointZero;
+            CGSize s = CGSizeZero;
+            if (place && size && AXValueGetValue(place, kAXValueTypeCGPoint, &o) && AXValueGetValue(size, kAXValueTypeCGSize, &s) && value && CFGetTypeID(value) == CFStringGetTypeID()) {
+                NSString *text = (NSString *)value;
+                /* What is in view of it: a document's text is longer than its window. */
+                CGRect view = CGRectMake(o.x, o.y, s.width, s.height);
+                CFTypeRef seen = attribute(at, kAXVisibleCharacterRangeAttribute);
+                CFRange in_view = CFRangeMake(0, text.length);
+                if (seen && AXValueGetValue(seen, kAXValueTypeCFRange, &in_view) && in_view.location + in_view.length > (CFIndex)text.length) in_view = CFRangeMake(0, text.length);
+                if (seen) CFRelease(seen);
+                NSUInteger from = in_view.location, end = in_view.location + in_view.length;
+                BOOL whole = NO;
+                for (int tries = 0; tries < 200 && from < end && !whole; tries++) {
+                    NSRange r = [text rangeOfString:said options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch range:NSMakeRange(from, end - from)];
+                    if (r.location == NSNotFound) break;
+                    from = r.location + r.length;
+                    BOOL word = !(r.location > 0 && is_letter(text, r.location - 1)) && !is_letter(text, r.location + r.length);
+                    if (found && !word) continue;
+                    CFRange range = CFRangeMake(r.location, r.length);
+                    AXValueRef ask = AXValueCreate(kAXValueTypeCFRange, &range);
+                    CFTypeRef bounds = NULL;
+                    AXUIElementCopyParameterizedAttributeValue(at, kAXBoundsForRangeParameterizedAttribute, ask, &bounds);
+                    CFRelease(ask);
+                    CGRect b = CGRectZero;
+                    if (bounds && AXValueGetValue(bounds, kAXValueTypeCGRect, &b) && b.size.width > 1 && b.size.height > 1 && CGRectContainsPoint(view, CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b)))) {
+                        box[0] = b.origin.x;
+                        box[1] = b.origin.y;
+                        box[2] = b.size.width;
+                        box[3] = b.size.height;
+                        found = 1;
+                        whole = word;
+                    }
+                    if (bounds) CFRelease(bounds);
+                }
+            }
+            if (value) CFRelease(value);
+            if (place) CFRelease(place);
+            if (size) CFRelease(size);
+            CFTypeRef parent = found ? NULL : attribute(at, kAXParentAttribute);
+            CFRelease(at);
+            at = (AXUIElementRef)parent;
+        }
+        if (at) CFRelease(at);
+    }
+    return found;
+}
+
+/* Has the Mac load what it reads words with, which takes half a minute the first time after it
+   starts, and not while a mark waits for it: a small picture is read, in a process of its own
+   that ends (`pilot --warm-words`). */
+void pw_warm(void) {
+    static uint8_t blank[200 * 60 * 4];
+    memset(blank, 255, sizeof blank);
+    double box[4];
+    pw_find(blank, 200, 60, "a", -1, -1, box);
 }
 
 /* Finds `want` in the picture (`w` by `h` pixels of RGBA), or with no words the line of text at
