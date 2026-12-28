@@ -93,7 +93,7 @@ Then [let Pilot control your Mac](#let-pilot-control-your-mac), pick the model i
 ### Let Pilot control your Mac
 
 Pilot can't work without this, and doesn't ask for it by itself. In Pilot, open Settings › Permissions and click **Open System
-Settings** next to Accessibility. What comes then depends on your macOS, because Apple has renamed this permission twice.
+Settings** in the first row. What comes then depends on your macOS, because Apple has renamed this permission twice.
 
 **On macOS 27.3 or later** it is *Privacy & Security › System & App Protection Override*:
 

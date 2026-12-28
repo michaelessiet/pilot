@@ -97,14 +97,16 @@ System Settings, and allows the microphone at the first call. If it was on for t
 list with − and add it again.
 
 On macOS 27.3 the permission is System & App Protection Override. Permissions given before 27.3 stay, and so may one for a build with the
-same signature, so this Mac doesn't show what a new user meets. Look first: is Pilot in the list, and as what? Then, only if the owner
+same signature, so this Mac doesn't show what a new user meets. Look first: is Pilot in the list, and as what? If it was allowed for all
+apps, Settings › Permissions must say **Allowed**; "Only some apps" there means that Pilot's check is wrong: stop. Then, only if the owner
 agrees to give the permission again, take Pilot out of the list with **−** and go through it from nothing:
 
 - Open System Settings, in Pilot's Settings › Permissions, must open that page. Compare each click, name and button with the README's
   "Let Pilot control your Mac", and take a picture of each. Apple's page says Bypass System Protections, people report Override
   System Protections: write down which it is.
-- First **Choose Apps**, with TextEdit only and *At Any Time*. "Type hello" in TextEdit, then "open the downloads folder". Write down
-  what Pilot does in each, what it says when it fails, and what Settings › Permissions shows: probably Allowed, which misleads.
+- First **Choose Apps**, with TextEdit only and *At Any Time*. "Type hello" in TextEdit, then "what is in this window?" with the Finder in front. Write down
+  what Pilot does in each. Settings › Permissions must say **Only some apps** after Check Again, and with the Finder in front Pilot must say
+  that macOS doesn't let it, not that it is done.
 - Then remove it and choose **Override System Protections**. Do both commands again without quitting Pilot, and if typing does nothing,
   quit it, open it and try once more: whether that is needed belongs in the README.
 - Leave it on Override System Protections, and take "haven't been tried with Pilot" out of the README if every step was right.
