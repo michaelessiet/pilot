@@ -135,8 +135,11 @@ You change these in System Settings › Privacy & Security. Pilot never answers 
 4. Anything that sends, deletes, posts or pays waits for your yes, whether or not the model remembered to ask.
 5. It can also use the command line, [connectors](docs/features.md#connectors-the-plugin-library-and-skills) (MCP servers
    such as Slack's and Gmail's) and the web, where those are quicker than the screen.
-6. By voice it is a call: it shows your words as you say them, starts before you finish, answers aloud, and stops when you
-   talk over it. Hearing and speaking run on your Mac.
+6. By voice it is a call: it shows your words as you say them, starts before you finish, answers aloud, and stops
+   speaking when you talk over it. Hearing and speaking run on your Mac.
+
+Write or talk to it while it works, and it takes that into account without starting over:
+[docs/features.md](docs/features.md#writing-to-pilot-while-it-works).
 
 It also keeps chats and channels, remembers what you tell it, learns how your apps work, hands work to subagents, runs
 things on a schedule and points things out on your screen. [docs/features.md](docs/features.md) goes through all of it.

@@ -65,6 +65,15 @@ question the phone shows (tests: *a phone answers the question it shows, and no 
 question is not taken for this one*). A yes to a plan from a phone is for the plan that waits, as the Mac has it, and a
 phone can't switch Auto on (*a phone edits, asks again, plans and runs a plan…*, *a phone can't switch Auto on…*). See [phone.md](phone.md).
 
+**A message sent while Pilot works** ([features.md](features.md#writing-to-pilot-while-it-works)) is a yes only when it is a plain
+yes written or said to the question that is up (tests: *only a plain yes or no answers a question; anything more is a
+message*, *a yes written before the question came up isn't its answer*). Anything else takes the question back, and the
+step isn't done (test: *a message in place of a yes is no yes: the step isn't done, and is asked again*). From then on
+a yes to a plan, or to a question of the model's own, covers no step that is left: each asks for itself (test: *a yes
+covers nothing after a message: the model's own question, or a plan said yes to*). In Auto, what you write counts as
+asked for by you; a message from a phone that Auto isn't on for, or in a voice that only partly matches yours, has every
+step after it ask.
+
 ## The three modes
 
 The picker is beside the message box, and in Settings › Asking first.
@@ -104,7 +113,8 @@ Auto's check is a model's judgement. It can be wrong in both directions.
 
 ## How to stop it
 
-Esc twice stops Pilot anywhere. Stop in the window stops it, and so does talking over it on a call. In the
+Esc twice stops Pilot anywhere. Stop in the window stops it, and so does "stop" or
+"never mind", written to it or said over it on a call; anything else said over it goes to its work. In the
 overlay look, moving the mouse stops it too; with the chat window it doesn't, so that you can use your Mac
 beside it. A command line that hangs is stopped at its time limit: 30 seconds, or longer for one that only
 reads.

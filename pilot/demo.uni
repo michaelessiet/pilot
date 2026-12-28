@@ -14,6 +14,8 @@ import pilot.agent.{Agent, Brain, Desktop, Message, Person, Shell, ToolAnswer, T
 import pilot.plan
 import pilot.plan.{Act}
 import pilot.screen.{Node, Rect, Screen}
+import pilot.steer
+import pilot.steer.{Update}
 import pilot.stream
 import pilot.talk.{Talk}
 import pilot.voice.{Voice}
@@ -296,6 +298,8 @@ pub struct Script implements Brain {
         self.at = self.pending.len
     }
 
+    pub fn listen(mut self, mail: steer.Mail) {}
+
     pub fn warm(mut self, messages: [Message]) {
         self.warmed += 1
     }
@@ -330,6 +334,14 @@ pub struct Listener implements Person {
     pub cut_in: String = ""
     pub cut_in_after: i64 = 0
     checks: i64 = 0
+    /// What the person sends while Pilot works, each once a line of what is happening (`note`)
+    /// has the words given with it, or at once for none; `at_ask`, while it waits for a yes or a
+    /// no: then the next answer isn't given.
+    pub sends: List<(String, Update)> = []
+    pub at_ask: List<Update> = []
+    sent: List<Update> = []
+    /// Every message Pilot said it read (`read_up`), with what it had said before.
+    pub read: Mutex<List<String>> = Mutex.new([])
     pub take_over_after: i64 = 0
     take_over_checks: i64 = 0
     /// How the person takes over then: the mouse, unless a test names another way.
@@ -352,6 +364,12 @@ pub struct Listener implements Person {
     }
 
     pub fn confirm(mut self, question: str): bool {
+        if self.at_ask.len > 0 {
+            const u = self.at_ask.remove(0)
+            print("  pilot asks: {question}  -> you write: {u.text}")
+            self.sent.push(u)
+            return false
+        }
         const yes = if self.answers.len > 0 { self.answers.remove(0) } else { false }
         print("  pilot asks: {question}  -> {if yes { "yes" } else { "no" }}")
         if yes {
@@ -393,8 +411,33 @@ pub struct Listener implements Person {
         return None
     }
 
+    /// The person writes what they send at `line`.
+    fn send_at(mut self, line: str) {
+        while self.sends.len > 0 && (self.sends[0].0.len == 0 || (line.len > 0 && line.contains(self.sends[0].0))) {
+            const (_, u) = self.sends.remove(0)
+            print("  you write: {u.text}")
+            self.sent.push(u)
+        }
+    }
+
+    @blocking
+    pub fn updates(mut self): List<Update> {
+        self.send_at("")
+        const out = self.sent.copy()
+        self.sent.clear()
+        return out
+    }
+
+    @blocking
+    pub fn read_up(mut self, news: [Update], before: str) {
+        for u in news {
+            self.read.lock().push("{u.text}|{before}")
+        }
+    }
+
     @blocking
     pub fn note(mut self, line: str) {
+        self.send_at(line)
         // The steps in plain words are for the menu bar's window; the lines say them already.
         if self.notes && !line.starts_with("step: ") && !line.starts_with("wrote: ") {
             print("  · {line}")
@@ -1976,4 +2019,145 @@ test "a reply is spoken without its Markdown, each word once, while it is writte
     }
     // As words, said whole.
     assert spoken_for("**Two are left.** Both small:\n\n- the `my_notes` folder\n- [the invoice](https://example.com/a_b), *unpaid*\n\nBye!\n")? == ["Two are left. Both small:\nthe my_notes folder.\nthe invoice, unpaid.\nBye!"]
+}
+
+// ---- What is sent while Pilot works (`steer`).
+
+/// A task written to: how it ended, what ran, what the model was told in each round, the
+/// messages Pilot said it read (each with what it had said before), and those it never did.
+struct Steered {
+    o: agent.Outcome
+    ran: List<String>
+    told: List<String>
+    read: List<String>
+    left: List<Update>
+    did: List<String>
+    before: List<String>
+    worked: bool
+}
+
+fn note(text: str): Update {
+    return Update { id: 1, text: text.copy() }
+}
+
+@blocking
+fn steered(command: str, plans: List<String>, sends: List<(String, Update)>, answers: List<bool> = [], at_ask: List<Update> = [], approved: str = "", mode: str = "ask", plan_only: bool = false): Steered {
+    const ran: Mutex<List<String>> = Mutex.new([])
+    const heard: Mutex<List<String>> = Mutex.new([])
+    const read: Mutex<List<String>> = Mutex.new([])
+    var a = Agent { desktop: Box.new(Desk { app: "Finder", ran: ran }), brain: Box.new(Script { plans: plans.copy(), heard: heard }), person: Box.new(Listener { notes: false, answers: answers.copy(), sends: sends.copy(), at_ask: at_ask.copy(), read: read }) }
+    a.settings.follow_up_ms = -1
+    a.settings.settle_ms = 0
+    a.settings.use_macros = false
+    a.approved = approved.copy()
+    a.mode = mode.copy()
+    a.plan_only = plan_only
+    a.checker = [Box.new(Script { plans: ["ALLOW: it was asked for", "ALLOW: it was asked for", "ALLOW: it was asked for"] })]
+    const o = a.run(command)
+    var before: List<String> = []
+    for u in a.taken {
+        before.push(u.before.copy())
+    }
+    return Steered { o: o, ran: ran.lock().copy(), told: heard.lock().copy(), read: read.lock().copy(), left: a.unread(), did: a.did.copy(), before: before, worked: a.worked.len > 0 }
+}
+
+test "a correction sent while Pilot works changes what is left, and nothing done is done again" {
+    const r = steered("make a folder for Porto and one for Faro", ["run \"mkdir Porto\"\nrun \"mkdir Faro\"\ndone\n", "run \"mkdir Braga\"\ndone\n"], [("do: run \"mkdir Faro\"", note("not Faro, Braga"))])
+    assert finished(r.o) && r.ran == ["mkdir Porto", "mkdir Braga"]
+    // The model is told the message, what was done, that the rest wasn't, and both of what it
+    // was asked and what was added, last.
+    const told = r.told[1]
+    assert told.starts_with(steer.LEAD) && told.contains("- “not Faro, Braga”") && told.contains("not to be done again: ") && told.contains("mkdir Porto") && told.contains("nothing you meant to do after that was done")
+    assert told.contains("The user's command now: “make a folder for Porto and one for Faro”. While you worked they added, newest last: “not Faro, Braga”")
+    assert r.read == ["not Faro, Braga|"] && r.left.len == 0 && !r.worked
+}
+
+test "a message is told once, and named in every round after it" {
+    const r = steered("tidy the notes", ["run \"ls\"\n", "run \"ls a\"\n", "run \"ls b\"\n", "say \"Tidied.\"\ndone\n"], [("do: run \"ls\"", note("only the ones from May"))])
+    assert finished(r.o) && r.told.len == 4
+    assert r.told[1].contains("- “only the ones from May”") && !r.told[2].contains(steer.LEAD) && !r.told[3].contains(steer.LEAD)
+    for k in [1, 2, 3] {
+        assert r.told[k].contains("“tidy the notes”") && r.told[k].contains("“only the ones from May”.")
+    }
+    // The step it came before wasn't done until the model had read it.
+    assert r.ran == ["ls a", "ls b"]
+}
+
+test "a task nobody writes to tells its model what it did before" {
+    const r = steered("tidy the notes", ["run \"ls\"\n", "say \"Tidied.\"\ndone\n"], [])
+    assert finished(r.o) && r.told[1].contains(agent.now_asked("tidy the notes")) && !r.told[1].contains("added") && r.read.len == 0
+}
+
+test "a question on the side is answered and the task goes on; one gone past is asked for once" {
+    const r = steered("make the Porto folder", ["run \"mkdir Porto\"\ndone\n", "say \"There are 3.\"\nrun \"mkdir Porto\"\nsay \"The folder is there.\"\ndone\n"], [("do: run", note("how many files are there?"))])
+    assert r.ran == ["mkdir Porto"] && match r.o { Finished(said) => said == "The folder is there.", _ => false }
+    const past = steered("make the Porto folder", ["run \"mkdir Porto\"\ndone\n", "run \"mkdir Porto\"\ndone\n", "say \"3.\"\ndone\n"], [("do: run", note("how many files are there?"))])
+    assert past.told.len == 3 && past.told[2].contains("You haven't answered") && match past.o { Finished(said) => said == "3.", _ => false }
+}
+
+test "stop, written, ends the task as the button does; something else to do takes its place" {
+    const r = steered("make two folders", ["run \"mkdir a\"\nrun \"mkdir b\"\ndone\n"], [("do: run \"mkdir b\"", note("Stop!"))])
+    assert interrupted(r.o) && r.ran == ["mkdir a"] && r.told.len == 1 && r.read == ["Stop!|"]
+    const other = steered("make two folders", ["run \"mkdir a\"\nrun \"mkdir b\"\ndone\n", "run \"date\"\ndone\n"], [("do: run \"mkdir a\"", note("forget the folders, what's the date"))])
+    assert other.ran == ["date"] && other.told[1].contains("Nothing has been done in this task yet") && other.told[1].contains("Something else to do instead")
+}
+
+test "several messages at once are read together, in order; one while the model answers the last starts it again" {
+    const r = steered("make a folder", ["run \"mkdir a\"\ndone\n", "run \"mkdir c\"\ndone\n"], [("do: run", note("call it b")), ("do: run", note("no, c"))])
+    assert r.ran == ["mkdir c"] && r.told.len == 2 && r.told[1].contains("(newest last):\n- “call it b”\n- “no, c”\n") && r.read.len == 2
+    const twice = steered("make a folder", ["run \"mkdir a\"\ndone\n", "run \"mkdir b\"\ndone\n", "run \"mkdir c\"\ndone\n"], [("do: run \"mkdir a\"", note("call it b")), ("do: run \"mkdir b\"", note("no, c"))])
+    assert twice.ran == ["mkdir c"] && twice.told.len == 3 && twice.told[2].contains("“call it b” “no, c”.")
+}
+
+test "a message in place of a yes is no yes: the step isn't done, and is asked again" {
+    const mail = "run \"mail -s hi ana@example.com\"\ndone\n"
+    const r = steered("mail Ana hi", [mail.copy(), "run \"mail -s hi ben@example.com\"\ndone\n"], [], answers: [true], at_ask: [note("to Ben instead")])
+    assert r.ran == ["mail -s hi ben@example.com"] && r.told[1].contains("it is not a yes, and the step wasn't done")
+    // No answer the second time: nothing is sent.
+    const no = steered("mail Ana hi", [mail.copy(), mail.copy()], [], answers: [false], at_ask: [note("who is Ana again?")])
+    assert declined(no.o) && no.ran.len == 0
+}
+
+test "a yes covers nothing after a message: the model's own question, or a plan said yes to" {
+    const mine = steered("mail Ana hi", ["confirm \"Send the mail to Ana?\"\n", "run \"mail -s hi ana@example.com\"\ndone\n", "run \"mail -s hi ben@example.com\"\ndone\n"], [("do: run", note("Ben, not Ana"))], answers: [true, false])
+    assert declined(mine.o) && mine.ran.len == 0
+    // Without a message the plan's yes covers its steps; after one, each asks.
+    const plan = "1. Mail Ana hi"
+    const as_planned = steered("mail Ana hi", ["run \"mail -s hi ana@example.com\"\ndone\n"], [], approved: plan)
+    assert finished(as_planned.o) && as_planned.ran.len == 1
+    const changed = steered("mail Ana hi", ["run \"ls\"\n", "run \"mail -s hi ben@example.com\"\ndone\n"], [("do: run", note("Ben, not Ana"))], answers: [false], approved: plan)
+    assert declined(changed.o) && changed.ran.len == 0
+    // In Auto your own later words are what you asked for; from a phone Auto isn't for, it asks.
+    const auto_on = steered("mail Ana hi", ["run \"ls\"\n", "run \"mail -s hi ben@example.com\"\ndone\n"], [("do: run", note("Ben, not Ana"))], mode: "auto")
+    assert finished(auto_on.o) && auto_on.ran == ["mail -s hi ben@example.com"]
+    const phone = steered("mail Ana hi", ["run \"ls\"\n", "run \"mail -s hi ben@example.com\"\ndone\n"], [("do: run", Update { id: 1, text: "Ben, not Ana", asks: true })], answers: [false], mode: "auto")
+    assert declined(phone.o) && phone.ran.len == 0
+}
+
+test "what comes as the task ends isn't lost: it goes on with it, or is left for the next command" {
+    // As the last line is written: read before the task may end.
+    const r = steered("make a folder", ["run \"mkdir a\"\ndone\n", "run \"mkdir b\"\ndone\n"], [("wrote:", note("and one called b"))])
+    assert r.ran == ["mkdir a", "mkdir b"] && r.left.len == 0
+    // An answer in words that was whole is given, not dropped.
+    const words = steered("what is a cat?", ["A cat is a small animal that people keep at home.\n", "say \"A dog is a bigger one.\"\ndone\n"], [("wrote:", note("and a dog?"))])
+    assert words.before == ["A cat is a small animal that people keep at home."] && match words.o { Finished(said) => said == "A dog is a bigger one.", _ => false }
+    // The task failed or asked something: left, in order.
+    const failed = steered("make a folder", [], [("heard:", note("call it b"))])
+    assert !finished(failed.o)
+    const asked = steered("make a folder", ["ask \"Where?\"\n"], [("wrote:", note("in Documents"))])
+    assert asked.left.len == 1 && asked.left[0].text == "in Documents"
+}
+
+test "what Pilot said before a message is kept in its place, and not said to be the end" {
+    const r = steered("summarize the notes, then make a folder", ["say \"Three notes, all short.\"\nrun \"mkdir a\"\ndone\n", "run \"mkdir b\"\ndone\n", "done\n"], [("do: run", note("call it b"))])
+    assert finished(r.o) && r.before == ["Three notes, all short."] && r.read == ["call it b|Three notes, all short."] && r.ran == ["mkdir b"]
+    // A request of several parts is checked against what is wanted now, once.
+    assert r.told.len == 3 && r.told[2].contains("check what the user wants now") && r.told[2].contains("1. call it b")
+}
+
+test "words heard over the task that weren't for Pilot leave it as it was; a plan is written again whole" {
+    const r = steered("make a folder", ["run \"mkdir a\"\ndone\n", "ignore\nrun \"mkdir a\"\ndone\n"], [("do: run", Update { id: 1, text: "did you see the match", spoken: true, sure: false })])
+    assert finished(r.o) && r.ran == ["mkdir a"] && r.told[1].contains("only partly matches")
+    const p = steered("make two folders", ["run \"mkdir a\"\nrun \"mkdir b\"\ndone\n", "run \"mkdir a\"\nrun \"mkdir c\"\ndone\n"], [("wrote:", note("c, not b"))], plan_only: true)
+    assert p.ran.len == 0 && match p.o { Finished(said) => said.contains("mkdir c") && !said.contains("mkdir b"), _ => false }
 }

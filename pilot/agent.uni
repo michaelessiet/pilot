@@ -26,6 +26,8 @@ import pilot.native
 import pilot.plan
 import pilot.plan.{Act, Read, Reader}
 import pilot.screen
+import pilot.steer
+import pilot.steer.{Update}
 import pilot.stream
 import pilot.web
 import pilot.screen.{Node, Screen}
@@ -100,6 +102,10 @@ pub interface Brain {
     /// Stops the plan being written, when the agent will not use the rest.
     @blocking
     fn stop(mut self)
+    /// Where what the user sends while a task runs comes in: it, and Stop, end the reply being
+    /// written, so that a model slow to answer isn't waited for (`next` fails with
+    /// `steer.HUNG_UP`).
+    fn listen(mut self, mail: steer.Mail)
     /// Has the server read `messages` ahead, so that a request starting with them answers
     /// sooner: sent while the user is still speaking.
     @blocking
@@ -152,10 +158,18 @@ pub interface Person {
     /// The model's thinking so far, while it thinks before it writes the plan: shown, not said.
     @blocking
     fn thinking(mut self, text: str)
-    /// What the person has just said over Pilot while it works, when they have: "wait, scratch
-    /// that", "summarize that". Asked often, so it must not wait.
+    /// What the person has just said over Pilot to stop it ("okay, stop"), when they have.
+    /// Anything else said over it is a message for the task (`updates`). Asked often, so it
+    /// must not wait.
     @blocking
     fn interrupted(mut self): String?
+    /// What the person sent since this was last asked, written or said over Pilot, for the task
+    /// that runs. Asked before every step and while the model writes, so it must not wait.
+    @blocking
+    fn updates(mut self): List<Update>
+    /// Pilot has read `news` and goes on with them; `before` is what it had said until then.
+    @blocking
+    fn read_up(mut self, news: [Update], before: str)
     /// Whether the person has taken over the Mac since this was last asked (moved the mouse,
     /// pressed Esc twice), and how: Pilot stops at once, with nothing to do next. Asked often.
     @blocking
@@ -240,7 +254,7 @@ pub enum Outcome {
     Failed(reason: String)
     /// What was heard wasn't said to Pilot (a video, someone else talking): nothing was done.
     Ignored
-    /// The person said something else while Pilot worked, which is the next command.
+    /// The person stopped it: by saying so (their words), or with Stop, Esc or the mouse (none).
     Interrupted(command: String)
 }
 
@@ -313,6 +327,10 @@ pub struct Settings {
     /// How long macOS's prompt for an administrator (Touch ID or the password) may wait for
     /// its answer before Pilot takes it back; no answer is a no.
     pub admin_ms: i64 = 120000
+    /// How long a command line that only reads goes on once the user has sent a message: then it
+    /// is stopped and the message read, with what it printed by then kept. One that changes
+    /// something is always let finish.
+    pub read_on_ms: i64 = 10000
 }
 
 /// What the model is told once, at the start of every conversation. It stays the same, so
@@ -526,6 +544,8 @@ enum Ran {
     End(outcome: Outcome)
     /// The plan stops here for the screen to be looked at again (`look`).
     Again
+    /// The step wasn't done: the user sent something, which the model reads first (`news`).
+    Told
 }
 
 /// Why a skill wasn't done to its end (`Agent.replay_skill`).
@@ -802,6 +822,21 @@ pub struct Agent {
     /// What this command read (pages, what commands printed, what tools answered): a step
     /// whose words came from there and not from the request asks, in Auto too.
     read_text: String = ""
+    /// What the user sent while this command ran (`steer`): what the model hasn't read yet, since
+    /// when, and what it has.
+    news: List<Update> = []
+    news_ms: i64 = 0
+    pub taken: List<Update> = []
+    /// What Pilot said since the command, or since it last read a message.
+    says: String = ""
+    /// The question a message came to in place of a yes or a no; and a question the user asked
+    /// on the side, until something is said.
+    unanswered: String = ""
+    owed: String = ""
+    /// The lines of the model's reply done so far, when a message cuts it short.
+    lines_done: List<String> = []
+    /// Since when the task's time is counted: its start, or the last message read.
+    from_ms: i64 = 0
 
     /// The short names on the screen the model last saw, for the speech model to expect.
     pub fn screen_names(self): List<String> {
@@ -869,6 +904,12 @@ pub struct Agent {
         self.auto_allowed.clear()
         self.check_ms.clear()
         self.read_text.clear()
+        self.news.clear()
+        self.taken.clear()
+        self.says.clear()
+        self.unanswered.clear()
+        self.owed.clear()
+        self.from_ms = self.began_ms
         // What was said over the last command is this one, so it can't stop this one too.
         self.cut_in.clear()
         // Moving the mouse before this command doesn't stop it.
@@ -895,12 +936,12 @@ pub struct Agent {
         // Quick commands, without the model.
         if const act = self.quick_for(heard) {
             self.person.note("quick: {plan.write(act)}")
-            const r = self.step(act)
-            return match r {
-                Went => Finished("")
-                Off(why) => Failed(why.copy())
-                End(o) => o.copy()
-                Again => Finished("")
+            match self.step(act) {
+                Went | Again => return Finished("")
+                Off(why) => return Failed(why.copy())
+                End(o) => return o.copy()
+                // Written to before it was done: the model's, with what was written.
+                Told => {}
             }
         }
         // A skill kept for this app and what was asked (`appskills`): done step by step with a
@@ -939,7 +980,10 @@ pub struct Agent {
                         Err(why) => {
                             match why {
                                 Misfit(at, reason) => {
-                                    self.apps.used(found.app, found.skill.intent, false)
+                                    // Not the skill's fault when the user wrote in the middle.
+                                    if self.news.len == 0 {
+                                        self.apps.used(found.app, found.skill.intent, false)
+                                    }
                                     self.replayed = self.done_steps.len
                                     self.person.note("the skill didn't fit at step {at + 1}: {reason}; asking the model")
                                     skill_note = if self.did.len > 0 { "Pilot began this from what worked before and did: {self.did.join("; ")}. Then the screen wasn't as expected ({reason}). Go on from the screen as it is now.".copy() } else { String.new() }
@@ -973,7 +1017,9 @@ pub struct Agent {
         self.went_to_model = true
         const outcome = self.plan_and_act(heard)
         match outcome {
-            Finished(_) => {
+            // One the user wrote to went by more than the command's words: said again, those
+            // alone don't mean these steps.
+            Finished(_) => if self.taken.len == 0 {
                 if self.settings.app_skills {
                     self.keep_app_skill(heard)
                 }
@@ -1002,7 +1048,7 @@ pub struct Agent {
                         Went => {}
                         Off(_) => return None
                         End(o) => return o
-                        Again => return None
+                        Again | Told => return None
                     }
                 }
                 _ => return None
@@ -1043,6 +1089,7 @@ pub struct Agent {
                 Off(why) => return Err(Misfit(i, why.copy()))
                 End(o) => return Err(Ended(o.copy()))
                 Again => return Err(Misfit(i, "the step wanted a look at the screen"))
+                Told => return Err(Misfit(i, "the user sent something first"))
             }
         }
         return Ok(Finished(self.said.copy()))
@@ -1226,6 +1273,13 @@ pub struct Agent {
         if is_system_prompt(s.app) {
             note = join_notes(note, "{system_prompt_words(s.app, s.window)} That prompt is the user's to answer: say so in a few words, and don't click or type anything until it's gone.")
         }
+        // Sent while saved steps ran: read with the command.
+        var sent_images: List<String> = []
+        if self.has_news() {
+            const (words, pictures) = self.read_news(false)
+            note = join_notes(note, words)
+            sent_images = pictures
+        }
         self.proposed.clear()
         if self.plan_only {
             note = join_notes(note, "Plan mode: write every step you would take for this, in order, then done. Nothing is done yet: the user reads the plan first and approves it. If it only needs an answer in words, just say it.")
@@ -1250,6 +1304,7 @@ pub struct Agent {
             images.push(url.copy())
         }
         self.attached_images.clear()
+        images.extend(sent_images)
         var plan_said = String.new()
         self.history.push(Message { role: "user", content: user_message(s.outline(self.settings.max_elements), greeted(said), named: extra, earlier: self.earlier_at(now)), images: images })
         self.planned = s.copy()
@@ -1294,12 +1349,30 @@ pub struct Agent {
             // done, but it is read to its end, so that the log has all of it. It was stopped at
             // `<invoke name="run">`, and what the model had meant to do was never seen.
             var markup = false
+            // Whether the reply was dropped part way for what the user sent.
+            var dropped = false
+            self.lines_done.clear()
             while true {
                 const piece = match self.brain.next() {
                     Ok(p) => p
                     Err(e) => {
                         self.brain.stop()
-                        return Failed("the model stopped: {e.message}")
+                        if e.message != steer.HUNG_UP {
+                            return Failed("the model stopped: {e.message}")
+                        }
+                        // Ended for the user: a message, or Stop.
+                        if !self.held() {
+                            self.taken_over = "you pressed Stop".copy()
+                        }
+                        dropped = true
+                        break
+                    }
+                }
+                // Written without what the user has sent since: not read on.
+                if self.has_news() {
+                    dropped = piece != None
+                    if dropped {
+                        break
                     }
                 }
                 // Nothing written yet: the model is thinking, which is shown as it grows.
@@ -1308,6 +1381,11 @@ pub struct Agent {
                         if time.now_ms() - thinking_shown >= 150 {
                             thinking_shown = time.now_ms()
                             self.person.thinking(self.brain.thought_so_far())
+                        }
+                        // Stop, or the mouse taken over, while it thinks.
+                        if self.held() {
+                            dropped = true
+                            break
                         }
                         continue
                     }
@@ -1332,7 +1410,7 @@ pub struct Agent {
                     reader.finish()
                 }
                 for r in reads {
-                    if off.len > 0 || ended != None || finished || again {
+                    if off.len > 0 || ended != None || finished || again || dropped {
                         break
                     }
                     match r {
@@ -1361,6 +1439,7 @@ pub struct Agent {
                                 const before = self.done_steps.len
                                 match self.step(act) {
                                     Went => {
+                                        self.lines_done.push(plan.write(act))
                                         if does_something(act) {
                                             acted = true
                                             // As it was saved (an element by its path, not its
@@ -1387,6 +1466,7 @@ pub struct Agent {
                                     }
                                     End(o) => ended = Some(o)
                                     Again => again = true
+                                    Told => dropped = true
                                 }
                             }
                         }
@@ -1407,11 +1487,12 @@ pub struct Agent {
                         Skip => {}
                     }
                 }
-                if piece == None || (off.len > 0 && !markup) || ended != None || finished || again {
+                if piece == None || (off.len > 0 && !markup) || ended != None || finished || again || dropped {
                     break
                 }
-                // The person spoke over Pilot: what it was writing is dropped.
-                if self.check_cut_in() {
+                // The person stopped Pilot, or sent it something: what it was writing is dropped.
+                if self.held() {
+                    dropped = true
                     break
                 }
                 // A reply still being written: its whole sentences are spoken now.
@@ -1431,8 +1512,20 @@ pub struct Agent {
             if how.len > 0 {
                 self.person.note("the reply {how}")
             }
-            self.history.push(Message { role: "assistant", content: written.trim().copy() })
-            if self.cut_in.len > 0 || self.taken_over.len > 0 {
+            const news = self.has_news()
+            if news && dropped {
+                // Only what was done of it is kept as its reply, so that it doesn't take the
+                // rest for done.
+                if self.spoken_early.len > 0 {
+                    self.lines_done.push(plan.write(Act.Say(self.spoken_early.copy())))
+                    self.note_said(self.spoken_early.copy())
+                    self.spoken_early.clear()
+                }
+                self.history.push(Message { role: "assistant", content: if self.lines_done.len > 0 { self.lines_done.join("\n") } else { "(I stopped to read what the user sent.)".copy() } })
+            } else {
+                self.history.push(Message { role: "assistant", content: written.trim().copy() })
+            }
+            if self.stopping() {
                 return self.cut_off()
             }
             if const o = ended {
@@ -1440,12 +1533,12 @@ pub struct Agent {
             }
             // Nothing in it to do or to say. It was told "The actions ran, but you didn't write
             // done", which wasn't so, and answered with nothing again.
-            if steps_read == 0 && words_written.len == 0 && off.len == 0 && !finished && !again && !was_cut && !self.plan_only {
+            if steps_read == 0 && words_written.len == 0 && off.len == 0 && !finished && !again && !was_cut && !self.plan_only && !news {
                 off = if self.brain.stats().contains(ONLY_THOUGHT) { "you thought until the length limit and wrote nothing. Think less, and write the next action now".copy() } else { "your reply was empty. Write the next action, or say the answer and done".copy() }
             }
             // Only words, cut at the length limit: kept to its last whole line, and the model
             // writes only what comes after, which is joined to it. Not a step that went wrong.
-            const words_cut = was_cut && steps_read == 0 && (words_written.len > 0 || cut_saying.len > 0) && !self.plan_only
+            const words_cut = was_cut && !news && steps_read == 0 && (words_written.len > 0 || cut_saying.len > 0) && !self.plan_only
             if words_cut {
                 // Words, or a say cut before its closing quote.
                 const text = if words_written.len > 0 { plan.answer_text(written) } else { cut_saying.copy() }
@@ -1456,13 +1549,22 @@ pub struct Agent {
             }
             // Only words, no action: that is the reply. Said whole, and the task ends: nothing
             // is done again.
-            if steps_read == 0 && words_written.len > 0 && off.len == 0 && !again && !self.plan_only {
+            if steps_read == 0 && words_written.len > 0 && off.len == 0 && !again && !dropped && !was_cut && !self.plan_only {
                 const answer = whole_answer(self.answer_head, plan.answer_text(written))
                 self.person.say(answer)
                 self.said = answer.copy()
-                return Finished(answer)
+                if !news {
+                    return Finished(answer)
+                }
+                // Something came as it ended: the answer is given, and the task goes on.
+                self.note_said(answer)
             }
-            if self.plan_only {
+            if self.plan_only && news {
+                // The plan is written again, with what they sent.
+                self.proposed.clear()
+                plan_said.clear()
+            }
+            if self.plan_only && !news {
                 // The plan isn't part of the conversation: approved, the command is run from
                 // the start.
                 self.history.clear()
@@ -1487,7 +1589,11 @@ pub struct Agent {
             // user asked a question: the model never told what it read (asked how many tabs
             // Brave had open and to list them, it ran the command, got the list, and said only
             // "Done."). It is asked once more, to say the answer.
-            const unread = finished && !self.answer_nudged && (self.ran_unread || (self.said.len == 0 && asks_for_answer(command)))
+            if news {
+                finished = false
+            }
+            // So is a question they asked while it worked, which it went past.
+            const unread = finished && !self.answer_nudged && (self.ran_unread || self.owed.len > 0 || (self.said_all.len == 0 && self.said.len == 0 && asks_for_answer(command)))
             if unread {
                 finished = false
                 self.answer_nudged = true
@@ -1503,11 +1609,13 @@ pub struct Agent {
             // A command scheduled or watched for later is checked when it runs, not now.
             // Checked as long as the model does more work between its dones (it may write done at
             // the end of each round), a few more times than the request has parts at most.
-            if finished && self.part_checks < request_parts(command).len + 2 && more && self.scheduling.len == 0 && self.watching.len == 0 && needs_part_check(command) {
+            const most_checks = if self.taken.len > 0 { 1 } else { request_parts(command).len + 2 }
+            if finished && self.part_checks < most_checks && more && self.scheduling.len == 0 && self.watching.len == 0 && needs_part_check(command) {
                 finished = false
                 self.part_checks += 1
                 self.checked_at = (self.said_all.len, work_done(self.done_steps))
-                check = part_check(command, if self.said_all.len > 0 { self.said_all } else { self.said })
+                const so_far = if self.said_all.len > 0 { self.said_all.copy() } else { self.said.copy() }
+                check = if self.taken.len > 0 { steer.last_check(command, self.taken, cut(so_far.trim(), 1500)) } else { part_check(command, so_far) }
             }
             // The model said it remembered something but wrote no `remember`: nothing would be
             // kept ("Remember this: …" was answered "I've remembered that", and lost). Told
@@ -1536,12 +1644,12 @@ pub struct Agent {
             // its picture. Watching ends when the time for it is up.
             if again {
                 self.looks += 1
-                if time.now_ms() - self.began_ms > self.settings.watch_ms {
+                if time.now_ms() - self.from_ms > self.settings.watch_ms {
                     const enough = "I've been at that for {self.settings.watch_ms / 60000} minutes, so I've stopped. Say so if I should go on."
                     self.person.say(enough)
                     return Finished(enough.copy())
                 }
-                if self.wait_to_look() {
+                if self.wait_to_look() && self.stopping() {
                     return self.cut_off()
                 }
                 compact_looks(mut self.history)
@@ -1556,7 +1664,7 @@ pub struct Agent {
             // Whether the task is getting anywhere, for a long one to go on for as long as it
             // does (`max_stalls`, `max_misses`, `max_rounds`, `task_ms`). A look again counts as
             // neither.
-            if !again {
+            if !again && !news {
                 if off.len > 0 && !words_cut {
                     self.misses += 1
                     self.last_miss = cut(off, 200)
@@ -1568,12 +1676,22 @@ pub struct Agent {
                 }
             }
             var told = String.new()
-            if off.len > 0 {
+            var pictures: List<String> = []
+            if news {
+                const (words, given) = self.read_news(dropped || off.len > 0)
+                told.push(words)
+                pictures = given
+                if off.len > 0 {
+                    told.push("The last step you wrote didn't go as planned: {off}\n")
+                }
+            } else if off.len > 0 {
                 told.push("That didn't go as planned: {off}\n")
             } else if check.len > 0 {
                 told.push("Not finished yet: {check}\n")
             } else if again {
                 told.push("The screen now.\n")
+            } else if unread && self.owed.len > 0 {
+                told.push("You haven't answered what the user asked while you worked: “{cut(self.owed, 300)}”. Answer it now with say, then write done.\n")
             } else if unread {
                 told.push("You haven't told the user the answer. Say it now from what you read (what the commands or tools printed, or the screen): the answer itself, every item if they asked for a list, the number if they asked how many. Then write done.\n")
             } else {
@@ -1602,13 +1720,16 @@ pub struct Agent {
             // The command again, at every round: with only the screen in the later ones, the one
             // before it in the conversation took over (asked for a date in Slack, the model searched
             // for a while, then went to the web for the command before and answered that).
-            told.push(now_asked(command))
+            told.push(if self.taken.len > 0 { steer.now_asked(command, self.taken) } else { now_asked(command) })
             told.push(if again { "Write the actions for what you see, then look again, or done when it is over." } else { "Write the actions that are left, or done." })
             // Looks come several a second: only the tries are noted for the window.
             if !again {
                 self.person.note("asking the model again ({self.rounds - self.looks}){if shot.len > 0 { ", with a picture" } else { "" }}")
             }
-            self.history.push(Message { role: "user", content: told, images: if shot.len > 0 { [shot] } else { [] } })
+            if shot.len > 0 {
+                pictures.insert(0, shot)
+            }
+            self.history.push(Message { role: "user", content: told, images: pictures })
             self.planned = after
         }
         return Failed(self.stopped("unreachable"))
@@ -1628,7 +1749,7 @@ pub struct Agent {
         if tries >= self.settings.max_rounds {
             return Some("I'd asked the model {tries} times, the most for one task")
         }
-        if time.now_ms() - self.began_ms > self.settings.task_ms {
+        if time.now_ms() - self.from_ms > self.settings.task_ms {
             return Some("I'd been at it for {self.settings.task_ms / 60000} minutes")
         }
         return None
@@ -1945,7 +2066,7 @@ pub struct Agent {
         }
         const start = time.now_ms()
         while self.unchanged() && time.now_ms() - start < 1000 {
-            if self.check_cut_in() {
+            if self.held() {
                 return
             }
             time.sleep_blocking(15)
@@ -2174,7 +2295,7 @@ pub struct Agent {
         var still_since = start
         while true {
             const waited = time.now_ms() - start
-            if self.check_cut_in() {
+            if self.held() {
                 return s
             }
             const sig = s.signature()
@@ -2228,20 +2349,20 @@ pub struct Agent {
 
     /// Before a look that follows no action: waits for the screen to change, for a second and
     /// a half at most, so that a model that only watches isn't asked about the same picture
-    /// over and over. True when the person spoke over Pilot or took over meanwhile.
+    /// over and over. True when the person stopped Pilot or sent it something meanwhile.
     @blocking
     fn wait_to_look(mut self): bool {
         if self.moved || !stream.running() {
-            return self.check_cut_in()
+            return self.held()
         }
         const start = time.now_ms()
         while stream.changed() == None && time.now_ms() - start < 1500 {
-            if self.check_cut_in() {
+            if self.held() {
                 return true
             }
             time.sleep_blocking(20)
         }
-        return self.check_cut_in()
+        return self.held()
     }
 
     /// Tells the agent which part of the screen the model's picture shows, and its size: set
@@ -2304,6 +2425,105 @@ pub struct Agent {
             }
         }
         return false
+    }
+
+    /// Whether the task is to end here: `check_cut_in` found it stopped.
+    fn stopping(self): bool {
+        return self.cut_in.len > 0 || self.taken_over.len > 0
+    }
+
+    /// Whether the user has sent something the model hasn't read (`news`). "Stop" isn't left to
+    /// the model: it ends the task as the Stop button does.
+    @blocking
+    fn has_news(mut self): bool {
+        for u in self.person.updates() {
+            if is_stop(u.text) && u.sure && u.files.len == 0 {
+                self.taken_over = TOLD_STOP.copy()
+                self.person.note("stopped: “{u.text.trim()}”")
+                self.person.read_up([u.copy()], self.says)
+                var kept = u.copy()
+                kept.before = self.says.copy()
+                self.says.clear()
+                self.taken.push(kept)
+            } else {
+                if self.news.len == 0 {
+                    self.news_ms = time.now_ms()
+                }
+                self.news.push(u.copy())
+            }
+        }
+        return self.news.len > 0
+    }
+
+    /// Whether to go no further for now: the person stopped Pilot (`stopping`) or sent it
+    /// something (`news`).
+    @blocking
+    fn held(mut self): bool {
+        const stopped = self.check_cut_in()
+        return self.has_news() || stopped || self.stopping()
+    }
+
+    /// What the model is told of what the user sent, and its pictures; from here on it is part
+    /// of what was asked. A yes given before covers nothing after it: not the model's own
+    /// question answered, nor a plan said yes to, whose steps ask again.
+    @blocking
+    fn read_news(mut self, dropped: bool): (String, List<String>) {
+        var pictures: List<String> = []
+        self.owed.clear()
+        for u in self.news {
+            self.person.note("read while working: “{u.text.trim()}”")
+            if u.sure {
+                self.request.push("\nThen, while Pilot worked on it: {u.text.trim()}")
+            }
+            if u.asks || !u.sure {
+                self.mode = "ask".copy()
+            }
+            if asks_for_answer(u.text) {
+                self.owed = u.text.trim().copy()
+            }
+            for url in u.images {
+                pictures.push(url.copy())
+            }
+        }
+        if self.approved.len > 0 {
+            self.person.note("the plan's yes was for the plan as it was: its steps ask again")
+            self.approved.clear()
+        }
+        self.yes_given = false
+        self.yes_unused = false
+        self.nudged = false
+        self.answer_nudged = false
+        self.stalls = 0
+        self.misses = 0
+        self.last_miss.clear()
+        self.from_ms = time.now_ms()
+        const words = steer.told(self.news, self.did, dropped, self.unanswered)
+        self.unanswered.clear()
+        self.person.read_up(self.news, self.says)
+        for i, u in self.news {
+            var kept = u.copy()
+            if i == 0 {
+                kept.before = self.says.copy()
+            }
+            self.taken.push(kept)
+        }
+        self.says.clear()
+        self.said.clear()
+        self.news.clear()
+        return (words, pictures)
+    }
+
+    /// Something was said to the user: what the chat shows before the next message of theirs.
+    fn note_said(mut self, text: String) {
+        self.says = join_lines(self.says, text)
+        self.owed.clear()
+    }
+
+    /// What the user sent that the model never read: the task ended first.
+    pub fn unread(mut self): List<Update> {
+        const left = self.news.copy()
+        self.news.clear()
+        return left
     }
 
     /// The person has just answered by hand: a click on Yes, or macOS's own prompt. The mouse
@@ -2416,7 +2636,7 @@ pub struct Agent {
 
     fn cut_off(mut self): Outcome {
         if self.taken_over.len > 0 {
-            self.heard_note = "You were stopped there: the user took over the Mac ({self.taken_over})."
+            self.heard_note = if self.taken_over == TOLD_STOP { "You were stopped there: the user told you to stop.".copy() } else { "You were stopped there: the user took over the Mac ({self.taken_over})." }
             self.taken_over.clear()
             self.last_ms = time.now_ms()
             return Interrupted(String.new())
@@ -2450,7 +2670,7 @@ pub struct Agent {
             match found {
                 Ok(n) => return n.copy()
                 Err(why) => {
-                    if self.settings.dry || time.now_ms() >= until || self.check_cut_in() {
+                    if self.settings.dry || time.now_ms() >= until || self.held() {
                         return Err(why.copy())
                     }
                 }
@@ -2521,8 +2741,9 @@ pub struct Agent {
 
     @blocking
     fn do_step(mut self, act: Act): Ran {
-        if self.check_cut_in() {
-            return End(self.cut_off())
+        if self.held() {
+            // A message is read before anything more is done: this step may be what it changes.
+            return if self.stopping() { End(self.cut_off()) } else { Told }
         }
         // macOS asking for a permission, or for a password, is for the person to answer: Pilot
         // clicked "Allow" on Maps' request for the location before.
@@ -2560,6 +2781,12 @@ pub struct Agent {
                 return Went
             }
             Ignore => {
+                // Said of words heard over the task, not of the task: it goes on.
+                if self.taken.len > 0 && self.taken[self.taken.len - 1].spoken {
+                    self.person.note("what was said over it wasn't for me: going on")
+                    self.owed.clear()
+                    return Went
+                }
                 // Typed to Pilot, it is meant for Pilot, whatever the model made of it.
                 if self.was_typed {
                     return Off("this was typed to you, so it is meant for you: do it, or ask what is meant")
@@ -2611,6 +2838,7 @@ pub struct Agent {
                 self.spoken_early.clear()
                 self.said = text.copy()
                 self.said_all = if self.said_all.len > 0 { "{self.said_all}\n{text}" } else { text.copy() }
+                self.note_said(text.copy())
                 self.ran_unread = false
                 self.done_steps.push(plan.write(act))
                 return Went
@@ -2635,8 +2863,7 @@ pub struct Agent {
                 }
                 const before = self.answered_ms
                 if !self.ask_first(q, q, "", "", "") {
-                    self.person.say("Okay, I won't.")
-                    return End(Declined(q.copy()))
+                    return self.wont(q)
                 }
                 self.yes_given = true
                 self.yes_by_person = self.answered_ms != before
@@ -2655,24 +2882,21 @@ pub struct Agent {
                 return self.expect(text)
             }
             Wait(ms) => {
-                time.sleep_blocking(ms)
+                self.pause(ms)
                 self.stale = true
                 self.done_steps.push(plan.write(act))
                 return Went
             }
             Done => return Went
             Look(ms) => {
-                if ms > 0 {
-                    time.sleep_blocking(ms)
-                }
+                self.pause(ms)
                 return Again
             }
             Hold(k, ms) => {
                 self.person.note("step: {words(act, None)}")
                 if const why = guard.why(Key(k.copy()), None, self.seen) {
                     if !self.ask_first("I'm about to {why}. Should I?", why, "app\t{self.seen.app}\t{guard.kind(why)}", "", "") {
-                        self.person.say("Okay, I won't.")
-                        return End(Declined(plan.write(act)))
+                        return self.wont(plan.write(act))
                     }
                 }
                 match self.desktop.act(act, None) {
@@ -2738,8 +2962,7 @@ pub struct Agent {
         self.yes_unused = false
         if const why = guard.why(act, node, s) {
             if !self.ask_first("I'm about to {why}. Should I?", why, "app\t{s.app}\t{guard.kind(why)}", "", carried(act, node)) {
-                self.person.say("Okay, I won't.")
-                return End(Declined(plan.write(act)))
+                return self.wont(plan.write(act))
             }
         }
         if plan.draws(act) {
@@ -2781,6 +3004,22 @@ pub struct Agent {
         self.done_steps.push(saved(act, node))
         self.did.push(words(act, node))
         return Went
+    }
+
+    /// Waits, for `ms` or until the person stops Pilot or sends it something.
+    @blocking
+    fn pause(mut self, ms: i64) {
+        const until = time.now_ms() + ms
+        while true {
+            const left = until - time.now_ms()
+            if left <= 0 {
+                return
+            }
+            time.sleep_blocking(if left > 200 { 200 } else { left })
+            if left > 200 && self.held() {
+                return
+            }
+        }
     }
 
     /// Gives the model what a command printed, a page or a tool answered, and keeps it as what
@@ -2890,7 +3129,7 @@ pub struct Agent {
         }
         const started = time.now_ms()
         const (ok, reason) = self.check(why)
-        if self.cut_in.len > 0 || self.taken_over.len > 0 {
+        if self.stopping() || self.news.len > 0 {
             return false
         }
         const took = time.now_ms() - started
@@ -2912,7 +3151,22 @@ pub struct Agent {
         self.person.note("auto allowed: {line}")
     }
 
-    /// Asks, with "Always allow" offered for `rule` when there is one.
+    /// A step that isn't done, after `ask_first` came back without a yes: the person said no,
+    /// which ends the command; or they stopped it, or sent something instead of an answer.
+    @blocking
+    fn wont(mut self, step: str): Ran {
+        if self.taken_over == TOLD_STOP {
+            return End(self.cut_off())
+        }
+        if self.news.len > 0 {
+            return Told
+        }
+        self.person.say("Okay, I won't.")
+        return End(Declined(step.copy()))
+    }
+
+    /// Asks, with "Always allow" offered for `rule` when there is one. A message sent in place
+    /// of the answer, or right after a yes, is no yes: the step waits until it has been read.
     @blocking
     fn ask_offering(mut self, question: str, rule: str): bool {
         if rule.len > 0 {
@@ -2923,7 +3177,11 @@ pub struct Agent {
         if yes {
             self.hand_answered()
         }
-        return yes
+        if self.has_news() {
+            self.unanswered = question.copy()
+            return false
+        }
+        return yes && self.taken_over != TOLD_STOP
     }
 
     /// Whether a step's words are in what this command read and not in what was asked: a page,
@@ -2965,7 +3223,7 @@ pub struct Agent {
         const until = time.now_ms() + CHECK_MOST_MS
         while time.now_ms() < until {
             // Stop (and the mouse taken over, or words said over Pilot) ends the check too.
-            if self.check_cut_in() {
+            if self.held() {
                 self.checker[0].stop()
                 return (false, "Stopped.".copy())
             }
@@ -3021,14 +3279,12 @@ pub struct Agent {
         // In Auto the check is told the web was read, and a line that came from a page asks.
         if !own_stop && guard.why(act, None, self.seen) == None && (self.read_pages.len > 0 || self.results.len > 0) && !self.settings.dry && self.mode != "auto" && self.approved.len == 0 {
             if !self.ask_offering("I read the web for this. I'm about to run “{guard.short(c)}”. Should I?", "") {
-                self.person.say("Okay, I won't.")
-                return End(Declined(plan.write(act)))
+                return self.wont(plan.write(act))
             }
         }
         if !own_stop && guard.why(act, None, self.seen) == None && (self.read_pages.len > 0 || self.results.len > 0) && !self.settings.dry && self.from_read(c) {
             if !self.ask_offering("I'm about to run “{guard.short(c)}”. Should I? It came from what I read, not from you.", "") {
-                self.person.say("Okay, I won't.")
-                return End(Declined(plan.write(act)))
+                return self.wont(plan.write(act))
             }
         }
         var said_yes = false
@@ -3044,8 +3300,7 @@ pub struct Agent {
                 self.person.note("asked already: {why}")
                 said_yes = true
             } else if !self.ask_first("I'm about to {why}. Should I?", why, if one { "command\t{guard.command_key(c)}\t{guard.kind(why)}" } else { "" }, c, c) {
-                self.person.say("Okay, I won't.")
-                return End(Declined(plan.write(act)))
+                return self.wont(plan.write(act))
             } else {
                 said_yes = self.answered_ms != before
             }
@@ -3073,6 +3328,7 @@ pub struct Agent {
         const started = time.now_ms()
         var shown_ms = 0
         var shown_len = 0
+        var for_news = false
         var r = Shell {}
         while true {
             r = match self.desktop.run_poll(500) {
@@ -3091,11 +3347,20 @@ pub struct Agent {
             self.sure = said_yes
             const cut = self.check_cut_in()
             self.sure = false
-            if cut {
+            const waits = self.has_news()
+            if cut || self.stopping() {
                 self.desktop.run_stop()
                 return End(self.cut_off())
             }
             const took = time.now_ms() - started
+            // A message waits: a line that only reads is given a little longer, and one that
+            // changes something its whole time.
+            if waits && reads && time.now_ms() - self.news_ms >= self.settings.read_on_ms {
+                self.desktop.run_stop()
+                r.timed_out = true
+                for_news = true
+                break
+            }
             if took >= limit {
                 self.desktop.run_stop()
                 r.timed_out = true
@@ -3161,6 +3426,9 @@ pub struct Agent {
             if out.len > 0 {
                 self.ran.push("{plan.write(act)} printed this before it was stopped:\n{printed}\n")
                 self.ran_unread = true
+            }
+            if for_news {
+                return Off("{plan.write(act)} was stopped before its end so that you could read what the user sent{if out.len > 0 { " (what it printed by then is below)" } else { ", having printed nothing" }}. Run it again if it is still needed")
             }
             return Off("{plan.write(act)} was stopped after {limit / 1000} seconds{if out.len > 0 { " (what it printed by then is below)" } else { ", having printed nothing" }}. Try a narrower or quicker way: one folder at a time, fewer levels (du -d 1), or leave out what was slow")
         }
@@ -3273,8 +3541,7 @@ pub struct Agent {
             if self.yes_given && guard.kind(self.yes_to).len > 0 && guard.kind(self.yes_to) == guard.kind("{tool_words(name)} {risk}") && (self.yes_by_person || guard.always_asks(why, "") == None) {
                 self.person.note("asked already: {why}")
             } else if !self.ask_first("I'm about to {why}{shown_args(given)}. Should I?", "{why}{shown_args(given)}", "tool\t{name}", "", given) {
-                self.person.say("Okay, I won't.")
-                return End(Declined(plan.write(act)))
+                return self.wont(plan.write(act))
             }
         }
         self.yes_given = false
@@ -3439,7 +3706,10 @@ pub struct Agent {
                 Err(e) => return Off("I can't see the screen: {e.message}")
             }
             const loading = self.seen.loading() && time.now_ms() < until + self.settings.load_ms
-            if (time.now_ms() >= until && !loading) || self.check_cut_in() {
+            if self.held() {
+                return if self.stopping() { End(self.cut_off()) } else { Told }
+            }
+            if time.now_ms() >= until && !loading {
                 return Off("the screen doesn't show \"{text}\"")
             }
             time.sleep_blocking(250)
@@ -3696,6 +3966,18 @@ fn fold(turn: [Message]): String {
     var did: List<String> = []
     for m in turn {
         if m.role == "user" {
+            if m.content.starts_with(steer.LEAD) {
+                // Sent while it ran: part of what was asked.
+                for line in m.content.lines() {
+                    if line.starts_with("- “") {
+                        asked.push("; then {line[2..line.len]}")
+                    }
+                    if line.len == 0 || line.starts_with("Go on with the task") {
+                        break
+                    }
+                }
+                continue
+            }
             if const at = m.content.find("Command: ") {
                 if asked.len == 0 {
                     const rest = m.content[at + 9..m.content.len]
@@ -3996,6 +4278,9 @@ fn touches_screen(act: Act): bool {
         _ => false
     }
 }
+
+/// How a task told to stop in words was stopped (`taken_over`).
+const TOLD_STOP = "you told it to stop"
 
 /// What is said to stop Pilot talking.
 const STOP_WORDS = ["stop", "stop it", "stop talking", "okay stop", "ok stop", "be quiet", "quiet", "shut up", "never mind", "nevermind", "cancel", "that's enough", "thats enough", "enough"]

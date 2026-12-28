@@ -38,7 +38,7 @@ machine: good for comparing two versions, not as a benchmark.
 - **On very short sounds** the model sometimes answers with its own list of names. Three or more of them back in the same
   order are thrown away, and the quick model's words used.
 - **Talking over Pilot must run once.** Speech over a quick command once stopped it, became the next command, and stopped
-  that one too, until Pilot died.
+  that one too, until Pilot died. Now only "stop" stops it, and the rest goes to the command at work.
 - **The int8 Kokoro voice** is a third of the size and sounds like a different speaker; Pilot uses the full one.
 - **Knowing your voice:** on real recordings the same speaker scored 0.55 to 0.89 and different speakers 0.12 to 0.21. A turn
   passes at 0.35, or 0.45 while another app plays sound.

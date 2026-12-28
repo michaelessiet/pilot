@@ -1,0 +1,416 @@
+// What the user sends while Pilot works: a correction, something more to know, a question on the
+// side, "stop", or something else to do instead. It joins the task that runs rather than waiting
+// for its end or starting it over.
+//
+// The windows, the phone's page and the voice put each message in the task's `Mail`. The agent
+// looks in it before every step and while the model writes, and asks the model again with what
+// it found (`told`); a step under way is finished first. The task's end closes the mail under the
+// same lock, so a message is either read by the task or left for the next command: never lost
+// between the two. A task nobody writes to sends its model nothing more than before.
+import http
+import pilot.history.{Quote}
+
+/// A message sent while Pilot works.
+pub struct Update {
+    /// When it was sent, which also names it: no two have the same.
+    pub id: i64 = 0
+    pub text: String = ""
+    /// Said over Pilot on a call, rather than written.
+    pub spoken: bool = false
+    /// Whether it is surely the user's: false for a voice that only partly matches theirs.
+    pub sure: bool = true
+    /// From a phone while Auto isn't for the phone's tasks: from here on every step that would
+    /// ask, asks.
+    pub asks: bool = false
+    /// The message it replies to, when it was sent as a reply.
+    pub reply: Quote? = None
+    /// The files given with it, by their paths; and, once read, what the model is told of them
+    /// and their pictures as data URLs.
+    pub files: List<String> = []
+    pub attached: String = ""
+    pub images: List<String> = []
+    /// The question it was written under (`subagents.Answer.n`), 0 for none: only then can it be
+    /// that question's yes or no. One written just before a question came up is not.
+    pub to: i64 = 0
+    /// Sent from a phone.
+    pub away: bool = false
+    /// What Pilot had said for the task when it read this, for the chat to show in its place.
+    pub before: String = ""
+}
+
+struct Slot {
+    open: bool = false
+    items: List<Update> = []
+    /// The reply the model is writing, for a message to end; and whether it was ended for one.
+    line: http.StreamingResponse? = None
+    rung: bool = false
+
+    fn start(mut self) {
+        self.open = true
+        self.rung = false
+    }
+
+    fn end(mut self): List<Update> {
+        self.open = false
+        self.line = None
+        return self.empty()
+    }
+
+    fn empty(mut self): List<Update> {
+        const got = self.items.copy()
+        if got.len > 0 || !self.open {
+            self.rung = false
+        }
+        self.items.clear()
+        return got
+    }
+
+    /// Keeps a message, and gives the reply to end for it.
+    fn add(mut self, u: Update): (bool, http.StreamingResponse?) {
+        if !self.open {
+            return (false, None)
+        }
+        self.items.push(u.copy())
+        return (true, self.ring())
+    }
+
+    /// The reply being written, to be ended.
+    fn ring(mut self): http.StreamingResponse? {
+        self.rung = self.open
+        const line = self.line.copy()
+        self.line = None
+        return line
+    }
+
+    /// Whether `line` may go on: not when the reply was ended before it began.
+    fn keep(mut self, line: http.StreamingResponse): bool {
+        if !self.rung {
+            self.line = Some(line.copy())
+        }
+        return !self.rung
+    }
+}
+
+/// Where what is sent to a running task waits for it. Copies are the same mail.
+pub struct Mail {
+    slot: Mutex<Slot> = Mutex.new(Slot {})
+
+    /// A task starts, and can be written to.
+    pub fn open(self) {
+        self.slot.lock().start()
+    }
+
+    /// The task is over: what it never read, which the next command is.
+    pub fn close(self): List<Update> {
+        return self.slot.lock().end()
+    }
+
+    /// Leaves a message for the task, and ends the reply the model is writing: it was planned
+    /// without it. False when no task is there to read it.
+    pub fn put(self, u: Update): bool {
+        const (taken, line) = self.slot.lock().add(u)
+        hung(line)
+        return taken
+    }
+
+    /// Ends the reply the model is writing, for Stop: a model slow to start was waited for.
+    pub fn hang_up(self) {
+        hung(self.slot.lock().ring())
+    }
+
+    /// Everything that waits, in the order it was sent.
+    pub fn take(self): List<Update> {
+        return self.slot.lock().empty()
+    }
+
+    /// Whether something waits.
+    pub fn waits(self): bool {
+        return self.slot.lock().items.len > 0
+    }
+
+    /// Whether the model's reply was ended (`put`, `hang_up`) and not asked for again since.
+    pub fn rung(self): bool {
+        return self.slot.lock().rung
+    }
+
+    /// The reply the model has begun, for `put` to end. One already ended closes at once.
+    pub fn hold(self, line: http.StreamingResponse) {
+        if !self.slot.lock().keep(line) {
+            hung(Some(line.copy()))
+        }
+    }
+
+    /// The reply is over: nothing to end, and nothing here keeps its connection open.
+    pub fn let_go(self) {
+        self.slot.lock().line = None
+    }
+}
+
+fn hung(own line: http.StreamingResponse?) {
+    if const l = line {
+        l.copy().close()
+    }
+}
+
+/// What a brain says when its reply was ended by a message or Stop (`Mail.rung`).
+pub const HUNG_UP = "the reply was ended for the user"
+
+/// What a message sent while Pilot waits for a yes or a no comes to: the answer, when that is
+/// plainly all it is, else a message.
+pub enum Reply { Yes, No, More }
+
+const YES = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm", "confirmed", "correct", "absolutely", "definitely"]
+const NO = ["no", "nope", "nah", "dont", "not"]
+/// Said around either, changing nothing.
+const AROUND = ["please", "thanks", "thank", "you", "pilot", "now", "it", "that", "just", "go", "ahead", "do", "so", "of", "course", "and"]
+/// A yes without one of `YES`, said whole.
+const GO_AHEAD = ["go ahead", "do it", "do that", "please do", "go for it", "go ahead and do it"]
+/// The question's own verb, said back: "send it" to a send.
+const VERBS = ["send", "delete", "post", "pay", "buy", "run", "remove", "publish", "submit", "book", "order", "forward", "trash"]
+
+/// Reads an answer to `question`. A yes counts only when nothing else is said with it but the
+/// question's own words ("yes, send it to Ana"): "yes, but to Ben" is a message, and the
+/// question is asked again when the step still wants it.
+pub fn answer(text: str, question: str): Reply {
+    const said = words(text)
+    if said.len == 0 {
+        return More
+    }
+    const whole = said.join(" ")
+    const asked = words(question)
+    var yes = false
+    var no = false
+    for w in said {
+        if YES.contains(w.copy()) {
+            yes = true
+        } else if NO.contains(w.copy()) {
+            no = true
+        } else if !AROUND.contains(w.copy()) && !asked.contains(w.copy()) {
+            return More
+        }
+    }
+    for g in GO_AHEAD {
+        if whole == g || whole == "{g} please" || whole == "{g} thanks" {
+            yes = true
+        }
+    }
+    for v in VERBS {
+        if asked.contains(v.copy()) && (whole == v || whole == "{v} it" || whole == "{v} it please" || whole == "please {v} it") {
+            yes = true
+        }
+    }
+    // "Not Ana" and "yes, not the second" say more than a no and a yes.
+    if yes && no || said[0] == "not" {
+        return More
+    }
+    return if yes { Reply.Yes } else if no { Reply.No } else { More }
+}
+
+/// What waits while Pilot asks question `n`: the answer, when a plain yes or no to it is all that
+/// was sent, with the message that gave it; `More` when something else was, which stays in the
+/// mail for the task; None for nothing yet.
+pub fn answered(mail: Mail, n: i64, question: str): (Reply, Update)? {
+    if !mail.waits() {
+        return None
+    }
+    const got = mail.take()
+    if got.len == 1 && got[0].to == n && got[0].files.len == 0 {
+        match answer(got[0].text, question) {
+            Yes => return Some((Reply.Yes, got[0].copy()))
+            No => return Some((Reply.No, got[0].copy()))
+            More => {}
+        }
+    }
+    for u in got {
+        _ = mail.put(u)
+    }
+    return if got.len > 0 { Some((Reply.More, got[0].copy())) } else { None }
+}
+
+/// A text's words, in lower case, without its marks: "Don't!" is "dont".
+fn words(text: str): List<String> {
+    var plain = String.new()
+    for ch in text.to_lower().chars() {
+        if ch == '\'' || ch == '’' {
+            continue
+        }
+        const letter = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch as u32 > 127
+        plain.push_char(if letter && ch != '“' && ch != '”' && ch != '…' && ch != '—' { ch } else { ' ' })
+    }
+    var out: List<String> = []
+    for w in plain.split(" ") {
+        if w.len > 0 {
+            out.push(w.copy())
+        }
+    }
+    return out
+}
+
+/// How the message that tells the model starts.
+pub const LEAD = "While you were working, the user sent you"
+
+/// What the model is told of the messages `news`, with the steps the task has `done` so far;
+/// `dropped` when it had written more, which wasn't done, and `asked`, the question it was
+/// waiting on, which they didn't answer.
+pub fn told(news: [Update], done: [String], dropped: bool, asked: str): String {
+    var out = "{LEAD}{if news.len == 1 { "" } else { " (newest last)" }}:\n".copy()
+    var unsure = false
+    var spoken = false
+    for u in news {
+        out.push("- “{u.text.trim()}”")
+        if const q = u.reply {
+            out.push(" (a reply to {q.whose()} “{q.text}”)")
+        }
+        out.push("\n")
+        spoken = spoken || u.spoken
+        unsure = unsure || !u.sure
+    }
+    if spoken {
+        out.push("(Heard through the microphone, so words may be misheard.{if unsure { " The voice only partly matches the user's: unless it is clearly said to you, leave it and go on with the task as it was." } else { "" }})\n")
+    }
+    for u in news {
+        if u.attached.trim().len > 0 {
+            out.push("{u.attached.trim()}\n")
+        }
+    }
+    if asked.len > 0 {
+        out.push("You had asked them “{asked}” and they answered with this rather than yes or no: it is not a yes, and the step wasn't done.\n")
+    }
+    if done.len > 0 {
+        const from = if done.len > DONE_SHOWN { done.len - DONE_SHOWN } else { 0 }
+        out.push("Done so far in this task{if from > 0 { " (the last {DONE_SHOWN} steps)" } else { "" }}, not to be done again: {done[from..done.len].join("; ")}.\n")
+    } else {
+        out.push("Nothing has been done in this task yet.\n")
+    }
+    if dropped {
+        out.push("You were stopped there to read it: nothing you meant to do after that was done.\n")
+    }
+    out.push("{RULES}\n")
+    return out
+}
+
+/// The most steps the model is reminded of.
+const DONE_SHOWN: i64 = 25
+
+const RULES = """
+    Go on with the task and take it into account; don't start over.
+    - A change or something more to know: do what is left accordingly, and put right only what was done that it makes wrong.
+    - A question: answer it first with say, then go on with the task.
+    - Something else to do instead: leave the rest of the task and do that.
+    - Told to wait: ask "What should I change?".
+    A yes given before doesn't cover a step this changes: that is asked again.
+    """
+
+/// The command a round is reminded of, with what was sent since: where they differ, the newest
+/// counts.
+pub fn now_asked(command: str, sent: [Update]): String {
+    var out = "The user's command now: “{brief(command)}”. While you worked they added, newest last:".copy()
+    const from = if sent.len > 6 { sent.len - 6 } else { 0 }
+    for u in sent[from..sent.len] {
+        out.push(" “{brief(u.text)}”")
+    }
+    out.push(". Where these differ, go by the newest. Anything they asked before the command is over.\n")
+    return out
+}
+
+/// The start of a message, enough to know it by: it is above whole.
+fn brief(text: str): String {
+    const chars = text.trim().chars().to_list()
+    if chars.len <= 300 {
+        return text.trim().copy()
+    }
+    var out = String.new()
+    for ch in chars[0..300] {
+        out.push_char(ch)
+    }
+    return "{out}…"
+}
+
+/// What the model is told when it writes done on a request of several parts that was written to
+/// since: the parts it began with may be ones the user no longer wants.
+pub fn last_check(command: str, sent: [Update], said: str): String {
+    var out = "before you finish, check what the user wants now. They asked: “{command.trim()}”. While you worked they added:".copy()
+    for i, u in sent {
+        out.push("\n{i + 1}. {u.text.trim()}")
+    }
+    out.push("\nWhere these differ, the newest counts, and what they no longer want isn't to be done. So far you have said: {if said.len > 0 { "“{said}”" } else { "nothing" }}. If something they still want isn't done or answered, do it now and say its answer, without saying again what you said already; if everything is, write done alone and say nothing more")
+    return out
+}
+
+/// Several messages a task never read, as the one command that follows it.
+pub fn together(left: [Update]): Update {
+    if left.len == 1 {
+        return left[0].copy()
+    }
+    var one = Update { id: left[0].id, sure: true }
+    var said: List<String> = []
+    for u in left {
+        said.push(u.text.trim().copy())
+        one.spoken = one.spoken || u.spoken
+        one.sure = one.sure && u.sure
+        one.asks = one.asks || u.asks
+        for f in u.files {
+            one.files.push(f.copy())
+        }
+        if const q = u.reply {
+            one.reply = Some(q.copy())
+        }
+    }
+    one.text = said.join("\n")
+    return one
+}
+
+test "a message is read by the task that runs, or left for the next command, never lost between" {
+    const m = Mail {}
+    assert !m.put(Update { text: "the blue one" })
+    m.open()
+    assert m.put(Update { id: 1, text: "the blue one" }) && m.put(Update { id: 2, text: "and two of them" })
+    assert m.waits() && m.rung()
+    const got = m.take()
+    assert got.len == 2 && got[1].text == "and two of them" && !m.waits() && !m.rung()
+    assert m.put(Update { id: 3, text: "thanks" })
+    const left = m.close()
+    assert left.len == 1 && left[0].id == 3 && !m.put(Update { text: "too late" })
+    m.open()
+    assert m.take().len == 0
+}
+
+test "only a plain yes or no answers a question; anything more is a message" {
+    const q = "I'm about to press “Send”, which sends a message to Ana. Should I?"
+    for yes in ["yes", "Yes!", "yeah sure", "ok", "go ahead", "Do it.", "yes please", "yes, send it to Ana", "okay do it", "send it", "go ahead and do it"] {
+        assert match answer(yes, q) { Yes => true, _ => false }
+    }
+    for no in ["no", "No thanks", "don't", "don't send it", "nope"] {
+        assert match answer(no, q) { No => true, _ => false }
+    }
+    for more in ["yes, but to Ben", "send it to Ben instead", "who is Ana?", "wait", "make it 4 pm", "not Ana", "yes and copy Ben", "ahead", "", "no, Ben", "it", "delete it", "don't, call her"] {
+        assert match answer(more, q) { More => true, _ => false }
+    }
+}
+
+test "the model is told the messages, what was done, and that a question wasn't answered" {
+    const one = told([Update { text: "use the blue one" }], ["Open Shop"], true, "")
+    assert one.starts_with("While you were working, the user sent you:\n- “use the blue one”\n")
+    assert one.contains("not to be done again: Open Shop.") && one.contains("You were stopped there")
+    assert !one.contains("microphone") && !one.contains("it is not a yes")
+    const two = told([Update { text: "wait", spoken: true, sure: false }, Update { text: "to Ben", reply: Some(Quote { mine: false, text: "To Ana?" }) }], [], false, "Send it to Ana?")
+    assert two.contains("(newest last)") && two.contains("microphone") && two.contains("only partly matches") && two.contains("(a reply to Pilot's reply “To Ana?”)")
+    assert two.contains("“Send it to Ana?”") && two.contains("it is not a yes") && two.contains("Nothing has been done") && !two.contains("You were stopped")
+}
+
+test "a yes written before the question came up isn't its answer" {
+    const m = Mail {}
+    m.open()
+    assert answered(m, 7, "Send it?") == None
+    _ = m.put(Update { text: "yes" })
+    assert match answered(m, 7, "Send it?") { Some((More, _)) => m.take().len == 1, _ => false }
+    _ = m.put(Update { text: "yes", to: 7 })
+    assert match answered(m, 7, "Send it?") { Some((Yes, u)) => u.text == "yes" && !m.waits(), _ => false }
+    _ = m.put(Update { text: "no, to Ben", to: 7 })
+    assert match answered(m, 7, "Send it?") { Some((More, _)) => m.waits(), _ => false }
+}
+
+test "messages left over are one command, in their order" {
+    const one = together([Update { id: 5, text: "the other folder", files: ["/a"] }, Update { id: 6, text: "and tell me how many", asks: true, files: ["/b"] }])
+    assert one.text == "the other folder\nand tell me how many" && one.files == ["/a", "/b"] && one.asks && one.id == 5
+}

@@ -69,6 +69,7 @@ import pilot.mac.{Mac}
 import pilot.context
 @experimental import screen
 @experimental import image
+import pilot.speech
 import pilot.voice
 import pilot.voice.{Voice}
 import pilot.web
@@ -86,6 +87,8 @@ import pilot.remote
 import pilot.seal
 import pilot.session
 import pilot.slash
+import pilot.steer
+import pilot.steer.{Update}
 import pilot.tunnel
 import pilot.update
 import pilot.watch
@@ -229,6 +232,8 @@ pub struct Job {
     /// Typed in the floating panel: the app it was called over and the text selected there,
     /// for the model to be told (`context.aside`).
     pub aside: String = ""
+    /// It was sent to the command before it, and came too late for that one.
+    pub follows: bool = false
     /// For work beside a command (`suggest`, `notice`, `rule`): the model of the channel it is
     /// about ("provider\tmodel"), which does it; the app's when empty.
     pub model: String = ""
@@ -276,6 +281,12 @@ struct Bridge implements agent.Person {
     chat: Atomic<bool> = Atomic.new(false)
     /// Whether a phone sent it: then nothing is spoken here.
     quiet: Atomic<bool> = Atomic.new(false)
+    /// What you send while the command runs, from the windows, a phone or the voice; and those of
+    /// it that answered a question, for the chat to keep.
+    mail: steer.Mail = steer.Mail {}
+    replies: Mutex<List<Update>> = Mutex.new([])
+    /// Whether a call is on, which is listened to while a typed command runs too.
+    calling: Atomic<bool> = Atomic.new(false)
 
     /// Whether what Pilot says for this command is spoken, or only shown.
     fn aloud(self): bool {
@@ -323,23 +334,68 @@ struct Bridge implements agent.Person {
         if out_loud {
             self.voice.speak("{question}\n\nSay yes or no.", wait: true)
             // A click while Pilot was asking out loud answers it too.
-            if const clicked = self.clicked(n, 0) {
-                return self.answered(clicked)
+            if const said = self.reply_to(n, question, 0) {
+                return said
             }
             const heard = voice.clean(self.voice.listen() ?? "")
             if heard.len > 0 {
                 log.line(self.log, "answered", heard)
-                self.events.send(Note { kind: "answered", text: heard.copy() })
-                return voice.is_yes(heard)
+                const yes = match steer.answer(heard, question) {
+                    Yes => true
+                    No => false
+                    More => {
+                        // "To Ben instead" is no answer, but a message for the task ("stop" is a no).
+                        if !agent.is_stop(heard) && self.spoke(heard, true) {
+                            self.events.send(Note { kind: "withdrawn" })
+                            return false
+                        }
+                        false
+                    }
+                }
+                self.events.send(Note { kind: "answered", text: if yes { "yes" } else { "no" } })
+                return yes
             }
         } else if self.aloud() {
             self.voice.speak(question)
         }
         // Two minutes for a click, ten for a phone that has to be picked up; no answer is a no.
-        return self.answered(self.clicked(n, if self.quiet.load() { 600000 } else { 120000 }) ?? false)
+        return self.reply_to(n, question, if self.quiet.load() { 600000 } else { 120000 }) ?? self.answered(false)
     }
 
-    /// The answer to question `n` that comes within `wait_ms`, in the window or on a phone.
+    /// The answer to question `n` that comes within `wait_ms`: a click, here or on a phone, or a
+    /// plain yes or no written in the message box. Anything else written there takes the
+    /// question back, unanswered: it goes to the task, which asks again if the step still stands.
+    @blocking
+    fn reply_to(mut self, n: i64, question: str, wait_ms: i64): bool? {
+        const until = time.now_ms() + wait_ms
+        while true {
+            if const got = steer.answered(self.mail, n, question) {
+                const yes = match got.0 {
+                    Yes => true
+                    No => false
+                    More => {
+                        log.line(self.log, "not answered", "a message came instead")
+                        self.events.send(Note { kind: "withdrawn" })
+                        return Some(false)
+                    }
+                }
+                self.replies.lock().push(got.1.copy())
+                self.events.send(Note { kind: "sent_read", items: ["{got.1.id}"] })
+                return Some(self.answered(yes))
+            }
+            const left = until - time.now_ms()
+            if const clicked = self.clicked(n, if left > 100 { 100 } else if left > 0 { left } else { 0 }) {
+                return Some(self.answered(clicked))
+            }
+            if left <= 0 {
+                return None
+            }
+        }
+        return None
+    }
+
+    /// The click on an answer to question `n` that comes within `wait_ms`, in the window or on a
+    /// phone.
     @blocking
     fn clicked(self, n: i64, wait_ms: i64): bool? {
         const until = time.now_ms() + wait_ms
@@ -360,27 +416,67 @@ struct Bridge implements agent.Person {
         return yes
     }
 
-    /// What the user said over Pilot while it worked, on a call; `None` when nothing yet.
+    /// Something said over Pilot while it works, for the task: shown in the chat, and read at the
+    /// next step. False when no task takes it.
+    @blocking
+    fn spoke(mut self, said: str, sure: bool): bool {
+        const u = Update { id: history.now(), text: said.copy(), spoken: true, sure: sure }
+        // Shown before it can be read: the word that it was read finds it there.
+        self.events.send(Note { kind: "sent", text: said.copy(), items: ["{u.id}"] })
+        return self.mail.put(u)
+    }
+
+    /// What you sent since this was last asked, its files read.
+    @blocking
+    pub fn updates(mut self): List<Update> {
+        if !self.mail.waits() {
+            return []
+        }
+        var out: List<Update> = []
+        for u in self.mail.take() {
+            var one = u.copy()
+            const names = attach.mentions(u.text)
+            if u.files.len > 0 || names.len > 0 {
+                var chats = false
+                var facts = false
+                for m in names {
+                    chats = chats || m.kind == "chat"
+                    facts = facts || m.kind == "memory"
+                }
+                const mem = if facts { Memory.load("{pilot_home()}/memory.md").text() } else { String.new() }
+                const given = extras.gather(u.files, u.text, History.open(if chats { conversations_dir() } else { "" }), mem, shrink)
+                one.attached = if u.attached.len > 0 { "{u.attached}\n{given.text}" } else { given.text.copy() }
+                one.images = given.images.copy()
+            }
+            log.line(self.log, "sent while working", u.text)
+            out.push(one)
+        }
+        return out
+    }
+
+    @blocking
+    pub fn read_up(mut self, news: [Update], before: str) {
+        var ids: List<String> = []
+        for u in news {
+            ids.push("{u.id}")
+        }
+        self.events.send(Note { kind: "sent_read", text: before.copy(), items: ids })
+    }
+
+    /// What the user said over Pilot to stop it, on a call; `None` when nothing yet. Anything
+    /// else said over it goes to the task (`spoke`).
     /// Speech starting is shown; a turn in another voice, or one heard over other sound before
     /// Pilot knows the user's voice, doesn't stop the work.
     @blocking
     pub fn interrupted(mut self): String? {
-        if !self.spoken.load() {
+        if !self.spoken.load() && !self.calling.load() {
             return None
         }
         while const h = self.voice.heard_now() {
             if h.kind == "final" {
-                const said = voice.clean(h.text)
-                if said.len == 0 {
-                    continue
+                if const cut = self.said_over(h) {
+                    return Some(cut)
                 }
-                if h.playing.len > 0 && h.voice < 0.0 {
-                    log.line(self.log, "not a cut-in", "{said} (over {h.playing.join(", ")})")
-                    self.events.send(Note { kind: "note", text: "heard \"{said}\" over {h.playing.join(", ")}: not taken as you" })
-                    continue
-                }
-                log.line(self.log, "cut in", said)
-                return said
             } else if h.kind == "start" || h.kind == "barge" {
                 if h.kind == "barge" {
                     // Pilot's voice has just been stopped for it: when, for timing interrupts.
@@ -395,6 +491,27 @@ struct Bridge implements agent.Person {
             }
         }
         return None
+    }
+
+    /// A turn said while Pilot works: given back when it stops it ("stop", "never mind"), else
+    /// left for the task.
+    @blocking
+    fn said_over(mut self, h: speech.Heard): String? {
+        const said = voice.clean(h.text)
+        if said.len == 0 {
+            return None
+        }
+        if h.playing.len > 0 && h.voice < 0.0 {
+            log.line(self.log, "not a cut-in", "{said} (over {h.playing.join(", ")})")
+            self.events.send(Note { kind: "note", text: "heard \"{said}\" over {h.playing.join(", ")}: not taken as you" })
+            return None
+        }
+        if agent.is_stop(said) {
+            log.line(self.log, "cut in", said)
+            return Some(said)
+        }
+        log.line(self.log, "said over it", said)
+        return if self.spoke(said, h.voice < 0.0 || h.voice >= END_CALL_VOICE) { None } else { Some(said) }
     }
 
     /// The model's thinking so far, for the chat to show while it thinks.
@@ -774,6 +891,10 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
     const chat_cmd = Atomic.new(false)
     // Whether it is a phone's, whose reply is never spoken here.
     const quiet_cmd = Atomic.new(false)
+    // What was written in answer to a question of the command being run.
+    const replies: Mutex<List<Update>> = Mutex.new([])
+    // Whether you are heard while it runs: on a call, however the command came.
+    const calling = Atomic.new(false)
     // The voice as it is once started (a copy made before had no engine, and hushed nothing),
     // and again whenever it is started again.
     const hush_voice = Mutex.new(v.copy())
@@ -827,7 +948,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
     }
     hush_voice.lock() = v.copy()
     var seen = version.load()
-    var a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent, "")
+    var a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, "")
     events.send(saved(a))
     events.send(apps_note(a))
     events.send(Note { kind: "connectors", items: a.tools.states() })
@@ -839,6 +960,10 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
     var cut_in = String.new()
     // The apps on this Mac, for the speech model to expect: read once.
     const app_words = apps.words(apps.installed(), most: 70)
+    // What was sent to a command as it ended, which it never read: the next command, in the
+    // channel that one ran in.
+    var unread: Job? = None
+    var unread_spoken = false
     // A command typed during a call that `hear` stopped listening for, to do next.
     var typed_waiting: Job? = None
     // The channel to go back to once a command run in another (`Job.away`) is done.
@@ -853,8 +978,14 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
     var model_entry: i64 = 0
     while true {
         var job = Job {}
-        // Nothing is being heard or run until a turn starts.
+        // Nothing is being heard or run until a turn starts; what was sent to a turn that ran no
+        // command ("remember that…") is one of its own.
         quiet.busy.store(false)
+        const late = crew.mail.close()
+        if late.len > 0 && unread == None {
+            unread = Some(follows(late, past.name))
+            unread_spoken = steer.together(late).spoken
+        }
         if back_to.len > 0 {
             _ = past.go_to(back_to)
             back_to.clear()
@@ -869,10 +1000,14 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             events.send(Note { kind: "call", ok: false })
             log.line(log_file, "call", "ended")
         }
-        const over = cut_in.len > 0
+        var over = cut_in.len > 0
         if over {
             job = Job { text: cut_in.copy() }
             cut_in.clear()
+        } else if const j = unread {
+            job = j.copy()
+            unread = None
+            over = unread_spoken
         } else if const j = typed_waiting {
             // A command typed while Pilot listened, which it stopped listening for.
             job = j.copy()
@@ -1106,14 +1241,14 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             seen = version.load()
             s = common.lock().s.copy()
             see_screen(s.see_screen, log.path())
-            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent, "")
+            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, "")
             brain_for.clear()
             events.send(apps_note(a))
         }
         // The channel's own model, or the app's again.
         const model_here = past.channel().model.copy()
         if model_here != brain_for {
-            plan_with(mut a, s.with_model(model_here), crew.turns)
+            plan_with(mut a, s.with_model(model_here), crew.turns, crew.mail)
             brain_for = model_here.copy()
         }
         // Logged by its name whenever it is another one, the app's too: "the app's again" named
@@ -1200,7 +1335,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                         if v.restart_live() {
                             hush_voice.lock() = v.copy()
                             // Pilot speaks with the voice that was started again.
-                            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent, brain_for)
+                            a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, brain_for)
                         }
                         rest(if missed < 5 { 300 * missed } else { 1500 })
                         continue
@@ -1258,7 +1393,10 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         if agent.is_stop(command) {
             v.hush()
         }
-        events.send(Note { kind: "heard", text: command.copy(), items: [past.name.copy()] })
+        // From here on what is sent is for this command.
+        crew.mail.open()
+        replies.lock().clear()
+        events.send(Note { kind: "heard", text: command.copy(), items: [past.name.copy(), if job.follows { "next" } else { "" }] })
         // "New conversation about the trip", "switch to the trip conversation": Pilot's own,
         // not the screen's.
         // "Remember that...", "what do you remember about me?": Pilot's own too.
@@ -1303,7 +1441,8 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             continue
         }
         // On a call, Pilot hears you while it works, so that you can stop or steer it.
-        if in_call && v.is_live() && !job.once {
+        calling.store(in_call && v.is_live() && !job.once)
+        if calling.load() {
             v.watch()
         }
         quiet.busy.store(true)
@@ -1346,10 +1485,17 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 events.send(Note { kind: "note", text: "model: {why}; reconnecting" })
                 model_jobs.send(Job { action: "reconnect", model: model_here.copy() })
                 const back = reconnected.receive_blocking() ?? "Pilot is quitting"
+                // What was sent to it is for the second try too.
+                var again = a.taken.copy()
+                again.extend(a.unread())
+                again.extend(crew.mail.take())
+                for u in again {
+                    _ = crew.mail.put(u)
+                }
                 if back.len == 0 {
                     seen = version.load()
                     s = common.lock().s.copy()
-                    a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd }, crew.turns, crew.lent, brain_for)
+                    a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, brain_for)
                     a.earlier = told(past, s)
                     a.since = if s.history { past.since(model_began, model_entry) } else { String.new() }
                     a.past = if s.history { past.past() } else { [] }
@@ -1360,6 +1506,33 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                     o = Outcome.Failed(back.copy())
                 }
             }
+        }
+        // The command is over: what it never read is the next one, unless it was stopped. Then
+        // nothing starts by itself, and what was written goes back to the message box.
+        var left = a.unread()
+        left.extend(crew.mail.close())
+        const was_stopped = match o {
+            Interrupted(_) => true
+            _ => false
+        }
+        if left.len > 0 && !was_stopped {
+            var next = follows(left, past.name)
+            next.chat = job.chat
+            next.quiet = job.quiet
+            next.away = job.away
+            next.unattended = next.unattended || job.unattended
+            unread = Some(next)
+            unread_spoken = steer.together(left).spoken && in_call
+            log.line(log_file, "unread", "{left.len} sent as it ended: next")
+            left.clear()
+        } else if left.len > 0 {
+            var words: List<String> = []
+            for u in left {
+                if !u.spoken && !u.away {
+                    words.push(u.text.copy())
+                }
+            }
+            events.send(Note { kind: "sent_unread", text: words.join("\n") })
         }
         const worked = match o {
             Finished(_) => true
@@ -1399,6 +1572,8 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 e.reply = job.reply.copy()
                 e.sources = a.sources()
                 e.files = given.files.copy()
+                const answered = replies.lock().copy()
+                e.added = history.added_of(a.taken, answered, left)
                 e.speed = llm.speed_in(a.stats())
                 if a.did.len > 0 {
                     // The last picture, and the pictures kept under the command's time.
@@ -1440,6 +1615,16 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                     }
                     if lines.len > 0 || learn.is_standing(e.said) {
                         crew.noticing.send(Job { action: "rule", value: past.name.copy(), text: "{lines}{e.to_json().to_json()}", model: model_here.copy() })
+                    }
+                }
+                // A correction sent while it worked teaches as one said after it does.
+                if a.settings.learn {
+                    for u in a.taken {
+                        if u.sure && (learn.is_correction(u.text) || learn.is_standing(u.text)) {
+                            const was = history.Entry { at_ms: e.at_ms, said: e.said.copy(), did: e.did.copy(), answer: u.before.copy() }
+                            const fix = history.Entry { at_ms: u.id, said: u.text.copy(), answer: e.answer.copy() }
+                            crew.noticing.send(Job { action: "rule", value: past.name.copy(), text: "{was.to_json().to_json()}\n{fix.to_json().to_json()}", model: model_here.copy() })
+                        }
                     }
                 }
                 if back_to.len > 0 {
@@ -1654,6 +1839,13 @@ fn hear(mut a: agent.Agent, mut v: Voice, events: Channel<Note>, ending: Atomic<
         }
     }
     return Turn {}
+}
+
+/// What was sent to a command that ended without reading it, as the command that follows it in
+/// `chat`.
+fn follows(left: [Update], chat: str): Job {
+    const one = steer.together(left)
+    return Job { text: one.text.copy(), files: one.files.copy(), reply: one.reply.copy(), channel: chat.copy(), aside: one.attached.copy(), unattended: one.asks, follows: true }
 }
 
 /// Whether two transcripts have the same words, case and punctuation aside.
@@ -3238,6 +3430,35 @@ fn sub_tone(s: subagents.Sub): Tone {
     }
 }
 
+/// What was written to a subagent while it worked, under what it had said by then.
+fn sub_added(x: history.Added, ink: str, most: f64, live: bool): ui.View<Pilot> {
+    const state = match x.state {
+        "waiting" => "Delivered · read at its next step"
+        "unread" => "Not read: it was stopped first"
+        _ => if live { "Read" } else { "" }
+    }
+    return Column(gap: 6, key: 7000000000 + x.at_ms % 1000000000) {
+        if x.before.len > 0 {
+            Row() {
+                Column(max_width: most + 40, padding_x: 12, padding_y: 8, radius: 14, background: Subtle) {
+                    md.Markdown(mathtext.render(expand_tabs(x.before)), selectable: true)
+                }
+            }
+        }
+        Column(gap: 3) {
+            Row(justify: End) {
+                Text(x.text.copy(), color: Hex(ink), padding_x: 12, padding_y: 7, radius: 14, background: Primary, max_width: most)
+            }
+            if state.len > 0 {
+                Row(justify: End, padding_x: 4) {
+                    Text(state, style: Caption, color: Muted, wrap: false)
+                }
+            }
+        }
+    }
+        .transition(Rise)
+}
+
 /// What a subagent is doing, in a few words.
 fn sub_detail(s: subagents.Sub): String {
     if s.state == "waiting" {
@@ -4539,6 +4760,8 @@ pub struct Pilot implements ui.Component {
     /// quote is clicked (its command's time, whether it is the user's), and until when.
     @state pub reply_to: history.Quote? = None
     @state pub live_reply: history.Quote? = None
+    /// What was sent to the running command, in order: waiting to be read, or read.
+    @state pub added: List<history.Added> = []
     @state pub flash_at: i64 = 0
     @state pub flash_mine: bool = true
     @state pub flash_until_ms: i64 = 0
@@ -4739,6 +4962,8 @@ pub struct Pilot implements ui.Component {
     pub watching: Channel<Job> = Channel<Job>.new()
     /// The chat's Stop: the command being run ends at its next step.
     pub stopper: Atomic<bool> = Atomic.new(false)
+    /// Where what you send while Pilot works goes (`steer`).
+    pub mail: steer.Mail = steer.Mail {}
     /// How replies are spoken (`SPEAK_…`), shared with the worker, which reads it for each
     /// reply; and a word to it to stop speaking a reply to the chat now.
     pub speak_mode: Atomic<i64> = Atomic.new(SPEAK_ALWAYS)
@@ -5470,6 +5695,22 @@ pub struct Pilot implements ui.Component {
         self.draft = back
     }
 
+    /// Puts words back in the message box of the channel Pilot worked in, before what is typed
+    /// there.
+    fn put_back(mut self, text: str) {
+        if self.runs_here() {
+            self.draft = if self.draft.trim().len > 0 { "{text}\n{self.draft}" } else { text.copy() }
+            return
+        }
+        for i in 0..self.drafts.len {
+            if self.drafts[i].starts_with("{self.running_in}\t") {
+                self.drafts[i] = "{self.running_in}\t{text}\n{self.drafts[i][self.running_in.len + 1..self.drafts[i].len]}"
+                return
+            }
+        }
+        self.drafts.push("{self.running_in}\t{text}")
+    }
+
     /// The channels in the sidebar's order: pinned, then each folder's, then the rest; in the
     /// order put by hand once there is one, else the one used last first.
     fn sidebar_order(self, all: bool = false): List<history.Listed> {
@@ -5989,17 +6230,91 @@ pub struct Pilot implements ui.Component {
         if text.len == 0 {
             return
         }
-        if self.stoppable() {
-            // Return while Pilot works sends nothing: said, or the box only seemed dead.
-            self.say_toast("Pilot is still working: your message stays in the box. Esc stops Pilot.")
-            return
-        }
         self.send_text(text)
     }
 
-    /// Sends a message with what is attached, planned first when plan mode is on, and in
-    /// place of the message being edited when one is.
+    /// Whether what is typed goes to the command Pilot is on, rather than being one of its own:
+    /// it runs in this channel, and is past listening.
+    fn steers(self): bool {
+        return self.stoppable() && self.phase != Listening && self.runs_here()
+    }
+
+    /// Sends a message to the running command, which reads it at its next step (pilot.steer),
+    /// with what is attached; shown at once, as waiting. It ends in the same moment: then the
+    /// message is the next command.
+    fn steer_send(mut self, own text: String) {
+        const u = Update { id: self.sent_id(), text: text, files: self.files.copy(), reply: self.reply_to.copy(), to: if self.asking.len > 0 { self.ask_n } else { 0 }, attached: if self.float_selected.len > 0 { self.float_aside.copy() } else { String.new() } }
+        self.files.clear()
+        self.draft = String.new()
+        self.page = "chat".copy()
+        self.reply_to = None
+        self.steer(u)
+        self.keep_session()
+    }
+
+    /// Gives the running command a message from here or a phone.
+    fn steer(mut self, u: Update) {
+        self.added.push(history.Added { at_ms: u.id, text: u.text.copy(), files: u.files.copy(), state: "waiting".copy() })
+        self.jump_to = -1
+        self.jump_until_ms = time.now_ms() + 400
+        if !self.mail.put(u) {
+            // It had just ended.
+            self.added[self.added.len - 1].state = "next".copy()
+            self.jobs.send(Job { text: u.text.copy(), files: u.files.copy(), reply: u.reply.copy(), aside: u.attached.copy(), channel: self.running_in.copy(), chat: !u.away, quiet: u.away, unattended: u.away, away: u.away && self.running_in != self.conversation, follows: true })
+        }
+    }
+
+    /// When a message was sent, which names it: later than any before it.
+    fn sent_id(self): i64 {
+        const now = history.now()
+        const last = if self.added.len > 0 { self.added[self.added.len - 1].at_ms } else { 0 }
+        return if now > last { now } else { last + 1 }
+    }
+
+    /// The command read these messages, after it had said `before`: what it said moves over
+    /// them, and what it says from here on is under them.
+    fn were_read(mut self, ids: [String], before: str) {
+        var first = true
+        for i in 0..self.added.len {
+            if ids.contains("{self.added[i].at_ms}") {
+                self.added[i].state = "read".copy()
+                if first {
+                    self.added[i].before = before.copy()
+                    first = false
+                }
+            }
+        }
+        if before.len > 0 {
+            self.reply = String.new()
+        }
+        self.replying = false
+        self.thought = String.new()
+    }
+
+    /// Whether a message is still to be read.
+    fn unread_yet(self): bool {
+        for x in self.added {
+            if x.state == "waiting" {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Sends a message with what is attached: to the command Pilot is on, when one runs here;
+    /// else as a command of its own, planned first when plan mode is on, and in place of the
+    /// message being edited when one is.
     fn send_text(mut self, own text: String) {
+        if self.steers() && self.edit_at == 0 {
+            self.steer_send(text)
+            return
+        }
+        if self.stoppable() {
+            // It can't go to the command: said, or the box only seemed dead.
+            self.draft = text
+            self.say_toast(if self.runs_here() { "Pilot is still working: your message stays in the box. Esc stops Pilot.".copy() } else { "Pilot is still working in “{self.running_title()}”: your message stays in the box. Go there to write to it, or press Esc to stop it." })
+            return
+        }
         const files = self.files.copy()
         const plan = self.plan_next || self.plan_first
         self.files.clear()
@@ -6174,7 +6489,10 @@ pub struct Pilot implements ui.Component {
             keys.push(Key("enter", (mut me) => me.offer_pick()))
         }
         if self.asks_here() {
-            keys.push(Key("enter", (mut me) => me.answer(true)))
+            // With words in the box Return sends them, as the card says: they were never a yes.
+            if self.draft.trim().len == 0 {
+                keys.push(Key("enter", (mut me) => me.answer(true)))
+            }
             keys.push(Key("escape", (mut me) => me.answer(false)))
         } else if self.searching && !self.dialog_open() && self.big_at < 0 {
             // Escape leaves the sidebar's search: what was typed first, then the field.
@@ -6462,7 +6780,7 @@ pub struct Pilot implements ui.Component {
             }
         }
             .animated(curve: Snappy)
-            // Everything is Main's channel: its colour can change, nothing else.
+        // Everything is Main's channel: its colour can change, nothing else.
             .context_menu(if everything { [MenuItem("Change Colour…", on_click: (mut me) => me.ask_edit_channel(MAIN.copy()))] } else { [] })
     }
 
@@ -6510,10 +6828,10 @@ pub struct Pilot implements ui.Component {
                 }
             }
         }
-            // In the order of the chat's own menu in the top bar.
+        // In the order of the chat's own menu in the top bar.
             .context_menu([MenuItem("Rename…", on_click: (mut me) => me.ask_edit_channel(named.copy()), disabled: main), MenuItem("Change Colour…", on_click: (mut me) => me.ask_edit_channel(painted.copy())), MenuItem(if pinned { "Unpin" } else { "Pin" }, on_click: (mut me) => me.pin_chat(pin.copy(), !pinned), disabled: main), MenuItem("Move to Folder…", on_click: (mut me) => me.ask_folder(filed.copy()), disabled: main), Divider(), MenuItem("Clear Channel", on_click: (mut me) => me.clear_conversation(clear)), MenuItem("Archive", on_click: (mut me) => me.archive_channel(shelved.copy(), true), disabled: main), MenuItem("Delete Channel…", on_click: (mut me) => me.ask_delete(gone.copy()), disabled: main)])
             .tooltip(row_tip(state == Some(Tone.Asking), unread, c.said))
-            // Dragged onto another, it goes before it.
+        // Dragged onto another, it goes before it.
             .drag_source(text: "{CHANNEL_DRAG}{c.name}")
             .on_drop((mut me, d) => me.dropped_channel(target.copy(), d))
             .animated(curve: Snappy)
@@ -6742,17 +7060,17 @@ pub struct Pilot implements ui.Component {
             Canvas("Pilot, {self.orb_words()}", animated: (self.busy() || self.in_call) && !self.calm, paint: (mut p) => orb(mut p, phase, p.time as i64, call), width: 18, height: 18, key: 9611)
                 .tooltip(self.orb_words())
             self.glassed(title: bar_title(title), symbol: "chevron.down", round: false, key: 9619) {
-            MenuButton(bar_title(title), style: Ghost, size: Small, key: 9612) {
-                MenuItem("Everything", on_click: (mut me) => me.float_channel(MAIN.copy()), checked: self.conversation == MAIN)
-                for c in self.sidebar_order() {
-                    const name = c.name.copy()
-                    MenuItem(bar_title(c.name), on_click: (mut me) => me.float_channel(name.copy()), checked: c.name == self.conversation)
+                MenuButton(bar_title(title), style: Ghost, size: Small, key: 9612) {
+                    MenuItem("Everything", on_click: (mut me) => me.float_channel(MAIN.copy()), checked: self.conversation == MAIN)
+                    for c in self.sidebar_order() {
+                        const name = c.name.copy()
+                        MenuItem(bar_title(c.name), on_click: (mut me) => me.float_channel(name.copy()), checked: c.name == self.conversation)
+                    }
+                    Divider()
+                    MenuItem("New Chat", on_click: (mut me) => me.new_float_chat())
+                    MenuItem("Open in Chat Window", on_click: (mut me) => me.float_to_window())
                 }
-                Divider()
-                MenuItem("New Chat", on_click: (mut me) => me.new_float_chat())
-                MenuItem("Open in Chat Window", on_click: (mut me) => me.float_to_window())
-            }
-                .tooltip("Switch channel")
+                    .tooltip("Switch channel")
             }
             if state.len > 0 {
                 Text(state.copy(), style: Caption, color: if self.phase == Asking { Warning } else if self.phase == Failed && !self.busy() { Danger } else { Muted }, wrap: false, lines: 1, shrink: 1, width: 0, grow: 1, key: 9613)
@@ -6766,9 +7084,9 @@ pub struct Pilot implements ui.Component {
             const talk = if self.in_call { "End Call" } else if self.phase == Listening { "Mic On" } else { "Talk" }
             const live = self.in_call || self.phase == Listening
             self.glassed(title: talk, symbol: if live { "mic.fill" } else { "mic" }, tint: if live { Some(ui.Color.Danger) } else { None }, round: false, key: 9620) {
-            Button(talk, on_click: (mut me) => me.talk_here(), style: if live { Danger } else { Outline }, size: Small, radius: 13, min_width: 64, key: 9616)
-                .tooltip(if self.in_call { "The microphone is on: end the call" } else if self.phase == Listening { "The microphone is on, for one command" } else if self.chat_speak() == "outside_chat" { "Say one command: the mic goes off after it" } else { "Start a call: Pilot listens until you say goodbye" })
-                .animated(curve: Snappy)
+                Button(talk, on_click: (mut me) => me.talk_here(), style: if live { Danger } else { Outline }, size: Small, radius: 13, min_width: 64, key: 9616)
+                    .tooltip(if self.in_call { "The microphone is on: end the call" } else if self.phase == Listening { "The microphone is on, for one command" } else if self.chat_speak() == "outside_chat" { "Say one command: the mic goes off after it" } else { "Start a call: Pilot listens until you say goodbye" })
+                    .animated(curve: Snappy)
             }
         }
         return self.channel_swipes(top, mark: Below).drags_window()
@@ -6842,7 +7160,10 @@ pub struct Pilot implements ui.Component {
             keys.push(Key("enter", (mut me) => me.offer_pick()))
         }
         if self.asks_here() {
-            keys.push(Key("enter", (mut me) => me.answer(true)))
+            // With words in the box Return sends them, as the card says: they were never a yes.
+            if self.draft.trim().len == 0 {
+                keys.push(Key("enter", (mut me) => me.answer(true)))
+            }
             keys.push(Key("escape", (mut me) => me.answer(false)))
         } else if self.reply_to != None {
             keys.push(Key("escape", (mut me) => me.cancel_reply()))
@@ -7082,6 +7403,9 @@ pub struct Pilot implements ui.Component {
                         self.files_line(e.files, 5600 + i)
                     }
                 }
+                for x in e.added {
+                    self.added_view(x, false)
+                }
                 Row(gap: ORB_GAP, align: Start) {
                     reply_orb()
                     // What is left of the row after the orb. Each thing in it that is as wide as its
@@ -7115,7 +7439,7 @@ pub struct Pilot implements ui.Component {
                                     Text("Done.", size: 15 * self.scale())
                                 }
                             }
-                                // A drag from the bubble's margin selects from its nearest text.
+                            // A drag from the bubble's margin selects from its nearest text.
                                 .selectable()
                                 .context_menu([MenuItem("Reply", on_click: (mut me) => me.reply_to_message(i, false)), MenuItem("Copy", on_click: (mut me) => me.copy_reply(i)), MenuItem("Ask Again", on_click: (mut me) => me.retry(i), disabled: self.busy() || e.from.len > 0), MenuItem("Branch from Here", on_click: (mut me) => me.fork_at(e.at_ms))])
                         }
@@ -7240,6 +7564,13 @@ pub struct Pilot implements ui.Component {
                     self.quote_card(q, 6890)
                 }
                 said_bubble(self.heard, "now", ink_on(self.channel_hex()), self.scale())
+                // What was sent since and read, each under what Pilot had said by then; what
+                // Pilot does now is under them.
+                for x in self.added {
+                    if x.state != "waiting" && x.state != "next" {
+                        self.added_view(x, true)
+                    }
+                }
                 // As wide as the column, so that the thinking is no wider than it (it ran 16 past
                 // the column with the panel open).
                 Column(gap: 8) {
@@ -7284,7 +7615,7 @@ pub struct Pilot implements ui.Component {
                                             .glass(title: "Always Allow", round: false)
                                             .tooltip("{rule_words(self.ask_rule)}: from now on without asking. Remove it in Settings › Asking first.")
                                     }
-                                    Text("↩ Do it   Esc Don't", style: Caption, color: Muted, wrap: false, padding_x: 4)
+                                    Text(if self.draft.trim().len > 0 { "↩ Send your message   Esc Don't" } else { "↩ Do it   Esc Don't" }, style: Caption, color: Muted, wrap: false, padding_x: 4)
                                 }
                             }
                                 .shadow(blur: 24, y: 8, color: Rgb(0.0, 0.0, 0.0, 0.14))
@@ -7314,6 +7645,46 @@ pub struct Pilot implements ui.Component {
                             reply_orb()
                             typing(self.chat_beat, !self.calm && self.chat_active)
                         }
+                    }
+                }
+                for x in self.added {
+                    if x.state == "waiting" || x.state == "next" {
+                        self.added_view(x, true)
+                    }
+                }
+            }
+        }
+            .transition(Rise)
+    }
+
+    /// A message sent while Pilot worked, under what Pilot had said by the time it read it; and
+    /// how it stands: at once "Delivered", then "Read". In a finished turn only one that was
+    /// never read says so.
+    fn added_view(self, x: history.Added, live: bool): ui.View<Pilot> {
+        const state = match x.state {
+            "waiting" => "Delivered · Pilot reads it next"
+            "next" => "Delivered · Pilot does it next"
+            "unread" => "Not read: Pilot was stopped first"
+            _ => if live { "Read" } else { "" }
+        }
+        const at = x.at_ms % 1000000000
+        return Column(gap: 8, key: 7000000000 + at * 4) {
+            if x.before.len > 0 {
+                Row(gap: ORB_GAP, align: Start, key: 1) {
+                    reply_orb()
+                    Column(max_width: 600, shrink: 1, padding_x: 14, padding_y: 10, radius: 16, background: Subtle) {
+                        md.Markdown(mathtext.render(expand_tabs(x.before)), selectable: true, scale: self.scale())
+                    }
+                }
+            }
+            Column(gap: 3, key: 2) {
+                said_bubble(x.text, history.clock(x.at_ms, self.offset_min), ink_on(self.channel_hex()), self.scale())
+                if x.files.len > 0 {
+                    self.files_line(x.files, 3)
+                }
+                if state.len > 0 {
+                    Row(justify: End, padding_x: 6, key: 4) {
+                        Text(state, style: Caption, color: Muted, wrap: false)
                     }
                 }
             }
@@ -7365,10 +7736,13 @@ pub struct Pilot implements ui.Component {
 
     /// Where you type: + hands the message to a subagent instead; the microphone starts a
     /// call; Return sends. While Pilot works, on a call or not, the send button is Stop: a
-    /// square with the arc of Pilot at work turning round it.
+    /// square with the arc of Pilot at work turning round it. What is typed then goes to the
+    /// command Pilot is on (`steer_send`): a send button comes beside Stop, which keeps its
+    /// place, so that a click meant to stop never sends.
     fn composer(self, floating: bool = false): ui.View<Pilot> {
         const working = self.stoppable() && !self.to_sub
-        const ready = self.draft.trim().len > 0 && !working
+        const steering = self.steers() && !self.to_sub
+        const ready = self.draft.trim().len > 0 && (!working || steering)
         const phase = self.phase
         const beat = self.chat_beat
         const call = self.in_call
@@ -7396,10 +7770,10 @@ pub struct Pilot implements ui.Component {
                                 .tooltip("Attach, plan first, or hand to a subagent")
                         }
                     } else {
-                    self.glassed(symbol: "plus", key: 9630) {
-                        IconButton(Plus, label: "Attach, plan first, or hand to a subagent", on_click: (mut me) => me.plus_open = !me.plus_open, size: 30, key: 79)
-                            .tooltip("Attach, plan first, or hand to a subagent")
-                    }
+                        self.glassed(symbol: "plus", key: 9630) {
+                            IconButton(Plus, label: "Attach, plan first, or hand to a subagent", on_click: (mut me) => me.plus_open = !me.plus_open, size: 30, key: 79)
+                                .tooltip("Attach, plan first, or hand to a subagent")
+                        }
                     }
                 }
                 if self.to_sub {
@@ -7417,58 +7791,65 @@ pub struct Pilot implements ui.Component {
                 // The mode, always in sight: Ask, Auto or Plan first.
                 const mode = if self.plan_first { "Plan first" } else if self.auto_on { "Auto" } else { "Ask" }
                 Row(height: COMPOSER_LINE, align: Center, key: 186) {
-                self.glassed(title: mode, symbol: "chevron.down", round: false, key: 9631) {
-                MenuButton(mode, style: Ghost, size: Small, key: 87) {
-                    MenuItem("Ask", on_click: (mut me) => me.pick_mode("ask"), checked: self.mode_name() == "ask")
-                    MenuItem("Auto", on_click: (mut me) => me.pick_mode("auto"), checked: self.mode_name() == "auto")
-                    MenuItem("Plan first", on_click: (mut me) => me.pick_mode("plan"), checked: self.mode_name() == "plan")
-                    Divider()
-                    MenuItem("About the Modes…", on_click: (mut me) => me.open_settings("asking"))
-                }
-                    .tooltip(if self.plan_first { "Plan first: Pilot writes the steps, and one yes runs them all" } else if self.auto_on { "Auto: steps you plainly asked for run; payments, deleting for good, public posts and anything a page asked for still ask" } else { "Ask: Pilot asks before it sends, deletes, posts or pays" })
-                }
-                }
-                TextArea(self.draft, on_change: (mut me, t) => me.drafting(t), label: "Message Pilot", placeholder: if self.to_sub { "Describe the work for a subagent" } else if working && self.phase == Listening { "Listening…" } else if working { "Pilot is working…" } else if floating { "Message Pilot" } else { "Message Pilot   / for commands   @ for files and channels" }, rows: 6, min_rows: 1, enter_sends: true, bordered: false, on_submit: (mut me) => if floating { me.float_send() } else { me.chat_send() }, autofocus: true, focused: floating && self.box_focus, padding_x: 6, padding_y: 7, grow: 1, key: 81)
-                const mic_on = self.in_call || self.phase == Listening
-                Row(height: COMPOSER_LINE, align: Center, key: 187) {
-                    self.glassed(symbol: if mic_on { "mic.fill" } else { "mic" }, tint: if mic_on { Some(ui.Color.Danger) } else { None }, key: 9632) {
-                    Pressable(on_click: (mut me) => me.talk_here(), padding: 6, radius: 15, selected: self.in_call || (self.chat_speak() == "outside_chat" && self.phase == Listening), key: 85) {
-                        Canvas("", paint: (mut p) => glyph(mut p, "mic", if call || self.phase == Listening { ui.Color.Accent } else { ui.Color.Muted }), width: 16, height: 16)
+                    self.glassed(title: mode, symbol: "chevron.down", round: false, key: 9631) {
+                        MenuButton(mode, style: Ghost, size: Small, key: 87) {
+                            MenuItem("Ask", on_click: (mut me) => me.pick_mode("ask"), checked: self.mode_name() == "ask")
+                            MenuItem("Auto", on_click: (mut me) => me.pick_mode("auto"), checked: self.mode_name() == "auto")
+                            MenuItem("Plan first", on_click: (mut me) => me.pick_mode("plan"), checked: self.mode_name() == "plan")
+                            Divider()
+                            MenuItem("About the Modes…", on_click: (mut me) => me.open_settings("asking"))
+                        }
+                            .tooltip(if self.plan_first { "Plan first: Pilot writes the steps, and one yes runs them all" } else if self.auto_on { "Auto: steps you plainly asked for run; payments, deleting for good, public posts and anything a page asked for still ask" } else { "Ask: Pilot asks before it sends, deletes, posts or pays" })
                     }
-                        .tooltip(if self.in_call { "The microphone is on: click to end the call" } else if self.chat_speak() == "outside_chat" { "Say one command (the mic goes off after it)" } else { "Talk to Pilot" })
+                }
+                TextArea(self.draft, on_change: (mut me, t) => me.drafting(t), label: "Message Pilot", placeholder: if self.to_sub { "Describe the work for a subagent" } else if working && self.phase == Listening { "Listening…" } else if steering { if floating { "Message Pilot" } else { "Message Pilot while it works" } } else if working { "Pilot is working…" } else if floating { "Message Pilot" } else { "Message Pilot   / for commands   @ for files and channels" }, rows: 6, min_rows: 1, enter_sends: true, bordered: false, on_submit: (mut me) => if floating { me.float_send() } else { me.chat_send() }, autofocus: true, focused: floating && self.box_focus, padding_x: 6, padding_y: 7, grow: 1, key: 81)
+                const mic_on = self.in_call || self.phase == Listening
+                // While Pilot works Send comes in its place, so that nothing else moves; on a call it
+                // stays, being what ends that.
+                if mic_on || !steering || !ready {
+                    Row(height: COMPOSER_LINE, align: Center, key: 187) {
+                        self.glassed(symbol: if mic_on { "mic.fill" } else { "mic" }, tint: if mic_on { Some(ui.Color.Danger) } else { None }, key: 9632) {
+                            Pressable(on_click: (mut me) => me.talk_here(), padding: 6, radius: 15, selected: self.in_call || (self.chat_speak() == "outside_chat" && self.phase == Listening), key: 85) {
+                                Canvas("", paint: (mut p) => glyph(mut p, "mic", if call || self.phase == Listening { ui.Color.Accent } else { ui.Color.Muted }), width: 16, height: 16)
+                            }
+                                .tooltip(if self.in_call { "The microphone is on: click to end the call" } else if self.chat_speak() == "outside_chat" { "Say one command (the mic goes off after it)" } else { "Talk to Pilot" })
+                        }
+                    }
+                }
+                if ready {
+                    Row(height: COMPOSER_LINE, align: Center, key: 189) {
+                        // A button with a symbol alone had no name for a screen reader.
+                        self.glassed(symbol: "arrow.up", tint: Some(ui.Color.Primary), key: 9634) {
+                            Pressable(on_click: (mut me) => if floating { me.float_send() } else { me.chat_send() }, width: 32, height: 32, radius: 16, background: Primary, key: 83) {
+                                Row(grow: 1, justify: Center, align: Center) {
+                                    Icon(ArrowUp, label: "Send", color: Hex(ink_on(self.channel_hex())), size: 16)
+                                }
+                            }
+                                .tooltip(if steering { "Send to Pilot while it works  ↩" } else { "Send  ↩" })
+                                .transition(Scale)
+                        }
                     }
                 }
                 Row(height: COMPOSER_LINE, align: Center, key: 188) {
                     if working {
                         self.glassed(symbol: "stop.fill", key: 9633) {
-                        Pressable(on_click: (mut me) => me.stop(), width: 32, height: 32, radius: 16, background: Subtle, key: 82) {
-                            Row(grow: 1, justify: Center, align: Center) {
-                                Canvas("Stop Pilot", animated: moving, paint: (mut p) => stop_mark(mut p, phase, p.time as i64, moving), width: 32, height: 32)
+                            Pressable(on_click: (mut me) => me.stop(), width: 32, height: 32, radius: 16, background: Subtle, key: 82) {
+                                Row(grow: 1, justify: Center, align: Center) {
+                                    Canvas("Stop Pilot", animated: moving, paint: (mut p) => stop_mark(mut p, phase, p.time as i64, moving), width: 32, height: 32)
+                                }
                             }
+                                .tooltip("Stop  Esc")
+                                .transition(Scale)
                         }
-                            .tooltip("Stop  Esc")
-                            .transition(Scale)
-                        }
-                    } else if ready {
-                        // A button with a symbol alone had no name for a screen reader.
-                        self.glassed(symbol: "arrow.up", tint: Some(ui.Color.Primary), key: 9634) {
-                        Pressable(on_click: (mut me) => if floating { me.float_send() } else { me.chat_send() }, width: 32, height: 32, radius: 16, background: Primary, key: 83) {
-                            Row(grow: 1, justify: Center, align: Center) {
-                                Icon(ArrowUp, label: "Send", color: Hex(ink_on(self.channel_hex())), size: 16)
-                            }
-                        }
-                            .tooltip("Send  ↩")
-                            .transition(Scale)
-                        }
-                    } else {
+                    } else if !ready {
                         self.glassed(symbol: "waveform", key: 9635) {
-                        Pressable(on_click: (mut me) => me.talk(), width: 32, height: 32, radius: 16, background: Subtle, key: 86) {
-                            Row(grow: 1, justify: Center, align: Center) {
-                                Canvas("", paint: (mut p) => glyph(mut p, "wave", ui.Color.Foreground), width: 16, height: 16)
+                            Pressable(on_click: (mut me) => me.talk(), width: 32, height: 32, radius: 16, background: Subtle, key: 86) {
+                                Row(grow: 1, justify: Center, align: Center) {
+                                    Canvas("", paint: (mut p) => glyph(mut p, "wave", ui.Color.Foreground), width: 16, height: 16)
+                                }
                             }
-                        }
-                            .tooltip(if self.in_call { "End the call" } else { "Start a call" })
-                            .transition(Scale)
+                                .tooltip(if self.in_call { "End the call" } else { "Start a call" })
+                                .transition(Scale)
                         }
                     }
                 }
@@ -7871,6 +8252,9 @@ pub struct Pilot implements ui.Component {
                             Row(justify: End) {
                                 Text(e.said.copy(), color: Hex(ink), padding_x: 12, padding_y: 7, radius: 14, background: Primary, max_width: bubble)
                             }
+                            for x in e.added {
+                                sub_added(x, ink, bubble, false)
+                            }
                             if e.did.len > 0 {
                                 Row(gap: 6, align: Center, padding_x: 4) {
                                     Icon(if e.ok { CircleCheck } else { CircleAlert }, label: "", color: if e.ok { Success } else { Danger }, size: 12)
@@ -7908,6 +8292,11 @@ pub struct Pilot implements ui.Component {
                             if s.doing.len > 0 && (s.entries.len == 0 || s.entries[s.entries.len - 1].said != s.doing) {
                                 Row(justify: End) {
                                     Text(s.doing.copy(), color: Hex(ink), padding_x: 12, padding_y: 7, radius: 14, background: Primary, max_width: bubble)
+                                }
+                            }
+                            for x in s.added {
+                                if x.state != "waiting" {
+                                    sub_added(x, ink, bubble, true)
                                 }
                             }
                             for k, st in s.steps {
@@ -7961,6 +8350,11 @@ pub struct Pilot implements ui.Component {
                                 }
                                     .transition(Fade)
                             }
+                            for x in s.added {
+                                if x.state == "waiting" {
+                                    sub_added(x, ink, bubble, true)
+                                }
+                            }
                         }
                     }
                 }
@@ -7969,7 +8363,7 @@ pub struct Pilot implements ui.Component {
                 Row(grow: 1, gap: 4, padding_x: 10, padding_y: 5, align: Center, radius: 18, background: Elevated, border: Border) {
                     TextField(self.sub_draft, on_change: (mut me, t) => me.sub_draft = t, label: "Message {s.name}", placeholder: "Message this subagent", bordered: false, on_submit: (mut me) => me.sub_write(id), grow: 1, width: 0, key: 442)
                     // The button sends when Return does: whenever there is something written.
-                    // What is sent to one at work is kept for when it is done with its command.
+                    // What is sent to one at work joins its task at the next step.
                     if self.sub_draft.trim().len > 0 {
                         Pressable(on_click: (mut me) => me.sub_write(id), width: 26, height: 26, radius: 13, background: Accent, key: 443) {
                             Row(grow: 1, justify: Center, align: Center) {
@@ -8000,44 +8394,44 @@ pub struct Pilot implements ui.Component {
                 // A scroll of its own for each section, so a page opens at its top, not where
                 // the page before it was scrolled to.
                 Scroll(grow: 1, key: 8100 + section_index(self.section)) {
-                  // In the middle of what the window leaves, as the chat's column is, and as
-                  // wide as it: in a wide window it was a narrow column against the list, with
-                  // the rest of the window empty.
-                  Row(justify: Center) {
-                    Column(padding_x: 32, padding_y: 26, gap: 22, max_width: COLUMN + 64, width: 0, grow: 1) {
-                        if self.section == "model" {
-                            self.settings_model()
-                        } else if self.section == "providers" {
-                            self.settings_providers()
-                        } else if self.section == "voice" {
-                            self.settings_voice()
-                        } else if self.section == "models" {
-                            self.settings_models()
-                        } else if self.section == "asking" {
-                            self.settings_asking()
-                        } else if self.section == "memory" {
-                            self.settings_memory()
-                        } else if self.section == "apps" {
-                            self.settings_apps()
-                        } else if self.section == "permissions" {
-                            self.settings_permissions()
-                        } else if self.section == "connectors" {
-                            self.settings_connectors()
-                        } else if self.section == "web" {
-                            self.settings_web()
-                        } else if self.section == "skills" {
-                            self.settings_skills()
-                        } else if self.section == "instructions" {
-                            self.settings_instructions()
-                        } else if self.section == "automation" {
-                            self.settings_automation()
-                        } else if self.section == "remote" {
-                            self.settings_remote()
-                        } else {
-                            self.settings_general()
+                    // In the middle of what the window leaves, as the chat's column is, and as
+                    // wide as it: in a wide window it was a narrow column against the list, with
+                    // the rest of the window empty.
+                    Row(justify: Center) {
+                        Column(padding_x: 32, padding_y: 26, gap: 22, max_width: COLUMN + 64, width: 0, grow: 1) {
+                            if self.section == "model" {
+                                self.settings_model()
+                            } else if self.section == "providers" {
+                                self.settings_providers()
+                            } else if self.section == "voice" {
+                                self.settings_voice()
+                            } else if self.section == "models" {
+                                self.settings_models()
+                            } else if self.section == "asking" {
+                                self.settings_asking()
+                            } else if self.section == "memory" {
+                                self.settings_memory()
+                            } else if self.section == "apps" {
+                                self.settings_apps()
+                            } else if self.section == "permissions" {
+                                self.settings_permissions()
+                            } else if self.section == "connectors" {
+                                self.settings_connectors()
+                            } else if self.section == "web" {
+                                self.settings_web()
+                            } else if self.section == "skills" {
+                                self.settings_skills()
+                            } else if self.section == "instructions" {
+                                self.settings_instructions()
+                            } else if self.section == "automation" {
+                                self.settings_automation()
+                            } else if self.section == "remote" {
+                                self.settings_remote()
+                            } else {
+                                self.settings_general()
+                            }
                         }
                     }
-                  }
                 }
             }
         }
@@ -10309,6 +10703,8 @@ pub struct Pilot implements ui.Component {
         self.running_in = if j.channel.len > 0 { j.channel.copy() } else { self.conversation.copy() }
         self.phase = if j.listen { Listening } else { Thinking }
         self.thought = String.new()
+        // Written to from now on, before the worker has picked it up.
+        self.mail.open()
         self.jobs.send(j)
         self.sync_bar()
     }
@@ -10323,6 +10719,7 @@ pub struct Pilot implements ui.Component {
         self.result = String.new()
         self.asking = String.new()
         self.timing = String.new()
+        self.added.clear()
     }
 
     pub fn answer(mut self, yes: bool) {
@@ -10570,6 +10967,11 @@ pub struct Pilot implements ui.Component {
                 }
             }
             "heard" => {
+                if n.items.len > 1 && n.items[1] == "next" {
+                    // What was sent as the last command ended: this one is that.
+                    self.clear_command()
+                    self.live_reply = None
+                }
                 self.hearing = false
                 self.heard = n.text
                 // The channel the worker does it in: you may have gone to another since.
@@ -10584,6 +10986,31 @@ pub struct Pilot implements ui.Component {
                     self.panel = true
                     self.panel_view = "task".copy()
                     self.panel_live = true
+                }
+            }
+            // Said over Pilot on a call: for the command, as a message is.
+            "sent" => {
+                const id = i64.parse(if n.items.len > 0 { n.items[0].copy() } else { String.new() }) ?? self.sent_id()
+                self.added.push(history.Added { at_ms: id, text: n.text, spoken: true, state: "waiting".copy() })
+            }
+            "sent_read" => self.were_read(n.items, n.text)
+            // The question was answered with a message: the task reads that, and asks again if
+            // the step still stands.
+            "withdrawn" => {
+                self.asking = String.new()
+                self.ask_rule = String.new()
+                self.phase = Working
+                self.finish_step(Missed)
+            }
+            // Stopped before they were read: what was written here is back in the box.
+            "sent_unread" => {
+                for i in 0..self.added.len {
+                    if self.added[i].state == "waiting" {
+                        self.added[i].state = "unread".copy()
+                    }
+                }
+                if n.text.len > 0 {
+                    self.put_back(n.text)
                 }
             }
             "said" => {
@@ -11502,6 +11929,8 @@ pub struct Pilot implements ui.Component {
             return
         }
         self.stopper.store(true)
+        // A model slow to write its next word isn't waited for.
+        self.mail.hang_up()
         if self.asking.len > 0 {
             self.answers.send(Answer { n: self.ask_n, yes: false })
         }
@@ -11916,7 +12345,7 @@ pub struct Pilot implements ui.Component {
         for st in self.steps {
             steps.push(phone.Step { text: st.text.copy(), mark: match st.mark { Doing => "doing", Did => "did", Missed => "missed" }, output: st.output.copy() })
         }
-        const live = phone.Live { phase: phase_label(self.phase), busy: self.busy(), chat: if self.running_in.len > 0 { self.running_in.copy() } else { self.conversation.copy() }, said: self.heard.copy(), thought: self.thought.copy(), looking: self.looking.copy(), steps: steps, reply: self.reply.copy(), result: self.result.copy(), ok: self.phase != Failed, asking: self.asking.copy(), ask_n: self.ask_n, shots: self.live_pics.len }
+        const live = phone.Live { phase: phase_label(self.phase), busy: self.busy(), chat: if self.running_in.len > 0 { self.running_in.copy() } else { self.conversation.copy() }, said: self.heard.copy(), thought: self.thought.copy(), looking: self.looking.copy(), steps: steps, reply: self.reply.copy(), result: self.result.copy(), ok: self.phase != Failed, asking: self.asking.copy(), ask_n: self.ask_n, shots: self.live_pics.len, added: history.added_json(self.added) }
         var news = self.told_phones.lock().put("live", live.to_json())
         var chats: List<json.Value> = []
         for c in self.chats {
@@ -12031,6 +12460,12 @@ pub struct Pilot implements ui.Component {
                 }
                 if !self.has_chat(chat) {
                     return error("“{chat}” is no longer there.")
+                }
+                if self.stoppable() && self.phase != Listening && chat == self.running_in && v.get("at").as_int() == None {
+                    // For the command it runs in this chat, as from the message box.
+                    const quoted = v.get("reply")
+                    self.steer(Update { id: self.sent_id(), text: if text.len > 0 { text } else { "Look at {if files.len == 1 { "this" } else { "these" }}.".copy() }, files: files, reply: if quoted.get("at").as_int() != None { history.quote_from(quoted) } else { None }, to: if self.asking.len > 0 && v.get("ask").as_int() == Some(self.ask_n) { self.ask_n } else { 0 }, away: true, asks: !self.auto_unattended })
+                    return "null"
                 }
                 if self.busy() {
                     return error("Pilot is still working. Stop it first, or wait.")
@@ -12293,6 +12728,7 @@ pub struct Pilot implements ui.Component {
         self.running_in = j.channel.copy()
         self.phase = Thinking
         self.thought = String.new()
+        self.mail.open()
         self.jobs.send(j)
         self.sync_bar()
     }
@@ -12320,7 +12756,13 @@ pub struct Pilot implements ui.Component {
     /// Keeps what a restart brings back: the chat, what is typed and attached, and the
     /// command being run.
     fn keep_session(self) {
-        const running = if self.busy() && !self.in_call { self.heard.copy() } else { String.new() }
+        var running = if self.busy() && !self.in_call { self.heard.copy() } else { String.new() }
+        if running.len > 0 {
+            // With what it was told since, or it would start over without that.
+            for x in self.added {
+                running.push("\n{x.text}")
+            }
+        }
         const now = session.Session { chat: self.conversation.copy(), draft: self.draft.copy(), files: self.files.copy(), running: running, running_ms: history.now() }
         self.side.send(Job { action: "session", text: now.to_json() })
     }
@@ -13642,8 +14084,8 @@ pub fn bar_of(p: Pilot): overlay.Mark {
                 overlay.Mark.Bar("listening", if p.in_call { "Listening. Just talk." } else { "Listening…" }, if p.in_call { "Say “that's all” or press {key} to end" } else { "" })
             }
         }
-        Thinking => overlay.Mark.Bar("thinking", "“{head(p.heard, 90)}”", if p.looking.len > 0 { head(p.looking, 120) } else { "Thinking" })
-        Working => overlay.Mark.Bar("working", "“{head(p.heard, 90)}”", if p.steps.len > 0 { head(p.steps[p.steps.len - 1].text, 120) } else { "Working" })
+        Thinking => overlay.Mark.Bar("thinking", "“{head(p.heard, 90)}”", if p.unread_yet() { "Got your message".copy() } else if p.looking.len > 0 { head(p.looking, 120) } else { "Thinking" })
+        Working => overlay.Mark.Bar("working", "“{head(p.heard, 90)}”", if p.unread_yet() { "Got your message".copy() } else if p.steps.len > 0 { head(p.steps[p.steps.len - 1].text, 120) } else { "Working" })
         Asking => overlay.Mark.Bar("asking", head(p.asking, 110), if p.out_loud { "Say yes or no, or press ↩ or ⎋" } else { "↩ is yes, ⎋ is no" })
         Finished => overlay.Mark.Bar("done", head(if p.reply.len > 0 { plain_words(p.reply) } else { "Done.".copy() }, 120), if p.in_call { "Listening for what's next" } else { head(p.timing, 120) })
         Failed => overlay.Mark.Bar("failed", head(plain_words(p.result), 120), if p.in_call { "Listening for what's next" } else { "" })
@@ -13811,6 +14253,8 @@ pub struct Crew {
     pub shots: Channel<String> = Channel<String>.new()
     /// The chat's Stop.
     pub stop: Atomic<bool> = Atomic.new(false)
+    /// What is sent to the command being run, while it runs.
+    pub mail: steer.Mail = steer.Mail {}
     /// How replies are spoken (`SPEAK_…`), as the window sets it; and a word from the window to
     /// stop speaking a reply to the chat at once, when voice in the chat is turned off.
     pub speak_mode: Atomic<i64> = Atomic.new(SPEAK_ALWAYS)
@@ -14537,8 +14981,9 @@ fn see_screen(on: bool, log_file: str) {
 
 /// Has an agent use the model of `s` for its plans and Auto's checks: a channel's own.
 @blocking
-fn plan_with(mut a: agent.Agent, s: setup.Settings, turns: Turns) {
+fn plan_with(mut a: agent.Agent, s: setup.Settings, turns: Turns, mail: steer.Mail) {
     a.brain = Box.new(subagents.Lane { inner: s.brain(), turns: turns.copy() })
+    a.brain.listen(mail)
     a.checker.clear()
     a.checker.push(checker_of(s))
 }
@@ -14561,11 +15006,12 @@ fn checker_of(s: setup.Settings): Box<any agent.Brain> {
 /// again), it planned with the app's while the chat window showed the channel's.
 @blocking
 fn pilot_agent(s: setup.Settings, own person: Bridge, turns: Turns, lent: Channel<bool>, model: str): agent.Agent {
+    const mail = person.mail.copy()
     var a = setup.agent(s, false, Box.new(person))
     // A step that clicks or types in an app lends it the floating chat's keys, which come back
     // to the chat when the step is done (`Pilot.keys_back`).
     a.desktop = Box.new(subagents.Steady { inner: Box.new(Mac { lend_keys: Some(lent) }), turns: turns.copy() })
-    plan_with(mut a, s.with_model(model), turns)
+    plan_with(mut a, s.with_model(model), turns, mail)
     // The connectors (MCP servers) and skills: here, so that an agent made again (a setting
     // changed, the voice started again) has them too; it had none until Pilot restarted.
     a.tools = Box.new(connectors.Hub {})
@@ -14648,6 +15094,8 @@ fn subagents_note(b: Board): Note {
 /// A subagent's thread, and how to reach it.
 struct Run {
     id: i64
+    /// What you write to it while it works, which joins its task; `inbox` starts one.
+    mail: steer.Mail
     inbox: Channel<String>
     answers: Channel<Answer>
     stop: Atomic<bool>
@@ -14677,7 +15125,14 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                     var found = false
                     for r in runs {
                         if r.id == ev.id {
-                            r.inbox.send(ev.text.copy())
+                            // At work: a message for its task, read at its next step. Else its
+                            // next command.
+                            const u = Update { id: history.now(), text: ev.text.copy(), to: ev.n }
+                            if r.mail.put(u) {
+                                _ = board.apply(SubEvent { id: ev.id, kind: "update", text: ev.text.copy(), n: u.id }, u.id)
+                            } else {
+                                r.inbox.send(ev.text.copy())
+                            }
                             found = true
                         }
                     }
@@ -14699,6 +15154,7 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                 for r in runs {
                     if r.id == ev.id {
                         r.stop.store(true)
+                        r.mail.hang_up()
                     }
                 }
             }
@@ -14757,20 +15213,24 @@ fn start_run(common: Mutex<Shared>, crew: Crew, sub: Sub, mut threads: List<Task
     const stop = Atomic.new(false)
     const c = crew.copy()
     const mine = sub.copy()
-    threads.push(spawn(() => run_sub(s.copy(), c.copy(), mine.copy(), inbox, answers, stop)))
-    return Run { id: sub.id, inbox: inbox, answers: answers, stop: stop }
+    const mail = steer.Mail {}
+    const its = mail.copy()
+    threads.push(spawn(() => run_sub(s.copy(), c.copy(), mine.copy(), inbox, its, answers, stop)))
+    return Run { id: sub.id, mail: mail, inbox: inbox, answers: answers, stop: stop }
 }
 
 /// A subagent's thread: its agent reads and acts through the screen's turns, and asks the model
 /// after Pilot.
 @blocking
-fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<String>, answers: Channel<Answer>, stop: Atomic<bool>) {
+fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<String>, mail: steer.Mail, answers: Channel<Answer>, stop: Atomic<bool>) {
     const said = Mutex.new(String.new())
-    var a = setup.agent(s, false, Box.new(subagents.Asker { id: sub.id, events: crew.board, answers: answers, stop: stop, said: said }))
+    const replies: Mutex<List<Update>> = Mutex.new([])
+    var a = setup.agent(s, false, Box.new(subagents.Asker { id: sub.id, events: crew.board, answers: answers, stop: stop, said: said, mail: mail.copy(), replies: replies }))
     a.desktop = Box.new(subagents.Steady { inner: Box.new(Mac {}), turns: crew.turns.copy(), id: sub.id, reads: sub.reads, events: crew.board, stop: stop })
     a.brain = Box.new(subagents.Lane { inner: s.brain(), turns: crew.turns.copy(), pilot: false })
+    a.brain.listen(mail)
     a.settings.use_macros = false
-    subagents.run(mut a, sub.copy(), inbox, crew.board, crew.turns.copy(), stop, said)
+    subagents.run(mut a, sub.copy(), inbox, mail, crew.board, crew.turns.copy(), stop, said, replies)
 }
 
 /// Takes the pictures the chat window's panel shows of what Pilot did: one of the front
@@ -14922,7 +15382,7 @@ pub fn run(s: setup.Settings): Result<void> {
     const idle_since = Atomic.new(0)
     const wanted = Channel<history.SummaryJob>.new()
     const summaries = Channel<history.SummaryJob>.new()
-    const crew = Crew { board: p.board, stop: p.stopper, speak_mode: p.speak_mode, hushes: p.hushes, voice_jobs: p.voice_jobs, watching: p.watching, side: p.side, noticing: p.noticing, lent: p.lent }
+    const crew = Crew { board: p.board, stop: p.stopper, mail: p.mail.copy(), speak_mode: p.speak_mode, hushes: p.hushes, voice_jobs: p.voice_jobs, watching: p.watching, side: p.side, noticing: p.noticing, lent: p.lent }
     const side = p.side
     const stopper = p.stopper
     const over = Atomic.new(false)
@@ -15096,7 +15556,7 @@ test "the bar says what Pilot is doing" {
     assert overlay.encode(bar_of(p)).starts_with("bar\tasking\tSend it?\t")
 }
 
-test "Stop is in the message box while Pilot works, on a call too; Return then keeps the message; and the top bar says the reply is written, and a failure" {
+test "Stop is in the message box while Pilot works, on a call too; Return then sends the message to it; and the top bar says the reply is written, and a failure" {
     var t = chat_tester()
     t.root.talk_here()
     _ = t.root.jobs.try_receive()
@@ -15114,11 +15574,13 @@ test "Stop is in the message box while Pilot works, on a call too; Return then k
     t.refresh()
     assert t.exists(label: "Stop Pilot")
     assert t.root.chat_state() == "Working · step 1"
-    // Return while it works sends nothing, keeps what is typed, and says so.
+    // Return while it works sends what is typed to the command, not a command of its own.
+    t.root.mail.open()
     t.root.draft = "and then close it".copy()
     t.root.chat_send()
-    assert t.root.draft == "and then close it" && t.root.jobs.try_receive() == None
-    assert t.root.toast.contains("still working")
+    assert t.root.draft == "" && t.root.jobs.try_receive() == None && t.root.toast == ""
+    const sent = t.root.mail.take()
+    assert sent.len == 1 && sent[0].text == "and then close it" && sent[0].to == 0
     t.root.got(Note { kind: "saying", text: "Notes is" })
     assert t.root.chat_state() == "Replying…"
     t.root.got(Note { kind: "ask", text: "Close it?" })
@@ -15599,6 +16061,15 @@ test "a subagent is started from the chat, shown in the panel, written to, and o
     assert t.root.panel_view == "sub" && t.root.panel_sub == 2
     t.expect_text("Waiting for its turn on the screen")
     // Writing to it, stopping it.
+    // What it was told while it worked shows with its task.
+    var told = sample_sub(2, "working")
+    told.added = [history.Added { at_ms: 11, text: "By month", before: "There are 40 receipts." }, history.Added { at_ms: 12, text: "Skip the taxis", state: "waiting" }]
+    t.root.got(subs_note([sample_sub(1, "working"), told]))
+    t.refresh()
+    t.settle()
+    for words in ["There are 40 receipts.", "By month", "Read", "Skip the taxis", "Delivered · read at its next step"] {
+        t.expect_text(words)
+    }
     t.root.sub_draft = "Only this year's".copy()
     t.root.sub_write(2)
     assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { id: 2, kind: "message", text: "Only this year's", ok: true }
@@ -16424,7 +16895,7 @@ test "channels are made with a name and a colour, renamed, archived, restored an
     t.refresh()
     t.expect_text("Edit “Taxes”")
     t.root.channel_name = "Taxes 2025".copy()
-    t.click(label: "Blue") 
+    t.click(label: "Blue")
     // While its colour is chosen the window shows it, so Save is the colour of the preview.
     assert t.root.channel_hex() == "#2f6fdb"
     t.click(text: "Save")
@@ -18204,6 +18675,155 @@ test "in the floating chat a message is replied to and the channel changed by tw
     assert asks.root.asking == "Send the reply to ana@example.com?" && asks.root.answers.try_receive() == None
 }
 
+/// Pilot at a command in the chat window or the floating chat, a step done.
+fn working_tester(floating: bool): ui.Tester<Pilot> {
+    var t = if floating { float_tester() } else { chat_tester() }
+    t.root.start(Job { text: "Make a folder for each invoice from December" })
+    t.root.got(Note { kind: "heard", text: "Make a folder for each invoice from December", items: [t.root.conversation.copy(), "".copy()] })
+    t.root.got(Note { kind: "note", text: "step: Read the December invoices" })
+    t.root.got(Note { kind: "note", text: "step: Make the folder “Harbor Studio”" })
+    t.root.panel = false
+    t.refresh()
+    t.settle()
+    while t.root.jobs.try_receive() != None {}
+    return t
+}
+
+test "a message typed while Pilot works goes to the command, is shown as delivered and then read, and Stop keeps its place" {
+    for floating in [true, false] {
+        var t = working_tester(floating)
+        const stop_at = t.frame_of(label: "Stop Pilot")
+        t.type_text(label: "Message Pilot", text: "only the paid ones")
+        t.settle()
+        // Send comes beside Stop, which stays under the pointer that means to stop.
+        assert t.exists(label: "Send") && t.frame_of(label: "Stop Pilot").x == stop_at.x
+        t.press("enter")
+        t.settle()
+        assert t.root.draft == "" && t.root.jobs.try_receive() == None && t.exists(label: "Stop Pilot") && !t.exists(label: "Send")
+        t.expect_text("only the paid ones")
+        t.expect_text("Delivered · Pilot reads it next")
+        assert overlay.encode(bar_of(t.root)).contains("Got your message")
+        // The box still has the keys: the next message is typed straight away.
+        t.type_text(label: "Message Pilot", text: "and call it 2026")
+        t.press("enter")
+        const sent = t.root.mail.take()
+        assert sent.len == 2 && sent[0].text == "only the paid ones" && sent[1].text == "and call it 2026" && sent[0].id < sent[1].id
+        // Read, after Pilot had said something: that comes before them, and the rest after.
+        t.root.got(Note { kind: "saying", text: "There are nine invoices." })
+        t.root.got(Note { kind: "sent_read", text: "There are nine invoices.", items: ["{sent[0].id}", "{sent[1].id}"] })
+        t.refresh()
+        t.settle()
+        t.expect_text("Read")
+        assert !t.exists(text: "Delivered · Pilot reads it next") && t.root.reply == "" && t.root.added[0].before == "There are nine invoices." && t.root.added[1].before == ""
+        t.expect_text("There are nine invoices.")
+        // The next command starts with none of them.
+        t.root.got(Note { kind: "done", text: "Made four folders." })
+        t.root.start(Job { text: "What's the date?" })
+        assert t.root.added.len == 0
+    }
+}
+
+test "with a question up, Return with words sends them and answers nothing; the empty box still answers yes" {
+    for floating in [true, false] {
+        var t = working_tester(floating)
+        t.root.got(Note { kind: "ask", text: "Send the email to Dana?", n: 7 })
+        t.refresh()
+        t.settle()
+        t.expect_text("↩ Do it   Esc Don't")
+        t.type_text(label: "Message Pilot", text: "to Ben instead")
+        t.settle()
+        t.expect_text("↩ Send your message   Esc Don't")
+        t.press("enter")
+        assert t.root.answers.try_receive() == None
+        const sent = t.root.mail.take()
+        assert sent.len == 1 && sent[0].text == "to Ben instead" && sent[0].to == 7
+        // The worker takes the question back: it isn't answered, and nothing asks any more.
+        t.root.got(Note { kind: "withdrawn" })
+        t.refresh()
+        assert !t.root.asks_here() && !t.exists(text: "Do it") && t.root.phase == Working
+        t.root.got(Note { kind: "ask", text: "Send the email to Ben?", n: 8 })
+        t.refresh()
+        t.settle()
+        t.press("enter")
+        assert t.root.answers.try_receive()?.yes == Some(true)
+    }
+}
+
+test "a message as the command ends is the next command; one never read before Stop goes back to the box" {
+    var t = working_tester(false)
+    // The command ended a moment ago, and the window doesn't know yet.
+    _ = t.root.mail.close()
+    t.root.draft = "and one for January".copy()
+    t.root.chat_send()
+    const next = t.root.jobs.try_receive() ?? Job {}
+    assert next.text == "and one for January" && next.follows && next.chat && t.root.added[0].state == "next"
+    t.root.got(Note { kind: "done", text: "Made four folders." })
+    t.root.got(Note { kind: "heard", text: "and one for January", items: [t.root.conversation.copy(), "next".copy()] })
+    assert t.root.heard == "and one for January" && t.root.added.len == 0 && t.root.steps.len == 0 && t.root.busy()
+    // Stopped with one unread, and more typed since.
+    t.root.mail.open()
+    t.root.draft = "in Documents".copy()
+    t.root.chat_send()
+    t.root.draft = "please".copy()
+    t.root.stop()
+    assert t.root.stopper.load()
+    t.root.got(Note { kind: "sent_unread", text: "in Documents" })
+    assert t.root.draft == "in Documents\nplease" && t.root.added[0].state == "unread"
+    // From another channel nothing typed goes to it: it stays in the box, and says where Pilot is.
+    var other = asked_tester(false)
+    other.root.use_conversation("Trip to Lisbon")
+    other.root.draft = "hello".copy()
+    other.root.chat_send()
+    assert other.root.draft == "hello" && other.root.toast.contains("Invoices for December") && other.root.mail.take().len == 0
+}
+
+test "a finished turn keeps what was sent to it, in its place" {
+    var t = chat_tester()
+    const at = history.now()
+    var e = history.Entry { at_ms: at, said: "Make a folder for each invoice".copy(), answer: "Made four folders.".copy() }
+    e.added = [history.Added { at_ms: at + 1, text: "only the paid ones", before: "There are nine invoices." }, history.Added { at_ms: at + 2, text: "in Documents", state: "unread" }]
+    t.root.got(Note { kind: "history", text: t.root.conversation.copy(), items: [e.to_json().to_json()] })
+    t.refresh()
+    t.settle()
+    for words in ["There are nine invoices.", "only the paid ones", "in Documents", "Not read: Pilot was stopped first", "Made four folders."] {
+        t.expect_text(words)
+    }
+    assert history.as_markdown("Main", t.root.messages, 0).contains("**You** (while Pilot worked)\n\nonly the paid ones")
+}
+
+test "pictures of a message sent while Pilot works, when asked for" {
+    const dir = os.env("PILOT_SHOTS") ?? return
+    for floating in [true, false] {
+        const where = if floating { "float" } else { "window" }
+        var t = working_tester(floating)
+        t.root.draft = "Only the paid ones".copy()
+        t.refresh()
+        t.settle()
+        shot(mut t, dir, "steer-typing-{where}")
+        t.root.chat_send()
+        t.refresh()
+        t.settle()
+        shot(mut t, dir, "steer-delivered-{where}")
+        const id = t.root.added[0].at_ms
+        t.root.got(Note { kind: "sent_read", text: "There are nine invoices in December, from four clients.", items: ["{id}"] })
+        t.root.got(Note { kind: "note", text: "step: Make the folder “Northwind”" })
+        t.refresh()
+        t.settle()
+        shot(mut t, dir, "steer-read-{where}")
+        t.set_appearance(true)
+        t.settle()
+        shot(mut t, dir, "steer-read-{where}-dark")
+        t.root.got(Note { kind: "ask", text: "I'm about to send the email to Dana. Should I?", n: 3 })
+        t.root.draft = "To Ben instead".copy()
+        t.refresh()
+        t.settle()
+        shot(mut t, dir, "steer-asking-{where}-dark")
+        t.set_appearance(false)
+        t.settle()
+        shot(mut t, dir, "steer-asking-{where}")
+    }
+}
+
 /// A question asked in "Invoices for December", in the floating chat or the chat window.
 fn asked_tester(floating: bool): ui.Tester<Pilot> {
     var t = if floating { float_tester() } else { chat_tester() }
@@ -18681,8 +19301,25 @@ test "what a phone asks is done here as if by hand, in the chat it names, and wh
     const j = t.root.jobs.try_receive() ?? Job {}
     assert j.text == "check the build" && j.channel == other && j.away && j.unattended && j.quiet && !j.chat
     assert t.root.busy()
-    // One command at a time; and Stop.
+    // One command at a time: more sent to its chat is for it, and to another chat isn't taken.
+    assert t.root.phone_act(o).is_ok() && t.root.jobs.try_receive() == None
+    const told_it = t.root.mail.take()
+    assert told_it.len == 1 && told_it[0].text == "check the build" && told_it[0].away && told_it[0].asks && told_it[0].to == 0
+    assert t.root.added.len == 1 && t.root.added[0].state == "waiting"
+    t.root.publish()
+    assert (t.root.told_phones.lock().newer("", 0) ?? "").contains("\"added\":[\{\"at\":")
+    // "Yes" written under a question names it, as a press does; Auto that is for phones stays on.
+    t.root.got(Note { kind: "ask", text: "Send it?", n: 4 })
+    t.root.auto_unattended = true
+    o.set("ask", json.int(4))
+    o.set("text", json.text("yes"))
+    assert t.root.phone_act(o).is_ok()
+    const reply = t.root.mail.take()
+    assert reply.len == 1 && reply[0].to == 4 && !reply[0].asks
+    // An older message can't be sent again meanwhile, nor anything to another chat; and Stop.
+    o.set("at", json.int(5))
     assert t.root.phone_act(o).is_error()
+    assert t.root.phone_act(say("\{\"kind\":\"send\",\"text\":\"hi\"\}")).is_error()
     assert t.root.phone_act(say("\{\"kind\":\"stop\"\}")).is_ok() && t.root.stopper.load()
     // Files alone are a message too; their paths come from the thread that took them.
     var u = chat_tester()
@@ -18751,6 +19388,49 @@ test "an answer to an earlier question is not taken for this one" {
         return 0
     })
     assert b.confirm("Send it now?") && second.wait() > 1000000
+}
+
+/// Writes `words` under the next question, as the message box does.
+@blocking
+fn writes_back(words: str, events: Channel<Note>, mail: steer.Mail) {
+    while const n = events.receive_blocking() {
+        if n.kind == "ask" {
+            _ = mail.put(Update { id: 5, text: words.copy(), to: n.n })
+            return
+        }
+    }
+}
+
+test "on a call, what is said over Pilot goes to its task; stop stops it, and another app's sound does neither" {
+    const events = Channel<Note>.new()
+    var b = Bridge { voice: Voice {}, events: events, answers: Channel<Answer>.new(), spoken: Atomic.new(true), mode: Atomic.new(SPEAK_NEVER) }
+    b.mail.open()
+    assert b.said_over(speech.Heard { kind: "final", text: "only the paid ones", voice: 0.8, known: true }) == None
+    const shown = events.try_receive() ?? Note { kind: "" }
+    const sent = b.updates()
+    assert shown.kind == "sent" && shown.text == "only the paid ones" && sent.len == 1 && shown.items == ["{sent[0].id}"]
+    assert sent[0].spoken && sent[0].sure
+    // A voice that only partly matches yours: taken, and marked, so that steps ask from then on.
+    assert b.said_over(speech.Heard { kind: "final", text: "send it to Ben", voice: END_CALL_VOICE - 0.01, known: true }) == None
+    assert !b.updates()[0].sure
+    assert b.said_over(speech.Heard { kind: "final", text: "Stop.", voice: 0.8, known: true }) != None && !b.mail.waits()
+    assert b.said_over(speech.Heard { kind: "final", text: "and that's the news", playing: ["Safari"] }) == None && !b.mail.waits()
+    // The task has just ended: it is the next turn, as anything said on a call is.
+    _ = b.mail.close()
+    assert b.said_over(speech.Heard { kind: "final", text: "and call it 2026", voice: 0.8, known: true }) == Some("and call it 2026")
+    // Written under a question: yes answers it; anything else takes it back unanswered.
+    b.mail.open()
+    const its = b.mail.copy()
+    b.spoken.store(false)
+    const yes = spawn(() => writes_back("yes", events, its.copy()))
+    assert b.confirm("Send the email to Ana?")
+    yes.wait()
+    assert !b.mail.waits() && b.replies.lock().len == 1
+    const again = b.mail.copy()
+    const other = spawn(() => writes_back("to Ben instead", events, again.copy()))
+    assert !b.confirm("Send the email to Ana?")
+    other.wait()
+    assert b.mail.waits() && b.replies.lock().len == 1
 }
 
 test "a phone that watches the screen shows in the menu bar and over the chat, and can be stopped" {
