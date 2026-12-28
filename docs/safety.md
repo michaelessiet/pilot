@@ -119,7 +119,7 @@ A research ([docs/features.md](features.md#research-in-the-background)) reads we
 What it may do there is decided by `pilot/browser.uni`, not by the model, and the same in Ask and Auto:
 
 - **Allowed:** opening pages, following links, typing in a search box and sending it, choosing from a menu that
-  sorts or filters, ticking a filter, tabs, "Show more", closing a banner and refusing cookies.
+  sorts or filters, ticking a filter, sending a price range, tabs, "Show more", closing a banner and refusing cookies.
 - **Refused:** a button or link that says it buys, orders, books, pays, subscribes, posts, sends, deletes, signs
   up, signs in, agrees or accepts, in ten languages; every button that sends a form other than a search; typing in any
   field that asks who you are, or for a password, a card or a code; a download (tests: *what a research may press*,
