@@ -1,18 +1,24 @@
-/* Pilot's live picture of the screen, the native part: the main display streamed through
-   ScreenCaptureKit, small (the system scales it), a few frames a second, and only when it
-   changes, as ScreenCaptureKit sends a frame only then. Each frame is compared with the one
-   before in tiles of 32 pixels, so Pilot knows where the screen changed (`ps_stream_changed`)
-   and when it was last still (`ps_stream_quiet_ms`), and can take any part of the latest frame
-   at once (`ps_stream_picture`) rather than ask for a screenshot. Pilot's own windows are left
-   out of it.
+/* Pilot's pictures of the screen, the native part: the main display through ScreenCaptureKit,
+   small (the system scales it), one picture at a time and only when one is asked for. Pictures
+   are compared in tiles of 32 pixels, so Pilot knows where the screen changed since the one it
+   keeps (`ps_stream_mark`, `ps_stream_changed`), and any part of the latest is at hand
+   (`ps_stream_picture`). Pilot's own windows are left out of them.
+
+   It was a stream, five frames a second for as long as Pilot ran. A stream that leaves any
+   window out holds the whole display at 60 Hz, other apps too, on a display that draws 120
+   (measured on macOS 27); one that leaves none out doesn't, but has Pilot's own windows in it.
+   So nothing runs between pictures now.
 
    It never asks for the permission to record the screen: without it, `ps_stream_start` says
-   no and nothing runs. Written without ARC, as the rest of the native part has no flags. */
+   no and no picture is taken. Written without ARC, as the rest of the native part has no
+   flags. */
 
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#include <libproc.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -21,25 +27,39 @@
 #include <unistd.h>
 
 #define TILE 32
+/* The most processes of Pilot's own looked for on the screen: itself and its overlays. */
+#define OURS 8
+/* A picture that hasn't come after this long, in ms, isn't waited for any more. */
+#define LOST_MS 3000
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static SCStream *stream;
-static id sink;
-static dispatch_queue_t frames_queue;
-/* 0 off, 1 starting, 2 streaming. */
-static volatile int state;
-/* The latest frame, BGRA, `fw` by `fh` pixels, of a display `dw` by `dh` points. */
-static uint8_t *latest;
-static int fw, fh;
+static pthread_cond_t came = PTHREAD_COND_INITIALIZER;
+static dispatch_queue_t work;
+/* Whether pictures may be taken, and how wide. */
+static volatile int on;
+static int wide;
+/* The latest picture, BGRA, `fw` by `fh` pixels, of a display `dw` by `dh` points; when it was
+   asked for; and the one changes are counted from, of the same size, when there is one. */
+static uint8_t *latest, *kept;
+static int fw, fh, kw, kh;
 static double dw, dh;
-/* Frames that changed something, and when the last one came. */
-static int64_t changed_frames;
-static double changed_at;
-/* The tiles changed since `ps_stream_mark`: the box around them; x1 < 0 for none. */
-static int dx0, dy0, dx1 = -1, dy1 = -1;
-/* What comparing the frames cost, in all, for the mean. */
-static double compare_ms;
-static int64_t compared;
+static double latest_at;
+/* The picture being taken: its number, when it was asked for, 0 for none; and how many failed. */
+static int64_t taking, numbered, failures;
+static double taking_at;
+/* How long the pictures took, in all, for the mean. */
+static double took_ms;
+static int64_t taken;
+
+/* Only on `work`: the filter used last, its display, and whose windows it leaves out. */
+static SCContentFilter *filter;
+static CGDirectDisplayID filter_display;
+static CGRect filter_bounds;
+static pid_t out_pids[OURS];
+static int out_n;
+/* Pilot's windows on the screen (`ours_on_screen`) when ScreenCaptureKit didn't list one of its
+   processes however often it was asked: it isn't asked again while they are the same. */
+static uint64_t unlisted;
 
 static double now_ms(void) {
     struct timespec t;
@@ -47,248 +67,302 @@ static double now_ms(void) {
     return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
 }
 
-/* Compares the frame at `base` (rows `row` bytes apart) with the latest, tile by tile, every
-   other pixel of every other row, and makes it the latest. The number of tiles that changed;
-   every tile on the first frame. */
-static int take_frame(const uint8_t *base, size_t row, int w, int h) {
-    int first = 0;
-    if (w != fw || h != fh || !latest) {
-        free(latest);
-        latest = malloc((size_t)w * h * 4);
-        if (!latest) {
-            fw = fh = 0;
-            return 0;
-        }
-        fw = w;
-        fh = h;
-        first = 1;
+/* Whether a process is this one, or one that it started of the same program: the overlay, which
+   draws Pilot's marks and its bar. A program that a command started for the user isn't Pilot,
+   though Pilot started it. */
+static int is_ours(pid_t pid) {
+    pid_t me = getpid();
+    if (pid == me) return 1;
+    struct proc_bsdinfo info;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) != (int)sizeof info) return 0;
+    if (info.pbi_ppid != (uint32_t)me) return 0;
+    char its[PROC_PIDPATHINFO_MAXSIZE], mine[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(pid, its, sizeof its) <= 0 || proc_pidpath(me, mine, sizeof mine) <= 0) return 0;
+    return !strcmp(its, mine);
+}
+
+static int among(pid_t pid, const pid_t *pids, int n) {
+    for (int i = 0; i < n; i++) {
+        if (pids[i] == pid) return 1;
     }
-    int tw = (w + TILE - 1) / TILE, th = (h + TILE - 1) / TILE;
-    int count = 0;
-    for (int ty = 0; ty < th; ty++) {
-        for (int tx = 0; tx < tw; tx++) {
-            int differs = first;
+    return 0;
+}
+
+/* Pilot's processes that have a window on the screen now, into `pids`; how many. And which
+   windows those are, as one number, into `windows`. */
+static int ours_on_screen(pid_t *pids, uint64_t *windows) {
+    int n = 0, seen_n = 0;
+    pid_t seen[256];
+    *windows = 0;
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (!list) return 0;
+    for (NSDictionary *w in (NSArray *)list) {
+        pid_t pid = [w[(NSString *)kCGWindowOwnerPID] intValue];
+        if (!among(pid, seen, seen_n)) {
+            if (seen_n < 256) seen[seen_n++] = pid;
+            if (n < OURS && is_ours(pid)) pids[n++] = pid;
+        }
+        if (among(pid, pids, n)) *windows = *windows * 31 + [w[(NSString *)kCGWindowNumber] unsignedLongLongValue] + 1;
+    }
+    CFRelease(list);
+    return n;
+}
+
+/* Where picture `b` (`w` by `h`) differs from `a`, tile by tile, every other pixel of every
+   other row: the box of tiles into `box` (x0, y0, x1, y1), and 1; 0 when they are the same. */
+static int differ(const uint8_t *a, const uint8_t *b, int w, int h, int *box) {
+    int any = 0;
+    for (int ty = 0; ty * TILE < h; ty++) {
+        for (int tx = 0; tx * TILE < w; tx++) {
+            if (any && tx >= box[0] && tx <= box[2] && ty >= box[1] && ty <= box[3]) continue;
+            int differs = 0;
             for (int y = ty * TILE; y < (ty + 1) * TILE && y < h && !differs; y += 2) {
-                const uint8_t *a = base + (size_t)y * row;
-                const uint8_t *b = latest + (size_t)y * w * 4;
+                const uint8_t *p = a + (size_t)y * w * 4, *q = b + (size_t)y * w * 4;
                 for (int x = tx * TILE; x < (tx + 1) * TILE && x < w; x += 2) {
-                    int d = abs(a[x * 4] - b[x * 4]) + abs(a[x * 4 + 1] - b[x * 4 + 1]) + abs(a[x * 4 + 2] - b[x * 4 + 2]);
+                    int d = abs(p[x * 4] - q[x * 4]) + abs(p[x * 4 + 1] - q[x * 4 + 1]) + abs(p[x * 4 + 2] - q[x * 4 + 2]);
                     if (d > 24) {
                         differs = 1;
                         break;
                     }
                 }
             }
-            if (differs) {
-                count++;
-                if (dx1 < 0) {
-                    dx0 = dx1 = tx;
-                    dy0 = dy1 = ty;
-                } else {
-                    if (tx < dx0) dx0 = tx;
-                    if (tx > dx1) dx1 = tx;
-                    if (ty < dy0) dy0 = ty;
-                    if (ty > dy1) dy1 = ty;
-                }
+            if (!differs) continue;
+            if (!any) {
+                box[0] = box[2] = tx;
+                box[1] = box[3] = ty;
+                any = 1;
             }
+            if (tx < box[0]) box[0] = tx;
+            if (tx > box[2]) box[2] = tx;
+            if (ty < box[1]) box[1] = ty;
+            if (ty > box[3]) box[3] = ty;
         }
     }
-    for (int y = 0; y < h; y++) memcpy(latest + (size_t)y * w * 4, base + (size_t)y * row, (size_t)w * 4);
-    return count;
+    return any;
 }
 
-@interface PilotStreamSink : NSObject <SCStreamOutput, SCStreamDelegate>
-@end
-
-@implementation PilotStreamSink
-- (void)stream:(SCStream *)s didOutputSampleBuffer:(CMSampleBufferRef)buffer ofType:(SCStreamOutputType)type {
-    (void)s;
-    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(buffer)) return;
-    /* A frame that is only "nothing changed" has no picture. */
-    CFArrayRef infos = CMSampleBufferGetSampleAttachmentsArray(buffer, false);
-    if (!infos || CFArrayGetCount(infos) == 0) return;
-    NSDictionary *info = (NSDictionary *)CFArrayGetValueAtIndex(infos, 0);
-    NSNumber *status = info[SCStreamFrameInfoStatus];
-    if (!status || status.integerValue != SCFrameStatusComplete) return;
-    CVPixelBufferRef px = CMSampleBufferGetImageBuffer(buffer);
-    if (!px) return;
-    CVPixelBufferLockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
-    const uint8_t *base = CVPixelBufferGetBaseAddress(px);
-    double t0 = now_ms();
+/* Picture `n` is here (`px`), or isn't coming (NULL): whoever waits for it is told. */
+static void finished(int64_t n, CVPixelBufferRef px, double w_points, double h_points) {
+    uint8_t *copy = NULL;
+    int w = 0, h = 0;
+    if (px) {
+        CVPixelBufferLockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
+        const uint8_t *base = CVPixelBufferGetBaseAddress(px);
+        size_t row = CVPixelBufferGetBytesPerRow(px);
+        w = (int)CVPixelBufferGetWidth(px);
+        h = (int)CVPixelBufferGetHeight(px);
+        if (base && w > 0 && h > 0) copy = malloc((size_t)w * h * 4);
+        for (int y = 0; copy && y < h; y++) memcpy(copy + (size_t)y * w * 4, base + (size_t)y * row, (size_t)w * 4);
+        CVPixelBufferUnlockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
+    }
     pthread_mutex_lock(&lock);
-    int n = base ? take_frame(base, CVPixelBufferGetBytesPerRow(px), (int)CVPixelBufferGetWidth(px), (int)CVPixelBufferGetHeight(px)) : 0;
-    double t1 = now_ms();
-    compare_ms += t1 - t0;
-    compared++;
-    if (n > 0) {
-        changed_frames++;
-        changed_at = t1;
+    if (taking == n) {
+        taking = 0;
+        if (copy && on) {
+            free(latest);
+            latest = copy;
+            copy = NULL;
+            fw = w;
+            fh = h;
+            dw = w_points;
+            dh = h_points;
+            latest_at = taking_at;
+            took_ms += now_ms() - taking_at;
+            taken++;
+        } else {
+            failures++;
+        }
+        pthread_cond_broadcast(&came);
     }
     pthread_mutex_unlock(&lock);
-    CVPixelBufferUnlockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
+    free(copy);
 }
 
-- (void)stream:(SCStream *)s didStopWithError:(NSError *)error {
-    (void)s;
-    (void)error;
-    state = 0;
+/* Takes picture `n` with the filter there is. On `work`. */
+static void capture(int64_t n) {
+    SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+    double pw = filter_bounds.size.width, ph = filter_bounds.size.height;
+    int w = wide < pw ? wide : (int)pw;
+    config.width = w;
+    config.height = (size_t)(w * ph / pw);
+    config.showsCursor = NO;
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    [SCScreenshotManager captureSampleBufferWithFilter:filter configuration:config completionHandler:^(CMSampleBufferRef buffer, NSError *error) {
+        finished(n, !error && buffer ? CMSampleBufferGetImageBuffer(buffer) : NULL, pw, ph);
+    }];
+    [config release];
 }
-@end
 
-/* ScreenCaptureKit lists an app only once it has a window, and Pilot has none when it starts
-   (its chat opens later): the stream's filter then left nothing out, and the chat window came
-   into the pictures the model was given, in front of what it was asked about. So Pilot is
-   looked for again every two seconds, for a few minutes, and left out once it is there. */
-static void leave_out_pilot(CGDirectDisplayID display_id, int tries) {
-    if (tries >= 120) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if (!stream) return;
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content, NSError *error) {
-            SCStream *s = stream;
-            if (!s) return;
-            NSMutableArray *mine = [NSMutableArray array];
+/* Asks which displays and apps there are, and takes picture `n` with Pilot's own left out.
+   ScreenCaptureKit can be late to list an app whose window has just opened, so one that is on
+   the screen and not listed is asked for again, `tries` times. */
+static void filter_and_capture(int64_t n, int tries) {
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content, NSError *error) {
+        [content retain];
+        dispatch_async(work, ^{
             SCDisplay *display = nil;
-            for (SCRunningApplication *a in content.applications) {
-                if (a.processID == getpid()) [mine addObject:a];
-            }
             for (SCDisplay *d in content.displays) {
-                if (d.displayID == display_id) display = d;
+                if (!display || d.displayID == CGMainDisplayID()) display = d;
             }
-            if (error || !display || mine.count == 0) {
-                leave_out_pilot(display_id, tries + 1);
+            if (error || !display) {
+                [content release];
+                finished(n, NULL, 0, 0);
                 return;
             }
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:mine exceptingWindows:@[]];
-            [s updateContentFilter:filter completionHandler:^(NSError *e) {
-                (void)e;
-            }];
+            pid_t need[OURS];
+            uint64_t windows;
+            int need_n = ours_on_screen(need, &windows);
+            NSMutableArray *mine = [NSMutableArray array];
+            out_n = 0;
+            for (SCRunningApplication *a in content.applications) {
+                if (!is_ours(a.processID)) continue;
+                [mine addObject:a];
+                if (out_n < OURS) out_pids[out_n++] = a.processID;
+            }
+            int missing = 0;
+            for (int i = 0; i < need_n; i++) missing += !among(need[i], out_pids, out_n);
+            if (missing && tries > 0) {
+                [content release];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), work, ^{
+                    filter_and_capture(n, tries - 1);
+                });
+                return;
+            }
+            unlisted = missing ? windows : 0;
             [filter release];
-        }];
+            filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:mine exceptingWindows:@[]];
+            filter_display = display.displayID;
+            filter_bounds = CGDisplayBounds(filter_display);
+            [content release];
+            capture(n);
+        });
+    }];
+}
+
+/* Starts taking a picture. With the lock held. */
+static void begin(void) {
+    int64_t n = ++numbered;
+    taking = n;
+    taking_at = now_ms();
+    dispatch_async(work, ^{
+        /* The filter used last still serves while the display is the same and leaves out every
+           process of Pilot's that has a window now; a window that such a process opens later is
+           left out by itself. */
+        pid_t need[OURS];
+        uint64_t windows;
+        int need_n = ours_on_screen(need, &windows), all = 1;
+        for (int i = 0; i < need_n; i++) all &= among(need[i], out_pids, out_n);
+        int same = filter && filter_display == CGMainDisplayID() && CGRectEqualToRect(filter_bounds, CGDisplayBounds(filter_display));
+        if (same && (all || (unlisted && windows == unlisted))) capture(n);
+        else filter_and_capture(n, 3);
     });
 }
 
-/* Starts streaming the main display, `width` pixels wide at most `fps` frames a second: 1 when
-   it is starting or running, 0 when Pilot may not record the screen (it isn't asked). */
-int32_t ps_stream_start(int32_t width, int32_t fps) {
-    if (state != 0) return 1;
+/* From now on pictures can be taken, `width` pixels wide at most: 1, or 0 when Pilot may not
+   record the screen (it isn't asked). */
+int32_t ps_stream_start(int32_t width) {
+    if (on) return 1;
     if (!CGPreflightScreenCaptureAccess()) return 0;
-    state = 1;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content, NSError *error) {
-        if (error || !content) {
-            state = 0;
-            return;
-        }
-        SCDisplay *display = nil;
-        for (SCDisplay *d in content.displays) {
-            if (!display || d.displayID == CGMainDisplayID()) display = d;
-        }
-        if (!display) {
-            state = 0;
-            return;
-        }
-        /* Pilot's own windows (the chat, its orb, its marks) are left out: they change as it
-           works, and what is behind them is what the user means. */
-        NSMutableArray *mine = [NSMutableArray array];
-        for (SCRunningApplication *a in content.applications) {
-            if (a.processID == getpid()) [mine addObject:a];
-        }
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:mine exceptingWindows:@[]];
-        SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-        int w = width < display.width ? width : (int)display.width;
-        config.width = w;
-        config.height = (size_t)((double)w * display.height / display.width);
-        config.minimumFrameInterval = CMTimeMake(1, fps > 0 ? fps : 5);
-        config.queueDepth = 3;
-        config.showsCursor = NO;
-        config.pixelFormat = kCVPixelFormatType_32BGRA;
-        pthread_mutex_lock(&lock);
-        dw = display.width;
-        dh = display.height;
-        pthread_mutex_unlock(&lock);
-        if (!sink) sink = [[PilotStreamSink alloc] init];
-        if (!frames_queue) frames_queue = dispatch_queue_create("pilot.stream", DISPATCH_QUEUE_SERIAL);
-        stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:sink];
-        [filter release];
-        [config release];
-        NSError *added = nil;
-        if (![stream addStreamOutput:sink type:SCStreamOutputTypeScreen sampleHandlerQueue:frames_queue error:&added]) {
-            [stream release];
-            stream = nil;
-            state = 0;
-            return;
-        }
-        [stream startCaptureWithCompletionHandler:^(NSError *failed) {
-            state = failed ? 0 : 2;
-        }];
-        if (mine.count == 0) leave_out_pilot(display.displayID, 0);
-    }];
+    pthread_mutex_lock(&lock);
+    if (!work) work = dispatch_queue_create("pilot.pictures", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    wide = width;
+    on = 1;
+    pthread_mutex_unlock(&lock);
     return 1;
 }
 
-/* Stops streaming, and lets the frame go. */
+/* No more pictures, and the ones there are go. */
 void ps_stream_stop(void) {
-    SCStream *s = stream;
-    stream = nil;
-    state = 0;
-    if (s) {
-        [s stopCaptureWithCompletionHandler:^(NSError *e) {
-            (void)e;
-            [s release];
-        }];
-    }
     pthread_mutex_lock(&lock);
+    on = 0;
     free(latest);
-    latest = NULL;
-    fw = fh = 0;
-    dx1 = dy1 = -1;
+    free(kept);
+    latest = kept = NULL;
+    fw = fh = kw = kh = 0;
     pthread_mutex_unlock(&lock);
 }
 
-/* 2 when frames are coming, 1 while it starts, 0 when it isn't running. */
+/* Whether pictures can be taken. */
 int32_t ps_stream_state(void) {
-    return state;
+    return on;
 }
 
-/* How many frames have changed something since it started. */
-int64_t ps_stream_changes(void) {
-    return changed_frames;
-}
-
-/* How long ago the screen last changed, in ms; -1 before the first frame. */
-int64_t ps_stream_quiet_ms(void) {
+/* Asks for a picture and doesn't wait for it: it is there, or on its way, when it is needed. */
+void ps_stream_ready(void) {
     pthread_mutex_lock(&lock);
-    double at = changed_at;
+    if (on && (!taking || now_ms() - taking_at > LOST_MS)) begin();
     pthread_mutex_unlock(&lock);
-    return at > 0 ? (int64_t)(now_ms() - at) : -1;
 }
 
-/* Where the screen changed since the last `ps_stream_mark`, in points from the top left of the
-   main display, into `box` (x, y, width, height): 1, or 0 when nothing did. */
+/* Sees to it that the latest picture is of the screen at most `age` ms ago, waiting for one at
+   most `wait` ms: 1, or 0 when there is none. */
+int32_t ps_stream_take(int64_t age, int64_t wait) {
+    pthread_mutex_lock(&lock);
+    double start = now_ms();
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += wait / 1000;
+    until.tv_nsec += (wait % 1000) * 1000000;
+    if (until.tv_nsec >= 1000000000) {
+        until.tv_nsec -= 1000000000;
+        until.tv_sec++;
+    }
+    int64_t failed_before = failures;
+    int ok = 0;
+    while (on) {
+        ok = latest && latest_at >= start - age;
+        if (ok || failures != failed_before) break;
+        /* One asked for earlier than that is of no use, and is not waited for. */
+        if (!taking || taking_at < start - age) begin();
+        if (pthread_cond_timedwait(&came, &lock, &until) != 0) {
+            ok = latest && latest_at >= start - age;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
+/* Where the latest picture differs from the one kept by `ps_stream_mark`, in points from the
+   top left of the main display, into `box` (x, y, width, height): 1, or 0 when nowhere. With
+   none kept, or one of another size, all of it has changed. */
 int32_t ps_stream_changed(double *box) {
     pthread_mutex_lock(&lock);
-    int any = dx1 >= 0 && fw > 0;
-    if (any) {
-        double kx = dw / fw, ky = dh / fh;
-        box[0] = dx0 * TILE * kx;
-        box[1] = dy0 * TILE * ky;
-        box[2] = (dx1 + 1 - dx0) * TILE * kx;
-        box[3] = (dy1 + 1 - dy0) * TILE * ky;
+    int any = 0;
+    if (latest) {
+        int t[4] = {0, 0, (fw - 1) / TILE, (fh - 1) / TILE};
+        any = kept && kw == fw && kh == fh ? differ(kept, latest, fw, fh, t) : 1;
+        if (any) {
+            double kx = dw / fw, ky = dh / fh;
+            box[0] = t[0] * TILE * kx;
+            box[1] = t[1] * TILE * ky;
+            box[2] = (t[2] + 1 - t[0]) * TILE * kx;
+            box[3] = (t[3] + 1 - t[1]) * TILE * ky;
+        }
     }
     pthread_mutex_unlock(&lock);
     return any;
 }
 
-/* Forgets where the screen changed: what changes next is counted from here. */
+/* Keeps the latest picture: what changes is counted from it. */
 void ps_stream_mark(void) {
     pthread_mutex_lock(&lock);
-    dx1 = dy1 = -1;
+    if (latest) {
+        if (kw != fw || kh != fh || !kept) {
+            free(kept);
+            kept = malloc((size_t)fw * fh * 4);
+        }
+        kw = kept ? fw : 0;
+        kh = kept ? fh : 0;
+        if (kept) memcpy(kept, latest, (size_t)fw * fh * 4);
+    }
     pthread_mutex_unlock(&lock);
 }
 
-/* The part (x, y, width, height, in points) of the latest frame, at most `most` pixels wide,
+/* The part (x, y, width, height, in points) of the latest picture, at most `most` pixels wide,
    into `out` as RGBA (`cap` bytes); its size into `size` (also when it doesn't fit, so that
    asking with `cap` 0 tells how much room it needs). The bytes written, or 0 when there is no
-   frame, the part is off the screen, or it doesn't fit. */
+   picture, the part is off the screen, or it doesn't fit. */
 int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, uint8_t *out, int64_t cap, int32_t *size) {
     pthread_mutex_lock(&lock);
     int64_t written = 0;
@@ -334,13 +408,14 @@ int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, 
     return written;
 }
 
-/* The latest frame's size in pixels, and what comparing a frame costs on average, in
-   microseconds: for the log. */
-int64_t ps_stream_stats(int32_t *size) {
+/* The latest picture's size in pixels and how many were taken, into `out`; how long one takes
+   on average, in microseconds: for the log and `--picture-check`. */
+int64_t ps_stream_stats(int32_t *out) {
     pthread_mutex_lock(&lock);
-    size[0] = fw;
-    size[1] = fh;
-    int64_t us = compared > 0 ? (int64_t)(compare_ms * 1000 / compared) : 0;
+    out[0] = fw;
+    out[1] = fh;
+    out[2] = (int32_t)taken;
+    int64_t us = taken > 0 ? (int64_t)(took_ms * 1000 / taken) : 0;
     pthread_mutex_unlock(&lock);
     return us;
 }
