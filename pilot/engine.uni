@@ -87,6 +87,16 @@ pub interface Sound {
     /// Opens or closes the microphone.
     @blocking
     fn mic(mut self, on: bool): Result<void>
+    /// Loads model `id` (one of `MODELS`): what was worked around (`""` for nothing), or why it
+    /// can't be loaded.
+    @blocking
+    fn load(mut self, id: str): Result<String>
+    /// Unloads model `id`, giving its memory back to macOS.
+    @blocking
+    fn unload(mut self, id: str)
+    fn loaded(self, id: str): bool
+    /// How much memory Pilot takes now, in bytes.
+    fn footprint(self): i64
 }
 
 /// The engine's settings: the script's, as far as they apply here.
@@ -138,6 +148,69 @@ pub struct Settings {
     pub voiceprint: String = ""
     /// The language the careful model writes, as Qwen3-ASR names it; empty to let it guess.
     pub language: String = "English"
+    /// Low memory: the models aren't loaded at the start, each is loaded when it is needed, and
+    /// unloaded once it hasn't been used for `idle_ms`; never while Pilot listens, speaks or is
+    /// on a call.
+    pub low_memory: bool = false
+    pub idle_ms: i64 = 120000
+}
+
+// ---- The models
+
+/// The voice's models, by the names the engine and the settings give them: Silero, which tells
+/// speech from silence (`vad`); the model for the words as said, Parakeet or Nemotron
+/// (`words`); Qwen3-ASR, for the whole turn (`careful`); Kokoro (`tts`); CAM++, which knows the
+/// user's voice (`speaker`); and Caramel-2, in a process of its own, when it speaks (`caramel`).
+pub const MODELS: [str; 6] = ["vad", "words", "careful", "tts", "speaker", "caramel"]
+
+/// What a model takes, in MB, before it has been loaded here to measure it: as `--memory-check`
+/// measured them on a Mac, with malloc's large cache off (`native/pilot_voice.c`).
+pub fn about_mb(id: str): i64 {
+    return match id {
+        "vad" => 10
+        "words" => 560
+        "careful" => 910
+        "tts" => 390
+        "speaker" => 10
+        _ => 0
+    }
+}
+
+/// The models that hearing needs; `speaker` only when the user's voice is listened for.
+fn hearing(speaker: bool): List<String> {
+    var out: List<String> = ["vad".copy(), "words".copy(), "careful".copy()]
+    if speaker {
+        out.push("speaker".copy())
+    }
+    return out
+}
+
+/// Takes `id` out of `list`, if it is there.
+fn drop(mut list: List<String>, id: str) {
+    var i = 0
+    while i < list.len {
+        if list[i] == id {
+            _ = list.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// A model as the engine keeps it: loaded, being loaded, not loaded, or failed to load.
+pub struct Model {
+    pub id: String
+    /// `loaded`, `loading`, `unloaded` or `failed`.
+    pub state: String = "unloaded"
+    /// What it takes, in MB, measured as it loaded (else `about_mb`), and how long it took.
+    pub mb: i64 = 0
+    pub load_ms: i64 = 0
+    /// When it was last used, by `time.now_ms`.
+    pub used_at: i64 = 0
+    /// Asked to unload while it was in use: it is unloaded as soon as it isn't.
+    pub unload_asked: bool = false
+    /// Why it didn't load.
+    pub why: String = ""
 }
 
 // ---- Text
@@ -635,6 +708,10 @@ pub struct Engine {
     /// What was last heard as playing, and when, since asking Core Audio takes a moment.
     playing_at: i64 = 0
     playing_now: List<String>? = None
+    /// The models, and those asked for by hand, to load next; when idle ones were last looked for.
+    pub models: List<Model> = []
+    asked: List<String> = []
+    idle_checked: i64 = 0
 
     fn emit(self, own h: Heard) {
         self.sink.put(h)
@@ -656,18 +733,28 @@ pub struct Engine {
                     return
                 }
             }
+            // A model that is needed and not loaded is loaded, one at a time, between commands,
+            // so that a hush or a quit doesn't wait for them all. What the microphone hears
+            // meanwhile waits in its ring (a minute of it), and is heard once they are: the
+            // first words said while they load aren't lost.
+            if self.load_next() {
+                continue
+            }
             var heard = false
-            while const f = self.sound.frame() {
-                heard = true
-                self.frame(f)
+            if self.can_hear() {
+                while const f = self.sound.frame() {
+                    heard = true
+                    self.frame(f)
+                }
             }
             while const h = self.sound.played() {
                 self.emit(h)
             }
-            if self.lines.len > 0 {
+            if self.lines.len > 0 && self.can_speak() {
                 self.speak_next()
                 continue
             }
+            self.mind_idle()
             if !heard {
                 // Waits for a command rather than sleeping: a wait on a channel counts as one,
                 // so uni starts another thread for work that is queued (as `rest` in menubar.uni
@@ -706,6 +793,7 @@ pub struct Engine {
         if op == "quit" {
             return false
         } else if op == "say" {
+            self.retry([self.voice_model()])
             const id = c.get("id").as_int() ?? 0
             const parts = sentences(c.get("text").as_text() ?? "")
             for i in 0..parts.len {
@@ -717,6 +805,7 @@ pub struct Engine {
         } else if op == "hush" {
             self.hush()
         } else if op == "listen" {
+            self.retry(hearing(self.wants_speaker()))
             self.open_mic()
             self.start_listening(c.get("wait_ms").as_int() ?? 8000)
         } else if op == "mic" {
@@ -750,6 +839,19 @@ pub struct Engine {
             self.emit(Heard { kind: "voice", known: false, after_ms: 0 })
         } else if op == "set" {
             self.set(c)
+        } else if op == "load" {
+            const id = c.get("model").as_text() ?? ""
+            if self.model_at(id) >= 0 {
+                self.retry([id.copy()])
+                self.models[self.model_at(id)].unload_asked = false
+                if !self.asked.contains(id.copy()) {
+                    self.asked.push(id.copy())
+                }
+            }
+        } else if op == "unload" {
+            self.unload_asked(c.get("model").as_text() ?? "")
+        } else if op == "models" {
+            self.tell_models()
         }
         return true
     }
@@ -785,6 +887,270 @@ pub struct Engine {
         if const v = c.get("speaker_stricter").as_number() {
             self.s.speaker_stricter = v
         }
+        if const v = c.get("idle_ms").as_int() {
+            self.s.idle_ms = v
+        }
+        if const v = c.get("low_memory").as_bool() {
+            if self.s.low_memory && !v {
+                // Low memory off: the models are kept loaded again, as at a start without it.
+                for m in self.models {
+                    if m.state != "loaded" && !self.asked.contains(m.id.copy()) {
+                        self.asked.push(m.id.copy())
+                    }
+                }
+            }
+            if v && !self.s.low_memory {
+                // Their two minutes count from now.
+                const now = time.now_ms()
+                for i in 0..self.models.len {
+                    self.models[i].used_at = now
+                }
+            }
+            self.s.low_memory = v
+        }
+    }
+
+    // ---- Loading and unloading the models
+
+    /// Where model `id` is in `models`; -1 when it isn't one of them.
+    fn model_at(self, id: str): i64 {
+        for i in 0..self.models.len {
+            if self.models[i].id == id {
+                return i
+            }
+        }
+        return -1
+    }
+
+    fn is_loaded(self, id: str): bool {
+        const i = self.model_at(id)
+        return i >= 0 && self.models[i].state == "loaded"
+    }
+
+    /// Loaded, or tried and failed: what can be done without it is done.
+    fn settled(self, id: str): bool {
+        const i = self.model_at(id)
+        return i < 0 || self.models[i].state == "loaded" || self.models[i].state == "failed"
+    }
+
+    /// Whether CAM++ is used, to tell the user's voice from others.
+    fn wants_speaker(self): bool {
+        return self.s.speaker && self.knows_voices
+    }
+
+    /// The model that speaks: Caramel-2 when it was asked for and is there, else Kokoro.
+    fn voice_model(self): String {
+        const c = self.model_at("caramel")
+        return if c >= 0 && self.models[c].state != "failed" { "caramel".copy() } else { "tts".copy() }
+    }
+
+    /// Models that failed to load are tried again when they are next needed.
+    fn retry(mut self, ids: [String]) {
+        for id in ids {
+            const i = self.model_at(id)
+            if i >= 0 && self.models[i].state == "failed" {
+                self.models[i].state = "unloaded".copy()
+            }
+        }
+    }
+
+    /// The models needed now, first first: Kokoro first when Pilot has something to say and
+    /// isn't hearing a turn, the hearing models while the microphone is open, and then those
+    /// asked for by hand.
+    fn wanted(self): List<String> {
+        var out: List<String> = []
+        const speak_first = self.lines.len > 0 && !self.hearing
+        if speak_first {
+            out.push(self.voice_model())
+        }
+        if self.mic_open {
+            for id in hearing(self.wants_speaker()) {
+                out.push(id.copy())
+            }
+        }
+        if self.lines.len > 0 && !speak_first {
+            out.push(self.voice_model())
+        }
+        for id in self.asked {
+            out.push(id.copy())
+        }
+        return out
+    }
+
+    /// Loads the first model that is needed and not loaded; whether there was one.
+    @blocking
+    fn load_next(mut self): bool {
+        for id in self.wanted() {
+            const i = self.model_at(id)
+            if i < 0 || self.models[i].state == "loaded" || self.models[i].state == "failed" {
+                drop(mut self.asked, id)
+                continue
+            }
+            _ = self.load_model(id)
+            return true
+        }
+        return false
+    }
+
+    /// Loads model `id` now, telling the sink it is loading and then how it went, with what it
+    /// took. An error says why it didn't load: a model that hearing can't do without closes the
+    /// microphone, and the turn being listened for is told as an error.
+    @blocking
+    pub fn load_model(mut self, id: str): Result<String> {
+        const i = self.model_at(id)
+        if i < 0 {
+            return error("there is no voice model {id}")
+        }
+        drop(mut self.asked, id)
+        self.models[i].state = "loading".copy()
+        self.models[i].why = String.new()
+        self.tell_model(i)
+        const before = self.sound.footprint()
+        const began = time.now_ms()
+        match self.sound.load(id) {
+            Ok(note) => {
+                const took = (self.sound.footprint() - before) / 1000000
+                self.models[i].state = "loaded".copy()
+                self.models[i].mb = if took > 0 { took } else if self.models[i].mb > 0 { self.models[i].mb } else { about_mb(id) }
+                self.models[i].load_ms = time.now_ms() - began
+                self.models[i].used_at = time.now_ms()
+                if id == "speaker" {
+                    self.knows_voices = true
+                }
+                self.tell_model(i)
+                if note.len > 0 {
+                    self.warn(note)
+                }
+                return note
+            }
+            Err(e) => {
+                self.models[i].state = "failed".copy()
+                self.models[i].why = e.message.copy()
+                self.tell_model(i)
+                if id == "speaker" {
+                    // Every voice is passed on without it, as when it isn't on this Mac.
+                    self.knows_voices = false
+                    self.warn("knowing your voice is off: {e.message}")
+                } else if id == "careful" || id == "caramel" {
+                    self.warn(e.message)
+                } else if (id == "vad" || id == "words") && self.mic_open {
+                    self.close_mic()
+                    self.emit(Heard { kind: "error", text: "can't hear: {e.message}" })
+                }
+                return e
+            }
+        }
+    }
+
+    /// Whether the frames can be heard: the microphone is shut, or the models hearing needs
+    /// are loaded (or failed, for those it can do without).
+    fn can_hear(self): bool {
+        if !self.mic_open {
+            return true
+        }
+        for id in hearing(self.wants_speaker()) {
+            if !self.settled(id) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn can_speak(self): bool {
+        return self.settled(self.voice_model())
+    }
+
+    /// Whether Pilot is doing nothing with its voice: not listening, not on a call (the
+    /// microphone is open all through one), and not speaking. Models are unloaded only then.
+    fn quiet(self): bool {
+        return !self.mic_open && !self.hearing && !self.pending && self.checking < 0 && self.lines.len == 0 && !self.sound.busy() && self.sound.speaking_ms() < 0.0
+    }
+
+    /// Model `id`, unloaded at once when Pilot's voice is quiet, else as soon as it is.
+    @blocking
+    fn unload_asked(mut self, id: str) {
+        const i = self.model_at(id)
+        if i < 0 {
+            return
+        }
+        drop(mut self.asked, id)
+        if self.quiet() {
+            self.unload_model(i)
+        } else {
+            self.models[i].unload_asked = true
+        }
+    }
+
+    @blocking
+    fn unload_model(mut self, i: i64) {
+        const id = self.models[i].id.copy()
+        if self.models[i].state == "loaded" {
+            self.sound.unload(id)
+        }
+        self.models[i].state = "unloaded".copy()
+        self.models[i].unload_asked = false
+        self.tell_model(i)
+    }
+
+    /// About once a second: the models in use are marked as used; with Pilot's voice quiet,
+    /// those asked to unload while in use are, and with low memory, those unused for `idle_ms`.
+    @blocking
+    fn mind_idle(mut self) {
+        const now = time.now_ms()
+        if now - self.idle_checked < 1000 {
+            return
+        }
+        self.idle_checked = now
+        const hears = self.mic_open || self.hearing || self.pending || self.checking >= 0
+        const speaks = self.lines.len > 0 || self.sound.busy() || self.sound.speaking_ms() >= 0.0
+        const quiet = !hears && !speaks
+        for i in 0..self.models.len {
+            if self.models[i].state != "loaded" {
+                continue
+            }
+            const speaking_model = self.models[i].id == "tts" || self.models[i].id == "caramel"
+            if (speaking_model && speaks) || (!speaking_model && hears) {
+                self.models[i].used_at = now
+            }
+            if quiet && (self.models[i].unload_asked || (self.s.low_memory && now - self.models[i].used_at >= self.s.idle_ms)) {
+                self.unload_model(i)
+            }
+        }
+    }
+
+    /// Tells the sink how every model is.
+    pub fn tell_models(self) {
+        for i in 0..self.models.len {
+            self.tell_model(i)
+        }
+    }
+
+    /// Tells the sink how model `i` is.
+    fn tell_model(self, i: i64) {
+        const m = self.models[i]
+        self.emit(Heard { kind: "model", text: m.id.copy(), state: m.state.copy(), mb: if m.mb > 0 { m.mb } else { about_mb(m.id) }, after_ms: m.load_ms, why: m.why.copy() })
+    }
+
+    /// Loads every model, as at a start without low memory: an error when Silero, the model
+    /// for the words as said, or Kokoro doesn't load; what was worked around is told as a
+    /// `warn`.
+    @blocking
+    pub fn load_all(mut self): Result<void> {
+        for k in 0..self.models.len {
+            const id = self.models[k].id.copy()
+            if id == "speaker" && !self.s.speaker {
+                continue
+            }
+            match self.load_model(id) {
+                Ok(_) => {}
+                Err(e) => {
+                    if id == "vad" || id == "words" || id == "tts" {
+                        return e
+                    }
+                }
+            }
+        }
+        return
     }
 
     @blocking
@@ -837,6 +1203,10 @@ pub struct Engine {
 
     @blocking
     fn speak_next(mut self) {
+        const v = self.model_at(self.voice_model())
+        if v >= 0 {
+            self.models[v].used_at = time.now_ms()
+        }
         const l = self.lines.remove(0)
         match self.sound.say(l.text, self.s.voice, self.s.speed, if l.generation == self.generation { l.id } else { -1 }, l.first, l.last) {
             Ok(_) => {}
@@ -1140,6 +1510,12 @@ pub struct Engine {
 @blocking
 pub fn engine(s: Settings, own sound: Box<any Sound>, own sink: Sink, knows_voices: bool): Engine {
     var e = Engine { s: s.copy(), sound: sound, sink: sink, knows_voices: knows_voices }
+    for id in MODELS {
+        if id == "caramel" && s.speech != "caramel" {
+            continue
+        }
+        e.models.push(Model { id: id.copy(), state: if e.sound.loaded(id) { "loaded".copy() } else { "unloaded".copy() }, used_at: time.now_ms() })
+    }
     e.print = Voiceprint { learn: s.speaker_learn }
     if s.voiceprint.len > 0 && fs.exists(s.voiceprint) {
         if const text = fs.read_text(s.voiceprint).ok() {
@@ -1165,6 +1541,11 @@ struct Fake implements Sound {
     others: List<String> = []
     cancelled: bool = false
     ducked: bool = false
+    /// The models not loaded, those that fail to load, each load asked for, and the memory.
+    unloaded: List<String> = []
+    fails: List<String> = []
+    loads: List<String> = []
+    memory: i64 = 100000000
 
     fn frame(mut self): Frame? {
         if self.at >= self.frames.len {
@@ -1233,6 +1614,29 @@ struct Fake implements Sound {
     fn mic(mut self, on: bool): Result<void> {
         _ = on
         return
+    }
+    @blocking
+    fn load(mut self, id: str): Result<String> {
+        self.loads.push(id.copy())
+        if self.fails.contains(id.copy()) {
+            return error("there is no {id}.onnx")
+        }
+        drop(mut self.unloaded, id)
+        self.memory = self.memory + about_mb(id) * 1000000
+        return ""
+    }
+    @blocking
+    fn unload(mut self, id: str) {
+        if !self.unloaded.contains(id.copy()) {
+            self.unloaded.push(id.copy())
+            self.memory = self.memory - about_mb(id) * 1000000
+        }
+    }
+    fn loaded(self, id: str): bool {
+        return !self.unloaded.contains(id.copy())
+    }
+    fn footprint(self): i64 {
+        return self.memory
     }
 }
 
@@ -1704,4 +2108,136 @@ test "the engine's loop waits on its inbox, so work queued beside it still start
         var one = h
         _ = one.wait()
     }
+}
+
+/// The `model` events the sink was given, as "id state" lines.
+@blocking
+fn model_news(sink: Sink): List<String> {
+    var out: List<String> = []
+    while const h = sink.model_news() {
+        out.push("{h.text} {h.state}")
+    }
+    return out
+}
+
+fn none_loaded(): List<String> {
+    var out: List<String> = []
+    for id in MODELS {
+        out.push(id.copy())
+    }
+    return out
+}
+
+test "with low memory, a listen loads the hearing models first, and the words said meanwhile are heard" {
+    const sink = Sink.new()
+    var e = engine(Settings { chime: false, low_memory: true }, Box.new(Fake { frames: frames(20, 30), unloaded: none_loaded() }), sink.share(), true)
+    assert e.models.len == 5 && !e.is_loaded("words")
+    _ = e.command("\{\"op\": \"listen\", \"wait_ms\": 5000\}")
+    // The microphone is open, and what it hears waits until the models are there.
+    assert e.mic_open && !e.can_hear()
+    var loaded = 0
+    while e.load_next() {
+        loaded += 1
+    }
+    assert loaded == 4 && e.can_hear() && !e.is_loaded("tts")
+    assert model_news(sink) == ["vad loading", "vad loaded", "words loading", "words loaded", "careful loading", "careful loaded", "speaker loading", "speaker loaded"]
+    while const f = e.sound.frame() {
+        e.frame(f)
+    }
+    const got = heard_all(sink)
+    assert got[got.len - 1].kind == "final" && got[got.len - 1].text == "open slack."
+}
+
+test "a model's memory is what Pilot took more as it loaded" {
+    const sink = Sink.new()
+    var e = engine(Settings { low_memory: true }, Box.new(Fake { unloaded: none_loaded() }), sink.share(), false)
+    _ = e.load_model("tts")?
+    var last = Heard { kind: "" }
+    while const h = sink.model_news() {
+        last = h
+    }
+    assert last.text == "tts" && last.state == "loaded" && last.mb == about_mb("tts")
+}
+
+test "with low memory, Kokoro loads before Pilot speaks, and goes after two quiet minutes" {
+    const sink = Sink.new()
+    var e = engine(Settings { low_memory: true }, Box.new(Fake { unloaded: none_loaded() }), sink.share(), false)
+    _ = e.command("\{\"op\": \"say\", \"id\": 1, \"text\": \"Done.\"\}")
+    assert !e.can_speak()
+    assert e.load_next() && e.is_loaded("tts") && e.can_speak()
+    assert !e.load_next()
+    e.speak_next()
+    // Used just now: kept.
+    e.mind_idle()
+    assert e.is_loaded("tts")
+    e.models[e.model_at("tts")].used_at = time.now_ms() - e.s.idle_ms - 1
+    e.idle_checked = 0
+    e.mind_idle()
+    assert !e.is_loaded("tts")
+    assert model_news(sink).contains("tts unloaded")
+}
+
+test "nothing is unloaded during a call, and one unloaded by hand then goes once it ends" {
+    const sink = Sink.new()
+    var e = engine(Settings { low_memory: true }, Box.new(Fake {}), sink.share(), true)
+    _ = e.command("\{\"op\": \"listen\", \"wait_ms\": 0\}")
+    for i in 0..e.models.len {
+        e.models[i].used_at = 0
+    }
+    e.mind_idle()
+    assert e.is_loaded("words") && e.is_loaded("tts")
+    _ = e.command("\{\"op\": \"unload\", \"model\": \"careful\"\}")
+    assert e.is_loaded("careful")
+    // The call ends: careful goes at once; the rest, unused while it lasted, after two minutes.
+    _ = e.command("\{\"op\": \"mic\", \"on\": false\}")
+    e.idle_checked = 0
+    e.mind_idle()
+    assert !e.is_loaded("careful") && e.is_loaded("words")
+}
+
+test "without low memory, a model unloaded by hand stays so until it is loaded or needed" {
+    const sink = Sink.new()
+    var e = engine(Settings {}, Box.new(Fake {}), sink.share(), true)
+    _ = e.command("\{\"op\": \"unload\", \"model\": \"tts\"\}")
+    _ = e.command("\{\"op\": \"unload\", \"model\": \"careful\"\}")
+    assert !e.is_loaded("tts") && !e.is_loaded("careful")
+    e.idle_checked = 0
+    e.mind_idle()
+    assert !e.load_next()
+    _ = e.command("\{\"op\": \"load\", \"model\": \"careful\"\}")
+    assert e.load_next() && e.is_loaded("careful")
+    // Speaking needs Kokoro: it loads.
+    _ = e.command("\{\"op\": \"say\", \"id\": 2, \"text\": \"Hello there.\"\}")
+    assert e.load_next() && e.is_loaded("tts")
+}
+
+test "a model that won't load is told, and a listen without the words model is an error" {
+    const sink = Sink.new()
+    var e = engine(Settings { low_memory: true }, Box.new(Fake { unloaded: none_loaded(), fails: ["words"] }), sink.share(), true)
+    _ = e.command("\{\"op\": \"listen\", \"wait_ms\": 5000\}")
+    while e.load_next() {}
+    assert !e.mic_open && !e.hearing
+    const w = e.models[e.model_at("words")]
+    assert w.state == "failed" && w.why == "there is no words.onnx"
+    const got = heard_all(sink)
+    assert got[got.len - 1].kind == "error" && got[got.len - 1].text.contains("there is no words.onnx")
+    // Kokoro failing: the say goes on, so that nobody waits for it.
+    var k = engine(Settings { low_memory: true }, Box.new(Fake { unloaded: none_loaded(), fails: ["tts"] }), sink.share(), false)
+    _ = k.command("\{\"op\": \"say\", \"id\": 3, \"text\": \"Done.\"\}")
+    while k.load_next() {}
+    assert k.can_speak()
+    // The next say tries it again.
+    _ = k.command("\{\"op\": \"say\", \"id\": 4, \"text\": \"Done.\"\}")
+    assert k.models[k.model_at("tts")].state == "unloaded"
+}
+
+test "low memory turned off loads the models again" {
+    const sink = Sink.new()
+    var e = engine(Settings { low_memory: true }, Box.new(Fake { unloaded: none_loaded() }), sink.share(), true)
+    _ = e.command("\{\"op\": \"set\", \"low_memory\": false\}")
+    while e.load_next() {}
+    for m in e.models {
+        assert m.state == "loaded"
+    }
+    assert !e.s.low_memory
 }

@@ -17,6 +17,7 @@ import time
 import pilot.agent
 import pilot.agent.{Brain, Message}
 import pilot.auto
+import pilot.steer
 
 /// The time now as the conversations keep it: the clock's, in milliseconds since 1970, so that
 /// it is shown and told to the model as the date and time it was. (`time.now_ms` counts from
@@ -115,6 +116,8 @@ pub struct Entry {
     pub speed: String = ""
     /// The message this one replies to, when it was sent as a reply.
     pub reply: Quote? = None
+    /// What you sent while Pilot worked on it (`steer`), in order.
+    pub added: List<Added> = []
 
     pub fn to_json(self): json.Value {
         var o = json.object()
@@ -153,8 +156,91 @@ pub struct Entry {
         if const q = self.reply {
             o.set("reply", q.to_json())
         }
+        if self.added.len > 0 {
+            o.set("added", added_json(self.added))
+        }
         return o
     }
+}
+
+/// A message sent to Pilot while it worked on a command.
+pub struct Added {
+    pub at_ms: i64 = 0
+    pub text: String = ""
+    pub files: List<String> = []
+    /// Said over Pilot on a call.
+    pub spoken: bool = false
+    /// What Pilot had said by the time it read it: it comes before the message in the chat.
+    pub before: String = ""
+    /// `waiting` until Pilot reads it, then `read`; `unread` when it was stopped first, and
+    /// `next` when it came too late for the command, and is the next one.
+    pub state: String = "read"
+
+    pub fn to_json(self): json.Value {
+        var o = json.object()
+        o.set("at", json.int(self.at_ms))
+        o.set("text", json.text(self.text))
+        if self.files.len > 0 {
+            var a = json.array()
+            for x in self.files {
+                a.push(json.text(x))
+            }
+            o.set("files", a)
+        }
+        if self.spoken {
+            o.set("spoken", json.boolean(true))
+        }
+        if self.before.len > 0 {
+            o.set("before", json.text(self.before))
+        }
+        o.set("state", json.text(self.state))
+        return o
+    }
+}
+
+pub fn added_json(list: [Added]): json.Value {
+    var a = json.array()
+    for x in list {
+        a.push(x.to_json())
+    }
+    return a
+}
+
+pub fn added_from(items: [json.Value]): List<Added> {
+    var out: List<Added> = []
+    for v in items {
+        const text = v.get("text").as_text() ?? continue
+        var files: List<String> = []
+        for f in v.items_of("files") {
+            files.push(f.as_text() ?? continue)
+        }
+        out.push(Added { at_ms: v.get("at").as_int() ?? 0, text: text, files: files, spoken: v.get("spoken").as_bool() ?? false, before: v.get("before").as_text() ?? "", state: v.get("state").as_text() ?? "read" })
+    }
+    return out
+}
+
+/// What was sent to a command, as the chat keeps it: `taken` by the task in order, the `answers`
+/// to its questions, and what was `left` when it was stopped, all by when they were sent.
+pub fn added_of(taken: [steer.Update], answers: [steer.Update], left: [steer.Update]): List<Added> {
+    var out: List<Added> = []
+    for u in taken {
+        out.push(Added { at_ms: u.id, text: u.text.copy(), files: u.files.copy(), spoken: u.spoken, before: u.before.copy() })
+    }
+    for u in answers {
+        put_in(mut out, u, "read")
+    }
+    for u in left {
+        put_in(mut out, u, "unread")
+    }
+    return out
+}
+
+fn put_in(mut out: List<Added>, u: steer.Update, state: str) {
+    var at = out.len
+    while at > 0 && out[at - 1].at_ms > u.id {
+        at -= 1
+    }
+    out.insert(at, Added { at_ms: u.id, text: u.text.copy(), files: u.files.copy(), spoken: u.spoken, state: state.copy() })
 }
 
 /// The entry in a line of a conversation's file; none for a line that isn't one.
@@ -173,7 +259,7 @@ pub fn entry_from(line: str): Entry? {
     for s in v.items_of("files") {
         files.push(s.as_text() ?? continue)
     }
-    return Entry { at_ms: v.get("at").as_int() ?? 0, said: said, did: did, answer: v.get("answer").as_text() ?? "", ok: v.get("ok").as_bool() ?? true, from: v.get("from").as_text() ?? "", watched: v.get("watched").as_bool() ?? false, sources: sources, files: files, speed: v.get("speed").as_text() ?? "", reply: if v.has("reply") { quote_from(v.get("reply")) } else { None } }
+    return Entry { at_ms: v.get("at").as_int() ?? 0, said: said, did: did, answer: v.get("answer").as_text() ?? "", ok: v.get("ok").as_bool() ?? true, from: v.get("from").as_text() ?? "", watched: v.get("watched").as_bool() ?? false, sources: sources, files: files, speed: v.get("speed").as_text() ?? "", reply: if v.has("reply") { quote_from(v.get("reply")) } else { None }, added: added_from(v.items_of("added")) }
 }
 
 /// A conversation, as the index lists it.
@@ -291,6 +377,51 @@ pub fn is_hex(text: str): bool {
 }
 
 /// A conversation as `Listed.to_json` wrote it; none for anything else.
+/// Writes a file whole or not at all: to a file beside it, then in its place, so that a stop
+/// part way (Pilot quit or killed, the disk full) leaves the file as it was rather than cut short.
+@blocking
+pub fn write_safely(path: str, text: str): Result<void> {
+    const part = "{path}.writing"
+    fs.write_text(part, text)?
+    fs.rename(part, path)?
+    return
+}
+
+/// The conversations in `dir` as their files have them, for a list that couldn't be read: each
+/// `.jsonl` file, named from its file name ("garden-club.jsonl" is "Garden club"), with its count
+/// and last command.
+@blocking
+pub fn listed_from_files(dir: str): List<Listed> {
+    var out: List<Listed> = []
+    var names = fs.list_dir(dir) ?? []
+    names.sort()
+    for f in names {
+        if !f.ends_with(".jsonl") {
+            continue
+        }
+        const stem = f[0..f.len - ".jsonl".len]
+        var name = stem.replace("-", " ").trim().copy()
+        if name.len == 0 {
+            continue
+        }
+        name = "{name[0..1].to_upper()}{name[1..name.len]}"
+        var l = Listed { name: name, file: f.copy() }
+        for line in (fs.read_text("{dir}/{f}") ?? "").split("\n") {
+            if const e = entry_from(line) {
+                l.count += 1
+                l.last_ms = e.at_ms
+                l.said = e.said.copy()
+            }
+        }
+        l.read = l.count
+        out.push(l)
+    }
+    if out.len == 0 {
+        out.push(Listed { name: "Main", file: "main.jsonl" })
+    }
+    return out
+}
+
 pub fn listed_from(v: json.Value): Listed? {
     const name = v.get("name").as_text() ?? return None
     return Listed { name: name, file: v.get("file").as_text() ?? "", last_ms: v.get("last").as_int() ?? 0, count: v.get("count").as_int() ?? 0, said: v.get("said").as_text() ?? "", summary: v.get("summary").as_text() ?? "", summarized: v.get("summarized").as_int() ?? 0, pinned: v.get("pinned").as_bool() ?? false, folder: v.get("folder").as_text() ?? "", color: v.get("color").as_text() ?? "", archived: v.get("archived").as_bool() ?? false, icon: v.get("icon").as_text() ?? "", read: v.get("read").as_int() ?? v.get("count").as_int() ?? 0, instructions: v.get("instructions").as_text() ?? "", model: v.get("model").as_text() ?? "", voice: v.get("voice").as_text() ?? "", own_memory: v.get("own_memory").as_bool() ?? false, hotkey: v.get("hotkey").as_bool() ?? false, place: v.get("place").as_int() ?? 0 }
@@ -342,6 +473,9 @@ pub struct History {
     /// The conversation deleted last, its file kept aside until another is deleted or Pilot
     /// starts again, for Undo.
     deleted: Listed? = None
+    /// Whether the list of conversations couldn't be read when they were opened, and was made
+    /// again from their files (the damaged one is kept beside it).
+    pub rebuilt: bool = false
 
     /// The conversations in `dir`, with the one used last open; a "Main" one when there are
     /// none.
@@ -356,6 +490,12 @@ pub struct History {
                     _ = fs.remove("{dir}/{f}")
                 }
             }
+            // Left over from a write that didn't finish (`write_safely`): what it replaced is whole.
+            for f in fs.list_dir(dir) ?? [] {
+                if f.ends_with(".writing") {
+                    _ = fs.remove("{dir}/{f}")
+                }
+            }
             if const text = fs.read_text("{dir}/conversations.json").ok() {
                 if const v = json.parse(text).ok() {
                     for item in v.items_of("conversations") {
@@ -365,6 +505,14 @@ pub struct History {
                         }
                     }
                     h.name = v.get("current").as_text() ?? "Main"
+                } else {
+                    // A list that can't be read (a disk that filled, a file damaged): it is kept
+                    // aside, and the conversations are found again from their files, rather than
+                    // left out and then lost when the list is next written.
+                    _ = fs.rename("{dir}/conversations.json", "{dir}/conversations.json.damaged-{now()}")
+                    h.listed = listed_from_files(dir)
+                    h.rebuilt = true
+                    h.write_index()
                 }
             }
         }
@@ -416,7 +564,7 @@ pub struct History {
         var root = json.object()
         root.set("current", json.text(self.name))
         root.set("conversations", list)
-        _ = fs.write_text("{self.dir}/conversations.json", root.pretty())
+        _ = write_safely("{self.dir}/conversations.json", root.pretty())
     }
 
     /// Keeps a command of this conversation.
@@ -803,7 +951,7 @@ pub struct History {
             self.listed[i].summarized = 0
             self.listed[i].kept.clear()
             if self.dir.len > 0 {
-                _ = fs.write_text("{self.dir}/{self.listed[i].file}", "")
+                _ = write_safely("{self.dir}/{self.listed[i].file}", "")
             }
         }
         self.write_index()
@@ -949,7 +1097,7 @@ pub struct History {
             for e in self.entries {
                 text.push("{e.to_json().to_json()}\n")
             }
-            _ = fs.write_text("{self.dir}/{self.listed[i].file}", text)
+            _ = write_safely("{self.dir}/{self.listed[i].file}", text)
         }
         self.write_index()
     }
@@ -1103,12 +1251,29 @@ pub struct History {
         return out
     }
 
+    /// What this conversation holds from after `after_ms`, but the entry at `but_ms`: what
+    /// happened without the model since its last command began (a quick command, a skill, an
+    /// answer from memory, a subagent's or a watch's result), for a follow-up, whose model has
+    /// the rest; that command's own entry (`but_ms`) it has too. Nothing when there is none.
+    pub fn since(self, after_ms: i64, but_ms: i64): String {
+        var out = String.new()
+        for e in self.entries {
+            if e.at_ms > after_ms && e.at_ms != but_ms {
+                out.push(self.line(e))
+            }
+        }
+        return if out.len > 0 { "Conversation: since your last command, without you:\n{out}" } else { String.new() }
+    }
+
     /// An older command in short: what was asked, and the start of what was said.
     fn short_line(self, e: Entry): String {
         if e.watched || e.from.len > 0 {
             return "- {self.when(e.at_ms, "%a %b %e %R")}: {if e.watched { "Pilot looked at {e.from} on its own" } else { "subagent “{e.from}”" }} → {cut(e.answer, 160)}\n"
         }
         var out = "- {self.when(e.at_ms, "%a %b %e %R")}: “{cut(e.said, 300)}”"
+        for a in e.added {
+            out.push("; then “{cut(a.text, 160)}”")
+        }
         if e.did.len > 0 {
             out.push(" → {e.did.len} step{if e.did.len == 1 { "" } else { "s" }}")
         }
@@ -1149,6 +1314,12 @@ pub struct History {
         var out = "- {self.when(e.at_ms, "%a %b %e %R")}: “{e.said}”"
         if const q = e.reply {
             out.push(" (a reply to {q.whose()} “{cut(q.text, 120)}”)")
+        }
+        for a in e.added {
+            if a.before.len > 0 {
+                out.push(" → said: {cut(a.before, SHOWN_ANSWER)}")
+            }
+            out.push("; {if a.state == "unread" { "then, unread as they stopped you" } else { "then, while you worked" }}: “{cut(a.text, 600)}”")
         }
         if e.did.len > 0 {
             out.push(" → {e.did.join("; ")}")
@@ -1341,6 +1512,12 @@ pub fn as_markdown(name: str, entries: [Entry], offset_min: i64): String {
             }
             if e.files.len > 0 {
                 out.push("\n")
+            }
+            for x in e.added {
+                if x.before.len > 0 {
+                    out.push("\n**Pilot**\n\n{x.before.trim()}\n")
+                }
+                out.push("\n**You** (while Pilot worked)\n\n{x.text}\n")
             }
             out.push("\n**Pilot**\n\n")
         }
@@ -1743,6 +1920,7 @@ struct Notes implements Brain {
         return "{if self.at > 1 { " " } else { "" }}{words[self.at - 1]}"
     }
     fn stop(mut self) {}
+    fn listen(mut self, mail: steer.Mail) {}
     fn warm(mut self, messages: [Message]) {}
     fn prefetch(mut self, messages: [Message]) {}
     fn how_ended(self): String {
@@ -1796,6 +1974,49 @@ test "conversations are kept on disk and opened again" {
     assert again.entries.len == 1 && again.entries[0].did == ["Open Slack"]
     assert History.open(dir).name == "Main"
     _ = file.remove_all(dir)
+}
+
+test "a list of chats that can't be read is kept aside, and the chats are found again from their files" {
+    const dir = file.temp_dir("pilot-history") ?? return
+    var h = History.open(dir)
+    h.add(Entry { at_ms: 1766070000000, said: "open Slack", answer: "", ok: true })
+    h.start("Garden club", 1766070060000)
+    h.add(Entry { at_ms: 1766070120000, said: "water the roses", answer: "", ok: true })
+    h.add(Entry { at_ms: 1766070180000, said: "plant tulips", answer: "", ok: true })
+    // Cut short, as by a full disk or a quit part way through writing it.
+    const whole = fs.read_text("{dir}/conversations.json") ?? ""
+    _ = fs.write_text("{dir}/conversations.json", whole[0..whole.len / 3])
+    _ = fs.write_text("{dir}/conversations.json.writing", "[")
+    var again = History.open(dir)
+    assert again.rebuilt
+    assert again.listed.len == 2
+    assert again.switch("garden")
+    assert again.entries.len == 2 && again.entries[1].said == "plant tulips"
+    assert again.switch("main") && again.entries.len == 1
+    var kept = false
+    for f in fs.list_dir(dir) ?? [] {
+        if f.starts_with("conversations.json.damaged-") {
+            kept = true
+        }
+        assert !f.ends_with(".writing")
+    }
+    assert kept
+    // Written again whole, so the next open reads it as it is.
+    var third = History.open(dir)
+    assert !third.rebuilt && third.listed.len == 2
+    _ = file.remove_all(dir)
+}
+
+test "what happened since the model's last command began, but its own entry, is told to a follow-up" {
+    var h = History { name: "Garden club" }
+    h.entries.push(Entry { at_ms: 1766070000000, said: "plant the tulips", answer: "Planted them.", ok: true })
+    h.entries.push(Entry { at_ms: 1766070060000, said: "what should I water?", answer: "The roses.", ok: true })
+    h.entries.push(Entry { at_ms: 1766070090000, said: "open Calculator", did: ["Open Calculator"], answer: "", ok: true })
+    // The model's last command began at …030000 and kept its own entry at …060000.
+    const since = h.since(1766070030000, 1766070060000)
+    assert since.contains("open Calculator") && !since.contains("water") && !since.contains("tulips")
+    // Nothing since: nothing told.
+    assert h.since(1766070090000, 0) == ""
 }
 
 test "channels from before keep everything, and are renamed, coloured, archived and restored" {

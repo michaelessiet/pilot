@@ -30,6 +30,24 @@ are left alone: `grep -rn "rm -rf" .`, `git commit -m "remove rm"` and `echo "th
 question (test: *words a command only prints, searches for or names aren't what it does*). A program Pilot
 doesn't know is judged by the words it is given, so `ssh host rm x` asks.
 
+One stop is not asked about: a screen recording (`screencapture -v`) that the same task started. Pilot notes
+the recordings each `run` starts, and a line that stops only those, by their numbers or with `pkill screencapture`
+while no other recording runs, with nothing beside it but what only reads (`kill -INT 812; sleep 1; ls
+~/Desktop/demo.mov`), runs without a question, also after a page was read. Anything else still asks: another
+program, a recorder running before the task or started by someone else, one from an earlier command, a number the
+line only works out (`kill $(cat pid)`), or a line that does something more (tests: *a line that only stops the
+task's own screen recording asks nothing; anything else still asks*, *a task stops the screen recording it started
+without asking*, *stopping anything else still asks…*). However the model stops a recording, `run` sends it an
+interrupt, so that the video is written ([`pilot/mac.uni`](../pilot/mac.uni), test: *a run stops a screen
+recording with an interrupt, so that its video is kept*).
+
+A task keeps one recording. If it starts another while its first still runs, the new one is stopped at once
+and writes nothing, and the model is told which one goes on. A line that stops the task's recording stops
+every recorder the task started, each one's video kept. When the task fails, is stopped or is said no to
+with its recording still running, Pilot stops it, keeps the video and says so; when it finishes with one
+running, the answer says the screen is still being recorded and where (tests: *a task that starts its
+recording again keeps one…*, *no recording outlives its task unnoticed…*).
+
 A connector's tool is judged by what its server says of it (read-only, destructive) and by its name
 (`send_message` asks, `search` doesn't).
 
@@ -46,6 +64,15 @@ A phone you added can answer a question with *Do It* or *Don't*, not with Always
 question the phone shows (tests: *a phone answers the question it shows, and no other*, *an answer to an earlier
 question is not taken for this one*). A yes to a plan from a phone is for the plan that waits, as the Mac has it, and a
 phone can't switch Auto on (*a phone edits, asks again, plans and runs a plan…*, *a phone can't switch Auto on…*). See [phone.md](phone.md).
+
+**A message sent while Pilot works** ([features.md](features.md#writing-to-pilot-while-it-works)) is a yes only when it is a plain
+yes written or said to the question that is up (tests: *only a plain yes or no answers a question; anything more is a
+message*, *a yes written before the question came up isn't its answer*). Anything else takes the question back, and the
+step isn't done (test: *a message in place of a yes is no yes: the step isn't done, and is asked again*). From then on
+a yes to a plan, or to a question of the model's own, covers no step that is left: each asks for itself (test: *a yes
+covers nothing after a message: the model's own question, or a plan said yes to*). In Auto, what you write counts as
+asked for by you; a message from a phone that Auto isn't on for, or in a voice that only partly matches yours, has every
+step after it ask.
 
 ## The three modes
 
@@ -86,7 +113,8 @@ Auto's check is a model's judgement. It can be wrong in both directions.
 
 ## How to stop it
 
-Esc twice stops Pilot anywhere. Stop in the window stops it, and so does talking over it on a call. In the
+Esc twice stops Pilot anywhere. Stop in the window stops it, and so does "stop" or
+"never mind", written to it or said over it on a call; anything else said over it goes to its work. In the
 overlay look, moving the mouse stops it too; with the chat window it doesn't, so that you can use your Mac
 beside it. A command line that hangs is stopped at its time limit: 30 seconds, or longer for one that only
 reads.

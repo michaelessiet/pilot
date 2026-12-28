@@ -21,6 +21,7 @@ import pilot.speedtest
 import pilot.kit.{Progress}
 import pilot.llm.{Lm}
 import pilot.voice.{Voice}
+import pilot.speech.{Heard}
 import pilot.demo.{Desk, Listener, Script}
 import pilot.mac.{Mac}
 import pilot.setup
@@ -35,6 +36,7 @@ const USAGE = """
     usage: pilot [--check] [--bench [servers]] [--once "command"] [--listen] [--menu-bar]
                  [--dry-run] [--quiet] [--hear-yes] [--voice-check file.wav]
                  [--barge-check voice.wav [--under sound]] [--look-check [n]]
+                 [--memory-check [n]]
 
       --check          checks what Pilot needs on this Mac, and lists the server's models
       --providers      Claude Code and Codex on this Mac: installed, signed in, their models;
@@ -55,6 +57,9 @@ const USAGE = """
                        and how soon Pilot stopped; with --under, plays another sound (music,
                        a video's audio) all along; f "none" plays only that
       --look-check [n] reads the screen n times (default 5), one a second, and times each read
+      --memory-check [n]  loads the built-in voice's models, unloads them and loads them
+                       again, n times (default 10), with the memory Pilot takes each time; the
+                       microphone stays shut and nothing is said
 
     Settings: ~/Library/Application Support/Pilot/settings.toml
     """
@@ -116,6 +121,14 @@ fn main(): Result<void> {
                 looks = i64.parse(args[i + 1]) ?? 5
                 i += 1
             }
+        } else if a == "--memory-check" {
+            mode = "memory-check".copy()
+            if i + 1 < args.len && !args[i + 1].starts_with("--") {
+                looks = i64.parse(args[i + 1]) ?? 10
+                i += 1
+            } else {
+                looks = 10
+            }
         } else if a == "--bench-model" && i + 1 < args.len {
             bench_model = args[i + 1].copy()
             i += 1
@@ -135,7 +148,11 @@ fn main(): Result<void> {
         }
         i += 1
     }
+    if mode == "memory-check" {
+        return memory_check(looks)
+    }
     var s = setup.load()?
+    setup.keep_private(setup.private_dirs())
     native.watch_user()
     native.watch_screen()
     if quiet {
@@ -300,6 +317,101 @@ fn converse(mut a: Agent, mut v: Voice): Result<void> {
         print("  time: {if sound > 0 { "first sound {sound} ms after you stopped; " } else { "" }}{a.stats()}")
     }
     return
+}
+
+/// The built-in voice's models loaded, unloaded and loaded again, `rounds` times, with the memory
+/// Pilot takes each time, as Activity Monitor and `footprint` count it: that unloading gives it
+/// back to macOS, and that loading again takes no more each round. The models are read from the
+/// kit (`pilot/kit.uni`), the microphone stays shut, nothing is said and nothing is written.
+@blocking
+fn memory_check(rounds: i64): Result<void> {
+    // Started with low memory, as Pilot is with it on: nothing is loaded until a listen.
+    var v = Voice { live_engine: "native", feed_only: true, low_memory: true }
+    const news = v.models
+    print("Pilot before the voice: {native.footprint() / 1000000} MB")
+    v.start_live((pr: Progress) => {})?
+    var models: List<String> = []
+    var states: List<String> = []
+    const took = (mut seen: List<String>, mut how: List<String>, want: str) => {
+        // Until every model is `want`: the `model` events as they come.
+        const until = time.now_ms() + 120000
+        while time.now_ms() < until {
+            const h = (news.receive_timeout_blocking(200).ok() ?? None) ?? Heard { kind: "" }
+            if h.kind == "model" {
+                var at = -1
+                for k in 0..seen.len {
+                    if seen[k] == h.text {
+                        at = k
+                    }
+                }
+                const line = "{h.state} {h.mb} {h.after_ms}"
+                if at < 0 {
+                    seen.push(h.text.copy())
+                    how.push(line)
+                } else {
+                    how[at] = line
+                }
+            }
+            var all = seen.len > 0
+            for x in how {
+                all = all && x.starts_with("{want} ")
+            }
+            if all && h.kind == "" {
+                return
+            }
+        }
+    }
+    took(mut models, mut states, "unloaded")
+    print("Low memory, started: {native.footprint() / 1000000} MB, {models.len} models, none loaded")
+    // A listen loads what hearing needs; then low memory off loads the rest.
+    v.begin(0)
+    rest(3000)
+    var heard: List<String> = []
+    while const h = news.try_receive() {
+        if h.state == "loaded" {
+            heard.push(h.text.copy())
+        }
+    }
+    print("A listen loaded {heard.join(", ")}: {native.footprint() / 1000000} MB")
+    v.end_call()
+    v.set_low_memory(false)
+    v.tell_models()
+    took(mut models, mut states, "loaded")
+    print("Loaded: {native.footprint() / 1000000} MB")
+    for k in 0..models.len {
+        const f = states[k].split(" ").to_list()
+        print("  {models[k]}: {f[1]} MB, loaded in {f[2]} ms")
+    }
+    print(native.footprint_report())
+    print("round  unloaded MB  loaded again MB  load ms ({models.join(", ")})")
+    for r in 1..rounds + 1 {
+        for id in models {
+            v.load_model(id, false)
+        }
+        took(mut models, mut states, "unloaded")
+        const off = native.footprint() / 1000000
+        if r == 1 {
+            print(native.footprint_report())
+        }
+        for id in models {
+            v.load_model(id, true)
+        }
+        took(mut models, mut states, "loaded")
+        var ms: List<String> = []
+        for x in states {
+            ms.push(x.split(" ").to_list()[2].copy())
+        }
+        print("{r}      {off}          {native.footprint() / 1000000}              {ms.join(", ")}")
+    }
+    print(native.footprint_report())
+    v.stop()
+    return
+}
+
+/// Waits `ms`, as one of Pilot's waits does.
+@blocking
+fn rest(ms: i64) {
+    _ = Channel<bool>.new().receive_timeout_blocking(ms)
 }
 
 /// The built-in voice on a recording: it is given to the microphone, then silence, and what is

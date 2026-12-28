@@ -52,6 +52,29 @@ opens it. Typed and spoken commands go to the same chats.
   `~/.pilot/screens` and `~/.pilot/memory.md`. `history = false` in `settings.toml` turns it
   all off.
 
+### Writing to Pilot while it works
+
+A message sent while Pilot works on something in the chat goes to that work, rather than waiting for its end or
+stopping it. Write it in the chat window, the overlay or on [the phone's page](phone.md), or say it on a call.
+
+- **When it is read.** At the next step: before the next click, key or command, or at once while the model writes, whose
+  reply is ended and asked for again. A step under way is finished first; a command line that only reads is cut short
+  after ten seconds. The message says "Delivered · Pilot reads it next", then "Read".
+- **What it does.** A correction or something more to know changes what is left, and nothing already done is done again.
+  A question is answered, and the work goes on. "Stop" or "never mind" ends it, as Stop does. Something else to do
+  instead takes its place.
+- **Several at once** are read together, in the order they were sent.
+- **None is lost.** One that comes as the work ends, or after it failed, is the next command. After Stop nothing starts
+  by itself: what wasn't read goes back to the message box, and shows as not read.
+- **While Pilot asks for a yes**, "yes" or "no" by itself answers it. Anything else takes the question back: the step isn't
+  done, and Pilot asks again if it still stands. With words in the box, Return sends them and is no yes. After any
+  message, a yes given before it covers no step that is left ([safety.md](safety.md#when-pilot-asks-first)).
+
+Stop keeps its place in the box; Send comes beside it once there are words. Text in another channel's box isn't sent
+to the work: it stays there, and Pilot says where it is working. Work that was written to isn't saved as a command, nor
+learned from as one that went well by itself. It works the same with every model, and for subagents
+([`pilot/steer.uni`](../pilot/steer.uni)). A task nobody writes to sends its model nothing more than before.
+
 ### Subagents
 
 A chat can hand a piece of work to a subagent, which works on it in a conversation of its own
@@ -61,7 +84,7 @@ hands work over by itself when you ask for something long you can leave it to (`
 "task"`, or `delegate read "task"` for work that only reads), or you do: + in the box, or
 "Hand work to a subagent" in the panel's Subagents tab, with "Reads only" for one that only
 reads. Click a subagent to see its conversation in the panel, with its steps, its question
-(Do it, Don't) and a box to write to it; the arrows open it in a window of its own. Stop
+(Do it, Don't) and a box to write to it, also while it works; the arrows open it in a window of its own. Stop
 stops it; the bin removes it.
 
 There is one screen, one mouse and one model server, so they are shared (`subagents.uni`):
@@ -500,3 +523,51 @@ any machine; Parakeet transcribes the turn so far every 350 ms, so on a Mac, whe
 faster than on that Linux machine, its words come sooner. Nemotron is the better choice in a noisy room, and its
 cost doesn't grow with a long command.
 
+
+## The voice's memory (`voice_low_memory`)
+
+Settings › Voice › Memory lists each model the built-in voice holds, with whether it is loaded,
+loading or not, and the memory it takes: Silero (when you speak), Parakeet or Nemotron (your
+words as you speak), Qwen3-ASR (your words, carefully), Kokoro (Pilot's voice), CAM++ (your
+voice), and Caramel-2 when it speaks, in a process of its own.
+
+- **Low memory**, off by default. On, no model is loaded at the start; each loads when it is
+  needed and is unloaded once it hasn't been used for two minutes, never during a call or while
+  Pilot listens or speaks. A command after a quiet while takes a moment longer: the chat's line
+  and the bar say "Loading Parakeet (your words as you speak)…", and what you say meanwhile is
+  kept (the microphone opens first, and its minute-long buffer is heard once the models are
+  there), so the first words aren't lost.
+- **By hand**, with low memory off: Load or Unload beside each model. One unloaded by hand
+  stays unloaded until you load it, or a voice feature needs it (speaking needs Kokoro;
+  listening needs Silero, the words model, Qwen3-ASR and CAM++). Unload during a call waits for
+  the call to end.
+- **What fails is said.** A model that doesn't load (a file missing is named) shows why;
+  without Silero or the words model a listen ends with that error, without Qwen3-ASR the words
+  model hears the whole command, without CAM++ every voice is passed on, without Kokoro nothing
+  is said. Each is tried again the next time it is needed.
+
+Measured with `scripts/uni run . --memory-check 10` on an M5 Max (macOS 27.3), Parakeet:
+
+| | Memory | Loads again in |
+|---|---|---|
+| Silero | 11 MB | 5 ms |
+| Parakeet | 555 MB | 0.57 s |
+| Qwen3-ASR | 913 MB | 0.93 s |
+| Kokoro (with a first sentence made, not played) | 392 MB | 0.65 s |
+| CAM++ | 10 MB | 0.1 s |
+| All of them | 1.70 GB loaded, 28 MB unloaded | about 2.3 s |
+
+Over ten rounds of unloading all and loading again, Pilot took 28 to 31 MB unloaded and
+1,702 to 1,706 MB loaded: nothing is kept. That needs malloc's large cache off: macOS keeps
+the large blocks a model was freed into, so with it on, unloading Parakeet on its own left
+about 400 MB with Pilot, all of them unloaded kept 565 MB from the second round on, and loaded
+they took 2.4 GB, a little more each round. Pilot.app turns the cache off through its
+Info.plist (`LSEnvironment` in `uni.toml`), which macOS applies as it opens the app, since
+malloc reads the switch only as a program starts; Pilot then takes it out of what the programs
+it runs get. Asking malloc to give memory back after an unload gave none of it, and starting
+Pilot again with the switch cost an app opened from /Applications its place with macOS (its
+menu bar icon). Pilot run outside the app (`scripts/uni run`) keeps the cache unless it is
+started with `MallocLargeCache=0`. Models in a helper process would also give their memory
+back, but would need every frame of the microphone sent to it. The times are with the models' files in macOS's cache; from a cold
+disk they take longer. The Python voice (mlx-audio) keeps its models loaded: these settings are
+for the built-in voice.
