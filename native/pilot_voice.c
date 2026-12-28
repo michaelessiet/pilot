@@ -1595,6 +1595,22 @@ void pv_screen_hint(int32_t pid) {
     screen_hint = pid;
 }
 
+/* The displays, four numbers each (x, y, width, height), in points from the top left of the main
+   one. How many there are. */
+int32_t pv_displays(double *out, int32_t cap) {
+    CGDirectDisplayID ids[16];
+    uint32_t n = 0;
+    if (CGGetActiveDisplayList(cap < 16 ? (uint32_t)cap : 16, ids, &n) != kCGErrorSuccess) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        CGRect r = CGDisplayBounds(ids[i]);
+        out[i * 4] = r.origin.x;
+        out[i * 4 + 1] = r.origin.y;
+        out[i * 4 + 2] = r.size.width;
+        out[i * 4 + 3] = r.size.height;
+    }
+    return (int32_t)n;
+}
+
 /* Whether an app is being watched; when not, changes aren't counted and Pilot looks as before. */
 int32_t pv_screen_watched(void) {
     return screen_on;
@@ -1780,6 +1796,11 @@ int32_t pv_screen_permission(void) {
 }
 void pv_screen_hint(int32_t pid) {
     (void)pid;
+}
+int32_t pv_displays(double *out, int32_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
 }
 int32_t pv_screen_watched(void) {
     return 0;

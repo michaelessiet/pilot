@@ -194,7 +194,7 @@ those requests; subagents and watches use Pilot's.
 
 | What | Where to | When |
 |---|---|---|
-| What you say, the window's outline, and its picture when the model gets one | Anthropic or OpenAI | Only if you pick Claude or Codex, for Pilot or for a channel |
+| What you say, the window's outline, and its picture when the model gets one; the names of the apps open and of the files touched lately, and the titles of the windows you can see. A window out of sight (minimized, behind another, on another Space) is told by its app alone, unless you name it or ask about your windows | Anthropic or OpenAI | Only if you pick Claude or Codex, for Pilot or for a channel |
 | Parts of the chat, what Pilot remembers about you, and what a watched connector answered, for the short requests above | The same | The same: after a command, and when a watch finds something new. Settings › Memory and Automation turn off remembering, learning and watches |
 | All of that | OpenRouter, which passes it to a company that runs the model, or Together AI | Only if you pick one of their models, for Pilot or for a channel |
 | Your API key, to check it and list the models | OpenRouter or Together AI | Only once you keep a key for them: when you save it, open Settings › Providers, or start Pilot with no list kept |
