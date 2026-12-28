@@ -362,9 +362,24 @@
     const s = document.scrollingElement || document.documentElement;
     return JSON.stringify({
       url: location.href, title: tidy(document.title), busy: document.readyState === 'loading' || settling(),
-      signed, full, nodes,
+      signed, full, nodes, turned: turned(),
       width: innerWidth, height: innerHeight, top: Math.round(s?.scrollTop || 0), tall: Math.round(s?.scrollHeight || 0),
     });
+  };
+
+  /** Whether the page is a check for robots, or a refusal, in place of what was asked for. Pilot
+   *  leaves such a page (`browser.TURNED`): nothing here answers one. A whole page with a form that
+   *  has such a box in it isn't one, so only a short page is. */
+  const TURNED = /\b(verify|verifying|confirm|prove|make sure|check(ing)?)\b.{0,40}\b(human|robot|bot)\b|\b(are|you're|you are) (you )?(not )?(a )?(human|robot)\b|robot or human|unusual traffic|automated (requests|queries|access)|select (any|all|the|\d+).{0,30}\b(tiles|images|squares|pictures)|access denied|request (was )?blocked|you have been blocked|pardon our interruption|attention required|just a moment|(kein|ein) roboter|sind sie ein mensch|zugriff verweigert|pas un robot|êtes(-| )vous (un )?humain|accès refusé|no (soy|eres) un robot|acceso denegado/i;
+  const CHECKS = '[id^="sec-if-cpt"], [id^="sec-cpt"], #px-captcha, #challenge-form, #challenge-running, #cf-challenge-running, #captcha-container, #ddv1-captcha-container, form#captcha-form, ' +
+    ['challenges.cloudflare.com', 'captcha-delivery.com', 'hcaptcha.com/captcha', '/recaptcha/api2/bframe', '/recaptcha/enterprise/bframe', 'arkoselabs.com', 'geetest.com', 'awswaf.com'].map((s) => `iframe[src*="${s}"]`).join(', ');
+  const turned = () => {
+    const body = document.body;
+    if (!body) return false;
+    const said = words(body);
+    if (said.length > 1200 || body.querySelectorAll('a[href]').length > 15) return false;
+    if (TURNED.test(document.title) || TURNED.test(said)) return true;
+    return said.length < 400 && [...body.querySelectorAll(CHECKS)].some(shown);
   };
 
   const setValue = (el, text) => {

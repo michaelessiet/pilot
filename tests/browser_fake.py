@@ -34,6 +34,16 @@ SITES = {
         E(42, "checkbox", "Belt drive", v="off", f={}),
         E(43, "checkbox", "Subscribe", v="off", f={"form": "post"}),
     ]),
+    "https://shop.example/kettle": ("Steel kettle", [
+        E(61, "button", "In den Warenkorb", f={"form": "get", "submits": True}),
+        E(62, "button", "Accept all", f={}),
+        E(63, "button", "Alle akzeptieren", f={}),
+        E(64, "button", "Reject all", f={}),
+        E(65, "button", "Subscribe", f={}),
+        E(66, "button", "Buy filter", f={}),
+    ]),
+    # Asks whether a person is there, in place of its page.
+    "https://check.example/": ("", [E(51, "text", "Select any 3 tiles"), E(52, "button", "Continue", f={})]),
     "https://other.example/": ("Other", [E(31, "field", "Search", f={"type": "search", "search": True, "form": "get"})]),
 }
 at, typed, closed = {}, {}, []
@@ -50,7 +60,7 @@ def page(n):
     if url == "https://list.example/":
         nodes = [dict(x, i=x["i"] + 100 * drawn, v="on" if x["n"] in chosen else "off") for x in nodes if drawn == 0 or x["n"] != "Subscribe"]
     nodes = [dict(x, v=typed.get((n, x["i"]), x["v"])) for x in nodes]
-    return json.dumps({"url": url, "title": title, "busy": False, "signed": any(x["n"] == "Log out" for x in nodes), "nodes": nodes, "width": 1180, "height": 780, "top": 0, "tall": 900})
+    return json.dumps({"url": url, "title": title, "busy": False, "turned": url == "https://check.example/", "signed": any(x["n"] == "Log out" for x in nodes), "nodes": nodes, "width": 1180, "height": 780, "top": 0, "tall": 900})
 
 
 for line in sys.stdin:

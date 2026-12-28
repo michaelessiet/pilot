@@ -131,7 +131,9 @@ permission from macOS.
   results or in a page's text never opens a browser at all.
 
 It is signed in nowhere until you sign in there yourself, in its window. Settings › Web lists the
-sites you used in it and forgets them all with a button, and turns research off. It isn't kept if
+sites you used in it and forgets them all with a button, and turns research off: a question that needs
+a site is then a command like any other, for which Pilot opens it in your own browser. When the search
+is limited, a research looks at another search engine's page of results. A research isn't kept if
 Pilot quits in the middle: write to it in the panel to start it again.
 
 ### How the chat window moves

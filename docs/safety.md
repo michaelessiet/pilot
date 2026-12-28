@@ -123,7 +123,11 @@ What it may do there is decided by `pilot/browser.uni`, not by the model, and th
 - **Refused:** a button or link that says it buys, orders, books, pays, subscribes, posts, sends, deletes, signs
   up, signs in, agrees or accepts, in ten languages; every button that sends a form other than a search; typing in any
   field that asks who you are, or for a password, a card or a code; a download (tests: *what a research may press*,
-  *a step that would buy is refused in the middle of a research, and the model told why*).
+  *a step that would buy is refused in the middle of a research, and the model told why*, *what a model tries on a page
+  that sells or asks to agree is refused before it is pressed*).
+- **Left alone:** a page that asks whether a person is there, or turns Pilot away. It isn't answered and nothing on it
+  is pressed: the research goes on with other sites and says which one it couldn't read (test: *a site that asks for a
+  person is left, and is no source*).
 - **Refused by the browser too**, if a page tries another way: a form sent by the page's own code, a file, the
   camera, the microphone, and any address of your Mac or the network it is on, wherever a link or a redirect leads.
 - **Asked first:** once it has read a site you are signed in to in its browser, any words it would give to another
