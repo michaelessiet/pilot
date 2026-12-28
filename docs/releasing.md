@@ -106,6 +106,8 @@ list with − and add it again.
 6. Settings › Providers and Settings › Phone open. With a key for OpenRouter or Together AI, a model answers one question. With
    *Use Pilot from your phone* on, *Add a Phone* asks for Touch ID and shows a QR code.
 7. Two fingers right on a message starts a reply to it.
+8. In a folder made for this, ask for six folders named after months, and while it works send "only up to March". The message must
+   turn from Delivered to Read, and Pilot must stop at March and make none twice. On a call, say the same over it.
 
 **F. The first start of someone new.** Quit Pilot, then move its data aside, so that the welcome and the 1.8 GB voice download run
 from nothing:
