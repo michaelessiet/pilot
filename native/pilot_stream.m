@@ -37,7 +37,7 @@ static pthread_cond_t came = PTHREAD_COND_INITIALIZER;
 static dispatch_queue_t work;
 /* Whether pictures may be taken, and how wide. */
 static volatile int on;
-static int wide;
+static int most_wide;
 /* The latest picture, BGRA, `fw` by `fh` pixels, of a display `dw` by `dh` points; when it was
    asked for; and the one changes are counted from, of the same size, when there is one. */
 static uint8_t *latest, *kept;
@@ -182,7 +182,7 @@ static void finished(int64_t n, CVPixelBufferRef px, double w_points, double h_p
 static void capture(int64_t n) {
     SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
     double pw = filter_bounds.size.width, ph = filter_bounds.size.height;
-    int w = wide < pw ? wide : (int)pw;
+    int w = most_wide < pw ? most_wide : (int)pw;
     config.width = w;
     config.height = (size_t)(w * ph / pw);
     config.showsCursor = NO;
@@ -265,7 +265,7 @@ int32_t ps_stream_start(int32_t width) {
     if (!CGPreflightScreenCaptureAccess()) return 0;
     pthread_mutex_lock(&lock);
     if (!work) work = dispatch_queue_create("pilot.pictures", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
-    wide = width;
+    most_wide = width;
     on = 1;
     pthread_mutex_unlock(&lock);
     return 1;
