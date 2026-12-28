@@ -1,47 +1,70 @@
-// Marks on the screen: Pilot circles the element it is about to press, points an arrow at it
-// and writes a short note beside it, over whatever app is in front, the way a person showing
-// someone round a Mac would.
+// What Pilot draws over the screen: rings, circles, arrows, a marker's lines and notes round
+// things in whatever app is in front, the way a person showing someone round a Mac would; a
+// diagram on a sheet of its own; and Pilot's bar, at the foot of the screen.
 //
-// The marks are drawn in a window of their own that covers the main screen: clear, without a
-// border or a shadow, above every other window (menus, full-screen apps, every Space), and
-// never in the way. It takes no clicks, no keys and no focus, so what Pilot does through the
-// Accessibility API and the mouse goes to the app underneath as if it were not there.
+// The marks are in clear windows, one on each display that has any, without a border or a
+// shadow, above every other window (menus, full-screen apps, every Space), and never in the
+// way: they take no clicks, no keys and no focus, so what Pilot does through the Accessibility
+// API and the mouse goes to the app underneath as if they were not there. A diagram's sheet is a
+// small window that you can drag and close, and that takes no focus either.
 //
-// That window belongs to a process of its own: this same program started again with the
-// single argument `--overlay`, which runs `serve`. AppKit wants its windows on the main
-// thread of an application, and the agent's main thread is busy with other things (the
-// terminal, the model, `ui`'s own window in the menu bar), so the overlay gets a whole
-// application to itself and is told what to draw one line at a time on its standard input:
+// They belong to a process of its own: this same program started again with the single argument
+// `--overlay`, which runs `serve`. AppKit wants its windows on the main thread of an
+// application, and the agent's main thread is busy with other things (the terminal, the model,
+// `ui`'s own window in the menu bar), so the overlay gets a whole application to itself and is
+// told what to draw one line at a time on its standard input:
 //
-//   ring  120  80  200  32  Search field     a ring round a box, with a label
-//   arrow 400 300  210  96                   an arrow pointing at (210, 96)
-//   note  120 130  Typing "uni lang"         a note in a pill
+//   shape circle 120 80 200 32  Export       round a box, with a label
+//   link  arrow  120 80 200 32  400 300 90 20  fills this in     from one box to another
+//   note  120 80 200 32  Typing "uni lang"   a note under a box, or at the top with no box
+//   diagram 700 400  How it works  Microphone -> Model: words; Model -> Screen
+//   move  left                               the diagram, to that side of its display
+//   keep                                     what is drawn stays until it is cleared
 //   clear                                    nothing on the screen
 //   bar   listening  Open Safari and…  Thinking   Pilot's bar, at the foot of the screen
 //
-// with a tab between fields (spaces above, to read). The marks go away on their own a few
-// seconds after the last one came, so a mark left behind by a command that failed does not
-// stay on the screen.
+// with a tab between fields (spaces above, to read). `drawing` works out where everything goes,
+// `Shown` below what is on the screen and for how long, and native/pilot_draw.m puts it there
+// with Core Animation, which moves it at the display's own rate whatever this process is doing.
+// What has gone is said on standard output (`gone marks`, `gone diagram`), so that the model is
+// told what is on the screen now.
+//
+// The marks go away on their own a few seconds after the last one came, and sooner when what
+// they point at has moved on: a click, a scroll, another app or Space.
 @experimental import apple
 import io
 import math
 import os
 import process
 import time
+import pilot.drawing
+import pilot.drawing.{Frame, Piece, Measure}
+import pilot.stream
 
-/// A mark on the screen. Coordinates are screen points from the top-left of the main screen,
-/// as the Accessibility API gives element frames.
+/// A mark on the screen. Places are in points from the top left of the main screen, as the
+/// Accessibility API gives element frames, on any display.
 pub enum Mark {
-    /// A rounded ring around a box, with its label beside it if the label is not empty.
-    Ring(x: f64, y: f64, w: f64, h: f64, label: String)
-    /// An arrow from (x0, y0) pointing at (x1, y1).
-    Arrow(x0: f64, y0: f64, x1: f64, y1: f64)
-    /// A short note in a rounded pill, its top-left corner at (x, y).
-    Note(x: f64, y: f64, text: String)
+    /// One of `drawing.SHAPES` round `on` (or an arrow at it), its label beside it.
+    Shape(shape: String, on: Frame, label: String)
+    /// An `arrow` or a `line` from one thing to another, with words at its middle.
+    Link(shape: String, from: Frame, to: Frame, label: String)
+    /// A short note on a pill, under `on`, or at the top of the main display with none (an empty
+    /// frame).
+    Note(on: Frame, text: String)
     /// Words at the foot of the screen, large, in place of the caption before: what Pilot
     /// reads off the screen as it watches (a video, the camera). It goes with the other marks.
     Caption(text: String)
-    /// Takes every mark away. It leaves the bar.
+    /// A diagram on a sheet, in place of the one before, on the display that has the point
+    /// (x, y): its title, and its words as `drawing.parse` reads them.
+    Diagram(x: f64, y: f64, title: String, text: String)
+    /// Moves the diagram: `left`, `right`, `top`, `bottom`, `middle`, a corner (`top left`), or
+    /// `next display`.
+    Move(to: String)
+    /// What is drawn stays until it is cleared.
+    Keep
+    /// Takes the marks away, and leaves a diagram.
+    ClearMarks
+    /// Takes every mark and the diagram away. It leaves the bar.
     Clear
     /// Pilot's bar, a dark pill at the foot of the screen that is Pilot in the overlay look:
     /// `state` colours its dot (`listening`, `thinking`, `working`, `asking`, `done`,
@@ -50,11 +73,6 @@ pub enum Mark {
     Bar(state: String, top: String, bottom: String)
 }
 
-/// How long the marks stay after the last one came, in milliseconds.
-const LINGER_MS = 6000
-/// The most marks on the screen at once; the oldest go first.
-const MOST_MARKS = 24
-
 // ---- Marks as lines of text.
 
 /// A mark as one line of text, with no newline: the fields are separated by tabs, and the
@@ -62,13 +80,21 @@ const MOST_MARKS = 24
 /// so a line never breaks and a field never splits.
 pub fn encode(m: Mark): String {
     return match m {
-        Ring(x, y, w, h, label) => "ring\t{x}\t{y}\t{w}\t{h}\t{escape(label)}"
-        Arrow(x0, y0, x1, y1) => "arrow\t{x0}\t{y0}\t{x1}\t{y1}"
-        Note(x, y, text) => "note\t{x}\t{y}\t{escape(text)}"
+        Shape(shape, on, label) => "shape\t{shape}\t{frame_text(on)}\t{escape(label)}"
+        Link(shape, from, to, label) => "link\t{shape}\t{frame_text(from)}\t{frame_text(to)}\t{escape(label)}"
+        Note(on, text) => "note\t{frame_text(on)}\t{escape(text)}"
         Caption(text) => "caption\t{escape(text)}"
+        Diagram(x, y, title, text) => "diagram\t{x}\t{y}\t{escape(title)}\t{escape(text)}"
+        Move(to) => "move\t{escape(to)}"
+        Keep => "keep".copy()
+        ClearMarks => "clear marks".copy()
         Clear => "clear".copy()
         Bar(state, top, bottom) => "bar\t{escape(state)}\t{escape(top)}\t{escape(bottom)}"
     }
+}
+
+fn frame_text(f: Frame): String {
+    return "{f.x}\t{f.y}\t{f.w}\t{f.h}"
 }
 
 /// The mark a line written by `encode` stands for; `None` for anything else: an unknown kind,
@@ -76,46 +102,53 @@ pub fn encode(m: Mark): String {
 /// escape.
 pub fn decode(line: str): Mark? {
     const f = line.split("\t").to_list()
-    if f.len == 0 {
-        return None
+    const kind = f[0]
+    if f.len == 1 {
+        return match kind {
+            "clear" => Some(Mark.Clear)
+            "clear marks" => Some(Mark.ClearMarks)
+            "keep" => Some(Mark.Keep)
+            _ => None
+        }
     }
-    if f[0] == "clear" && f.len == 1 {
-        return Mark.Clear
-    }
-    if f[0] == "ring" && f.len == 6 {
-        const x = number(f[1]) ?? return None
-        const y = number(f[2]) ?? return None
-        const w = number(f[3]) ?? return None
-        const h = number(f[4]) ?? return None
-        if w < 0 || h < 0 {
+    if kind == "shape" && f.len == 7 {
+        if !drawing.SHAPES.contains(f[1]) {
             return None
         }
-        const label = unescape(f[5]) ?? return None
-        return Mark.Ring(x, y, w, h, label)
+        return Mark.Shape(f[1].copy(), frame_at(f, 2) ?? return None, unescape(f[6]) ?? return None)
     }
-    if f[0] == "arrow" && f.len == 5 {
-        const x0 = number(f[1]) ?? return None
-        const y0 = number(f[2]) ?? return None
-        const x1 = number(f[3]) ?? return None
-        const y1 = number(f[4]) ?? return None
-        return Mark.Arrow(x0, y0, x1, y1)
+    if kind == "link" && f.len == 11 {
+        if f[1] != "arrow" && f[1] != "line" {
+            return None
+        }
+        return Mark.Link(f[1].copy(), frame_at(f, 2) ?? return None, frame_at(f, 6) ?? return None, unescape(f[10]) ?? return None)
     }
-    if f[0] == "bar" && f.len == 4 {
-        const state = unescape(f[1]) ?? return None
-        const top = unescape(f[2]) ?? return None
-        const bottom = unescape(f[3]) ?? return None
-        return Mark.Bar(state, top, bottom)
+    if kind == "note" && f.len == 6 {
+        return Mark.Note(frame_at(f, 1) ?? return None, unescape(f[5]) ?? return None)
     }
-    if f[0] == "caption" && f.len == 2 {
+    if kind == "caption" && f.len == 2 {
         return Mark.Caption(unescape(f[1]) ?? return None)
     }
-    if f[0] == "note" && f.len == 4 {
-        const x = number(f[1]) ?? return None
-        const y = number(f[2]) ?? return None
-        const text = unescape(f[3]) ?? return None
-        return Mark.Note(x, y, text)
+    if kind == "diagram" && f.len == 5 {
+        return Mark.Diagram(number(f[1]) ?? return None, number(f[2]) ?? return None, unescape(f[3]) ?? return None, unescape(f[4]) ?? return None)
+    }
+    if kind == "move" && f.len == 2 {
+        return Mark.Move(unescape(f[1]) ?? return None)
+    }
+    if kind == "bar" && f.len == 4 {
+        return Mark.Bar(unescape(f[1]) ?? return None, unescape(f[2]) ?? return None, unescape(f[3]) ?? return None)
     }
     return None
+}
+
+/// The frame in four fields from `at`.
+fn frame_at(f: [str], at: i64): Frame? {
+    const w = number(f[at + 2]) ?? return None
+    const h = number(f[at + 3]) ?? return None
+    if w < 0 || h < 0 {
+        return None
+    }
+    return Some(Frame { x: number(f[at]) ?? return None, y: number(f[at + 1]) ?? return None, w: w, h: h })
 }
 
 /// A coordinate: a finite number, well inside what any screen could be.
@@ -214,6 +247,8 @@ fn hex_value(c: char): u32? {
 /// overlay's process, which is started the first time a mark is shown.
 pub struct Overlay {
     child: process.Child? = None
+    /// What it has said and hasn't been read (`gone`).
+    heard: String = ""
 
     /// Shows a mark (or, with `Clear`, takes them all away). The overlay's process is started
     /// on the first mark, and started again once if it has ended since.
@@ -230,6 +265,8 @@ pub struct Overlay {
         // it is waited for, and it starts again.
         self.stop()
         self.child = start()?
+        // Its windows are no part of what the model is shown of the screen.
+        stream.leave_out()
         if !self.write(line) {
             self.stop()
             return error("the overlay ended as soon as it started")
@@ -243,6 +280,40 @@ pub struct Overlay {
         if self.running() {
             _ = self.write("{encode(Mark.Clear)}\n")
         }
+    }
+
+    /// What has gone from the screen since this was last asked: `marks`, `diagram`. When the
+    /// overlay has ended, both have.
+    @blocking
+    pub fn gone(mut self): List<String> {
+        var out: List<String> = []
+        if !self.running() {
+            return ["marks", "diagram"]
+        }
+        match self.child {
+            Some(mut c) => {
+                while true {
+                    match c.stdout.with_timeout(1).read_blocking() {
+                        Ok(bytes) => {
+                            if bytes.len == 0 {
+                                break
+                            }
+                            self.heard.push(String.from_utf8_lossy(bytes))
+                        }
+                        Err(_) => break
+                    }
+                }
+            }
+            None => {}
+        }
+        while const nl = self.heard.find("\n") {
+            const line = self.heard[0..nl].copy()
+            self.heard = self.heard[nl + 1..self.heard.len].copy()
+            if line.starts_with("gone ") {
+                out.push(line["gone ".len..line.len].copy())
+            }
+        }
+        return out
     }
 
     /// Ends the overlay's process: its input closes, and it ends as it reads to the end.
@@ -301,14 +372,15 @@ pub struct Overlay {
             None => {}
         }
         self.child = None
+        self.heard.clear()
     }
 }
 
-/// Starts this program again as the overlay, with a pipe to its input. Its output goes
-/// nowhere, and what it says about a failure goes where this program's does.
+/// Starts this program again as the overlay, with a pipe to its input and one from its output
+/// (`gone`); what it says about a failure goes where this program's does.
 @blocking
 fn start(): Result<process.Child> {
-    return process.command(own_path(), ["--overlay"]).stdin(process.Stdio.Piped).stdout(process.Stdio.Null).spawn()
+    return process.command(own_path(), ["--overlay"]).stdin(process.Stdio.Piped).stdout(process.Stdio.Piped).spawn()
 }
 
 /// The file this program was started from: the bundle's executable, which for a program
@@ -325,24 +397,433 @@ pub fn own_path(): String {
     return os.args()[0].copy()
 }
 
-// ---- The overlay's process.
+// ---- The overlay's process: what is on the screen, and for how long.
+
+/// How long marks stay after the last one came, and longer for each word there is to read, in
+/// milliseconds. A diagram is for reading: it stays longer, and at most two minutes.
+const MARKS_MS = 7000
+const WORD_MS = 350
+const DIAGRAM_MS = 30000
+const DIAGRAM_WORD_MS = 1500
+const DIAGRAM_MOST_MS = 120000
+/// A click or a scroll sooner than this after a mark came is the one before it.
+const SETTLE_MS = 700
+/// The most marks on the screen at once; the oldest go first.
+const MOST_MARKS = 24
+/// The ids of what is there once; marks count up from `FIRST_MARK`.
+const SHEET_ID = 1
+const CAPTION_ID = 2
+const FIRST_MARK = 10
+/// How far up from the foot of the display a caption's foot is, clear of Pilot's bar; and how
+/// near its display's edges a diagram's sheet comes.
+const CAPTION_UP = 120.0
+const SHEET_EDGE = 24.0
+/// The most of a display that a sheet takes.
+const SHEET_SHARE = 0.84
+
+/// A display: all of it, and the part windows may use (without the menu bar and the Dock), in
+/// points from the top left of the main one, which comes first.
+pub struct Display {
+    pub all: Frame
+    pub free: Frame
+}
+
+/// Something for the screen, or for who is told what is on it.
+enum Do {
+    /// Draws pieces, at the places they have.
+    Draw(id: i64, pieces: List<Piece>)
+    /// A sheet at a place, its pieces counted from its own top left.
+    Sheet(at: Frame, pieces: List<Piece>)
+    MoveSheet(x: f64, y: f64)
+    /// Takes away what has this id, fading for `ms`.
+    Remove(id: i64, ms: i64)
+    /// Tells the agent what has gone.
+    Gone(what: String)
+}
+
+/// What the overlay shows. It decides, and says what to do on the screen (`Do`), so that it can
+/// be tested without one.
+struct Shown {
+    /// The marks there, and when each goes; 0 for one that is kept.
+    marks: List<i64> = []
+    marks_until: i64 = 0
+    /// When the last mark came.
+    marks_at: i64 = 0
+    caption: bool = false
+    /// What the marks and their labels cover.
+    taken: List<Frame> = []
+    next: i64 = FIRST_MARK
+    /// The diagram there: its boxes' names, where its sheet is, and when it goes (0: kept).
+    names: List<String> = []
+    sheet: Frame? = None
+    sheet_until: i64 = 0
+    kept: bool = false
+
+    fn take(mut self, m: Mark, now: i64, displays: [Display], measure: Measure): List<Do> {
+        var out: List<Do> = []
+        match m {
+            Shape(shape, on, label) => {
+                const pieces = drawing.mark(shape, on, label, display_of(displays, on).all, measure, mut self.taken)
+                self.add(pieces, label, now, mut out)
+            }
+            Link(shape, from, to, label) => {
+                const pieces = drawing.joined(shape, from, to, label, display_of(displays, from).all, measure, mut self.taken)
+                self.add(pieces, label, now, mut out)
+            }
+            Note(on, text) => {
+                const target: Frame? = if on.w > 0 || on.h > 0 { Some(on.copy()) } else { None }
+                const pieces = drawing.note(target, text, display_of(displays, on).all, measure, mut self.taken)
+                self.add(pieces, text, now, mut out)
+            }
+            Caption(text) => {
+                // One at a time, changed where it stands.
+                out.push(Do.Draw(CAPTION_ID, drawing.caption(text, displays[0].all, CAPTION_UP, measure)))
+                self.caption = true
+                self.stay(text, now)
+            }
+            Diagram(x, y, title, text) => {
+                const d = match drawing.parse(title, text) {
+                    Ok(d) => d
+                    // The agent has read it before this did (`agent`): nothing to say here.
+                    Err(_) => return out
+                }
+                const there = Frame { x: x, y: y }
+                const free = display_of(displays, there).free
+                const s = drawing.lay_out(d, measure, free.w * SHEET_SHARE, free.h * SHEET_SHARE, if self.sheet == None { [] } else { self.names })
+                // Changed, it stays where it was, or where it was moved to.
+                const at = if const old = self.sheet {
+                    Frame { x: old.mid_x() - s.w / 2, y: old.mid_y() - s.h / 2, w: s.w, h: s.h }.within(display_of(displays, old).free.grown(-8, -8))
+                } else {
+                    Frame { x: free.mid_x() - s.w / 2, y: free.mid_y() - s.h / 2, w: s.w, h: s.h }
+                }
+                self.names.clear()
+                for n in d.nodes {
+                    self.names.push(n.name.copy())
+                }
+                self.sheet = Some(at.copy())
+                self.kept = false
+                var words = "{title} ".copy()
+                for p in s.pieces {
+                    words.push("{p.text} ")
+                }
+                self.sheet_until = now + math_least(DIAGRAM_MOST_MS, DIAGRAM_MS + words_in(words) * DIAGRAM_WORD_MS)
+                out.push(Do.Sheet(at, s.pieces.copy()))
+            }
+            Move(to) => {
+                if const old = self.sheet {
+                    const at = moved_to(old, to, displays)
+                    self.sheet = Some(at.copy())
+                    out.push(Do.MoveSheet(at.x, at.y))
+                }
+            }
+            Keep => {
+                self.kept = true
+                self.marks_until = 0
+                self.sheet_until = 0
+            }
+            ClearMarks => self.drop_marks(150, mut out)
+            Clear => {
+                self.drop_marks(150, mut out)
+                self.drop_sheet(150, mut out)
+            }
+            Bar(_, _, _) => {}
+        }
+        return out
+    }
+
+    /// A mark's pieces, on the screen until it has been read.
+    fn add(mut self, pieces: List<Piece>, words: str, now: i64, mut out: List<Do>) {
+        out.push(Do.Draw(self.next, pieces.copy()))
+        self.marks.push(self.next)
+        self.next += 1
+        if self.marks.len > MOST_MARKS {
+            out.push(Do.Remove(self.marks.remove(0), 150))
+        }
+        self.stay(words, now)
+    }
+
+    /// All the marks stay for the last one to be read.
+    fn stay(mut self, words: str, now: i64) {
+        self.kept = false
+        const until = now + MARKS_MS + words_in(words) * WORD_MS
+        self.marks_until = if until > self.marks_until { until } else { self.marks_until }
+        self.marks_at = now
+    }
+
+    fn any_marks(self): bool {
+        return self.marks.len > 0 || self.caption
+    }
+
+    fn drop_marks(mut self, ms: i64, mut out: List<Do>) {
+        if !self.any_marks() {
+            return
+        }
+        for id in self.marks {
+            out.push(Do.Remove(id, ms))
+        }
+        if self.caption {
+            out.push(Do.Remove(CAPTION_ID, ms))
+        }
+        self.marks.clear()
+        self.caption = false
+        self.taken.clear()
+        self.marks_until = 0
+        out.push(Do.Gone("marks".copy()))
+    }
+
+    fn drop_sheet(mut self, ms: i64, mut out: List<Do>) {
+        if self.sheet == None {
+            return
+        }
+        self.sheet = None
+        self.names.clear()
+        self.sheet_until = 0
+        out.push(Do.Remove(SHEET_ID, ms))
+        out.push(Do.Gone("diagram".copy()))
+    }
+
+    /// The person may have dragged the sheet: it is `at` now.
+    fn dragged_to(mut self, at: Frame?) {
+        if self.sheet != None && at != None {
+            self.sheet = at.copy()
+        }
+    }
+
+    /// Time has passed. `closed`: the person closed the sheet. `moved_ms`: how long ago what is
+    /// under the marks last moved on (a click, a scroll, another app or Space).
+    fn tick(mut self, now: i64, closed: bool, moved_ms: i64): List<Do> {
+        var out: List<Do> = []
+        if closed {
+            self.drop_sheet(0, mut out)
+        }
+        if self.any_marks() && self.marks_until > 0 {
+            const moved_on = moved_ms >= 0 && now - moved_ms > self.marks_at + SETTLE_MS && self.marks.len > 0
+            if now >= self.marks_until || moved_on {
+                self.drop_marks(if moved_on { 120 } else { 300 }, mut out)
+            }
+        }
+        if self.sheet != None && self.sheet_until > 0 && now >= self.sheet_until {
+            self.drop_sheet(300, mut out)
+        }
+        return out
+    }
+
+    /// Whether there is anything to look after.
+    fn busy(self): bool {
+        return self.any_marks() || self.sheet != None
+    }
+}
+
+fn math_least(a: i64, b: i64): i64 {
+    return if a < b { a } else { b }
+}
+
+fn words_in(text: str): i64 {
+    var n = 0
+    for w in text.split(" ") {
+        if w.trim().len > 0 {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// The display something is on: the one with its middle, else the nearest.
+fn display_of(displays: [Display], f: Frame): Display {
+    var best = 0
+    var least = 1e18
+    for i, d in displays {
+        if d.all.holds(f.mid_x(), f.mid_y()) {
+            return d.copy()
+        }
+        const at = Frame { x: f.mid_x(), y: f.mid_y() }.within(d.all)
+        const away = math.abs(at.x - f.mid_x()) + math.abs(at.y - f.mid_y())
+        if away < least {
+            least = away
+            best = i
+        }
+    }
+    return displays[best].copy()
+}
+
+/// Where a sheet goes when it is moved: to a side or a corner of its display, its middle, or
+/// the middle of the next display.
+fn moved_to(sheet: Frame, to: str, displays: [Display]): Frame {
+    const low = to.to_lower()
+    var on = display_of(displays, sheet)
+    if low.contains("display") || low.contains("screen") || low.contains("monitor") {
+        for i, d in displays {
+            if d.all == on.all {
+                on = displays[(i + 1) % displays.len].copy()
+                break
+            }
+        }
+        return centred(sheet, on.free)
+    }
+    if low.contains("mid") || low.contains("cent") {
+        return centred(sheet, on.free)
+    }
+    const area = on.free.grown(-SHEET_EDGE, -SHEET_EDGE)
+    var at = sheet.copy()
+    if low.contains("left") {
+        at.x = area.x
+    } else if low.contains("right") {
+        at.x = area.right() - sheet.w
+    }
+    if low.contains("top") || low.contains("up") {
+        at.y = area.y
+    } else if low.contains("bottom") || low.contains("down") {
+        at.y = area.bottom() - sheet.h
+    }
+    return at.within(area)
+}
+
+fn centred(f: Frame, area: Frame): Frame {
+    return Frame { x: area.mid_x() - f.w / 2, y: area.mid_y() - f.h / 2, w: f.w, h: f.h }
+}
+
+// ---- The overlay's process: its windows.
+
+extern fn pd_open()
+extern fn pd_displays(out: *f64, cap: i32): i32
+extern fn pd_measure(text: *u8, size: f64, bold: i32, most: f64, out: *f64)
+extern fn pd_begin(id: i64, sheet: i32, x: f64, y: f64, w: f64, h: f64)
+extern fn pd_piece(kind: i32, tone: i32, path: *f64, points: i32, frame: *f64, size: f64, text: *u8, bold: i32, after: i32, takes: i32)
+extern fn pd_end()
+extern fn pd_remove(id: i64, ms: i32)
+extern fn pd_move(id: i64, x: f64, y: f64)
+extern fn pd_place(id: i64, out: *f64): i32
+extern fn pd_closed(): i32
+extern fn pd_moved_ms(): f64
+extern fn pd_say(line: *u8)
+
+/// How large words are, as the Mac draws them.
+fn on_mac(text: str, size: f64, bold: bool, most: f64): (f64, f64) {
+    var out = List<f64>.filled(0, 2)
+    const t = text.to_c()
+    unsafe {
+        pd_measure(t.ptr, size, if bold { 1 } else { 0 }, most, &out[0])
+    }
+    return (out[0], out[1])
+}
+
+/// The displays there are, the main one first.
+fn displays(): List<Display> {
+    var out: List<Display> = []
+    var got = List<f64>.filled(0, 16 * 8)
+    unsafe {
+        const n = pd_displays(&got[0], 16) as i64
+        for i in 0..n {
+            const at = i * 8
+            out.push(Display { all: Frame { x: got[at], y: got[at + 1], w: got[at + 2], h: got[at + 3] }, free: Frame { x: got[at + 4], y: got[at + 5], w: got[at + 6], h: got[at + 7] } })
+        }
+    }
+    if out.len == 0 {
+        const all = Frame { w: 1440, h: 900 }
+        out.push(Display { all: all.copy(), free: all })
+    }
+    return out
+}
+
+/// Where the diagram's sheet is; none when there is none.
+fn sheet_place(): Frame? {
+    var at = List<f64>.filled(0, 4)
+    unsafe {
+        if pd_place(SHEET_ID, &at[0]) == 0 {
+            return None
+        }
+    }
+    return Some(Frame { x: at[0], y: at[1], w: at[2], h: at[3] })
+}
+
+/// Does on the screen what `Shown` decided. Only on the main thread.
+fn carry_out(todo: [Do]) {
+    for d in todo {
+        match d {
+            Draw(id, pieces) => {
+                unsafe {
+                    pd_begin(id, 0, 0, 0, 0, 0)
+                }
+                put(pieces)
+            }
+            Sheet(at, pieces) => {
+                unsafe {
+                    pd_begin(SHEET_ID, 1, at.x, at.y, at.w, at.h)
+                }
+                put(pieces)
+            }
+            MoveSheet(x, y) => {
+                unsafe {
+                    pd_move(SHEET_ID, x, y)
+                }
+            }
+            Remove(id, ms) => {
+                unsafe {
+                    pd_remove(id, ms as i32)
+                }
+            }
+            Gone(what) => {
+                const line = "gone {what}".to_c()
+                unsafe {
+                    pd_say(line.ptr)
+                }
+            }
+        }
+    }
+}
+
+fn put(pieces: [Piece]) {
+    for p in pieces {
+        var path: List<f64> = [0.0]
+        if p.path.len > 0 {
+            path.clear()
+            for q in p.path {
+                path.push(q.x)
+                path.push(q.y)
+            }
+        }
+        const frame: List<f64> = [p.box.x, p.box.y, p.box.w, p.box.h]
+        const text = p.text.to_c()
+        unsafe {
+            pd_piece(kind_number(p.kind), tone_number(p.tone), &path[0], p.path.len as i32, &frame[0], p.size, text.ptr, if p.bold { 1 } else { 0 }, p.after as i32, p.takes as i32)
+        }
+    }
+    unsafe {
+        pd_end()
+    }
+}
+
+/// As native/pilot_draw.m numbers them.
+fn kind_number(k: drawing.Kind): i32 {
+    return match k {
+        Line => 0
+        Fill => 1
+        Wash => 2
+        Card => 3
+        Words => 4
+        Pill => 5
+    }
+}
+
+fn tone_number(t: drawing.Tone): i32 {
+    return match t {
+        Accent => 0
+        Marker => 1
+        Ink => 2
+        Soft => 3
+        Dark => 4
+    }
+}
 
 /// What the overlay shows, shared by the thread that reads the lines and the main thread that
 /// draws them.
 struct Board {
-    marks: List<Mark> = []
+    /// The marks that came and aren't drawn yet.
+    waiting: List<Mark> = []
     /// Pilot's bar, when it is shown.
     bar: Mark? = None
-    /// When the last mark came, by `time.now_ms()`.
-    last_ms: i64 = 0
 
-    /// Takes a mark that came at `now`: `Clear` takes the others away, and any other is
-    /// added, the oldest going when there are too many.
-    fn take(mut self, own m: Mark, now: i64) {
-        if m == Mark.Clear {
-            self.marks.clear()
-            return
-        }
+    fn take(mut self, own m: Mark) {
         match m {
             Bar(state, _, _) => {
                 self.bar = if state.len == 0 { None } else { Some(m.copy()) }
@@ -350,39 +831,14 @@ struct Board {
             }
             _ => {}
         }
-        self.last_ms = now
-        // One caption at a time: a new one takes the last one's place.
-        match m {
-            Caption(_) => {
-                var i = 0
-                while i < self.marks.len {
-                    const is_caption = match self.marks[i] {
-                        Caption(_) => true
-                        _ => false
-                    }
-                    if is_caption {
-                        _ = self.marks.remove(i)
-                    } else {
-                        i += 1
-                    }
-                }
-            }
-            _ => {}
-        }
-        self.marks.push(m)
-        while self.marks.len > MOST_MARKS {
-            _ = self.marks.remove(0)
-        }
+        self.waiting.push(m)
     }
 
-    /// The marks go once `LINGER_MS` have passed since the last came, at `now`; gives whether
-    /// they went. (Not when one came since the timer was set: that one sets it again.)
-    fn expire(mut self, now: i64): bool {
-        if now - self.last_ms < LINGER_MS - 100 {
-            return false
-        }
-        self.marks.clear()
-        return true
+    /// The marks that came since this was last asked.
+    fn came(mut self): List<Mark> {
+        const out = self.waiting.copy()
+        self.waiting.clear()
+        return out
     }
 }
 
@@ -394,6 +850,7 @@ pub fn serve(): Result<void> {
         return error("the overlay draws only on macOS")
     }
     const board = Mutex.new(Board {})
+    const shown = Mutex.new(Shown {})
     unsafe {
         const app = NSApplication.sharedApplication()
         // An accessory: no Dock icon, no menu bar of its own, and it is never the app in front.
@@ -417,7 +874,7 @@ pub fn serve(): Result<void> {
         panel.setLevel(NS_SCREEN_SAVER_WINDOW_LEVEL)
         panel.setCollectionBehavior(NS_JOIN_ALL_SPACES | NS_STATIONARY | NS_IGNORES_CYCLE | NS_FULL_SCREEN_AUXILIARY)
         // Pilot's bar on the system's Liquid Glass where there is any (macOS 26 and later, and
-        // not with UNI_UI_GLASS=off): a glass view under the marks, where the bar is.
+        // not with UNI_UI_GLASS=off): a glass view under its words.
         const whole = apple.rect(0, 0, frame.size.width, frame.size.height)
         const sizable = apple.NS_VIEW_WIDTH_SIZABLE | apple.NS_VIEW_HEIGHT_SIZABLE
         const content = apple.NSView.alloc().initWithFrame(whole)
@@ -432,7 +889,7 @@ pub fn serve(): Result<void> {
             content.addSubview(g.as_NSView())
             glass = Some(g.as_NSView())
         }
-        const view = MarksView.new(board: board, glass: glass)
+        const view = BarView.new(board: board, shown: shown, glass: glass, ticks: Atomic.new(false), turns: Atomic.new(false))
         view.as_NSView().setFrame(whole)
         view.as_NSView().setAutoresizingMask(sizable)
         content.addSubview(view.as_NSView())
@@ -442,6 +899,7 @@ pub fn serve(): Result<void> {
         apple.NSNotificationCenter.defaultCenter().addObserver_selector_name_object(view.as_NSObject(), apple.selector("pilotScreensChanged:"), apple.ns_string(NS_SCREENS_CHANGED), None)
         // Shown without making the application active.
         panel.orderFrontRegardless()
+        pd_open()
         // The lines come on a thread of their own; the view is reached from it by its
         // address, and only to ask the main thread to look at the board again.
         const address = view.raw() as i64
@@ -458,8 +916,12 @@ pub fn serve(): Result<void> {
 fn read_marks(board: Mutex<Board>, address: i64) {
     while const line = io.read_line() {
         const m = decode(line) ?? continue
-        board.lock().take(m, time.now_ms())
-        tell(address, "pilotMarksChanged:")
+        const is_bar = match m {
+            Bar(_, _, _) => true
+            _ => false
+        }
+        board.lock().take(m)
+        tell(address, if is_bar { "pilotBarChanged:" } else { "pilotMarksChanged:" })
     }
     tell(address, "pilotInputEnded:")
 }
@@ -490,36 +952,84 @@ fn main_screen(): apple.CGRect {
     return apple.rect(0, 0, 1440, 900)
 }
 
-/// The window's view: flipped, so that y grows downward from the top of the screen as the
-/// Accessibility API's coordinates do, and drawing the marks on the board.
-objc class MarksView: apple.NSView {
+/// The view of the window that Pilot's bar is in, flipped, so that y grows downward from the top
+/// of the screen; and what the main thread is asked to do for the marks.
+objc class BarView: apple.NSView {
     board: Mutex<Board>
+    shown: Mutex<Shown>
     /// The glass under Pilot's bar, where the system has it.
     glass: apple.NSView?
+    /// Whether the next look after the marks, and the orb's next turn, are asked for already.
+    ticks: Atomic<bool>
+    turns: Atomic<bool>
 
     fn isFlipped(self): bool {
         return true
     }
 
-    /// The board changed: drawn again, and cleared `LINGER_MS` after the last mark.
+    /// Marks came: drawn, and looked after until they go.
     @selector("pilotMarksChanged:")
     fn marks_changed(self, sender: apple.NSObject?) {
-        unsafe {
-            const view = self.object()
-            view.as_NSView().setNeedsDisplay(true)
-            apple.NSObject.cancelPreviousPerformRequestsWithTarget(view.as_NSObject())
-            const modes = apple.NSMutableArray.arrayWithCapacity(1)
-            modes.addObject(apple.common_modes().as_NSObject())
-            view.as_NSObject().performSelector_withObject_afterDelay_inModes(apple.selector("pilotLingerEnded:"), None, LINGER_MS as f64 / 1000, modes.as_NSArray())
+        const came = self.board.lock().came()
+        const on = displays()
+        for m in came {
+            // Where the sheet is now, should it have been dragged.
+            self.shown.lock().dragged_to(sheet_place())
+            const todo = self.shown.lock().take(m, time.now_ms(), on, on_mac)
+            carry_out(todo)
         }
-        self.orb_tick(None)
+        self.look_after()
     }
 
-    /// While the orb moves, the overlay is drawn again every 33 ms. Under Reduce Motion it is
+    /// While something is drawn: whether its time is up, every tenth of a second. What moves
+    /// moves by itself (Core Animation), so nothing is drawn here.
+    @selector("pilotTick:")
+    fn tick(self, sender: apple.NSObject?) {
+        self.ticks.store(false)
+        var moved = -1
+        var closed = false
+        unsafe {
+            moved = pd_moved_ms() as i64
+            closed = pd_closed() != 0
+        }
+        const todo = self.shown.lock().tick(time.now_ms(), closed, moved)
+        carry_out(todo)
+        self.look_after()
+    }
+
+    /// Has `tick` come while there is something to look after, one at a time.
+    fn look_after(self) {
+        const busy = self.shown.lock().busy()
+        if busy && self.ticks.compare_exchange(false, true) {
+            self.later("pilotTick:", 0.1)
+        }
+    }
+
+    fn later(self, name: str, seconds: f64) {
+        unsafe {
+            self.object().as_NSObject().performSelector_withObject_afterDelay_inModes(apple.selector(name), None, seconds, modes())
+        }
+    }
+
+    /// The bar changed: drawn again.
+    @selector("pilotBarChanged:")
+    fn bar_changed(self, sender: apple.NSObject?) {
+        self.draw_again()
+    }
+
+    /// While the orb moves, the bar is drawn again every 33 ms. Under Reduce Motion it is
     /// drawn once and stands still; the setting is looked at again every second, should it be
     /// turned off while the bar is up.
     @selector("pilotOrbTick:")
     fn orb_tick(self, sender: apple.NSObject?) {
+        self.turns.store(false)
+        self.draw_again()
+    }
+
+    fn draw_again(self) {
+        unsafe {
+            self.object().as_NSView().setNeedsDisplay(true)
+        }
         var moves = false
         if const b = self.board.lock().bar.copy() {
             match b {
@@ -527,25 +1037,8 @@ objc class MarksView: apple.NSView {
                 _ => {}
             }
         }
-        if !moves {
-            return
-        }
-        unsafe {
-            const view = self.object()
-            view.as_NSView().setNeedsDisplay(true)
-            const modes = apple.NSMutableArray.arrayWithCapacity(1)
-            modes.addObject(apple.common_modes().as_NSObject())
-            view.as_NSObject().performSelector_withObject_afterDelay_inModes(apple.selector("pilotOrbTick:"), None, if reduce_motion() { 1.0 } else { 0.033 }, modes.as_NSArray())
-        }
-    }
-
-    /// `LINGER_MS` after the last mark it was told of: the marks go, unless one came since,
-    /// on its way to `pilotMarksChanged:`, which waits again.
-    @selector("pilotLingerEnded:")
-    fn linger_ended(self, sender: apple.NSObject?) {
-        _ = self.board.lock().expire(time.now_ms())
-        unsafe {
-            self.object().as_NSView().setNeedsDisplay(true)
+        if moves && self.turns.compare_exchange(false, true) {
+            self.later("pilotOrbTick:", if reduce_motion() { 1.0 } else { 0.033 })
         }
     }
 
@@ -559,9 +1052,12 @@ objc class MarksView: apple.NSView {
         os.exit(0)
     }
 
-    /// The displays changed: the window covers the main screen again.
+    /// The displays changed: the window covers the main screen again, and marks go, since what
+    /// they were on may be anywhere.
     @selector("pilotScreensChanged:")
     fn screens_changed(self, note: apple.NSObject?) {
+        const todo = self.shown.lock().take(Mark.ClearMarks, time.now_ms(), displays(), on_mac)
+        carry_out(todo)
         unsafe {
             const w = self.object().as_NSView().window() ?? return
             NSPanel.from_raw(w.raw()).setFrame_display(main_screen(), true)
@@ -569,7 +1065,6 @@ objc class MarksView: apple.NSView {
     }
 
     fn drawRect(self, dirty: apple.CGRect) {
-        const marks = self.board.lock().marks.copy()
         const bar = self.board.lock().bar.copy()
         unsafe {
             // What was drawn before is wiped to clear, not drawn over: copied, not blended.
@@ -581,22 +1076,7 @@ objc class MarksView: apple.NSView {
             NSBezierPath.fillRect(dirty)
             NSGraphicsContext.restoreGraphicsState()
             const bounds = self.object().as_NSView().bounds()
-            for m in marks {
-                match m {
-                    Ring(x, y, w, h, label) => draw_ring(x, y, w, h, label, bounds)
-                    Arrow(x0, y0, x1, y1) => draw_arrow(x0, y0, x1, y1)
-                    Note(x, y, text) => {
-                        _ = draw_pill(x, y, text, bounds, dark())
-                    }
-                    Caption(text) => {
-                        // Above Pilot's bar, in the middle; `draw_pill` keeps it on the screen.
-                        _ = draw_pill(bounds.size.width / 2 - CAPTION_HALF, bounds.size.height - CAPTION_UP, text, bounds, dark())
-                    }
-                    Clear => {}
-                    Bar(_, _, _) => {}
-                }
-            }
-            var shown = false
+            var showing = false
             if const b = bar {
                 match b {
                     Bar(state, top, bottom) => {
@@ -606,7 +1086,7 @@ objc class MarksView: apple.NSView {
                                 // The bar's place, in the content's coordinates: from its foot.
                                 g.setFrame(apple.rect(frame.origin.x, bounds.size.height - frame.origin.y - frame.size.height, frame.size.width, frame.size.height))
                                 apple.NSGlassEffectView.from_raw(g.raw()).setCornerRadius(if frame.size.height < 48 { frame.size.height / 2 } else { 18.0 })
-                                shown = true
+                                showing = true
                             }
                         }
                     }
@@ -614,32 +1094,21 @@ objc class MarksView: apple.NSView {
                 }
             }
             if const g = self.glass {
-                g.setHidden(!shown)
+                g.setHidden(!showing)
             }
         }
     }
 }
 
-// ---- Drawing. One accent colour, a warm terracotta (#C8684A), for what points at things;
-// notes and Pilot's bar in white on a warm near-black. Everything that stands up from the screen has the same soft shadow
-// below it.
+/// The run loop's common modes, in a list: what is asked for later comes while a menu is open too.
+unsafe fn modes(): apple.NSArray {
+    const m = apple.NSMutableArray.arrayWithCapacity(1)
+    m.addObject(apple.common_modes().as_NSObject())
+    return m.as_NSArray()
+}
 
-/// Space between a box and its ring, the ring's corner radius and its width.
-const RING_PAD = 6.0
-const RING_RADIUS = 10.0
-const LINE_WIDTH = 3.0
-/// A caption: half the widest a pill's text gets, and how far up from the foot of the screen
-/// its top is (clear of Pilot's bar).
-const CAPTION_HALF = 190.0
-const CAPTION_UP = 170.0
-/// The arrow's head: its length along the arrow and half its width.
-const HEAD_LENGTH = 14.0
-const HEAD_HALF_WIDTH = 7.0
-/// A pill's text: its size, the space round it and the widest it gets before it wraps.
-const TEXT_SIZE = 14.0
-const PILL_PAD_X = 10.0
-const PILL_PAD_Y = 6.0
-const PILL_MAX_TEXT = 360.0
+// ---- Drawing the bar. One accent colour, a warm terracotta (#C8684A), for what points at
+// things; the bar in white on a warm near-black.
 
 unsafe fn accent(): NSColor {
     return NSColor.colorWithSRGBRed_green_blue_alpha(200.0 / 255, 104.0 / 255, 74.0 / 255, 1)
@@ -647,86 +1116,6 @@ unsafe fn accent(): NSColor {
 
 unsafe fn dark(): NSColor {
     return NSColor.colorWithSRGBRed_green_blue_alpha(0.105, 0.098, 0.092, 0.92)
-}
-
-/// The soft shadow under what is drawn until `NSGraphicsContext.restoreGraphicsState()`.
-unsafe fn set_shadow() {
-    const s = NSShadow.new()
-    // A shadow's offset is not flipped with the view: down is negative.
-    s.setShadowOffset(apple.CGSize { width: 0, height: -2 })
-    s.setShadowBlurRadius(6)
-    s.setShadowColor(NSColor.colorWithSRGBRed_green_blue_alpha(0, 0, 0, 0.35))
-    s.set()
-}
-
-unsafe fn draw_ring(x: f64, y: f64, w: f64, h: f64, label: str, bounds: apple.CGRect) {
-    const r = apple.rect(x - RING_PAD, y - RING_PAD, w + 2 * RING_PAD, h + 2 * RING_PAD)
-    const path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius(r, RING_RADIUS, RING_RADIUS)
-    // A faint wash of the accent inside, then the ring.
-    accent().colorWithAlphaComponent(0.08).setFill()
-    path.fill()
-    NSGraphicsContext.saveGraphicsState()
-    set_shadow()
-    accent().setStroke()
-    path.setLineWidth(LINE_WIDTH)
-    path.stroke()
-    NSGraphicsContext.restoreGraphicsState()
-    if label.len == 0 {
-        return
-    }
-    // The label in a pill of the accent's colour: to the right of the ring if it fits there,
-    // else to its left, else under it.
-    const size = pill_size(label)
-    const right = r.origin.x + r.size.width + 8
-    const left = r.origin.x - 8 - size.width
-    const top = r.origin.y + (r.size.height - size.height) / 2
-    if right + size.width <= bounds.size.width {
-        _ = draw_pill(right, top, label, bounds, accent())
-    } else if left >= 0 {
-        _ = draw_pill(left, top, label, bounds, accent())
-    } else {
-        _ = draw_pill(r.origin.x, r.origin.y + r.size.height + 8, label, bounds, accent())
-    }
-}
-
-unsafe fn draw_arrow(x0: f64, y0: f64, x1: f64, y1: f64) {
-    const dx = x1 - x0
-    const dy = y1 - y0
-    const length = math.sqrt(dx * dx + dy * dy)
-    if length < 1 {
-        return
-    }
-    // The unit vector along the arrow, and the one across it.
-    const ux = dx / length
-    const uy = dy / length
-    const head = if length < HEAD_LENGTH * 2 { length / 2 } else { HEAD_LENGTH }
-    const half = head * HEAD_HALF_WIDTH / HEAD_LENGTH
-    const bx = x1 - ux * head
-    const by = y1 - uy * head
-    NSGraphicsContext.saveGraphicsState()
-    set_shadow()
-    accent().setStroke()
-    accent().setFill()
-    // The shaft stops inside the head, so its round end does not show past the point.
-    const shaft = NSBezierPath.bezierPath()
-    shaft.setLineWidth(LINE_WIDTH)
-    shaft.setLineCapStyle(NS_ROUND_LINE_CAP)
-    shaft.moveToPoint(apple.CGPoint { x: x0, y: y0 })
-    shaft.lineToPoint(apple.CGPoint { x: bx + ux * 2, y: by + uy * 2 })
-    shaft.stroke()
-    const tip = NSBezierPath.bezierPath()
-    tip.setLineJoinStyle(NS_ROUND_LINE_JOIN)
-    tip.moveToPoint(apple.CGPoint { x: x1, y: y1 })
-    tip.lineToPoint(apple.CGPoint { x: bx - uy * half, y: by + ux * half })
-    tip.lineToPoint(apple.CGPoint { x: bx + uy * half, y: by - ux * half })
-    tip.closePath()
-    tip.fill()
-    NSGraphicsContext.restoreGraphicsState()
-}
-
-/// The attributes of a pill's text: the system font, semibold, in white.
-unsafe fn text_attributes(): apple.NSDictionary {
-    return attributes(TEXT_SIZE, NS_FONT_WEIGHT_SEMIBOLD, 1)
 }
 
 /// The system font at `size` and `weight`, in white at `alpha`.
@@ -737,39 +1126,6 @@ unsafe fn attributes(size: f64, weight: f64, alpha: f64): apple.NSDictionary {
     return a.as_NSDictionary()
 }
 
-/// The text's own size, wrapped at `PILL_MAX_TEXT`.
-unsafe fn text_size(text: str): apple.CGSize {
-    const s = drawn_string(text)
-    const r = s.boundingRectWithSize_options_attributes(apple.CGSize { width: PILL_MAX_TEXT, height: 10000 }, NS_STRING_DRAWING_LINES, text_attributes())
-    return apple.CGSize { width: math.ceil(r.size.width), height: math.ceil(r.size.height) }
-}
-
-/// A pill's size around `text`.
-unsafe fn pill_size(text: str): apple.CGSize {
-    const t = text_size(text)
-    return apple.CGSize { width: t.width + 2 * PILL_PAD_X, height: t.height + 2 * PILL_PAD_Y }
-}
-
-/// Draws `text` in a pill of `fill` with its top-left corner at (x, y), moved in to stay on
-/// the screen; gives the pill's frame.
-unsafe fn draw_pill(x: f64, y: f64, text: str, bounds: apple.CGRect, fill: NSColor): apple.CGRect {
-    const t = text_size(text)
-    const w = t.width + 2 * PILL_PAD_X
-    const h = t.height + 2 * PILL_PAD_Y
-    const px = clamp(x, 4, bounds.size.width - w - 4)
-    const py = clamp(y, 4, bounds.size.height - h - 4)
-    const frame = apple.rect(px, py, w, h)
-    // A capsule while it is one line; a rounded box once it wraps.
-    const radius = if h < 2 * TEXT_SIZE + 2 * PILL_PAD_Y { h / 2 } else { RING_RADIUS }
-    NSGraphicsContext.saveGraphicsState()
-    set_shadow()
-    fill.setFill()
-    NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius(frame, radius, radius).fill()
-    NSGraphicsContext.restoreGraphicsState()
-    drawn_string(text).drawWithRect_options_attributes(apple.rect(px + PILL_PAD_X, py + PILL_PAD_Y, t.width, t.height), NS_STRING_DRAWING_LINES, text_attributes())
-    return frame
-}
-
 // ---- Pilot's bar: a quiet pill at the foot of the screen, above the Dock. A dot says what
 // Pilot is doing; the first line is what you said, what it asks or what it answered, and the
 // second, dimmer, what it is doing. Long lines end in an ellipsis rather than growing.
@@ -778,7 +1134,6 @@ const BAR_TEXT_MAX = 500.0
 const BAR_MIN_WIDTH = 220.0
 const BAR_PAD_X = 18.0
 const BAR_PAD_Y = 12.0
-const BAR_DOT = 10.0
 /// The orb that leads the bar: Pilot's state at a glance, as Skydive's floating orb.
 const ORB = 28.0
 const BAR_GAP = 12.0
@@ -914,13 +1269,6 @@ unsafe fn drawn_string(text: str): NSString {
     return NSString.stringWithUTF8String(t.ptr)
 }
 
-fn clamp(v: f64, lo: f64, hi: f64): f64 {
-    if hi < lo {
-        return lo
-    }
-    return if v < lo { lo } else if v > hi { hi } else { v }
-}
-
 // ---- AppKit, beyond what `std apple` declares. Some of these classes are in `std apple`
 // too (as `apple.NSString`, `apple.NSColor` ...); here they have the methods this file needs,
 // and the two name the same objects.
@@ -929,7 +1277,6 @@ fn clamp(v: f64, lo: f64, hi: f64): f64 {
 extern objc class NSApplication: apple.NSResponder {
     fn sharedApplication(): NSApplication
     fn setActivationPolicy(self, policy: i64): bool
-    fn finishLaunching(self)
     fn run(self)
     fn terminate(self, sender: apple.NSObject?)
 }
@@ -972,13 +1319,9 @@ extern objc class NSBezierPath: apple.NSObject {
     fn fillRect(rect: apple.CGRect)
     fn bezierPathWithOvalInRect(rect: apple.CGRect): NSBezierPath
     fn bezierPathWithRoundedRect_xRadius_yRadius(rect: apple.CGRect, x_radius: f64, y_radius: f64): NSBezierPath
-    fn moveToPoint(self, point: apple.CGPoint)
-    fn lineToPoint(self, point: apple.CGPoint)
-    fn closePath(self)
     fn setLineWidth(self, width: f64)
     fn setLineCapStyle(self, style: u64)
     fn appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(self, center: apple.CGPoint, radius: f64, start: f64, end: f64, clockwise: bool)
-    fn setLineJoinStyle(self, style: u64)
     fn stroke(self)
     fn fill(self)
 }
@@ -1033,11 +1376,6 @@ const NS_JOIN_ALL_SPACES: u64 = 1
 const NS_STATIONARY: u64 = 16
 const NS_IGNORES_CYCLE: u64 = 64
 const NS_FULL_SCREEN_AUXILIARY: u64 = 256
-/// `NSLineCapStyleRound` and `NSLineJoinStyleRound`.
-const NS_ROUND_LINE_CAP: u64 = 1
-const NS_ROUND_LINE_JOIN: u64 = 1
-/// `NSFontWeightSemibold`.
-const NS_FONT_WEIGHT_SEMIBOLD = 0.3
 /// `NSFontWeightMedium` and `NSFontWeightRegular`.
 const NS_FONT_WEIGHT_MEDIUM = 0.23
 const NS_FONT_WEIGHT_REGULAR = 0.0
@@ -1057,14 +1395,20 @@ test "the orb moves only while Pilot listens, thinks or works" {
 }
 
 test "marks go through a line and back" {
+    const a = Frame { x: 120, y: 80.5, w: 200, h: 32 }
+    const b = Frame { x: -900.25, y: 300, w: 0, h: 0 }
     const marks: List<Mark> = [
-        Mark.Ring(120, 80.5, 200, 32, "Search field"),
-        Mark.Ring(0, 0, 0, 0, ""),
-        Mark.Arrow(-10.25, 300, 210, 96),
-        Mark.Note(120, 130, "Typing \"uni lang\""),
-        Mark.Note(1, 2, "tab\there, line\nbreak, return\r, back\\slash \\n"),
-        Mark.Note(3, 4, "héllo 日本語 👋 ünï"),
-        Mark.Note(5, 6, "bell\u{7} nul\0 del\u{7f}"),
+        Mark.Shape("circle", a.copy(), "Search field"),
+        Mark.Shape("box", b.copy(), ""),
+        Mark.Link("arrow", a.copy(), b.copy(), "goes\there"),
+        Mark.Note(a.copy(), "Typing \"uni lang\""),
+        Mark.Note(Frame {}, "tab\there, line\nbreak, return\r, back\\slash \\n"),
+        Mark.Note(Frame {}, "héllo 日本語 👋 ünï"),
+        Mark.Caption("bell\u{7} nul\0 del\u{7f}"),
+        Mark.Diagram(10, 20, "How", "A -> B: words\nB -> C"),
+        Mark.Move("top left"),
+        Mark.Keep,
+        Mark.ClearMarks,
         Mark.Clear,
         Mark.Bar("listening", "Open Safari\tand search", ""),
         Mark.Bar("", "", ""),
@@ -1078,7 +1422,7 @@ test "marks go through a line and back" {
 }
 
 test "text is escaped so that a line stays one line" {
-    assert encode(Mark.Note(1, 2, "a\tb\nc")) == "note\t1.0\t2.0\ta\\tb\\nc"
+    assert encode(Mark.Caption("a\tb\nc")) == "caption\ta\\tb\\nc"
     assert encode(Mark.Clear) == "clear"
 }
 
@@ -1086,33 +1430,137 @@ test "lines that are not marks are not read as marks" {
     for line in [
         "",
         "clear\t",
-        "circle\t1\t2\t3\t4\tx",
-        "ring\t1\t2\t3\t4",
-        "ring\t1\t2\t3\t4\tx\textra",
-        "ring\t1\t2\t-3\t4\tx",
-        "ring\tone\t2\t3\t4\tx",
-        "arrow\t1\t2\t3",
-        "arrow\t1\t2\t3\tnan",
-        "arrow\t1\t2\t3\t1e999",
-        "note\t1\t2\tbad \\q escape",
-        "note\t1\t2\tends in \\",
-        "note\t1\t2\tshort \\x4",
-        "note\t1\t2\tnot hex \\xzz",
+        "shape\tblob\t1\t2\t3\t4\tx",
+        "shape\tbox\t1\t2\t3\t4",
+        "shape\tbox\t1\t2\t-3\t4\tx",
+        "shape\tbox\tone\t2\t3\t4\tx",
+        "link\tarrow\t1\t2\t3\t4\t1\t2\t3\tnan\tx",
+        "link\tarrow\t1\t2\t3\t4\t1\t2\t3\t1e999\tx",
+        "note\t1\t2\t3\t4\tbad \\q escape",
+        "note\t1\t2\t3\t4\tends in \\",
+        "note\t1\t2\t3\t4\tshort \\x4",
+        "note\t1\t2\t3\t4\tnot hex \\xzz",
         "note\t1\t2",
-        "Note\t1\t2\tx",
+        "Note\t1\t2\t3\t4\tx",
     ] {
         assert decode(line) == None
     }
 }
 
+/// Two displays, the second to the left of the main one and higher.
+fn two(): List<Display> {
+    const main = Frame { w: 1440, h: 900 }
+    const left = Frame { x: -1920, y: -180, w: 1920, h: 1080 }
+    return [Display { all: main.copy(), free: Frame { y: 25, w: 1440, h: 800 } }, Display { all: left.copy(), free: Frame { x: -1920, y: -155, w: 1920, h: 1055 } }]
+}
+
+fn gone(todo: [Do]): List<String> {
+    var out: List<String> = []
+    for d in todo {
+        match d {
+            Gone(what) => out.push(what.copy())
+            _ => {}
+        }
+    }
+    return out
+}
+
+test "marks stay long enough to read, and go together or when the screen moves on" {
+    const at = Frame { x: 100, y: 100, w: 80, h: 30 }
+    var s = Shown {}
+    _ = s.take(Mark.Shape("circle", at.copy(), "Here"), 1000, two(), drawing.about)
+    _ = s.take(Mark.Shape("box", at.moved(0, 200), "and then here"), 5000, two(), drawing.about)
+    // The first waits for the last to be read.
+    assert gone(s.tick(1000 + MARKS_MS + 500, false, -1)).len == 0
+    assert gone(s.tick(5000 + MARKS_MS + 3 * WORD_MS, false, -1)) == ["marks"]
+    assert !s.busy() && s.taken.len == 0
+    // The click just before a mark isn't one after it; the next one is.
+    _ = s.take(Mark.Shape("circle", at.copy(), ""), 20000, two(), drawing.about)
+    assert gone(s.tick(20100, false, 200)).len == 0
+    assert gone(s.tick(23000, false, 2950)).len == 0
+    assert gone(s.tick(23000, false, 50)) == ["marks"]
+    // Kept, it stays through clicks and time, until it is cleared.
+    _ = s.take(Mark.Shape("circle", at.copy(), ""), 30000, two(), drawing.about)
+    _ = s.take(Mark.Keep, 30010, two(), drawing.about)
+    assert gone(s.tick(900000, false, 0)).len == 0 && s.busy()
+    assert gone(s.take(Mark.Clear, 900001, two(), drawing.about)) == ["marks"]
+}
+
+test "a caption changes in place, and stays while one is clicked through" {
+    var s = Shown {}
+    _ = s.take(Mark.Caption("Hello"), 1000, two(), drawing.about)
+    _ = s.take(Mark.Caption("Hello there"), 2000, two(), drawing.about)
+    assert s.marks.len == 0 && s.caption
+    assert gone(s.tick(5000, false, 0)).len == 0
+    assert gone(s.tick(20000, false, -1)) == ["marks"]
+}
+
+test "a diagram stays to be read, where it was put, and leaves when closed" {
+    var s = Shown {}
+    const first = s.take(Mark.Diagram(700, 400, "How", "A -> B; B -> C"), 1000, two(), drawing.about)
+    assert first.len == 1
+    const at = s.sheet ?? Frame {}
+    // In the middle of the free part of the main display.
+    assert math.abs(at.mid_x() - 720) < 1 && math.abs(at.mid_y() - 425) < 1
+    // Clicks and marks don't touch it, nor taking the marks away.
+    _ = s.take(Mark.ClearMarks, 1500, two(), drawing.about)
+    assert gone(s.tick(25000, false, 0)).len == 0
+    // Moved, then added to: it stays there, and only the new box is drawn.
+    _ = s.take(Mark.Move("top right"), 2000, two(), drawing.about)
+    const there = s.sheet ?? Frame {}
+    assert math.abs(there.right() - (1440 - SHEET_EDGE)) < 1 && math.abs(there.y - (25 + SHEET_EDGE)) < 1
+    const more = s.take(Mark.Diagram(700, 400, "How", "A -> B; B -> C; C -> D"), 3000, two(), drawing.about)
+    const now = s.sheet ?? Frame {}
+    assert now.right() <= 1440 && now.y >= 25 && math.abs(now.mid_y() - there.mid_y()) < 20
+    var fresh = 0
+    for d in more {
+        match d {
+            Sheet(_, pieces) => {
+                for p in pieces {
+                    if p.kind == drawing.Kind.Card && p.takes > 0 {
+                        fresh += 1
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert fresh == 1
+    // To the other display and back.
+    _ = s.take(Mark.Move("next display"), 4000, two(), drawing.about)
+    assert (s.sheet ?? Frame {}).right() < 0
+    _ = s.take(Mark.Move("the other screen"), 4000, two(), drawing.about)
+    assert (s.sheet ?? Frame {}).x > 0
+    assert gone(s.tick(5000, true, -1)) == ["diagram"]
+    // Left alone it goes by itself, after two minutes at most.
+    _ = s.take(Mark.Diagram(-500, 100, "", "A -> B"), 10000, two(), drawing.about)
+    assert (s.sheet ?? Frame {}).right() < 0
+    assert gone(s.tick(10000 + DIAGRAM_MS - 1, false, -1)).len == 0
+    assert gone(s.tick(10000 + DIAGRAM_MOST_MS, false, -1)) == ["diagram"]
+}
+
+test "marks are drawn on the display their target is on" {
+    var s = Shown {}
+    const todo = s.take(Mark.Shape("circle", Frame { x: -60, y: 100, w: 50, h: 30 }, "At the edge"), 0, two(), drawing.about)
+    match todo[0] {
+        Draw(_, pieces) => {
+            for p in pieces {
+                if p.kind == drawing.Kind.Pill {
+                    assert p.box.right() <= 0
+                }
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
 test "the bar stays through a clear, and an empty state takes it away" {
     var b = Board {}
-    b.take(Mark.Bar("listening", "Open Safari", ""), 10)
-    b.take(Mark.Ring(1, 2, 3, 4, "x"), 20)
-    b.take(Mark.Clear, 30)
-    assert b.marks.len == 0 && b.bar != None
-    _ = b.expire(100000)
-    assert b.bar != None
-    b.take(Mark.Bar("", "", ""), 40)
-    assert b.bar == None
+    b.take(Mark.Bar("listening", "Open Safari", ""))
+    b.take(Mark.Clear)
+    assert b.came().len == 1 && b.came().len == 0 && b.bar != None
+    b.take(Mark.Bar("", "", ""))
+    assert b.bar == None && b.waiting.len == 0
 }

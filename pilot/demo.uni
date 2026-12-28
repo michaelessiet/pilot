@@ -10,7 +10,7 @@ import pilot.learn
 import pilot.appskills
 import pilot.agent
 import pilot.guard
-import pilot.agent.{Agent, Brain, Desktop, Message, Person, Shell, ToolAnswer, ToolFacts, Tools}
+import pilot.agent.{Agent, Brain, Canvas, Desktop, Hand, Message, Person, Shell, ToolAnswer, ToolFacts, Tools}
 import pilot.plan
 import pilot.plan.{Act}
 import pilot.screen.{Node, Rect, Screen}
@@ -58,6 +58,8 @@ pub struct Desk implements Desktop {
     pub deleted: Mutex<List<String>> = Mutex.new([])
     /// More of the page, after what it shows: a part far down it, out of view.
     pub more: List<Node> = []
+    /// The window's elements in place of all that, for a test that needs them where it says.
+    pub nodes: List<Node> = []
     /// The screen recordings running, by number: started by a run of `screencapture -v`, or
     /// set by a test (one started before the task, or by someone else).
     pub recording: Mutex<List<i64>> = Mutex.new([])
@@ -157,6 +159,11 @@ pub struct Desk implements Desktop {
     pub fn look(mut self): Result<Screen> {
         self.looks += 1
         var s = Screen { app: self.app.copy(), apps: ["Finder", "Safari", "Mail"] }
+        if self.nodes.len > 0 {
+            s.window = self.nodes[0].title.copy()
+            s.nodes = self.nodes.copy()
+            return s
+        }
         if self.app == "Safari" {
             s.window = if self.page.len > 0 { self.page.copy() } else if self.searched.len > 0 && !self.loading { "{self.searched} - Search" } else { "Start Page" }
             s.nodes.push(Node { role: "window", title: s.window.copy(), path: "window" })
@@ -237,6 +244,65 @@ pub struct Desk implements Desktop {
             _ => {}
         }
         return
+    }
+}
+
+/// A made-up screen to draw on: what is drawn is printed and kept, the words a picture would have
+/// are given beforehand, and so is what the user's hand does while a guide waits, a look at a
+/// time.
+pub struct Pad implements Canvas {
+    /// What was drawn, where, and when the marks were taken away ("clear").
+    pub log: Mutex<List<String>> = Mutex.new([])
+    /// What is on the screen now, for the model.
+    pub up: Mutex<String> = Mutex.new("")
+    pub words: List<(String, Rect)> = []
+    pub hands: Mutex<List<Hand>> = Mutex.new([])
+    /// Why nothing can be drawn, when nothing can.
+    pub broken: String = ""
+
+    pub fn draw(mut self, act: Act, on: Node?, to: Node?, window: Rect): Result<void> {
+        if self.broken.len > 0 {
+            return error(self.broken.copy())
+        }
+        const at = if const n = on { " on {n.path}" } else { "" }
+        print("    [mac] {plan.write(act)}{at}")
+        var line = plan.write(act)
+        if const n = on {
+            line.push(" at {n.frame.x as i64},{n.frame.y as i64} {n.frame.w as i64}x{n.frame.h as i64}")
+        }
+        if const n = to {
+            line.push(" to {n.frame.x as i64},{n.frame.y as i64} {n.frame.w as i64}x{n.frame.h as i64}")
+        }
+        self.log.lock().push(line)
+        return
+    }
+
+    pub fn clear_marks(mut self) {
+        self.log.lock().push("clear")
+    }
+
+    pub fn drawn(mut self): String {
+        return self.up.lock().copy()
+    }
+
+    pub fn find_words(mut self, words: str, x: f64, y: f64, window: Rect): Rect? {
+        for (w, r) in self.words {
+            if (words.len > 0 && w == words) || (words.len == 0 && x >= r.x && y >= r.y && x <= r.x + r.w && y <= r.y + r.h) {
+                return Some(r)
+            }
+        }
+        return None
+    }
+
+    pub fn guiding(mut self, on: bool) {
+        self.log.lock().push("guiding {on}")
+    }
+
+    pub fn hand(mut self): Hand {
+        if self.hands.lock().len == 0 {
+            return Hand {}
+        }
+        return self.hands.lock().remove(0)
     }
 }
 
@@ -2160,4 +2226,115 @@ test "words heard over the task that weren't for Pilot leave it as it was; a pla
     assert finished(r.o) && r.ran == ["mkdir a"] && r.told[1].contains("only partly matches")
     const p = steered("make two folders", ["run \"mkdir a\"\nrun \"mkdir b\"\ndone\n", "run \"mkdir a\"\nrun \"mkdir c\"\ndone\n"], [("wrote:", note("c, not b"))], plan_only: true)
     assert p.ran.len == 0 && match p.o { Finished(said) => said.contains("mkdir c") && !said.contains("mkdir b"), _ => false }
+}
+
+/// A window with a few elements in known places, as `Pad`'s tests need.
+fn settings_window(): List<Node> {
+    return [
+        Node { role: "window", title: "Settings", path: "window", frame: Rect { x: 100, y: 50, w: 800, h: 600 } },
+        Node { role: "button", title: "Export", depth: 1, path: "window/button:Export", frame: Rect { x: 700, y: 80, w: 80, h: 24 } },
+        Node { role: "text", title: "Reports are kept for thirty days, and the total for March is in the last row of the table below", depth: 1, path: "window/text:0", frame: Rect { x: 120, y: 200, w: 700, h: 60 } },
+        Node { role: "button", title: "Delete everything", depth: 1, path: "window/button:Delete", frame: Rect { x: 120, y: 900, w: 160, h: 24 } },
+        Node { role: "text", title: "Chart", depth: 1, path: "window/text:1", frame: Rect { x: 120, y: 300, w: 60, h: 20 } }
+    ]
+}
+
+/// What a command that draws did: how it ended, what was drawn, and all the model was told.
+struct Drew {
+    o: agent.Outcome
+    log: List<String>
+    told: List<String>
+    did: List<String>
+}
+
+@blocking
+fn drew(command: str, plans: List<String>, hands: List<Hand> = [], up: str = "", churn: bool = false, cut_in_after: i64 = 0, sends: List<(String, Update)> = [], guide_ms: i64 = 2000, words: List<(String, Rect)> = [], broken: str = ""): Drew {
+    const log: Mutex<List<String>> = Mutex.new([])
+    const heard: Mutex<List<String>> = Mutex.new([])
+    const desk = if churn { Desk { app: "Safari", always_busy: true, churn: true } } else { Desk { app: "Finder", nodes: settings_window() } }
+    var a = Agent { desktop: Box.new(desk), brain: Box.new(Script { plans: plans.copy(), heard: heard }), person: Box.new(Listener { notes: false, cut_in: if cut_in_after > 0 { "okay stop" } else { "" }, cut_in_after: cut_in_after, sends: sends.copy() }) }
+    a.canvas.push(Box.new(Pad { log: log, up: Mutex.new(up.copy()), hands: Mutex.new(hands.copy()), words: words.copy(), broken: broken.copy() }))
+    a.settings.settle_ms = 0
+    a.settings.follow_up_ms = -1
+    a.settings.guide_ms = guide_ms
+    a.settings.guide_look_ms = 1
+    a.settings.guide_settle_ms = 0
+    a.settings.guide_rest_ms = 5
+    // The window pictured at half size.
+    a.pictured_as(stream.Area { x: 100, y: 50, w: 800, h: 600 }, 400, 300)
+    const o = a.run(command)
+    return Drew { o: o, log: log.lock().copy(), told: heard.lock().copy(), did: a.did.copy() }
+}
+
+test "a mark goes on the thing itself: an element, words only the picture has, or what is at a point" {
+    const words: List<(String, Rect)> = [("March", Rect { x: 400, y: 210, w: 50, h: 18 }), ("Axis", Rect { x: 300, y: 420, w: 40, h: 14 })]
+    const r = drew("explain this window", ["circle \"Export\" \"this saves it\"\nunderline \"March\"\ncircle 310,20\ncircle 105,188\ncircle 200,280\narrow \"Export\" \"Chart\"\nsay \"That's it.\"\ndone\n"], words: words)
+    assert finished(r.o)
+    // The button; the words, not the whole paragraph they are in; the button a point is on.
+    assert r.log[0].ends_with(" at 700,80 80x24") && r.log[1].ends_with(" at 400,210 50x18") && r.log[2].ends_with(" at 700,80 80x24")
+    // The line of text a point is on, and a little room round one on nothing.
+    assert r.log[3].ends_with(" at 300,420 40x14") && r.log[4].ends_with(" at 483,593 36x36")
+    assert r.log[5].ends_with(" at 700,80 80x24 to 120,300 60x20")
+    // Nothing that changes the screen came after: the marks stay.
+    assert r.log.len == 6 && r.did.len == 6
+}
+
+test "a mark that can't be placed, or a diagram that can't be read, is told to the model" {
+    const r = drew("show me how to delete", ["circle \"Delete everything\"\n", "say \"It's further down.\"\ndone\n"])
+    assert r.log.len == 0 && r.told.len == 2 && r.told[1].contains("out of view")
+    const d = drew("draw how it works", ["diagram \"How\" \"\"\n", "diagram \"How\" \"a -> b; b -> c\"\ndone\n"])
+    assert finished(d.o) && d.told[1].contains("the diagram wasn't drawn") && d.log.len == 1 && d.log[0].contains("a -> b")
+    // The screen can't be drawn on: the command goes on without.
+    const b = drew("where is export", ["circle \"Export\"\nsay \"At the top right.\"\ndone\n"], broken: "no display")
+    assert match b.o { Finished(said) => said == "At the top right.", _ => false }
+}
+
+test "marks are taken away before the screen under them changes, and what is up is told to the model" {
+    const r = drew("circle export and press it", ["circle \"Export\"\nclick \"Export\"\ndone\n"], up: "a diagram: a to b")
+    assert finished(r.o) && r.log.len == 2 && r.log[1] == "clear"
+    assert r.told[0].contains("Drawn on the screen by you, now") && r.told[0].contains("a diagram: a to b")
+    // Without anything drawn, a command costs the canvas and the model nothing.
+    const plain = drew("press export", ["click \"Export\"\ndone\n"])
+    assert plain.log.len == 0 && !plain.told[0].contains("Drawn")
+}
+
+test "what is said of a drawing needs no model; with none up, it is for the model" {
+    for (said, does) in [("clear the drawing", "clear marks"), ("keep the diagram", "keep"), ("move the diagram to the left", "move left"), ("please remove those marks", "clear marks")] {
+        const r = drew(said, [], up: "a diagram: a to b")
+        assert finished(r.o) && r.told.len == 0 && r.log.len == 1
+    }
+    const none = drew("clear the drawing", ["say \"Nothing is drawn.\"\ndone\n"])
+    assert none.told.len == 1 && none.log.len == 0
+    for said in ["clear it", "close the window", "remove the drawing from my notes app", "move the diagram file to Documents", "keep the change"] {
+        assert agent.quick_drawing(said, "a diagram: a to b") == None
+    }
+}
+
+test "a guide shows a step, waits for the user's own click, and asks for the next with the screen as it is" {
+    const click = Hand { click_ms: -1, x: 740, y: 90 }
+    const r = drew("teach me to export", ["guide \"Export\" \"Press Export.\"\nguide \"Chart\" \"Not placed yet.\"\n", "guide \"Chart\" \"Now the chart.\"\n", "say \"That's all of it.\"\ndone\n"], hands: [Hand {}, Hand {}, click, Hand {}, Hand { click_ms: -1, x: 130, y: 310 }])
+    assert match r.o { Finished(said) => said.contains("That's all of it."), _ => false }
+    // One step at a time: what was written after it was a guess at a screen not seen yet.
+    assert r.told.len == 3 && r.told[1].contains("The user clicked there. The screen now.") && r.told[1].contains("Write the next step as guide")
+    assert r.log.iter().filter((l) => l.starts_with("guide ")).count() == 2 && !r.log.join("|").contains("Not placed yet")
+    // The mouse is the user's from the first step to the end, and nothing is left on the screen.
+    assert r.log[0] == "guiding true" && r.log.iter().filter((l) => l == "guiding false").count() == 1 && r.log[r.log.len - 1] == "clear"
+}
+
+test "a guide goes on waiting after a click elsewhere that changes nothing, and follows one that does" {
+    const elsewhere = Hand { click_ms: -1, x: 300, y: 500 }
+    const same = drew("teach me to export", ["guide \"Export\" \"Press Export.\"\n"], hands: [elsewhere, elsewhere], guide_ms: 60)
+    assert same.told.len == 1 && match same.o { Finished(said) => said.contains("go on"), _ => false }
+    assert same.log[same.log.len - 1] == "clear"
+    const other = drew("teach me to search", ["guide \"Address\" \"Click the address.\"\n", "done\n"], hands: [elsewhere], churn: true)
+    assert other.told.len == 2 && other.told[1].contains("The user clicked something else, and the screen changed.")
+    const typed = drew("teach me to search", ["guide \"Address\" \"Type a name.\"\n", "done\n"], hands: [Hand { key_ms: -1 }, Hand { key_ms: 100 }], churn: true)
+    assert typed.told.len == 2 && typed.told[1].contains("The user typed something.")
+}
+
+test "stop, or a message, ends the wait of a guide" {
+    const stopped = drew("teach me to export", ["guide \"Export\" \"Press Export.\"\n"], cut_in_after: 12)
+    assert interrupted(stopped.o) && stopped.log.contains("guiding false") && stopped.log[stopped.log.len - 1] == "clear"
+    const told = drew("teach me to export", ["guide \"Export\" \"Press Export.\"\n", "say \"It's the blue one.\"\ndone\n"], sends: [("step: ", note("which one is it?"))])
+    assert finished(told.o) && told.told.len == 2 && told.told[1].contains("which one is it?")
 }

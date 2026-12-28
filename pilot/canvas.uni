@@ -1,0 +1,234 @@
+// Where Pilot draws on a Mac: over the screen, through the overlay's process (`overlay`), which
+// starts with the first mark. It keeps what is drawn in words, so that the model is told what is
+// there ("move it", "add the cache to it"), finds words in a picture of the window in front for
+// a mark on what the Accessibility API has no element for, and says what the user's hand did
+// while a guide waits for them.
+@experimental import apple
+@experimental import screen
+@experimental import image
+import pilot.agent
+import pilot.agent.{Canvas, Hand}
+import pilot.drawing
+import pilot.drawing.{Frame}
+import pilot.native
+import pilot.overlay
+import pilot.overlay.{Mark, Overlay}
+import pilot.plan.{Act}
+import pilot.screen.{Node, Rect}
+
+extern fn pd_hand(out: *f64)
+extern fn pw_find(rgba: *u8, w: i32, h: i32, want: *u8, px: f64, py: f64, box: *f64): i32
+
+/// The marks told of at most: the newest.
+const MOST_TOLD = 8
+
+pub struct Live implements Canvas {
+    marks: Overlay = Overlay {}
+    /// What is drawn, in words: each mark, and the diagram.
+    told: Told = Told {}
+
+    @blocking
+    pub fn draw(mut self, act: Act, on: Node?, to: Node?, window: Rect): Result<void> {
+        // What went meanwhile isn't there to be added to.
+        self.told.went(self.marks.gone())
+        for m in marks_of(act, on, to, window) {
+            self.marks.show(m)?
+        }
+        self.told.drew(act, on, to)
+        return
+    }
+
+    @blocking
+    pub fn clear_marks(mut self) {
+        if self.told.marks.len > 0 {
+            _ = self.marks.show(Mark.ClearMarks)
+            self.told.marks.clear()
+        }
+    }
+
+    @blocking
+    pub fn drawn(mut self): String {
+        if self.told.empty() {
+            return String.new()
+        }
+        self.told.went(self.marks.gone())
+        return self.told.words()
+    }
+
+    @blocking
+    pub fn find_words(mut self, words: str, x: f64, y: f64, window: Rect): Rect? {
+        if !apple.available() || !screen.is_allowed() {
+            return None
+        }
+        // The window alone, at the display's own sharpness, without what is drawn over it.
+        const w = front_window(window) ?? return None
+        const img = screen.window(w.id, 1500).ok() ?? return None
+        if img.width <= 0 || img.height <= 0 || w.frame.width <= 0 {
+            return None
+        }
+        const k = img.width as f64 / w.frame.width
+        var box = List<f64>.filled(0, 4)
+        const want = words.to_c()
+        const at_point = x >= w.frame.x && y >= w.frame.y && words.len == 0
+        unsafe {
+            if pw_find(&img.pixels[0], img.width as i32, img.height as i32, want.ptr, if at_point { (x - w.frame.x) * k } else { -1.0 }, if at_point { (y - w.frame.y) * k } else { -1.0 }, &box[0]) == 0 {
+                return None
+            }
+        }
+        return Some(Rect { x: w.frame.x + box[0] / k, y: w.frame.y + box[1] / k, w: box[2] / k, h: box[3] / k })
+    }
+
+    pub fn guiding(mut self, on: bool) {
+        native.guiding(on)
+    }
+
+    pub fn hand(mut self): Hand {
+        if !apple.available() {
+            return Hand {}
+        }
+        var out = List<f64>.filled(0, 4)
+        unsafe {
+            pd_hand(&out[0])
+        }
+        return Hand { click_ms: out[0], key_ms: out[1], x: out[2], y: out[3] }
+    }
+}
+
+/// The window the outline was read from: the first in front whose frame is the same.
+fn front_window(r: Rect): screen.Window? {
+    for w in screen.windows() {
+        const f = w.frame
+        if near(f.x, r.x) && near(f.y, r.y) && near(f.width, r.w) && near(f.height, r.h) {
+            return Some(w.copy())
+        }
+    }
+    return None
+}
+
+fn near(a: f64, b: f64): bool {
+    return a - b < 3 && b - a < 3
+}
+
+fn frame_of(n: Node?): Frame {
+    const it = n ?? return Frame {}
+    return Frame { x: it.frame.x, y: it.frame.y, w: it.frame.w, h: it.frame.h }
+}
+
+/// The marks an action is, as the overlay takes them. A mark needs something to be on; a note, a
+/// diagram and a step in words alone don't.
+fn marks_of(act: Act, on: Node?, to: Node?, window: Rect): List<Mark> {
+    const at = frame_of(on)
+    const middle = (window.x + window.w / 2, window.y + window.h / 2)
+    return match act {
+        Show(_, label) => if on == None { [] } else { [Mark.Shape("box", at, label.copy())] }
+        Point(_, label) => if on == None { [] } else { [Mark.Shape("arrow", at, label.copy())] }
+        Draw(shape, _, label) => if on == None { [] } else { [Mark.Shape(shape.copy(), at, label.copy())] }
+        Link(shape, _, _, label) => if on == None || to == None { [] } else { [Mark.Link(shape.copy(), at, frame_of(to), label.copy())] }
+        Note(_, text) => [Mark.Note(at, text.copy())]
+        Caption(text) => [Mark.Caption(text.copy())]
+        Diagram(title, text) => [Mark.Diagram(middle.0, middle.1, title.copy(), text.copy())]
+        Move(place) => [Mark.Move(place.copy())]
+        Keep => [Mark.Keep]
+        // It stays until the step is done (`Agent.guide`).
+        Guide(_, text) => [if on == None { Mark.Note(at, text.copy()) } else { Mark.Shape("step", at, text.copy()) }, Mark.Keep]
+        Clear => [Mark.Clear]
+        _ => []
+    }
+}
+
+/// What is drawn on the screen now, in words.
+struct Told {
+    marks: List<String> = []
+    title: String = ""
+    diagram: String = ""
+
+    fn empty(self): bool {
+        return self.marks.len == 0 && self.diagram.len == 0
+    }
+
+    fn went(mut self, gone: [String]) {
+        for g in gone {
+            if g == "marks" {
+                self.marks.clear()
+            } else if g == "diagram" {
+                self.diagram.clear()
+            }
+        }
+    }
+
+    fn drew(mut self, act: Act, on: Node?, to: Node?) {
+        const name = called(on)
+        match act {
+            Show(_, l) => self.mark("a box round {name}", l)
+            Point(_, l) => self.mark("an arrow at {name}", l)
+            Draw(shape, _, l) => self.mark("{if shape == "circle" { "a circle round" } else if shape == "highlight" { "a highlight on" } else { "a line under" }} {name}", l)
+            Link(shape, _, _, l) => self.mark("{if shape == "line" { "a line" } else { "an arrow" }} from {name} to {called(to)}", l)
+            Note(_, text) => self.mark("a note", text)
+            Diagram(title, text) => {
+                const d = drawing.parse(title, text).ok() ?? return
+                self.title = d.title.copy()
+                self.diagram = drawing.written(d)
+            }
+            Clear => {
+                self.marks.clear()
+                self.diagram.clear()
+            }
+            _ => {}
+        }
+    }
+
+    fn mark(mut self, what: String, label: str) {
+        self.marks.push(if label.len > 0 { "{what}: \"{label}\"" } else { what.copy() })
+        while self.marks.len > MOST_TOLD {
+            _ = self.marks.remove(0)
+        }
+    }
+
+    fn words(self): String {
+        var out: List<String> = []
+        if self.diagram.len > 0 {
+            out.push("the diagram \"{self.title}\" \"{self.diagram}\"")
+        }
+        for m in self.marks {
+            out.push(m.copy())
+        }
+        return out.join("\n")
+    }
+}
+
+fn called(n: Node?): String {
+    const it = n ?? return "something".copy()
+    return if it.title.len > 0 { "“{it.title}”" } else { "the {it.role}" }
+}
+
+test "what is drawn is told in words until it has gone" {
+    var t = Told {}
+    assert t.empty() && t.words() == ""
+    const node = Node { role: "button", title: "Export" }
+    t.drew(Draw("circle", "e3", "Here"), Some(node.copy()), None)
+    t.drew(Link("arrow", "e3", "e4", ""), Some(node.copy()), Some(Node { role: "table" }))
+    t.drew(Diagram("How", "graph LR\nA -> B: words"), None, None)
+    assert t.words() == "the diagram \"How\" \"A -> B: words\"\na circle round “Export”: \"Here\"\nan arrow from “Export” to the table"
+    t.went(["marks"])
+    assert t.words() == "the diagram \"How\" \"A -> B: words\""
+    t.went(["diagram"])
+    assert t.empty()
+}
+
+test "an action is the marks the overlay takes" {
+    const node = Some(Node { role: "button", title: "Export", frame: Rect { x: 10, y: 20, w: 80, h: 30 } })
+    const window = Rect { x: 0, y: 0, w: 1000, h: 800 }
+    const at = Frame { x: 10, y: 20, w: 80, h: 30 }
+    assert marks_of(Show("e1", "Here"), node, None, window) == [Mark.Shape("box", at.copy(), "Here")]
+    assert marks_of(Guide("e1", "Click Export"), node, None, window) == [Mark.Shape("step", at.copy(), "Click Export"), Mark.Keep]
+    assert marks_of(Guide("", "Type your name"), None, None, window) == [Mark.Note(Frame {}, "Type your name"), Mark.Keep]
+    assert marks_of(Diagram("T", "a -> b"), None, None, window) == [Mark.Diagram(500, 400, "T", "a -> b")]
+    assert marks_of(Show("", ""), None, None, window).len == 0
+    // Each goes through the overlay's line and back.
+    const acts: List<Act> = [Show("e1", "x"), Point("e1", ""), Draw("underline", "e1", ""), Link("line", "e1", "e2", "y"), Move("left"), Keep, Clear, Caption("hi")]
+    for a in acts {
+        for m in marks_of(a, node, node, window) {
+            assert overlay.decode(overlay.encode(m)) == Some(m.copy())
+        }
+    }
+}

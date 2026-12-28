@@ -13,6 +13,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#include <libproc.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -28,6 +29,9 @@ static id sink;
 static dispatch_queue_t frames_queue;
 /* 0 off, 1 starting, 2 streaming. */
 static volatile int state;
+/* The display streamed, and which of Pilot's processes are left out of it (`which`). */
+static CGDirectDisplayID streamed;
+static volatile int64_t left_out;
 /* The latest frame, BGRA, `fw` by `fh` pixels, of a display `dw` by `dh` points. */
 static uint8_t *latest;
 static int fw, fh;
@@ -135,29 +139,58 @@ static int take_frame(const uint8_t *base, size_t row, int w, int h) {
 }
 @end
 
+/* Whether an app that ScreenCaptureKit lists is this one, or a process it started: the overlay,
+   which draws Pilot's marks and its bar, is this program started again. It was in the model's
+   pictures, with everything drawn on the screen. */
+static BOOL is_ours(SCRunningApplication *a) {
+    pid_t me = getpid();
+    if (a.processID == me) return YES;
+    struct proc_bsdinfo info;
+    if (proc_pidinfo(a.processID, PROC_PIDTBSDINFO, 0, &info, sizeof info) != (int)sizeof info) return NO;
+    if (info.pbi_ppid != (uint32_t)me) return NO;
+    /* A program that a command started for the user isn't Pilot, though Pilot started it. */
+    char its[PROC_PIDPATHINFO_MAXSIZE], mine[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(a.processID, its, sizeof its) <= 0 || proc_pidpath(me, mine, sizeof mine) <= 0) return NO;
+    return !strcmp(its, mine);
+}
+
+static NSArray *our_apps(SCShareableContent *content) {
+    NSMutableArray *mine = [NSMutableArray array];
+    for (SCRunningApplication *a in content.applications) {
+        if (is_ours(a)) [mine addObject:a];
+    }
+    return mine;
+}
+
+/* Processes as one number, to tell whether they are others than before; 0 for none. */
+static int64_t which(NSArray *apps) {
+    int64_t n = 0;
+    for (SCRunningApplication *a in apps) n = n * 31 + a.processID;
+    return n;
+}
+
 /* ScreenCaptureKit lists an app only once it has a window, and Pilot has none when it starts
    (its chat opens later): the stream's filter then left nothing out, and the chat window came
    into the pictures the model was given, in front of what it was asked about. So Pilot is
-   looked for again every two seconds, for a few minutes, and left out once it is there. */
-static void leave_out_pilot(CGDirectDisplayID display_id, int tries) {
-    if (tries >= 120) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+   looked for again after `wait` ms, then every two seconds for `tries` times, and left out once
+   other processes of it are there than `had`. */
+static void leave_out_pilot(CGDirectDisplayID display_id, int64_t had, int64_t wait, int tries) {
+    if (tries <= 0) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (!stream) return;
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content, NSError *error) {
             SCStream *s = stream;
             if (!s) return;
-            NSMutableArray *mine = [NSMutableArray array];
+            NSArray *mine = our_apps(content);
             SCDisplay *display = nil;
-            for (SCRunningApplication *a in content.applications) {
-                if (a.processID == getpid()) [mine addObject:a];
-            }
             for (SCDisplay *d in content.displays) {
                 if (d.displayID == display_id) display = d;
             }
-            if (error || !display || mine.count == 0) {
-                leave_out_pilot(display_id, tries + 1);
+            if (error || !display || which(mine) == had) {
+                leave_out_pilot(display_id, had, 2000, tries - 1);
                 return;
             }
+            left_out = which(mine);
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:mine exceptingWindows:@[]];
             [s updateContentFilter:filter completionHandler:^(NSError *e) {
                 (void)e;
@@ -165,6 +198,11 @@ static void leave_out_pilot(CGDirectDisplayID display_id, int tries) {
             [filter release];
         }];
     });
+}
+
+/* An overlay's process has started: it is left out too, once it has a window. */
+void ps_stream_leave_out(void) {
+    if (state == 2 && stream) leave_out_pilot(streamed, left_out, 300, 4);
 }
 
 /* Starts streaming the main display, `width` pixels wide at most `fps` frames a second: 1 when
@@ -188,10 +226,9 @@ int32_t ps_stream_start(int32_t width, int32_t fps) {
         }
         /* Pilot's own windows (the chat, its orb, its marks) are left out: they change as it
            works, and what is behind them is what the user means. */
-        NSMutableArray *mine = [NSMutableArray array];
-        for (SCRunningApplication *a in content.applications) {
-            if (a.processID == getpid()) [mine addObject:a];
-        }
+        NSArray *mine = our_apps(content);
+        left_out = which(mine);
+        streamed = display.displayID;
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:mine exceptingWindows:@[]];
         SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
         int w = width < display.width ? width : (int)display.width;
@@ -220,7 +257,7 @@ int32_t ps_stream_start(int32_t width, int32_t fps) {
         [stream startCaptureWithCompletionHandler:^(NSError *failed) {
             state = failed ? 0 : 2;
         }];
-        if (mine.count == 0) leave_out_pilot(display.displayID, 0);
+        if (mine.count == 0) leave_out_pilot(display.displayID, 0, 2000, 120);
     }];
     return 1;
 }

@@ -1381,6 +1381,8 @@ static volatile int32_t took_over;
 /* Whether the mouse counts: not with Pilot in its chat window, where the user goes on using
    their Mac beside it (`pv_mouse_takes_over`). Esc twice always does. */
 static volatile int32_t mouse_counts = 1;
+/* Whether Pilot guides the user, who does the steps with the mouse (`pv_guiding`). */
+static volatile int32_t guiding;
 static volatile int32_t hushed_for_user;
 static int watching_user;
 int32_t pv_hush(int64_t *ids, int32_t cap);
@@ -1413,7 +1415,7 @@ static void *watch_user(void *unused) {
         if (d < idle) idle = d;
         d = since_ms(kCGEventRightMouseDown);
         if (d < idle) idle = d;
-        if (mouse_counts && idle < 100 && now - idle > own_input_at + 500 && took_over != 1) user_took_over(1);
+        if (mouse_counts && !guiding && idle < 100 && now - idle > own_input_at + 500 && took_over != 1) user_took_over(1);
         int down = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, (CGKeyCode)53);
         if (down && !esc_was_down && now > own_input_at + 500) {
             if (now - esc_last < 700) {
@@ -1443,6 +1445,13 @@ void pv_watch_user(void) {
 void pv_mouse_takes_over(int32_t on) {
     mouse_counts = on ? 1 : 0;
     if (!on && took_over == 1) took_over = 0;
+}
+
+/* A guide starts or is over: meanwhile moving the mouse is doing what Pilot shows, not taking
+   over. A move already noted is forgotten. */
+void pv_guiding(int32_t on) {
+    guiding = on ? 1 : 0;
+    if (on && took_over == 1) took_over = 0;
 }
 
 /* Pilot is about to click, type or press keys itself: what follows isn't the user. */
@@ -1767,6 +1776,9 @@ int32_t pv_echo_cancelled(void) {
 }
 
 void pv_watch_user(void) {}
+void pv_guiding(int32_t on) {
+    (void)on;
+}
 void pv_mouse_takes_over(int32_t on) {
     (void)on;
 }
@@ -1808,6 +1820,7 @@ int32_t ps_stream_changed(double *box) {
     return 0;
 }
 void ps_stream_mark(void) {}
+void ps_stream_leave_out(void) {}
 int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, uint8_t *out, int64_t cap, int32_t *size) {
     (void)x;
     (void)y;
@@ -1821,6 +1834,52 @@ int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, 
 }
 int64_t ps_stream_stats(int32_t *size) {
     size[0] = size[1] = 0;
+    return 0;
+}
+
+/* Drawing on the screen (native/pilot_draw.m) and finding words in a picture
+   (native/pilot_words.m): macOS only. */
+void pd_open(void) {}
+int32_t pd_displays(double *out, int32_t cap) {
+    (void)out, (void)cap;
+    return 0;
+}
+void pd_measure(const char *text, double size, int32_t bold, double most, double *out) {
+    (void)text, (void)size, (void)bold, (void)most;
+    out[0] = out[1] = 0;
+}
+void pd_begin(int64_t id, int32_t sheet, double x, double y, double w, double h) {
+    (void)id, (void)sheet, (void)x, (void)y, (void)w, (void)h;
+}
+void pd_piece(int32_t kind, int32_t tone, const double *path, int32_t points, const double *frame, double size, const char *text, int32_t bold, int32_t after, int32_t takes) {
+    (void)kind, (void)tone, (void)path, (void)points, (void)frame, (void)size, (void)text, (void)bold, (void)after, (void)takes;
+}
+void pd_end(void) {}
+void pd_remove(int64_t id, int32_t ms) {
+    (void)id, (void)ms;
+}
+void pd_move(int64_t id, double x, double y) {
+    (void)id, (void)x, (void)y;
+}
+int32_t pd_place(int64_t id, double *out) {
+    (void)id, (void)out;
+    return 0;
+}
+int32_t pd_closed(void) {
+    return 0;
+}
+double pd_moved_ms(void) {
+    return 1e12;
+}
+void pd_say(const char *line) {
+    (void)line;
+}
+void pd_hand(double *out) {
+    out[0] = out[1] = 1e12;
+    out[2] = out[3] = 0;
+}
+int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, double *box) {
+    (void)rgba, (void)w, (void)h, (void)want, (void)px, (void)py, (void)box;
     return 0;
 }
 int64_t pv_screen_quiet_ms(void) {

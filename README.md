@@ -142,7 +142,8 @@ Write or talk to it while it works, and it takes that into account without start
 [docs/features.md](docs/features.md#writing-to-pilot-while-it-works).
 
 It also keeps chats and channels, remembers what you tell it, learns how your apps work, hands work to subagents, runs
-things on a schedule and points things out on your screen. [docs/features.md](docs/features.md) goes through all of it.
+things on a schedule, and [draws on your screen](docs/features.md#drawing-on-the-screen): a circle round the button you
+asked about, a diagram, or a task shown one step at a time. [docs/features.md](docs/features.md) goes through all of it.
 
 ## The menu bar and the hotkey
 
@@ -227,7 +228,8 @@ off screen. They can't show how well a real model does on real apps. There is no
 
 - Apple silicon only for the voice. Developed and tried on one Mac.
 - Only as good as its model. Small models misread screens and long output.
-- Games and canvases work from the picture alone, which is slower and less sure. Notes are drawn on the main screen only.
+- Games and canvases work from the picture alone, which is slower and less sure. The
+  model gets pictures of the main display only.
 - The voice is set for English.
 - `Pilot.app` isn't notarized, so macOS stops its first opening on another Mac until its owner allows it. An update comes
   as a new disk image that you install yourself.
