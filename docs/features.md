@@ -115,8 +115,8 @@ Safari's engine. Your mouse, your keyboard and the app you are in are never touc
 permission from macOS.
 
 - **You see what it does.** The page it is on is live on a small card in the corner, on every Space,
-  with the step it is on. Drag it anywhere, make it small, or stop it there. When the answer is found
-  the card says so and goes after 12 seconds.
+  with the step it is on, and clear of Pilot's floating chat. Drag it anywhere, make it small, or stop
+  it there. When the answer is found the card says so and goes after 12 seconds.
 - **You can step in.** Click the card, or *Show Page* in the panel, and the page opens in a window:
   look, sign in, get past a question the site asks. The research waits while it is open, and goes on
   from where you left it when you press *Give Back to Pilot*.

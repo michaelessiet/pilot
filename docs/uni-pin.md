@@ -17,8 +17,15 @@ uni-lang, rather than a dependency:
 
 ## Where it is now
 
-`uni.rev` is `c1047b6d` (December 26, 2026), uni-lang's `main` with its pull requests 143, 146, 147
-and 148. Pilot needs 148: the views that are swiped, with a trackpad or a finger, which its gestures
+`uni.rev` is `2355bdca` (December 28, 2026): uni-lang's `main` of December 26, and on it the one
+commit of its [pull request 150](https://github.com/michaelessiet/uni-lang/pull/150), which isn't
+merged yet. Research needs it: the browser it uses is another process, whose output one of Pilot's
+threads reads all along, and uni didn't count such a thread among those that wait, so that later
+work never started (test: *a research from start to end…*). `scripts/release --public` refuses a
+commit that isn't on uni-lang's `main`, so when 150 is merged, `uni.rev` moves to `main`; until then
+the branch of 150 has to stay.
+
+`main` there has pull requests 143, 146, 147 and 148. Pilot needs 148: the views that are swiped, with a trackpad or a finger, which its gestures
 are made of. Before, Pilot's gestures were pinned to that pull request's own commit, which no fork
 could rely on once it was merged or rebased.
 

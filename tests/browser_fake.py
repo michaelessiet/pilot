@@ -28,9 +28,16 @@ SITES = {
         E(21, "text", "Balance for Ana Ruiz: 4,120.55"),
         E(22, "link", "Log out", u="https://bank.example/out", f={}),
     ]),
+    # Its page draws its choices again after each press, so that every number is a new one.
+    "https://list.example/": ("Bikes", [
+        E(41, "checkbox", "Under $2,000", v="off", f={}),
+        E(42, "checkbox", "Belt drive", v="off", f={}),
+        E(43, "checkbox", "Subscribe", v="off", f={"form": "post"}),
+    ]),
     "https://other.example/": ("Other", [E(31, "field", "Search", f={"type": "search", "search": True, "form": "get"})]),
 }
 at, typed, closed = {}, {}, []
+drawn, chosen = 0, []
 
 
 def tell(**m):
@@ -40,6 +47,8 @@ def tell(**m):
 def page(n):
     url = at[n]
     title, nodes = SITES.get(url, ("Not found", [E(99, "text", "Nothing is here")]))
+    if url == "https://list.example/":
+        nodes = [dict(x, i=x["i"] + 100 * drawn, v="on" if x["n"] in chosen else "off") for x in nodes if drawn == 0 or x["n"] != "Subscribe"]
     nodes = [dict(x, v=typed.get((n, x["i"]), x["v"])) for x in nodes]
     return json.dumps({"url": url, "title": title, "busy": False, "signed": any(x["n"] == "Log out" for x in nodes), "nodes": nodes, "width": 1180, "height": 780, "top": 0, "tall": 900})
 
@@ -63,6 +72,12 @@ for line in sys.stdin:
         tell(n=n, ok=False, why="there is no page open")
     elif do == "look":
         tell(n=n, ok=True, text=page(p), loading=False, note="")
+    elif do == "act" and at[p] == "https://list.example/":
+        found = next((x for x in SITES[at[p]][1] if x["i"] + 100 * drawn == m.get("i")), None)
+        if found:
+            chosen.append(found["n"])
+            drawn += 1
+        tell(n=n, ok=True, text="" if found else "it is no longer on the page")
     elif do == "act":
         found = next((x for x in SITES.get(at[p], ("", []))[1] if x["i"] == m.get("i")), None)
         if m["op"] == "press" and found and found.get("u"):

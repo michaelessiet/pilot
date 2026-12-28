@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* A page is laid out at this size, however small it is shown. */
 static const CGFloat PAGE_W = 1180, PAGE_H = 780;
@@ -242,7 +243,9 @@ static NSTextField *label(CGFloat size, NSFontWeight weight, NSColor *color, NSI
     WKWebView *web;
     /* What the model is told with the next look: a form stopped, a page that wouldn't open. */
     NSString *note;
-    BOOL maySend, inHand, folded, moved, ended, hovered;
+    BOOL maySend, inHand, folded, moved, ended;
+    /* Where the card is, or is on its way to. */
+    NSRect goes;
     int64_t ask;
     NSString *title, *said, *state;
     NSMutableSet<NSString *> *touchedHosts;
@@ -599,17 +602,12 @@ static NSString *engine(void) {
         b.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
         [body addSubview:b];
     }
-
-    NSTrackingArea *over = [[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil] autorelease];
-    [body addTrackingArea:over];
 }
 
-- (void)mouseEntered:(NSEvent *)e {
-    hovered = YES;
-}
-
-- (void)mouseExited:(NSEvent *)e {
-    hovered = NO;
+/* Whether you are looking at it with the pointer: on it, and moved in the last seconds. A pointer
+   left there by itself doesn't keep a card that is done. */
+- (BOOL)pointed {
+    return NSPointInRect(NSEvent.mouseLocation, card.frame) && CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventMouseMoved) < 8;
 }
 
 /* What the card says, and how tall that makes it. */
@@ -710,10 +708,8 @@ static NSString *engine(void) {
 }
 
 - (void)closeCard:(id)sender {
-    if (ended) {
-        hovered = NO;
-        [self leave];
-    } else tell(@{@"event": @"stop", @"page": number});
+    if (ended) [self go];
+    else tell(@{@"event": @"stop", @"page": number});
 }
 
 - (void)answerYes:(id)sender {
@@ -742,10 +738,11 @@ static NSString *engine(void) {
 
 /* The card goes, and its page with it; not while you point at it or have the page open. */
 - (void)leave {
-    if (inHand || hovered) {
-        [self leaveAfter:2];
-        return;
-    }
+    if (inHand || [self pointed]) [self leaveAfter:2];
+    else [self go];
+}
+
+- (void)go {
     [[self retain] autorelease];
     PilotCard *c = [[card retain] autorelease];
     [order removeObject:self];
@@ -858,21 +855,76 @@ static NSString *engine(void) {
 }
 @end
 
+/* Where Pilot's own floating windows are on the screen: its chat and its bar, of whichever Pilot is
+   running. Read from the window server, which gives any program the frames and the owner's name. */
+static NSArray<NSValue *> *pilots_windows(NSScreen *screen) {
+    NSMutableArray<NSValue *> *out = [NSMutableArray array];
+    NSArray *all = [(NSArray *)CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) autorelease];
+    NSString *mine = NSProcessInfo.processInfo.processName;
+    NSRect whole = screen.frame;
+    for (NSDictionary *w in all) {
+        int pid = [w[(NSString *)kCGWindowOwnerPID] intValue], layer = [w[(NSString *)kCGWindowLayer] intValue];
+        if (pid == getpid() || (pid != getppid() && ![w[(NSString *)kCGWindowOwnerName] isEqual:mine])) continue;
+        /* Over other apps' windows, and not the menu bar's item, a menu or the marks Pilot draws,
+           which cover the screen and take no clicks. */
+        if (layer < NSFloatingWindowLevel || layer >= NSMainMenuWindowLevel || [w[(NSString *)kCGWindowAlpha] doubleValue] < 0.05) continue;
+        CGRect f;
+        if (!CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)w[(NSString *)kCGWindowBounds], &f)) continue;
+        if (f.size.width < 60 || f.size.height < 24 || f.size.width * f.size.height > whole.size.width * whole.size.height * 0.6) continue;
+        /* The window server counts from the top of the first screen. */
+        [out addObject:[NSValue valueWithRect:NSMakeRect(f.origin.x, whole.size.height - f.origin.y - f.size.height, f.size.width, f.size.height)]];
+    }
+    return out;
+}
+
+static NSTimer *watching;
+static NSArray *last_taken;
+
 /* The cards, from the corner up: the newest at the bottom, with its page. */
 static void place_cards(BOOL moving) {
     NSScreen *screen = NSScreen.screens.firstObject;
     if (!screen) return;
-    NSRect room = screen.visibleFrame;
-    CGFloat y = NSMinY(room) + EDGE;
+    NSRect room = NSInsetRect(screen.visibleFrame, EDGE, EDGE);
     BOOL works = NO;
-    for (NSInteger k = (NSInteger)order.count - 1; k >= 0; k--) {
-        PilotPage *p = order[(NSUInteger)k];
+    NSUInteger n = order.count;
+    CGFloat tall[n + 1];
+    for (NSUInteger k = 0; k < n; k++) {
+        PilotPage *p = order[k];
         works = works || !p->ended;
-        CGFloat h = [p show];
-        NSRect to = NSMakeRect(NSMaxX(room) - EDGE - CARD_W, y, CARD_W, h);
-        if (p->moved) to = NSMakeRect(NSMinX(p->card.frame), NSMaxY(p->card.frame) - h, CARD_W, h);
-        else y += h + 10;
-        if (NSEqualRects(to, p->card.frame)) continue;
+        tall[k] = [p show];
+    }
+    /* In the corner; where Pilot's floating chat or bar is, above it, or else beside it. */
+    NSArray<NSValue *> *taken = pilots_windows(screen);
+    NSMutableArray<NSNumber *> *columns = [NSMutableArray arrayWithObject:@(NSMaxX(room) - CARD_W)];
+    for (NSValue *v in taken) {
+        CGFloat x = NSMinX(v.rectValue) - 10 - CARD_W;
+        if (x >= NSMinX(room) && x < NSMaxX(room) - CARD_W) [columns addObject:@(x)];
+    }
+    CGFloat at[n + 1], column = columns[0].doubleValue;
+    BOOL fits = NO;
+    for (NSUInteger c = 0; c <= columns.count && !fits; c++) {
+        /* The last time round, with no room anywhere: the corner, over whatever is there. */
+        BOOL over = c == columns.count;
+        column = columns[over ? 0 : c].doubleValue;
+        CGFloat y = NSMinY(room);
+        for (NSInteger k = (NSInteger)n - 1; k >= 0; k--) {
+            PilotPage *p = order[(NSUInteger)k];
+            if (p->moved) continue;
+            for (NSUInteger tries = 0; !over && tries <= taken.count; tries++) {
+                NSRect card = NSMakeRect(column, y, CARD_W, tall[k]);
+                for (NSValue *v in taken)
+                    if (NSIntersectsRect(NSInsetRect(v.rectValue, -8, -8), card)) y = MAX(y, NSMaxY(v.rectValue) + 10);
+            }
+            at[k] = y;
+            y += tall[k] + 10;
+        }
+        fits = y - 10 <= NSMaxY(room);
+    }
+    for (NSUInteger k = 0; k < n; k++) {
+        PilotPage *p = order[k];
+        NSRect to = p->moved ? NSMakeRect(NSMinX(p->card.frame), NSMaxY(p->card.frame) - tall[k], CARD_W, tall[k]) : NSMakeRect(column, at[k], CARD_W, tall[k]);
+        if (NSEqualRects(to, p->goes)) continue;
+        p->goes = to;
         if (moving && !still()) {
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
                 c.duration = 0.26;
@@ -881,6 +933,22 @@ static void place_cards(BOOL moving) {
             }];
         } else [p->card setFrame:to display:YES];
     }
+    /* The floating chat is opened, moved and closed without a word to this process. */
+    if (n && !watching) watching = [[NSTimer scheduledTimerWithTimeInterval:0.7 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        NSScreen *first = NSScreen.screens.firstObject;
+        if (!first || NSEvent.pressedMouseButtons) return;
+        NSArray *now = pilots_windows(first);
+        if ([now isEqualToArray:last_taken]) return;
+        place_cards(YES);
+    }] retain];
+    if (!n && watching) {
+        [watching invalidate];
+        [watching release];
+        watching = nil;
+    }
+    [last_taken release];
+    last_taken = [taken copy];
     /* Not put to sleep by App Nap while something is being looked up. */
     if (works && !awake) awake = [[NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"Pilot is researching"] retain];
     if (!works && awake) {
@@ -1028,7 +1096,10 @@ int32_t pb_serve(void) {
         order = [NSMutableArray new];
         [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *x) {
             (void)x;
-            for (PilotPage *p in order) p->moved = NO;
+            for (PilotPage *p in order) {
+                p->moved = NO;
+                p->goes = NSZeroRect;
+            }
             place_cards(NO);
         }];
         pthread_t reader;

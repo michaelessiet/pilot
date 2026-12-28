@@ -19,6 +19,20 @@
   const numbers = new WeakMap(), elements = new Map();
   let last = 0;
 
+  /** When something was last done here, and when the page last put new parts in: just after a press
+   *  it is still at work, though it has long loaded, and what it lists is about to change. */
+  let did = -1e9, grew = -1e9;
+  new MutationObserver((all) => {
+    let n = 0;
+    for (const m of all) n += m.addedNodes.length;
+    if (n > 2) grew = performance.now();
+  }).observe(document, { childList: true, subtree: true });
+  const settling = () => {
+    const now = performance.now();
+    if (now - did > 1500) return false;
+    return grew > did ? now - grew < 200 : now - did < 350;
+  };
+
   const number = (el) => {
     let n = numbers.get(el);
     if (!n) {
@@ -347,7 +361,7 @@
     }
     const s = document.scrollingElement || document.documentElement;
     return JSON.stringify({
-      url: location.href, title: tidy(document.title), busy: document.readyState === 'loading',
+      url: location.href, title: tidy(document.title), busy: document.readyState === 'loading' || settling(),
       signed, full, nodes,
       width: innerWidth, height: innerHeight, top: Math.round(s?.scrollTop || 0), tall: Math.round(s?.scrollHeight || 0),
     });
@@ -415,6 +429,7 @@
     switch (op) {
       case 'press':
         if (el.disabled) return 'it is disabled';
+        did = performance.now();
         press(el);
         return '';
       case 'type': {
@@ -423,6 +438,7 @@
           const want = tidy(text).toLowerCase();
           const all = [...to.options], o = all.find((x) => tidy(x.textContent).toLowerCase() === want) || all.find((x) => tidy(x.textContent).toLowerCase().includes(want));
           if (!o) return `it has no choice “${text}”. It has: ${all.slice(0, 40).map((x) => tidy(x.textContent)).filter(Boolean).join(', ')}`;
+          did = performance.now();
           setValue(to, o.value);
           return '';
         }
@@ -432,6 +448,7 @@
         if (field.disabled || field.readOnly) return "it can't be changed";
         field.scrollIntoView({ block: 'center', behavior: 'instant' });
         field.focus({ preventScroll: true });
+        did = performance.now();
         if (field.type === 'range' || field.type === 'number' || field.type === 'date' || !field.value) {
           setValue(field, text);
         } else {
@@ -441,6 +458,7 @@
         return '';
       }
       case 'key':
+        did = performance.now();
         key(text);
         return '';
       case 'scroll': {
