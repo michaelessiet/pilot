@@ -440,6 +440,12 @@ static NSView *sheet_back(NSView *content) {
         NSView *g = [[[NSClassFromString(@"NSGlassEffectView") alloc] initWithFrame:content.frame] autorelease];
         [g setValue:@(SHEET_RADIUS) forKey:@"cornerRadius"];
         [g setValue:[NSColor.windowBackgroundColor colorWithAlphaComponent:0.62] forKey:@"tintColor"];
+        /* The glass lightens over a white page whatever its tint: in a dark look, white words on it
+           read only with a shade of the window's own colour under them. */
+        content.wantsLayer = YES;
+        content.layer.cornerRadius = SHEET_RADIUS;
+        content.layer.cornerCurve = kCACornerCurveContinuous;
+        content.layer.backgroundColor = cg([NSColor.windowBackgroundColor colorWithAlphaComponent:0.5], content);
         [g setValue:content forKey:@"contentView"];
         return g;
     }
@@ -654,7 +660,8 @@ void pd_piece(int32_t kind, int32_t tone, const double *path, int32_t points, co
             PilotWords *w = [[[PilotWords alloc] initWithFrame:kind == PILL ? NSMakeRect(0, 0, r.size.width, r.size.height) : r] autorelease];
             BOOL on_pill = kind == PILL && tone != SOFT;
             w->text = [words(text, size, bold, on_pill ? NSColor.whiteColor : color_of(tone)) retain];
-            w->inset = on_pill ? 8 : 2;
+            /* Plain words are laid out as wide as `pd_measure` says: any inset would wrap their last word. */
+            w->inset = on_pill ? 8 : kind == PILL ? 2 : 0;
             NSView *v = w;
             if (on_pill) {
                 v = pill(r, tone, w);
