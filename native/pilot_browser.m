@@ -377,6 +377,14 @@ static NSString *engine(void) {
         decide(WKNavigationActionPolicyCancel);
         return;
     }
+    if (a.navigationType == WKNavigationTypeLinkActivated && !sends && [to.scheme.lowercaseString isEqualToString:@"http"] && !getenv("PILOT_BROWSER_NEAR")) {
+        /* macOS opens no unencrypted page in an app: the same one, encrypted. */
+        NSURLComponents *c = [NSURLComponents componentsWithURL:to resolvingAgainstBaseURL:NO];
+        c.scheme = @"https";
+        if (c.URL) [w loadRequest:[NSURLRequest requestWithURL:c.URL]];
+        decide(WKNavigationActionPolicyCancel);
+        return;
+    }
     if (!a.targetFrame) {
         /* A link to a new window: there is only this one. */
         [w loadRequest:a.request];
