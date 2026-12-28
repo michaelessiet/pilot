@@ -9,13 +9,14 @@
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* As pilot/overlay.uni numbers them (`kind_number`, `tone_number`). */
-enum { LINE, FILL, WASH, CARD, WORDS, PILL };
+enum { LINE, FILL, WASH, CARD, WORDS, PILL, PAPER };
 enum { ACCENT, MARKER, INK, SOFT, DARK };
 
 static const CGFloat SHEET_RADIUS = 22;
@@ -143,6 +144,8 @@ static NSRect turned(NSRect r) {
     NSPanel *sheet;
     NSView *holder;
     PilotLines *lines;
+    /* A picture's paper: its shapes are in it, and cut at its edge. */
+    CALayer *paper;
     NSPoint origin;
     double began;
 }
@@ -633,6 +636,20 @@ void pd_piece(int32_t kind, int32_t tone, const double *path, int32_t points, co
             change(l, @"transform.scale", 0.94, 1, d, after, takes);
             break;
         }
+        case PAPER: {
+            /* White in a dark look too: the picture's colours were chosen for it. */
+            CALayer *l = [CALayer layer];
+            l.frame = r;
+            /* What is in it counts from the sheet's corner, as all else does. */
+            l.bounds = r;
+            l.cornerRadius = 12;
+            l.cornerCurve = kCACornerCurveContinuous;
+            l.masksToBounds = YES;
+            l.backgroundColor = rgb(1, 1, 1, 0.96).CGColor;
+            [d->lines->over addSublayer:l];
+            d->paper = l;
+            break;
+        }
         default: {
             PilotWords *w = [[[PilotWords alloc] initWithFrame:kind == PILL ? NSMakeRect(0, 0, r.size.width, r.size.height) : r] autorelease];
             BOOL on_pill = kind == PILL && tone != SOFT;
@@ -655,6 +672,55 @@ void pd_piece(int32_t kind, int32_t tone, const double *path, int32_t points, co
             appear(v, d, after, takes);
             break;
         }
+        }
+        [CATransaction commit];
+    }
+}
+
+/* Goes on with the drawing that has this id: what follows is added to it, from now. */
+void pd_more(int64_t id_) {
+    now_drawing = drawings[@(id_)];
+    if (now_drawing) ((PilotDrawing *)now_drawing)->began = CACurrentMediaTime();
+}
+
+/* One shape of a picture. `path` holds its lines one after the other, `lens` how many points each
+   has (a start, then three for each curve). `look`: the line's colour (red, green, blue, alpha),
+   the fill's, how wide the line is, 1 where a line in another is a hole, and how high words
+   are. With `text`, those words, in the frame `path` gives (x, y, width, height). */
+void pd_ink(const double *path, const int32_t *lens, int32_t lines, const double *look, const char *text, int32_t after, int32_t takes) {
+    PilotDrawing *d = now_drawing;
+    if (!d || !d->paper) return;
+    @autoreleasepool {
+        NSColor *line = rgb(look[0], look[1], look[2], look[3]), *fill = rgb(look[4], look[5], look[6], look[7]);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (text && *text) {
+            PilotWords *w = [[[PilotWords alloc] initWithFrame:NSMakeRect(path[0], path[1], path[2], path[3])] autorelease];
+            w->text = [words(text, look[10], 0, fill) retain];
+            [d->holder addSubview:w positioned:NSWindowAbove relativeTo:d->lines];
+            appear(w, d, after, takes);
+        } else {
+            CGMutablePathRef p = CGPathCreateMutable();
+            const double *q = path;
+            for (int32_t i = 0; i < lines; i++) {
+                int32_t n = lens[i];
+                CGPathAddPath(p, NULL, path_of(q, n, NSZeroPoint));
+                if (n > 1 && fabs(q[0] - q[n * 2 - 2]) < 0.01 && fabs(q[1] - q[n * 2 - 1]) < 0.01) CGPathCloseSubpath(p);
+                q += n * 2;
+            }
+            if (look[7] > 0) {
+                /* Filled as the pen comes round. */
+                CAShapeLayer *l = shape(p, NULL, 0, fill.CGColor);
+                l.fillRule = look[9] > 0 ? kCAFillRuleEvenOdd : kCAFillRuleNonZero;
+                [d->paper addSublayer:l];
+                change(l, @"opacity", 0, 1, d, after + takes / 2, takes / 2 + 60);
+            }
+            BOOL lined = look[3] > 0;
+            /* A shape without a line is drawn by hand too: its edge first, in its own colour. */
+            CAShapeLayer *l = shape(p, (lined ? line : fill).CGColor, lined ? look[8] : 1, NULL);
+            [d->paper addSublayer:l];
+            change(l, @"strokeEnd", 0, 1, d, after, takes);
+            CGPathRelease(p);
         }
         [CATransaction commit];
     }

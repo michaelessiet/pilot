@@ -27,6 +27,7 @@ import pilot.native
 import pilot.plan
 import pilot.plan.{Act, Read, Reader}
 import pilot.screen
+import pilot.sketch
 import pilot.steer
 import pilot.steer.{Update}
 import pilot.stream
@@ -103,6 +104,9 @@ pub interface Brain {
     /// Stops the plan being written, when the agent will not use the rest.
     @blocking
     fn stop(mut self)
+    /// The next reply is likely a long one (a picture): it is given the room at once, rather than
+    /// being cut at its usual length and asked for again.
+    fn roomy(mut self)
     /// Where what the user sends while a task runs comes in: it, and Stop, end the reply being
     /// written, so that a model slow to answer isn't waited for (`next` fails with
     /// `steer.HUNG_UP`).
@@ -443,7 +447,12 @@ pub const SYSTEM = """
     diagram "Title" "A -> B: words; B -> C"
                          draw a diagram on a sheet: boxes by name, arrows with a few words on
                          them. Pilot lays it out. To change the one there, write it whole again
-    move left            move the diagram: left, right, top, bottom, middle, next display
+    sketch "A cat"       draw a picture of something, on a sheet. An <svg viewBox="0 0 400 300">
+                         of it comes in the next lines: plain shapes, one a line, back to front,
+                         each with its colours, 12 to 30 of them, on white. To add to the one
+                         there: sketch more "a hat", and only the new shapes, same viewBox
+    move left            move the diagram or picture: left, right, top, bottom, middle, next
+                         display
     keep                 leave what is drawn up until the user wants it gone
     clear                take away what was drawn
     guide e12 "Click X"  show the user one step to do themselves: it points there, says the
@@ -550,9 +559,10 @@ pub const SYSTEM = """
       is", "how do I", "show me how"), circle or point at it and say a few words; when it
       takes several steps, guide them one step at a time. When they ask for it to be done, do
       it.
-    - When the user asks you to draw, sketch or diagram something, draw it with diagram: the
-      main 3 to 10 boxes, each named in a few words, then say what it shows in a sentence or
-      two. "Highlight" or "underline" said of words in a document they are writing means its
+    - Asked to draw how something works, or a diagram, draw it with diagram: the main 3 to 10
+      boxes, each named in a few words, then say what it shows in a sentence or two. Asked to
+      draw a thing (a cat, a rocket, anything), draw it with sketch, so that anyone would know
+      it at once, its main shape large, then say a few words. "Highlight" or "underline" said of words in a document they are writing means its
       formatting: do that in the app.
     - When the user asks you to read something (messages, a page, an email), read it from
       the outline and say it in a few sentences: who wrote what, newest last. It is already
@@ -829,6 +839,11 @@ pub struct Agent {
     /// answer to the last step shown, for the model.
     guiding: bool = false
     stepped: String = ""
+    /// The picture being drawn: what it has read of its SVG, how many shapes it has drawn (-1
+    /// before a `sketch`), and how many pictures there have been.
+    pen: sketch.Pen = sketch.Pen {}
+    inked: i64 = -1
+    sketches: i64 = 0
     /// The picture the model was last given: the part of the screen it shows, in points, and
     /// its size in pixels, for a point the model writes in it (`click 412,300`) to be found on
     /// the screen. No size for none yet.
@@ -1381,6 +1396,9 @@ pub struct Agent {
             const system = self.history[0].content.copy()
             const with_model = self.with_model(system, quick)
             self.history[0].content = with_model
+            if asks_to_draw(command) {
+                self.brain.roomy()
+            }
             match self.brain.start(self.history, quick) {
                 Ok(_) => {}
                 Err(e) => return Failed("the model didn't answer: {e.message}")
@@ -1465,7 +1483,9 @@ pub struct Agent {
                     cut_saying = (reader.saying() ?? "").replace("\\n", "\n").replace("\\\"", "\"").copy()
                     reader.drop_rest()
                     was_cut = true
-                    if off.len == 0 && ended == None && !finished {
+                    if self.inked > 0 && reader.in_picture() && off.len == 0 && ended == None {
+                        off = "your reply was cut off at its length limit. The picture is drawn up to there, {self.inked} shapes: go on with sketch more \"the rest\", and an <svg> with the same viewBox and only the shapes still missing".copy()
+                    } else if off.len == 0 && ended == None && !finished {
                         off = "your reply was cut off at its length limit, so its last line wasn't done. Write the rest; a long file in one run with its whole heredoc".copy()
                     }
                     []
@@ -1475,6 +1495,11 @@ pub struct Agent {
                 for r in reads {
                     if off.len > 0 || ended != None || finished || again || dropped {
                         break
+                    }
+                    if const tag = stroke_of(r) {
+                        steps_read += 1
+                        self.stroke(tag)
+                        continue
                     }
                     match r {
                         Step(act) => {
@@ -1569,6 +1594,11 @@ pub struct Agent {
                 }
             }
             self.brain.stop()
+            if self.inked == 0 && off.len == 0 && ended == None && !dropped && !self.plan_only {
+                off = "nothing was drawn: after the sketch line write the picture as an <svg>, one plain shape a line, each with its colours".copy()
+                finished = false
+            }
+            self.inked = -1
             // The model's whole answer goes to the log, so a run can be read back later.
             self.person.note("wrote: {written.trim()}")
             const how = self.brain.how_ended()
@@ -1968,6 +1998,10 @@ pub struct Agent {
             if drawn.len > 0 {
                 extra.push("Drawn on the screen by you, now (a picture leaves it out):\n{drawn}\n")
             }
+        }
+        if const thing = drawn_at_will(command, time.now_ms() / 3600000 + self.sketches * 7) {
+            // Left to itself a model draws the same thing every time.
+            extra.push("They leave it to you what to draw. This time: {thing}.\n")
         }
         // The installed apps the command names, so that a short or lower-case name ("can you
         // open signal?") isn't taken for an app that isn't on the Mac: the model missed Signal
@@ -3089,6 +3123,21 @@ pub struct Agent {
                 if const e = drawing.parse(title, text).err() {
                     return Off("the diagram wasn't drawn: {e.message}")
                 }
+                if self.canvas.len == 0 && !self.settings.dry {
+                    return Off(NO_CANVAS.copy())
+                }
+            }
+            Sketch(_, more) => {
+                if self.canvas.len == 0 && !self.settings.dry {
+                    return Off(NO_CANVAS.copy())
+                }
+                self.pen = sketch.Pen {}
+                self.inked = 0
+                if !more {
+                    self.sketches += 1
+                }
+                // Another time it is to be another cat: not a step to save and do again.
+                self.by_eye = true
             }
             Link(_, a, b, _) => {
                 on = match self.spot(a) {
@@ -3127,6 +3176,20 @@ pub struct Agent {
         self.done_steps.push(saved_mark(act, on, to))
         self.did.push(words(act, on))
         return Went
+    }
+
+    /// The next tag of the picture being drawn: on the screen at once.
+    @blocking
+    fn stroke(mut self, tag: str) {
+        if self.inked < 0 {
+            return
+        }
+        if self.pen.take(tag) != None {
+            self.inked += 1
+        }
+        if self.canvas.len > 0 && !self.settings.dry {
+            _ = self.canvas[0].draw(Stroke(tag.copy()), None, None, screen.Rect {})
+        }
     }
 
     /// Where a mark goes: the element a target names, the words where only the picture has them,
@@ -4142,7 +4205,7 @@ fn place_words(path: str): String? {
 /// than talk, wait or check.
 fn does_something(act: Act): bool {
     return match act {
-        Say(_) | Done | Wait(_) | Expect(_) | Look(_) | Ask(_) | Confirm(_) | Remember(_) | Recall(_) | Ignore | Caption(_) | Show(_, _) | Point(_, _) | Note(_, _) | Draw(_, _, _) | Link(_, _, _, _) | Diagram(_, _) | Move(_) | Keep | Guide(_, _) | Clear => false
+        Say(_) | Done | Wait(_) | Expect(_) | Look(_) | Ask(_) | Confirm(_) | Remember(_) | Recall(_) | Ignore | Caption(_) | Show(_, _) | Point(_, _) | Note(_, _) | Draw(_, _, _) | Link(_, _, _, _) | Diagram(_, _) | Sketch(_, _) | Stroke(_) | Move(_) | Keep | Guide(_, _) | Clear => false
         _ => true
     }
 }
@@ -5095,6 +5158,42 @@ fn asks_to_draw(command: str): bool {
     return false
 }
 
+/// Told to a model that draws where nothing can be drawn (a subagent).
+const NO_CANVAS = "you can't draw on the screen from here: tell it in words with say, then done"
+
+/// The tag of a picture that a line read is, if it is one.
+fn stroke_of(r: Read): String? {
+    return match r {
+        Step(Stroke(tag)) => Some(tag.copy())
+        _ => None
+    }
+}
+
+/// What to draw when the user leaves it open ("draw something random", "draw me anything"): one
+/// of a list, by `turn`; None when they name it.
+fn drawn_at_will(command: str, turn: i64): String? {
+    if !asks_to_draw(command) {
+        return None
+    }
+    var rest: List<String> = []
+    for w in bare(addressed(command)).split(" ") {
+        if w.len > 0 && !WILL_FILLER.contains(w.copy()) {
+            rest.push(w.copy())
+        }
+    }
+    const open = rest.iter().any((w) => ["something", "anything", "whatever", "random", "randomly", "surprise"].contains(w))
+    // Nothing else is said of it: "something with wheels" is the model's to think of.
+    const more = rest.iter().any((w) => !["something", "anything", "whatever", "random", "randomly", "surprise", "draw", "sketch", "fun", "cool", "nice", "cute", "thing", "picture", "drawing"].contains(w))
+    if !open || more {
+        return None
+    }
+    return Some(AT_WILL[turn % AT_WILL.len].copy())
+}
+
+const WILL_FILLER = ["a", "an", "the", "me", "on", "my", "screen", "please", "can", "could", "you", "just", "of", "for", "us", "now", "and", "it", "up", "to", "want", "like", "i", "with"]
+
+const AT_WILL = ["a sailboat on the sea at sunset", "a cat asleep on a cushion", "a rocket over the moon", "an owl on a branch", "a hot air balloon over hills", "a robot watering a plant", "a lighthouse at night", "a snail with a house on its shell", "a bicycle with a basket of flowers", "a whale with a small boat on its back", "a cactus in a pot, wearing sunglasses", "a fox in the snow", "a steam train on a bridge", "a penguin with an umbrella", "a treehouse", "an octopus playing drums", "a mug of coffee with steam", "a dinosaur eating leaves", "a jellyfish", "a campfire under the stars", "a toucan", "a teapot pouring tea", "a hedgehog with an apple", "an island with one palm tree", "a turtle on a skateboard"]
+
 /// What is said of a drawing on the screen that needs no model: to take it away, to leave it, or
 /// to move the diagram. Only when it is plain that the drawing is meant: "clear it" may be a
 /// form's, and "close it" a window's, so without the word they are for the model.
@@ -5111,7 +5210,7 @@ pub fn quick_drawing(said: str, drawn: str): Act? {
     if words.len == 0 || words.len > 5 {
         return None
     }
-    const named = words.iter().any((w) => ["drawing", "drawings", "diagram", "sketch", "marks", "mark", "circle", "circles", "arrow", "arrows", "annotations", "highlight", "highlights"].contains(w))
+    const named = words.iter().any((w) => ["drawing", "drawings", "diagram", "sketch", "marks", "mark", "circle", "circles", "arrow", "arrows", "annotations", "highlight", "highlights"].contains(w) || (w == "picture" && drawn.contains("the picture ")))
     if !named {
         return None
     }
@@ -5122,7 +5221,7 @@ pub fn quick_drawing(said: str, drawn: str): Act? {
     if (words[0] == "keep" || words[0] == "leave") && (rest.len == 1 || (rest.len == 2 && ["up", "there", "on", "open"].contains(rest[1]))) {
         return Some(Keep)
     }
-    if words[0] == "move" && drawn.contains("diagram") && rest.len >= 2 && rest[0] == "diagram" {
+    if words[0] == "move" && (drawn.contains("the diagram ") || drawn.contains("the picture ")) && rest.len >= 2 && ["diagram", "drawing", "sketch", "picture"].contains(rest[0]) {
         const to = rest[1..rest.len].join(" ")
         if ["left", "right", "top", "bottom", "up", "down", "middle", "center", "top left", "top right", "bottom left", "bottom right", "next display", "other display", "other screen", "next screen"].contains(to) {
             return Some(Move(to))
@@ -5495,7 +5594,9 @@ pub fn words(act: Act, node: Node?): String {
         Draw(shape, _, _) => if shape == "highlight" { "Highlight {name}" } else if shape == "underline" { "Underline {name}" } else { "Circle {name}" }
         Link(_, _, _, _) => "Draw an arrow from {name}"
         Diagram(title, _) => if title.len > 0 { "Draw “{title}”" } else { "Draw a diagram" }
-        Move(to) => "Move the diagram ({to})"
+        Sketch(title, _) => if title.len > 0 { "Draw “{title}”" } else { "Draw a picture" }
+        Stroke(_) => "Draw a shape"
+        Move(to) => "Move the drawing ({to})"
         Keep => "Keep the drawing"
         Guide(_, text) => "Show a step: “{text}”"
         Point(_, _) => "Point at {name}"
@@ -5914,4 +6015,15 @@ test "a mark is saved by what it is on, not by a number that is another element'
 test "a request to draw isn't one about what is on the screen, unless it says so" {
     assert !about_seeing("draw a diagram of how DNS works") && !about_seeing("draw how the parts fit on my screen")
     assert about_seeing("what does this diagram say") && about_seeing("draw a circle round what you see")
+}
+
+test "what to draw is chosen for the model only when the user leaves it open" {
+    for said in ["Draw me something on my screen", "can you sketch anything you like", "draw a random thing"] {
+        assert drawn_at_will(said, 3) != None
+    }
+    assert drawn_at_will("draw something random", 3) != None && drawn_at_will("Draw me something on my screen", 3) != None
+    assert drawn_at_will("draw something random", 3) != drawn_at_will("draw something random", 10)
+    for said in ["draw a cat", "draw something with wheels", "draw how DNS works", "pick something random", "draw a random cat"] {
+        assert drawn_at_will(said, 3) == None
+    }
 }

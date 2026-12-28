@@ -143,7 +143,7 @@ Write or talk to it while it works, and it takes that into account without start
 
 It also keeps chats and channels, remembers what you tell it, learns how your apps work, hands work to subagents, runs
 things on a schedule, and [draws on your screen](docs/features.md#drawing-on-the-screen): a circle round the button you
-asked about, a diagram, or a task shown one step at a time. [docs/features.md](docs/features.md) goes through all of it.
+asked about, a diagram, a cat, or a task shown one step at a time. [docs/features.md](docs/features.md) goes through all of it.
 
 ## The menu bar and the hotkey
 

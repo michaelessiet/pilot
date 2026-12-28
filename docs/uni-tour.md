@@ -179,7 +179,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | [`plan.uni`](../pilot/plan.uni), [`guard.uni`](../pilot/guard.uni), [`shell.uni`](../pilot/shell.uni) | The plan language; what needs a yes; how a command line is split |
 | [`screen.uni`](../pilot/screen.uni), [`mac.uni`](../pilot/mac.uni), [`front.uni`](../pilot/front.uni) | The outline the model reads; this Mac; which app to read |
 | [`stream.uni`](../pilot/stream.uni), [`look.uni`](../pilot/look.uni), [`overlay.uni`](../pilot/overlay.uni) | The live picture of the screen; pictures; what is drawn over it |
-| [`drawing.uni`](../pilot/drawing.uni), [`canvas.uni`](../pilot/canvas.uni) | Where the lines, labels and boxes of a drawing go; the agent's way to draw |
+| [`drawing.uni`](../pilot/drawing.uni), [`sketch.uni`](../pilot/sketch.uni), [`canvas.uni`](../pilot/canvas.uni) | Where the lines, labels and boxes of a drawing go; a picture's shapes, read from an SVG; the agent's way to draw |
 | [`context.uni`](../pilot/context.uni), [`apps.uni`](../pilot/apps.uni) | What the model is told of the Mac; app names, misheard ones too |
 | [`subagents.uni`](../pilot/subagents.uni) | Work handed off, and turns at the one screen |
 | **Models** | |

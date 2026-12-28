@@ -265,8 +265,8 @@ and reads a skill (`skill "name"`) when a command fits it. Settings › Skills l
 ## Drawing on the screen
 
 Pilot can show you things over any app instead of only telling you. Ask "where do I export this?", "draw how DNS works" or
-"teach me to make a pivot table". It works with every model, on your Mac or online: a model only names what to mark, or
-writes a diagram as a few lines of text, and Pilot places and draws it.
+"teach me to make a pivot table", or just "draw a cat". It works with every model, on your Mac or online: a model only names
+what to mark, or writes a diagram as a few lines of text or a picture as simple shapes, and Pilot places and draws it.
 
 - **Marks.** A circle, a box, an underline, a highlight, an arrow at something or from one thing to another, and short notes.
   A mark goes on the element itself. Where the window's outline has none, on the words found in a picture of the window,
@@ -274,18 +274,22 @@ writes a diagram as a few lines of text, and Pilot places and draws it.
 - **Diagrams.** "Draw a diagram of…" puts boxes and arrows on a sheet of their own, up to 24 boxes. Pilot lays them out
   itself, so that none lie over each other. Added to ("now add the cache"), it keeps its place and only what is new is
   drawn. Drag the sheet, close it with its ×, or say "move the diagram to the left" or "to the next display".
+- **Pictures.** "Draw a cat", "draw a rocket", or "draw something random". The model writes the picture as an SVG, and Pilot
+  draws each shape as soon as it is written, line by line in its colours, on white paper on such a sheet. "Add a hat" goes on with
+  the picture there. How good it is depends on the model. Only shapes and words are taken from what the model writes, never a
+  script, a link or a file.
 - **One step at a time.** Asked to teach you something, Pilot shows one step, says it, and waits for you to do it. After your
   click or typing it looks at the screen again and shows the next one. You do the clicking, so moving your mouse doesn't stop
   it here; Esc twice, Stop, or "stop" does. After three minutes without a step it stops by itself.
 - **They go away by themselves.** Marks go after seven seconds and the time to read them, or at once when you click, scroll,
-  or change app or Space. A diagram stays between half a minute and two. "Keep the drawing" leaves it up, "clear the
+  or change app or Space. A diagram stays between half a minute and two. A picture stays a minute. "Keep the drawing" leaves it up, "clear the
   drawing" takes it away; neither asks the model.
 - **Never in your way.** Clicks go through everything but the sheet, which doesn't take the keyboard. What Pilot draws isn't
   in the pictures its model gets, and Pilot takes its marks away before it clicks there itself. Subagents don't draw.
 
 Labels and the sheet are Liquid Glass on macOS 26 and later, and the system's older material before that or with
 `UNI_UI_GLASS=off`. With Reduce Motion on, nothing is drawn stroke by stroke. A mark doesn't follow a window that you move,
-a diagram can't be resized, and there is no freehand drawing. Not yet checked on a real Mac.
+and a diagram or a picture can't be resized. Not yet checked on a real Mac.
 
 ## Pilot in the background
 
