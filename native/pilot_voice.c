@@ -1402,10 +1402,34 @@ static double since_ms(CGEventType t) {
     return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, t) * 1000.0;
 }
 
+int32_t pd_watch_escape(void);
+void pd_stop_pen(void);
+
+/* Esc was pressed `ago_ms` ago, seen in `where`. The same press may be told of more than once, by
+   the windows it goes through (`pd_watch_escape`) and by the look at the keyboard below, and later
+   than the next one is. Twice within 0.7 s, the user takes over, and the pen stops, which may draw
+   on after the command is over. PILOT_KEY_TRACE=1 says what was seen. */
+void pv_escape_pressed(double ago_ms, const char *where) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static double seen = -1e12, last = -1e12;
+    double at = now_ms() - ago_ms;
+    int twice = 0;
+    pthread_mutex_lock(&lock);
+    if (at > seen + 60 && at > own_input_at + 500) {
+        seen = at;
+        twice = at - last < 700;
+        last = twice ? -1e12 : at;
+        if (getenv("PILOT_KEY_TRACE")) fprintf(stderr, "esc in %s%s\n", where, twice ? ", twice" : "");
+    }
+    pthread_mutex_unlock(&lock);
+    if (!twice) return;
+    user_took_over(2);
+    pd_stop_pen();
+}
+
 static void *watch_user(void *unused) {
     (void)unused;
-    double esc_last = -1e12;
-    int esc_was_down = 0;
+    int esc_was_down = 0, looks = 0, esc_watched = 0;
     for (;;) {
         double now = now_ms();
         double idle = since_ms(kCGEventMouseMoved);
@@ -1417,15 +1441,9 @@ static void *watch_user(void *unused) {
         if (d < idle) idle = d;
         if (mouse_counts && !guiding && idle < 100 && now - idle > own_input_at + 500 && took_over != 1) user_took_over(1);
         int down = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, (CGKeyCode)53);
-        if (down && !esc_was_down && now > own_input_at + 500) {
-            if (now - esc_last < 700) {
-                user_took_over(2);
-                esc_last = -1e12;
-            } else {
-                esc_last = now;
-            }
-        }
+        if (down && !esc_was_down) pv_escape_pressed(0, "the keyboard");
         esc_was_down = down;
+        if (!esc_watched && looks++ % 32 == 0) esc_watched = pd_watch_escape();
         usleep(30000);
     }
     return NULL;
@@ -1853,8 +1871,21 @@ void pd_piece(int32_t kind, int32_t tone, const double *path, int32_t points, co
     (void)kind, (void)tone, (void)path, (void)points, (void)frame, (void)size, (void)text, (void)bold, (void)after, (void)takes;
 }
 void pd_settle(void) {}
+/* In one process here, as a test has them. */
+static int32_t pen_draws, pen_told;
+void pd_pen(int32_t draws) {
+    pen_draws = draws;
+}
+int32_t pd_pen_draws(void) {
+    return pen_draws;
+}
+void pd_stop_pen(void) {
+    pen_told = 1;
+}
 int32_t pd_escaped(void) {
-    return 0;
+    int32_t told = pen_told;
+    pen_told = 0;
+    return told;
 }
 void pd_more(int64_t id) {
     (void)id;
@@ -1886,12 +1917,12 @@ void pd_hand(double *out) {
     out[0] = out[1] = 1e12;
     out[2] = out[3] = 0;
 }
-int32_t pw_text(int32_t pid, double x, double y, const char *want, double *box) {
+int32_t pw_text(int32_t pid, double x, double y, const char *want, int32_t letters, double *box) {
     (void)pid, (void)x, (void)y, (void)want, (void)box;
     return 0;
 }
 void pw_warm(void) {}
-int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, double *box) {
+int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, int32_t letters, double *box) {
     (void)rgba, (void)w, (void)h, (void)want, (void)px, (void)py, (void)box;
     return 0;
 }

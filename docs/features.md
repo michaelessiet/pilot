@@ -270,7 +270,8 @@ what to mark, or writes a diagram as a few lines of text or a picture as simple 
 
 - **Marks.** A circle, a box, an underline, a highlight, an arrow at something or from one thing to another, and short notes.
   A mark goes on the element itself. Where the window's outline has none, on the words found in a picture of the window,
-  read on your Mac by macOS (Vision). Something scrolled out of view isn't marked: Pilot scrolls to it first. "Highlight the
+  read on your Mac by macOS (Vision). "The word Riverside" is the one in the text rather than in
+  the heading over it, unless you say the heading. Something scrolled out of view isn't marked: Pilot scrolls to it first. "Highlight the
   total", or a table's row, is drawn over the screen too, in yellow, and changes no file. Asked to underline or bold a word
   of a document you are writing, Pilot selects that word and uses the app's own keys. A mark
   isn't kept as a way to do the command again: it is placed anew each time, on what is there.
@@ -280,7 +281,8 @@ what to mark, or writes a diagram as a few lines of text or a picture as simple 
 - **Pictures.** "Draw a cat", "draw a rocket", or "draw something random". The model writes the picture as an SVG, and Pilot
   draws each shape as soon as it is written, line by line in its colours, on white paper on such a sheet. "Add a hat" goes on with
   the picture there. How good it is depends on the model. Only shapes and words are taken from what the model writes, never a
-  script, a link or a file. Esc twice stops the pen, also when the model has finished writing.
+  script, a link or a file. Esc twice stops the pen, whatever app is in
+  front and also when the model has finished writing; in the floating chat one Esc does, and the chat stays.
 - **One step at a time.** Asked to teach you something, Pilot shows one step, says it, and waits for you to do it. After your
   click or typing it looks at the screen again and shows the next one. You do the clicking, so moving your mouse doesn't stop
   it here; Esc twice, Stop, or "stop" does. A step that isn't done yet is shown again, and said once. After three minutes without a step it stops by itself.
@@ -292,8 +294,8 @@ what to mark, or writes a diagram as a few lines of text or a picture as simple 
 
 Labels and the sheet are Liquid Glass on macOS 26 and later, and the system's older material before that or with
 `UNI_UI_GLASS=off`. With Reduce Motion on, nothing is drawn stroke by stroke. A mark doesn't follow a window that you move,
-and a diagram or a picture can't be resized. Run three times on a real Mac, with one display; what the third run found is
-fixed and not yet tried there.
+and a diagram or a picture can't be resized. Run four times on a real Mac, with one display; what the fourth run found
+(Esc twice, and a word that is in a heading too) is fixed and not yet tried there.
 
 ## Pilot in the background
 

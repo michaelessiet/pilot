@@ -8,9 +8,10 @@
    Written without ARC, as the rest of the native part has no flags. */
 
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
-#include <pthread.h>
+#include <notify.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -695,8 +696,6 @@ void pd_more(int64_t id_) {
     if (now_drawing) ((PilotDrawing *)now_drawing)->began = CACurrentMediaTime();
 }
 
-static void pen_goes_on(int32_t ms);
-
 static void finish(CALayer *l) {
     [l removeAllAnimations];
     for (CALayer *s in l.sublayers) finish(s);
@@ -735,8 +734,6 @@ void pd_settle(void) {
 void pd_ink(const double *path, const int32_t *lens, int32_t lines, const double *look, const char *text, int32_t after, int32_t takes) {
     PilotDrawing *d = now_drawing;
     if (!d || !d->paper) return;
-    /* The next shape comes a quarter of a second before its turn, so well within this. */
-    pen_goes_on(after + takes + 2500);
     @autoreleasepool {
         NSColor *line = rgb(look[0], look[1], look[2], look[3]), *fill = rgb(look[4], look[5], look[6], look[7]);
         [CATransaction begin];
@@ -865,49 +862,96 @@ double pd_moved_ms(void) {
     return least;
 }
 
-/* Esc pressed twice within 0.7 s since this was last asked: watched here too, as the pen may go on
-   after the command is over, and a picture is one step of it. The keyboard is looked at 60 times a
-   second, and only from the first shape of a picture to its last. */
-static volatile int32_t escaped, pen_going;
-static double pen_until;
+// ---- Between the agent's process and the overlay's: whether the pen draws, and that it is to stop.
 
-static void *watch_escape(void *unused) {
-    (void)unused;
-    double last = -1e12;
-    int was_down = 0;
-    while (now_ms() < pen_until) {
-        int down = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, (CGKeyCode)53);
-        double now = now_ms();
-        if (down && !was_down) {
-            if (now - last < 700) {
-                escaped = 1;
-                last = -1e12;
-            } else {
-                last = now;
-            }
-        }
-        was_down = down;
-        usleep(16000);
-    }
-    pen_going = 0;
-    return NULL;
+/* Two numbers that macOS keeps by name (notify(3)), so that either side is told at once, whatever
+   its other threads are busy with. Named by the agent's process, so that two Pilots don't stop each
+   other's. */
+static int noted(const char *what, pid_t agent) {
+    char name[80];
+    snprintf(name, sizeof name, "dev.uni.examples.pilot.%s.%d", what, (int)agent);
+    int token = -1;
+    return notify_register_check(name, &token) == NOTIFY_STATUS_OK ? token : -1;
 }
 
-static void pen_goes_on(int32_t ms) {
-    double until = now_ms() + ms;
-    if (until > pen_until) pen_until = until;
-    if (pen_going) return;
-    pen_going = 1;
-    escaped = 0;
-    pthread_t t;
-    if (pthread_create(&t, NULL, watch_escape, NULL) == 0) pthread_detach(t);
-    else pen_going = 0;
+static double noted_ms(int token) {
+    uint64_t ms = 0;
+    return token >= 0 && notify_get_state(token, &ms) == NOTIFY_STATUS_OK ? (double)ms : 0;
 }
 
+/* How long the overlay's word that it draws holds, in ms: it says so every tenth of a second. */
+static const double PEN_WORD_MS = 400;
+
+/* In the overlay: the pen draws a picture now, or doesn't. */
+void pd_pen(int32_t draws) {
+    static int token = -2;
+    if (token == -2) token = noted("pen", getppid());
+    if (token >= 0) notify_set_state(token, draws ? (uint64_t)(now_ms() + PEN_WORD_MS) : 0);
+}
+
+/* In the overlay: whether the pen was told to stop since this was last asked. */
 int32_t pd_escaped(void) {
-    int32_t e = escaped;
-    escaped = 0;
-    return e;
+    static int token = -2;
+    static double seen;
+    if (token == -2) token = noted("stop", getppid());
+    double at = noted_ms(token);
+    if (at <= seen) return 0;
+    seen = at;
+    /* Not one from before this picture: it is asked for only while something is drawn. */
+    return now_ms() - at < 1000;
+}
+
+/* In the agent: whether the pen draws. */
+int32_t pd_pen_draws(void) {
+    static int token = -2;
+    if (token == -2) token = noted("pen", getpid());
+    return noted_ms(token) > now_ms();
+}
+
+/* In the agent: the pen stops, if it draws. */
+void pd_stop_pen(void) {
+    static int token = -2;
+    if (token == -2) token = noted("stop", getpid());
+    if (token >= 0) notify_set_state(token, (uint64_t)now_ms());
+}
+
+// ---- In the agent's process: Esc, wherever it is pressed.
+
+void pv_escape_pressed(double ago_ms, const char *where);
+
+/* Has every Esc told to `pv_escape_pressed`, by AppKit: one in a window of Pilot's, which needs no
+   permission, and one in another app, which needs Accessibility, as all of Pilot does. Whether a
+   key is down (`CGEventSourceKeyState`) can also be asked, but in two tests a Pilot with
+   Accessibility was told it wasn't. Asked every second until both are there, as the user may allow
+   Pilot while it runs; 1 when they are. The key goes on to where it was meant. */
+int32_t pd_watch_escape(void) {
+    static volatile int32_t here, elsewhere, asked;
+    if (here && elsewhere) return 1;
+    if (asked) return 0;
+    asked = 1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        void (^note)(NSEvent *, const char *) = ^(NSEvent *e, const char *where) {
+            if (e.keyCode != 53 || e.isARepeat) return;
+            double ago = (NSProcessInfo.processInfo.systemUptime - e.timestamp) * 1000;
+            /* A press that a program posts may have no time. */
+            pv_escape_pressed(ago > 0 && ago < 5000 ? ago : 0, where);
+        };
+        if (NSApp && !here) {
+            [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+                note(e, "a window of Pilot's");
+                return e;
+            }];
+            here = 1;
+        }
+        if (NSApp && !elsewhere && AXIsProcessTrusted()) {
+            [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent *e) {
+                note(e, "another app");
+            }];
+            elsewhere = 1;
+        }
+        asked = 0;
+    });
+    return 0;
 }
 
 /* A line for the agent. */

@@ -440,6 +440,9 @@ const WHOLE_MS = 150
 /// How long the place of what was cleared is kept for what is drawn next: "draw it again in blue"
 /// clears it first.
 const PLACE_MS = 60000
+/// How long a model that hasn't closed its picture is taken to go on with it, in ms: one that was
+/// cut short never does.
+const WRITING_MS = 5000
 /// How far the pen may be behind the model, in milliseconds, before it hurries, and at most.
 const PEN_BEHIND = 900
 const PEN_FAR_BEHIND = 2500
@@ -526,6 +529,8 @@ struct Shown {
     /// Whether the person stopped the pen here (Esc twice): the picture's other shapes, which may
     /// be on their way, aren't drawn.
     stopped: bool = false
+    /// Until when the model is taken to go on writing the picture; 0 once it has closed it.
+    open_until: i64 = 0
 
     fn take(mut self, m: Mark, now: i64, displays: [Display], measure: Measure): List<Do> {
         var out: List<Do> = []
@@ -570,6 +575,7 @@ struct Shown {
                 }
                 self.sheet = Some(at.copy())
                 self.paper = None
+                self.open_until = 0
                 self.waiting.clear()
                 self.kept = false
                 var words = "{title} ".copy()
@@ -582,6 +588,7 @@ struct Shown {
             }
             Sketch(x, y, title, more) => {
                 self.stopped = false
+                self.open_until = now + WRITING_MS
                 if more && self.paper != None {
                     // The same paper, and the pen starts anew: groups left open are closed.
                     self.pen = Pen { view: self.pen.view.copy() }
@@ -598,6 +605,7 @@ struct Shown {
                 if self.stopped {
                     return out
                 }
+                self.open_until = if tag.starts_with("</svg") { 0 } else { now + WRITING_MS }
                 self.tags += 1
                 const ink = self.pen.take(tag)
                 if self.paper == None && (ink != None || tag.starts_with("<svg")) {
@@ -632,6 +640,7 @@ struct Shown {
             }
             ClearMarks => self.drop_marks(150, mut out)
             Halt => {
+                self.open_until = 0
                 if self.whole_at > 0 {
                     self.whole_at = 0
                     out.push(Do.Settle)
@@ -661,13 +670,18 @@ struct Shown {
 
     /// The person pressed Esc twice: the pen stops, if it is drawing, and the agent is told.
     fn escaped(mut self, now: i64, displays: [Display], measure: Measure): List<Do> {
-        if self.paper == None || self.stopped || (self.waiting.len == 0 && self.whole_at == 0) {
+        if !self.drawing(now) {
             return []
         }
         var out = self.take(Mark.Halt, now, displays, measure)
         self.stopped = true
         out.push(Do.Gone("stopped".copy()))
         return out
+    }
+
+    /// Whether a picture is being drawn: the pen has shapes to do, or the model still writes them.
+    fn drawing(self, now: i64): bool {
+        return !self.stopped && (self.waiting.len > 0 || (self.paper != None && self.whole_at > 0) || (self.open_until > now))
     }
 
     /// The shapes whose turn is about to come go on the screen.
@@ -758,6 +772,7 @@ struct Shown {
         }
         self.sheet = None
         self.paper = None
+        self.open_until = 0
         self.waiting.clear()
         self.whole_at = 0
         self.names.clear()
@@ -781,6 +796,9 @@ struct Shown {
             self.drop_sheet(0, mut out)
         }
         self.begin(now, mut out)
+        if self.open_until > 0 && now >= self.open_until {
+            self.open_until = 0
+        }
         if self.whole_at > 0 && self.waiting.len == 0 && now >= self.whole_at {
             self.whole_at = 0
             out.push(Do.Settle)
@@ -799,7 +817,7 @@ struct Shown {
 
     /// Whether there is anything to look after.
     fn busy(self): bool {
-        return self.any_marks() || self.sheet != None
+        return self.any_marks() || self.sheet != None || self.open_until > 0
     }
 }
 
@@ -887,6 +905,9 @@ extern fn pd_move(id: i64, x: f64, y: f64)
 extern fn pd_place(id: i64, out: *f64): i32
 extern fn pd_closed(): i32
 extern fn pd_escaped(): i32
+extern fn pd_pen(draws: i32)
+extern fn pd_pen_draws(): i32
+extern fn pd_stop_pen()
 extern fn pd_moved_ms(): f64
 extern fn pd_say(line: *u8)
 
@@ -1209,7 +1230,13 @@ objc class BarView: apple.NSView {
             const todo = self.shown.lock().take(m, time.now_ms(), on, on_mac)
             carry_out(todo)
         }
+        self.tell_pen()
         self.look_after()
+    }
+
+    /// Pilot is told whether the pen draws, so that Esc in its own window stops it.
+    fn tell_pen(self) {
+        say_pen(self.shown.lock().drawing(time.now_ms()))
     }
 
     /// While something is drawn: whether its time is up, every tenth of a second. What moves
@@ -1222,13 +1249,14 @@ objc class BarView: apple.NSView {
         unsafe {
             moved = pd_moved_ms() as i64
             closed = pd_closed() != 0
-            if pd_escaped() != 0 {
-                const halted = self.shown.lock().escaped(time.now_ms(), displays(), on_mac)
-                carry_out(halted)
-            }
+        }
+        if pen_stopped() {
+            const halted = self.shown.lock().escaped(time.now_ms(), displays(), on_mac)
+            carry_out(halted)
         }
         const todo = self.shown.lock().tick(time.now_ms(), closed, moved)
         carry_out(todo)
+        self.tell_pen()
         self.look_after()
     }
 
@@ -1446,6 +1474,34 @@ unsafe fn line_size(text: str, attr: apple.NSDictionary): apple.CGSize {
     const r = drawn_string(text).boundingRectWithSize_options_attributes(apple.CGSize { width: 10000, height: 10000 }, NS_STRING_DRAWING_LINES, attr)
     const w = if r.size.width > BAR_TEXT_MAX { BAR_TEXT_MAX } else { r.size.width }
     return apple.CGSize { width: math.ceil(w), height: math.ceil(one.size.height) }
+}
+
+/// Whether the overlay draws a picture now. From any thread, and without asking its process.
+pub fn pen_draws(): bool {
+    unsafe {
+        return pd_pen_draws() != 0
+    }
+}
+
+/// Stops the pen, as Esc twice does; the agent is told by the overlay.
+pub fn stop_pen() {
+    unsafe {
+        pd_stop_pen()
+    }
+}
+
+/// Tells Pilot whether the pen draws.
+pub fn say_pen(draws: bool) {
+    unsafe {
+        pd_pen(if draws { 1 } else { 0 })
+    }
+}
+
+/// Whether the pen was told to stop since this was last asked.
+pub fn pen_stopped(): bool {
+    unsafe {
+        return pd_escaped() != 0
+    }
 }
 
 /// Whether the Mac's Reduce Motion setting is on, as it is now: asked of the system each time,
@@ -1846,7 +1902,7 @@ test "stop drops the shapes that aren't begun, and what is drawn after a clear i
     assert s.waiting.len == 0 && s.whole_at == 0 && s.tick(4000, false, -1).len == 0 && s.sheet != None
     assert s.take(Mark.Halt, 1200, two(), drawing.about).len == 0
     // Esc twice with the pen at rest is for the app it was pressed in.
-    assert s.escaped(1300, two(), drawing.about).len == 0 && !s.stopped
+    assert !s.drawing(1300) && s.escaped(1300, two(), drawing.about).len == 0 && !s.stopped
     // The rest, asked for: the pen starts at once, and the count goes on.
     _ = s.take(Mark.Sketch(0, 0, "the rest", true), 5000, two(), drawing.about)
     assert s.take(Mark.Stroke("<rect width='9' height='9'/>"), 5000, two(), drawing.about).len == 1 && s.tags == before + 1
@@ -1875,6 +1931,26 @@ test "Esc twice stops the pen, tells the agent, and drops what the model still w
     assert s.take(Mark.Stroke("<rect width='9' height='9'/>"), 1150, two(), drawing.about).len == 0 && s.escaped(1200, two(), drawing.about).len == 0
     _ = s.take(Mark.Sketch(0, 0, "the rest", true), 5000, two(), drawing.about)
     assert s.take(Mark.Stroke("<rect width='9' height='9'/>"), 5000, two(), drawing.about).len == 1
+}
+
+test "the pen draws from the model's first word of a picture to the last shape's end" {
+    var s = Shown {}
+    assert !s.drawing(1000)
+    // Asked for, and no shape there yet: Esc twice stops it too.
+    _ = s.take(Mark.Sketch(700, 400, "A cat", false), 1000, two(), drawing.about)
+    assert s.drawing(1100) && s.busy()
+    _ = s.take(Mark.Stroke("<svg viewBox='0 0 400 300'>"), 1200, two(), drawing.about)
+    _ = s.take(Mark.Stroke("<circle cx='200' cy='150' r='140' fill='red'/>"), 1300, two(), drawing.about)
+    _ = s.tick(4000, false, -1)
+    // The pen rests, and the model writes on.
+    assert s.waiting.len == 0 && s.whole_at == 0 && s.drawing(4000)
+    _ = s.take(Mark.Stroke("</svg>"), 4100, two(), drawing.about)
+    assert !s.drawing(4200)
+    // One that was never closed ends by itself.
+    _ = s.take(Mark.Sketch(0, 0, "a hat", true), 5000, two(), drawing.about)
+    assert s.drawing(5000 + WRITING_MS - 1) && !s.drawing(5000 + WRITING_MS)
+    const told = gone(s.escaped(5100, two(), drawing.about))
+    assert told == ["stopped"] && s.take(Mark.Stroke("<rect width='9' height='9'/>"), 5200, two(), drawing.about).len == 0
 }
 
 test "marks are drawn on the display their target is on" {
