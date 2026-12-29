@@ -35,11 +35,21 @@ import pilot.screen.{Node, Screen}
 import pilot.steer
 import pilot.steer.{Update}
 
+/// Waits, in one of Pilot's threads. Unlike `time.sleep_blocking`, the wait counts as one, so
+/// that uni starts another thread for work that is queued (`spawn` runs at most as many at once
+/// as the Mac has cores, or as many as don't wait): on a Mac with few cores, the threads that
+/// mostly sleep would else keep the later ones, the phone's among them, from ever starting.
+@blocking
+pub fn rest(ms: i64) {
+    _ = Channel<bool>.new().receive_timeout_blocking(ms)
+}
+
 /// The screen's owner when it is Pilot itself rather than a subagent.
 pub const PILOT: i64 = -1
 
 /// The longest a subagent's command line that doesn't use the screen may run, in milliseconds:
-/// a build or a test run, within the 20 minutes its whole task has (`agent.Settings.task_ms`).
+/// a build or a test run. It doesn't count toward the 20 minutes its whole task has
+/// (`agent.Settings.task_ms`, `beside_most_ms`).
 pub const LINE_MS: i64 = 900000
 
 /// How long such a line runs before a subagent that has the screen gives it back: an `ls`
@@ -345,7 +355,7 @@ pub fn context(s: Sub): String {
     if s.reads {
         out.push("You only read: look at the screen and say what you found. Never click, type, press keys or open anything.\n")
     } else {
-        out.push("A command line you run that opens nothing and leaves the screen and the clipboard alone (a build, tests, a search, git) may take up to {LINE_MS / 60000} minutes, not 30 seconds, and others use the screen meanwhile. Run it in front, not in the background, and still nothing that waits for input or never ends.\n")
+        out.push("A command line you run that opens nothing and leaves the screen and the clipboard alone (a build, tests, a search, git) may take up to {LINE_MS / 60000} minutes, not 30 seconds, and others use the screen meanwhile. Run it in front, not in the background, and still nothing that waits for input or never ends. What opens or uses something on the screen (open, osascript, the clipboard) goes in a run of its own, after the work: make in one run, open the app in the next. A line you are given as one is split that way too.\n")
     }
     out.push("Pilot and other subagents may use the screen between your steps; look again when it changed.\n")
     if s.entries.len > 0 {
@@ -498,7 +508,7 @@ pub struct Steady implements Desktop {
                     ev.send(SubEvent { id: self.id, kind: "waiting" })
                 }
             }
-            time.sleep_blocking(40)
+            rest(40)
         }
         if !is_using(self.turns, self.id) {
             self.turns.using.lock().push(self.id)
@@ -657,7 +667,7 @@ pub struct Lane implements Brain {
         } else {
             var waited = 0
             while self.turns.thinking.load() && waited < self.most_wait_ms {
-                time.sleep_blocking(25)
+                rest(25)
                 waited += 25
             }
         }
@@ -786,7 +796,7 @@ pub struct Asker implements Person {
                 self.events.send(SubEvent { id: self.id, kind: "answered", ok: yes })
                 return yes
             }
-            time.sleep_blocking(50)
+            rest(50)
             waited += 50
         }
         self.events.send(SubEvent { id: self.id, kind: "answered", ok: false })
@@ -1024,10 +1034,39 @@ test "a subagent's build runs past the 30 seconds of a command line, and one tha
     assert told2.contains("was stopped after 0 seconds")
 }
 
+test "a long command line doesn't use up the time a subagent has for its task" {
+    // Its ten-minute line counted, so a subagent that typed two words stopped at its limit.
+    const (o, _) = build_on_desk("make", task_ms: 600)
+    assert match o {
+        Finished(said) => said == "It didn't finish."
+        _ => false
+    }
+    // Up to a point: what is over `beside_most_ms` counts.
+    const (o2, _) = build_on_desk("make", task_ms: 600, most_ms: 100)
+    assert match o2 {
+        Failed(why) => why.contains("I'd been at it")
+        _ => false
+    }
+}
+
+test "a subagent's build and what it opens are lines of their own" {
+    const ran: Mutex<List<String>> = Mutex.new([])
+    const heard: Mutex<List<String>> = Mutex.new([])
+    const t = Turns {}
+    var a = Agent { desktop: Box.new(Steady { inner: Box.new(Desk { ran: ran }), turns: t.copy(), id: 7 }), brain: Box.new(Script { plans: ["run \"make && open out.app\"\ndone\n", "run \"make\"\nrun \"open out.app\"\nsay \"It is open.\"\ndone\n"], heard: heard }), person: Box.new(Asker { id: 7, events: Channel<SubEvent>.new(), answers: Channel<Answer>.new(), stop: Atomic.new(false) }) }
+    a.settings.use_macros = false
+    a.settings.settle_ms = 0
+    a.settings.beside_run_ms = LINE_MS
+    _ = a.run("build it and open it")
+    assert ran.lock().copy() == ["make", "open out.app"]
+    assert heard.lock()[1].contains("Write the work as a run of its own")
+    assert t.owner.load() == 7
+}
+
 /// What a subagent's model is told of `line`, which never ends by itself: a line that uses the
 /// screen may take 100 ms here, and any other 1200.
 @blocking
-fn build_on_desk(line: str): (Outcome, String) {
+fn build_on_desk(line: str, task_ms: i64 = 1200000, most_ms: i64 = 14400000): (Outcome, String) {
     const heard: Mutex<List<String>> = Mutex.new([])
     const t = Turns {}
     const said = Mutex.new(String.new())
@@ -1036,6 +1075,8 @@ fn build_on_desk(line: str): (Outcome, String) {
     a.settings.settle_ms = 0
     a.settings.run_ms = 100
     a.settings.beside_run_ms = 1200
+    a.settings.task_ms = task_ms
+    a.settings.beside_most_ms = most_ms
     const o = a.run("build it")
     const told = heard.lock().copy()
     return (o, told[told.len - 1].copy())

@@ -26,6 +26,7 @@ import pilot.overlay.{Mark, Overlay}
 import pilot.plan
 import pilot.plan.{Act}
 import pilot.screen.{Node, Rect, Screen}
+import pilot.subagents
 
 /// Containers that say nothing themselves: left out of the outline, with what they hold
 /// lifted a level.
@@ -53,6 +54,8 @@ pub struct Mac implements Desktop {
     /// The command line running (`run_start`), and what it has printed so far.
     job: process.Child? = None
     job_out: String = ""
+    /// When it started.
+    job_ms: i64 = 0
     /// The app read in place of the one in front, when it didn't answer: brought to the front
     /// before anything is clicked or typed, so the keys go where the model meant them.
     stand_in: i64 = 0
@@ -594,6 +597,7 @@ pub struct Mac implements Desktop {
         // video is kept.
         self.job = Some(process.command("/bin/zsh", ["-lc", run_line(command)]).cwd(home).env("HOME", home).stdin(process.Stdio.Null).stdout(process.Stdio.Piped).new_process_group().spawn()?)
         self.job_out.clear()
+        self.job_ms = time.now_ms()
         return
     }
 
@@ -601,8 +605,13 @@ pub struct Mac implements Desktop {
     pub fn run_poll(mut self, ms: i64): Result<Shell> {
         const c = self.job ?? return Shell { code: -1, out: self.job_out.copy() }
         const until = time.now_ms() + ms
+        // Reading what a program prints doesn't count as a wait to uni, which then starts no
+        // thread for work that is queued (`subagents.rest`): a second subagent didn't start until
+        // the first one's ten-minute line was over. A line that takes longer than a moment is
+        // looked at twenty times a second, with counted waits between.
+        const patient = time.now_ms() - self.job_ms > 1000
         while true {
-            const left = until - time.now_ms()
+            const left = if patient { 1 } else { until - time.now_ms() }
             match c.stdout.with_timeout(if left > 0 { left } else { 1 }).read_blocking() {
                 Ok(bytes) => {
                     if bytes.len == 0 {
@@ -613,7 +622,9 @@ pub struct Mac implements Desktop {
                     }
                     self.job_out.push(String.from_utf8_lossy(bytes))
                 }
-                Err(_) => {}
+                Err(_) => if patient {
+                    subagents.rest(50)
+                }
             }
             if time.now_ms() >= until {
                 break
@@ -1138,6 +1149,56 @@ test "a run stops a screen recording with an interrupt, so that its video is kep
     assert zsh_says(run_line("__pilot_own='999999'\nkill 999999; echo $?")) == "0"
     assert zsh_says(run_line("kill 999999 2>/dev/null; echo $?")) == "1"
     _ = file.remove_all(dir)
+}
+
+/// Whether work given to a thread starts within a second and a half while every other thread of
+/// Pilot's waits and `lines` of them read what a long command line prints, as subagents do.
+@blocking
+fn starts_beside(line: str, lines: i64): bool {
+    const over = Channel<bool>.new()
+    var waiting: List<Task<void>> = []
+    // As many as Pilot has at least, on any Mac: with a thread each, none is idle.
+    for _ in 0..40 {
+        waiting.push(spawn(() => {
+            _ = over.receive_blocking()
+        }))
+    }
+    time.sleep_blocking(200)
+    const stop = Atomic.new(false)
+    const text = line.copy()
+    for _ in 0..lines {
+        const mine = text.copy()
+        waiting.push(spawn(() => {
+            const c = process.command("/bin/sh", ["-c", mine]).stdin(process.Stdio.Null).stdout(process.Stdio.Piped).new_process_group().spawn().ok() ?? return
+            var m = Mac { job: Some(c), job_ms: time.now_ms() - 5000 }
+            while !stop.load() {
+                const r = m.run_poll(500).ok() ?? break
+                if r.ended {
+                    break
+                }
+            }
+            m.run_stop()
+        }))
+    }
+    time.sleep_blocking(300)
+    const started = Channel<bool>.new()
+    const second = spawn(() => started.send(true))
+    const soon = started.receive_timeout_blocking(1500).is_ok()
+    stop.store(true)
+    over.close()
+    second.wait()
+    while waiting.len > 0 {
+        var t = waiting.remove(0)
+        t.wait()
+    }
+    return soon
+}
+
+test "another subagent starts while one's command line runs, quiet or printing" {
+    // Reading what the line printed didn't count as a wait, so uni started no thread for the
+    // second one: it was "Waiting · to start" for all of a ten-minute line.
+    assert starts_beside("sleep 6", 1)
+    assert starts_beside("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo $i; sleep 0.3; done", 3)
 }
 
 test "keys from the plan are named as input reads them" {

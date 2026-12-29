@@ -96,9 +96,11 @@ There is one screen, one mouse and one model server, so they are shared (`subage
   command is done. A subagent whose screen was changed under it looks again before its next
   step.
 - **A command line waits for nobody** unless it uses the screen. A subagent builds, tests or
-  searches while you and Pilot use the screen, for up to 15 minutes a line (its whole task has
-  20). One that opens an app or a page, runs AppleScript or uses the clipboard takes its turn,
-  for up to 30 seconds (`guard.uses_screen`). Pilot can't see what a script or a build opens from
+  searches while you and Pilot use the screen, for up to 15 minutes a line. That time doesn't
+  count toward the 20 minutes its whole task has, up to four hours. One that opens an app or a
+  page, runs AppleScript or uses the clipboard takes its turn, for up to 30 seconds
+  (`guard.uses_screen`), and one that does both (`make && open out.app`) is written as two lines
+  (`guard.mixes_work`). Pilot can't see what a script or a build opens from
   inside itself: that comes up whoever has the screen. What a subagent runs is stopped with it,
   and when Pilot quits.
 - **Subagents that only read** never click, type or press keys, so they run beside Pilot and
