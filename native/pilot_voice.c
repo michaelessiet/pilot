@@ -1820,21 +1820,20 @@ int32_t pv_screen_watched(void) {
 int64_t pv_screen_changes(void) {
     return 0;
 }
-/* The live picture of the screen is macOS's (pilot_stream.m): elsewhere it never runs. */
-int32_t ps_stream_start(int32_t width, int32_t fps) {
+/* Pictures of the screen are macOS's (pilot_stream.m): elsewhere there are none. */
+int32_t ps_stream_start(int32_t width) {
     (void)width;
-    (void)fps;
     return 0;
 }
 void ps_stream_stop(void) {}
 int32_t ps_stream_state(void) {
     return 0;
 }
-int64_t ps_stream_changes(void) {
+void ps_stream_ready(void) {}
+int32_t ps_stream_take(int64_t age, int64_t wait) {
+    (void)age;
+    (void)wait;
     return 0;
-}
-int64_t ps_stream_quiet_ms(void) {
-    return -1;
 }
 int32_t ps_stream_changed(double *box) {
     (void)box;
@@ -1853,7 +1852,7 @@ int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, 
     return 0;
 }
 int64_t ps_stream_stats(int32_t *size) {
-    size[0] = size[1] = 0;
+    size[0] = size[1] = size[2] = 0;
     return 0;
 }
 int64_t pv_screen_quiet_ms(void) {
