@@ -17,10 +17,10 @@ uni-lang, rather than a dependency:
 
 ## Where it is now
 
-`uni.rev` is `c1047b6d` (December 26, 2026), uni-lang's `main` with its pull requests 143, 146, 147
-and 148. Pilot needs 148: the views that are swiped, with a trackpad or a finger, which its gestures
-are made of. Before, Pilot's gestures were pinned to that pull request's own commit, which no fork
-could rely on once it was merged or rebased.
+`uni.rev` is `dd8f7dbe` (December 29, 2026), uni-lang's `main` with its pull requests 151 and 152:
+a chat made narrower no longer jumps as it is scrolled up, and a reply's words fade in while the list
+glides (`.arriving()`, `glides:`). Pilot needs both, and 148 before them: the views that are swiped,
+with a trackpad or a finger, which its gestures are made of.
 
 ## Moving the pin
 
