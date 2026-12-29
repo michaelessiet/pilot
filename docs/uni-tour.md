@@ -183,6 +183,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | [`drawing.uni`](../pilot/drawing.uni), [`sketch.uni`](../pilot/sketch.uni), [`canvas.uni`](../pilot/canvas.uni) | Where the lines, labels and boxes of a drawing go; a picture's shapes, read from an SVG; the agent's way to draw |
 | [`context.uni`](../pilot/context.uni), [`apps.uni`](../pilot/apps.uni) | What the model is told of the Mac; app names, misheard ones too |
 | [`subagents.uni`](../pilot/subagents.uni) | Work handed off, and turns at the one screen |
+| [`browser.uni`](../pilot/browser.uni) | Research on websites: Pilot's own browser, and what may be pressed in it |
 | **Models** | |
 | [`llm.uni`](../pilot/llm.uni), [`servers.uni`](../pilot/servers.uni), [`models.uni`](../pilot/models.uni) | The model server, streamed; which servers there are; the model library |
 | [`providers.uni`](../pilot/providers.uni), [`frontier.uni`](../pilot/frontier.uni) | Claude Code and Codex as the planner |

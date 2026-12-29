@@ -186,6 +186,30 @@ pub struct Hand {
     pub y: f64 = 0
 }
 
+/// A picture for the model: as a data URL, and its size in pixels.
+pub struct Shot {
+    pub url: String = ""
+    pub width: i64 = 0
+    pub height: i64 = 0
+}
+
+/// Where an agent works when its desktop isn't the Mac: a page of Pilot's own browser
+/// (`browser.Site`), with rules and words of its own.
+pub interface Place {
+    /// What the model is told once, in place of `SYSTEM`.
+    fn prompt(self): String
+    /// Whether a step may be done there, for what was asked (`request`); an error says why not, in
+    /// words for the model, and words are a question the person has to say yes to first (none for
+    /// ""). These rules stand in place of `guard.why`, whose steps are among those never done there.
+    @blocking
+    fn allows(mut self, act: Act, node: Node?, request: str): Result<String>
+    /// A picture of it as it is now; none when there is nothing to show.
+    @blocking
+    fn shot(mut self): Shot?
+    /// The page it is on, its title and address, as a source of the answer; both empty for none.
+    fn page(self): (String, String)
+}
+
 /// The person the agent works for: what it says to them, and their yes or no.
 pub interface Person {
     /// Says something aloud (and shows it).
@@ -744,6 +768,8 @@ pub struct Agent {
     /// writes next is joined to it (`whole_answer`). A list of 98 tabs came back as its last
     /// part alone.
     answer_head: String = ""
+    /// Whether it was asked for the rest of an answer that stops short (`stops_short`).
+    rest_nudged: bool = false
     /// What command lines and connected tools printed in this command: words a search mustn't
     /// carry to the web (`web_search`).
     local_read: String = ""
@@ -850,6 +876,14 @@ pub struct Agent {
     /// The work handed to subagents during the last command (`delegate`): the task, and
     /// whether the subagent only reads.
     pub handed: List<(String, bool)> = []
+    /// Whether there is a browser to research in, which the model is then told of; and what was
+    /// handed to it during the last command (`research`), for the worker to start.
+    pub can_research: bool = false
+    pub researching: List<String> = []
+    /// Where it works, when that isn't the Mac (`Place`): one, or none.
+    pub place: List<Box<any Place>> = []
+    /// What the person said yes to there (`Place.allows`), each asked once.
+    place_yes: List<String> = []
     /// What the model asked to keep an eye on during the last command (`monitor`): what for,
     /// and how often in minutes (0 for the usual), for the worker to give the watches.
     pub watching: List<(String, i64)> = []
@@ -1011,6 +1045,9 @@ pub struct Agent {
     pub fn run(mut self, command: str): Outcome {
         const o = self.run_task(command)
         self.end_guide()
+        if self.read_pages.len == 0 {
+            self.note_page()
+        }
         return self.end_recordings(o)
     }
 
@@ -1048,6 +1085,7 @@ pub struct Agent {
         self.results.clear()
         self.memory_nudged = false
         self.handed.clear()
+        self.researching.clear()
         self.watching.clear()
         self.scheduling.clear()
         self.checked = false
@@ -1107,8 +1145,9 @@ pub struct Agent {
         if heard.len == 0 {
             return Failed("I didn't catch that.")
         }
-        // Quick commands, without the model.
-        if const act = self.quick_for(heard) {
+        // Quick commands, without the model. A research is never one.
+        const at_once: Act? = if self.place.len > 0 { None } else { self.quick_for(heard) }
+        if const act = at_once {
             self.person.note("quick: {plan.write(act)}")
             match self.step(act) {
                 Went | Again => return Finished("")
@@ -1400,7 +1439,7 @@ pub struct Agent {
         self.warmed_ms = 0
         const look_from = time.now_ms()
         // A picture that the command will need is taken while the outline is read.
-        if self.settings.see_screen && stream.running() && self.speculated_picture.0.len == 0 && (about_seeing(command) || (self.seen.app.len > 0 && thin(self.seen))) {
+        if self.place.len == 0 && self.settings.see_screen && stream.running() && self.speculated_picture.0.len == 0 && (about_seeing(command) || (self.seen.app.len > 0 && thin(self.seen))) {
             stream.ready()
         }
         var s = match self.look() {
@@ -1430,6 +1469,7 @@ pub struct Agent {
         self.read_told.clear()
         self.checked_at = (0, 0)
         self.answer_head.clear()
+        self.rest_nudged = false
         self.local_read.clear()
         // The words as they were when the plan was asked for ahead (`speculate`), when they are
         // the same words: so that the request is the same, and the plan is there already.
@@ -1895,6 +1935,15 @@ pub struct Agent {
                 const so_far = if self.said_all.len > 0 { self.said_all.copy() } else { self.said.copy() }
                 check = if self.taken.len > 0 { steer.last_check(command, self.taken, cut(so_far.trim(), 1500)) } else { part_check(command, so_far) }
             }
+            // A research's answer that stops at a heading with nothing under it (a list of kettles
+            // ended at "€20–€30"): asked once for the rest, which is joined to it.
+            if finished && !self.rest_nudged && self.place.len > 0 {
+                if const last = stops_short(self.said) {
+                    finished = false
+                    self.rest_nudged = true
+                    check = "your answer stops at “{cut(last, 100)}”, with nothing after it. Write only what comes after that line, in one say, then done; or done alone if that was all"
+                }
+            }
             // The model said it remembered something but wrote no `remember`: nothing would be
             // kept ("Remember this: …" was answered "I've remembered that", and lost). Told
             // once, it writes the line.
@@ -1913,8 +1962,10 @@ pub struct Agent {
                     self.person.say(self.prose)
                     self.said = self.prose.copy()
                 } else if self.answer_head.len > 0 && self.said.len > 0 {
-                    // The rest of a cut list, written as say: joined to what was kept of it.
-                    self.said = whole_answer(self.answer_head, self.said)
+                    // The rest of a cut list, written as say: joined to what was kept of it, with
+                    // any of it that came before the say as words.
+                    const loose = if words_written.len > 0 && steps_read > 0 { join_lines(words_written.join("\n"), self.said) } else { self.said.copy() }
+                    self.said = whole_answer(self.answer_head, loose)
                 }
                 return Finished(self.said.copy())
             }
@@ -1963,7 +2014,10 @@ pub struct Agent {
                     self.misses += 1
                     self.last_miss = cut(off, 200)
                 }
-                const progress = words_cut || new_work || self.printed || check.len > 0 || (acted && off.len == 0 && (d.changes > 0 || d.is_big))
+                // In a research, a step that did something counts though the one after it failed: a
+                // filter that is set makes the page list its choices anew, and the next of them
+                // the plan named is gone.
+                const progress = words_cut || new_work || self.printed || check.len > 0 || (acted && (off.len == 0 || self.place.len > 0) && (d.changes > 0 || d.is_big))
                 self.stalls = if progress { 0 } else { self.stalls + 1 }
                 if const why = self.stop_reason() {
                     return Failed(self.wrap_up(why))
@@ -2157,6 +2211,9 @@ pub struct Agent {
     @blocking
     fn picture_for(mut self, s: Screen, command: str, first: bool, always: bool = false): (String, String) {
         const none = (String.new(), String.new())
+        if self.place.len > 0 {
+            return self.picture_of_place(s, always)
+        }
         if !self.settings.see_screen || !stream.running() {
             return none
         }
@@ -2221,6 +2278,35 @@ pub struct Agent {
         return "Two pictures of the window, half a second apart, differ{where_to}: what is there moves.\n"
     }
 
+    /// The picture of a page of Pilot's own browser (`Place.shot`): when the model asks to look,
+    /// or when the outline says little of the page and it has loaded.
+    @blocking
+    fn picture_of_place(mut self, s: Screen, always: bool): (String, String) {
+        const none = (String.new(), String.new())
+        if !self.settings.see_screen || (!always && (!thin(s) || s.loading())) {
+            return none
+        }
+        const shot = self.place[0].shot() ?? return none
+        // A point in it is a place on the page, in the page's own points.
+        self.pic = stream.Area { x: 0, y: 0, w: shot.width as f64, h: shot.height as f64 }
+        self.pic_w = shot.width
+        self.pic_h = shot.height
+        self.pictured = true
+        return (shot.url.copy(), "A picture of the page is attached: what the outline can't show. It is {shot.width}x{shot.height} pixels: a point in it is x,y from its top left.")
+    }
+
+    /// Keeps the page an agent in Pilot's own browser is on as a source of its answer.
+    fn note_page(mut self) {
+        if self.place.len == 0 {
+            return
+        }
+        const (title, address) = self.place[0].page()
+        if address.len == 0 {
+            return
+        }
+        web.add_source(mut self.read_pages, title, address)
+    }
+
     /// What the model is told with the command besides the screen: the elements it names, what
     /// the Mac has besides this window (so that "open Brave", "my browser" and "that file" can
     /// be read as meant), and `note`, how it was heard.
@@ -2239,7 +2325,7 @@ pub struct Agent {
                 }
             }
         }
-        if asks_if_moving(command) && self.settings.see_screen && stream.running() {
+        if self.place.len == 0 && asks_if_moving(command) && self.settings.see_screen && stream.running() {
             extra.push(self.moving(s))
         }
         if self.canvas.len > 0 && (wants_drawing(command) || self.canvas[0].drawn().len > 0) && !self.history.iter().any((m) => m.content.contains(DRAWING.trim())) {
@@ -2505,6 +2591,14 @@ pub struct Agent {
         if self.system_text.len == 0 {
             const installed = self.desktop.installed()
             const apps = context.apps_line(installed)
+            if self.place.len > 0 {
+                // Its own words, and nothing of the Mac's: a short start is read sooner too.
+                self.system_text = self.place[0].prompt()
+                if self.instructions.trim().len > 0 {
+                    self.system_text.push("\n\nThe user's own instructions for how to answer, unless they would break a rule above:\n{self.instructions.trim()}")
+                }
+                return self.system_text.copy()
+            }
             self.system_text = if apps.len > 0 { "{SYSTEM.trim()}\n\n{apps}" } else { SYSTEM.copy() }
             if self.memory_text.len > 0 {
                 self.system_text.push("\n\n{self.memory_text.trim()}")
@@ -2521,6 +2615,9 @@ pub struct Agent {
             }
             if self.web.enabled() {
                 self.system_text.push("\n\n{web.PROMPT.trim()}")
+            }
+            if self.can_research {
+                self.system_text.push("\n\n{web.RESEARCH.trim()}")
             }
         }
         return self.system_text.copy()
@@ -2721,7 +2818,8 @@ pub struct Agent {
             return self.held()
         }
         const start = time.now_ms()
-        while stream.changed() == None && time.now_ms() - start < 1500 {
+        // A page of Pilot's own browser isn't in a picture of the screen: only the wait.
+        while (self.place.len > 0 || stream.changed() == None) && time.now_ms() - start < 1500 {
             if self.held() {
                 return true
             }
@@ -2879,10 +2977,11 @@ pub struct Agent {
     }
 
     /// Whether what is said now goes under what was said, rather than in its place: the answers to
-    /// a request in parts, and things said one after another with no work between them. Anything
-    /// else said earlier was of the work as it went ("Let me look.").
+    /// a request in parts, the rest of an answer that stopped short, and things said one after
+    /// another with no work between them. Anything else said earlier was of the work as it went
+    /// ("Let me look.").
     fn adds(self): bool {
-        return self.said.len > 0 && (self.in_parts || work_done(self.done_steps) == self.said_at)
+        return self.said.len > 0 && (self.in_parts || self.rest_nudged || work_done(self.done_steps) == self.said_at)
     }
 
     /// Whether the model was asked to check the request's parts and has done nothing since: what it
@@ -2893,7 +2992,12 @@ pub struct Agent {
 
     /// The reply with `text` said: what the chat shows. What was said stays as it was read.
     fn said_with(self, text: str): String {
-        return if self.adds() { joined(self.said, text) } else { text.copy() }
+        if !self.adds() {
+            return text.copy()
+        }
+        // The rest of an answer that stopped at a heading is what stands under it, or all of the
+        // answer once more.
+        return if self.rest_nudged { whole_answer(self.said, text) } else { joined(self.said, text) }
     }
 
     /// What is being said, as far as it is written, when it is new; "" while it is too short to
@@ -3333,6 +3437,26 @@ pub struct Agent {
                 Ok(_) => {}
             }
         }
+        // In a page of Pilot's own browser, its rules come first, whatever the step.
+        if self.place.len > 0 {
+            const on = match self.resolve(target_of(act)) {
+                Ok(n) => n.copy()
+                Err(why) => return Off(why)
+            }
+            const question = match self.place[0].allows(act, on, self.request) {
+                Ok(q) => q
+                Err(e) => return Off(e.message.copy())
+            }
+            if question.len > 0 && !self.place_yes.contains(question) {
+                if !self.person.confirm(question) {
+                    if self.has_news() || self.held() {
+                        return if self.stopping() { End(self.cut_off()) } else { Told }
+                    }
+                    return Off("the user didn't say yes to “{question}”. Go on without it")
+                }
+                self.place_yes.push(question)
+            }
+        }
         if plan.draws(act) {
             return self.draw(self.as_meant(act))
         }
@@ -3395,6 +3519,14 @@ pub struct Agent {
             Delegate(task, reads) => {
                 self.handed.push((task.copy(), reads))
                 self.person.note("handed to a subagent: {task}")
+                return Went
+            }
+            Research(task) => {
+                if !self.can_research {
+                    return Off("there is no browser to research in here: look it up yourself, with search and fetch")
+                }
+                self.researching.push(task.copy())
+                self.person.note("handed to research: {task}")
                 return Went
             }
             Monitor(what, every) => {
@@ -3566,7 +3698,8 @@ pub struct Agent {
         const s = self.seen.copy()
         self.yes_given = false
         self.yes_unused = false
-        if const why = guard.why(act, node, s) {
+        const risk: String? = if self.place.len > 0 { None } else { guard.why(act, node, s) }
+        if const why = risk {
             if !self.ask_first("I'm about to {why}. Should I?", why, "app\t{s.app}\t{guard.kind(why)}", "", carried(act, node)) {
                 return self.wont(plan.write(act))
             }
@@ -4120,6 +4253,7 @@ pub struct Agent {
             return Went
         }
         self.read_told.push(whole.copy())
+        self.note_page()
         self.read_in("{plan.write(act)}{if from { " and what follows it" } else { "" }} holds, also what is out of view:\n{text}\n")
         self.ran_unread = true
         return Went
@@ -4649,7 +4783,8 @@ pub struct Agent {
         }
         const found = match self.web.search(q) {
             Ok(f) => f
-            Err(e) => return Off("the search didn't work: {e.message}")
+            // A research has a browser of its own to look at another engine's results in.
+            Err(e) => return Off("the search didn't work: {e.message}{if self.place.len > 0 { ". {web.instead(q)}" } else { "" }}")
         }
         var titles: List<String> = []
         for f in found {
@@ -4696,13 +4831,10 @@ pub struct Agent {
         }
         const page = match self.web.fetch(u) {
             Ok(p) => p
-            Err(e) => return Off("{plan.write(act)} didn't work: {e.message}. Try another result")
+            Err(e) => return Off("{plan.write(act)} didn't work: {e.message}. Try another result{if self.place.len > 0 { ", or open it in your browser with url" } else { "" }}")
         }
         self.person.note("output: {cut(page.text, OUTPUT_SHOWN)}")
-        const line = web.source_line(if page.title.len > 0 { page.title.copy() } else { web.site(page.url) }, page.url)
-        if !self.read_pages.contains(line) {
-            self.read_pages.push(line)
-        }
+        web.add_source(mut self.read_pages, if page.title.len > 0 { page.title.copy() } else { web.site(page.url) }, page.url)
         self.did.push(words(act, None))
         self.done_steps.push(plan.write(act))
         self.read_in("{web.told_page(page)}\n")
@@ -5099,6 +5231,48 @@ fn last_break(text: str): i64? {
     return at
 }
 
+/// The last line of an answer that stops there though more was to come: a heading after a list with
+/// nothing under it, or a line that ends in the middle. None for a whole one.
+fn stops_short(answer: str): String? {
+    var lines: List<String> = []
+    for l in answer.trim().split("\n") {
+        if l.trim().len > 0 {
+            lines.push(l.trim().copy())
+        }
+    }
+    if lines.len < 2 {
+        return None
+    }
+    const last = lines[lines.len - 1].copy()
+    if last.ends_with(":") || last.ends_with(",") || last.ends_with("–") || last.ends_with("(") {
+        return Some(last)
+    }
+    var listed = false
+    for l in lines[0..lines.len - 1] {
+        listed = listed || is_list_line(l)
+    }
+    var ended = false
+    for e in [".", "!", "?", ")", "”", "\"", "…", "。"] {
+        ended = ended || last.ends_with(e)
+    }
+    if listed && !is_list_line(last) && !ended && last.len <= 60 && !last.contains(": ") {
+        return Some(last)
+    }
+    return None
+}
+
+/// Whether a line is one of a list's: "- a", "• a", "1. a", or a table's.
+fn is_list_line(line: str): bool {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ") || line.starts_with("|") {
+        return true
+    }
+    var n = 0
+    while n < line.len && line[n] >= 48 && line[n] <= 57 {
+        n += 1
+    }
+    return n > 0 && n < 4 && (line[n..line.len].starts_with(". ") || line[n..line.len].starts_with(") "))
+}
+
 /// Two parts of a text, a line apart; either alone when the other is empty.
 fn join_lines(a: str, b: str): String {
     return if a.len == 0 { b.copy() } else if b.len == 0 { a.copy() } else { "{a}\n{b}" }
@@ -5281,6 +5455,9 @@ pub fn system_prompt_words(app: str, window: str): String {
 }
 
 test "a cut reply's rest joins it, and a search of words this Mac printed is told apart" {
+    assert stops_short("Kettles, cheapest first:\n\nUnder €20\n- A – €12.99\n- B – €19.99\n€20–€30") == Some("€20–€30".copy())
+    assert stops_short("Three fit:\n- A\n- B\n- C") == None && stops_short("- A\n- B\nSource: idealo.de") == None && stops_short("- A\n- B\nI couldn't check C.") == None
+    assert stops_short("€43.12 for two, on the 29th") == None && stops_short("Two fit.\nWhat it rests on:") != None
     assert whole_answer("**Tabs**\n1. a", "2. b") == "**Tabs**\n1. a\n2. b"
     // Written again whole, it is the answer once.
     assert whole_answer("**Tabs**\n1. a", "**Tabs**\n1. a\n2. b") == "**Tabs**\n1. a\n2. b" && whole_answer("", "x") == "x"
@@ -6753,7 +6930,12 @@ pub fn words(act: Act, node: Node?): String {
         Click(_) => "Click {name}"
         DoubleClick(_) => "Double-click {name}"
         RightClick(_) => "Right-click {name}"
-        Type(_, text) => if called.len > 0 { "Type “{text}” in {called}" } else { "Type “{text}”" }
+        Type(_, text) => {
+            // What ends with a new line is sent with Return.
+            const sent = text.ends_with("\n")
+            const typed = text.trim().replace("\n", " ")
+            "Type “{typed}”{if called.len > 0 { " in {called}" } else { "" }}{if sent { " and press Return" } else { "" }}"
+        }
         Key(k) => "Press {keys(k)}"
         Open(app) => "Open {app}"
         File(f) => "Open the file “{f}”"
@@ -6764,6 +6946,7 @@ pub fn words(act: Act, node: Node?): String {
         Fetch(u) => "Read {web.site(u)}"
         Run(c) => "Run “{guard.short(c)}”"
         Tool(tool, _) => "Use {tool_words(tool)}"
+        Research(task) => "Research “{guard.short(task)}” in the background"
         Skill(skill) => "Read the skill “{skill}”"
         Scroll(_, down, _) => if down { "Scroll down" } else { "Scroll up" }
         Wait(_) => "Wait a moment"
