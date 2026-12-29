@@ -12,7 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 
-int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, double *box);
+int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, int32_t letters, double *box);
 
 /* How far from words a point may be and still mean them, in lines of their height. */
 static const double NEAR = 0.8;
@@ -70,6 +70,27 @@ static BOOL same_band(AXUIElementRef of, NSString *text, NSUInteger at, CGRect b
 
 static const int MOST_LINES = 150;
 
+/* Which of the places of a word is meant: the first (0), the first in the text rather than in a
+   heading (1), or the first in a heading (2). Told by the letters: the same word is wider there. */
+enum { ANY_LETTERS, TEXT_LETTERS, HEADING_LETTERS };
+
+/* How much wider, at least: more than bold makes it. */
+static const double LARGER = 1.18;
+
+/* Whether a line may be a heading: short, and no part of a sentence that ends or goes on. */
+static BOOL may_head(NSString *line) {
+    NSString *said = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return said.length > 0 && said.length <= 70 && ![@".,;" containsString:[said substringFromIndex:said.length - 1]];
+}
+
+/* Whether a place whose letters are `wide` is a better one than the best so far, which is in a line
+   that may be a heading (`head`): only from one of those does the text's word go on to a smaller
+   one, or it would end in a footnote. */
+static BOOL better(int32_t letters, double wide, double best, BOOL head) {
+    if (letters == TEXT_LETTERS) return head && wide * LARGER < best;
+    return letters == HEADING_LETTERS && wide > best * LARGER;
+}
+
 /* Preview gives a word of a PDF its own left and right, and the height of the whole paragraph it is
    in. The paragraph's lines are lines of the text, each as high as the next, so the word's line is
    known by counting them. Makes `b` that line of it. 1: `b` was the word's place as it is; 2: it is
@@ -123,8 +144,9 @@ static NSRange next_place(NSString *text, NSString *want, NSRegularExpression *s
    view, a whole word before a part of one. In points from the top left of the main display, into
    `box` (x, y, width, height), which holds the window's frame before. 1: its place, exactly; 2: its
    line, with room round the letters; 0: the text isn't there, isn't in view, or the app can't say.
-   It takes some milliseconds, and reads nothing but the text it is asked about. */
-int32_t pw_text(int32_t pid, double x, double y, const char *want, double *box) {
+   In both the text and a heading, `letters` says which is meant (`better`). It takes some
+   milliseconds, and reads nothing but the text it is asked about. */
+int32_t pw_text(int32_t pid, double x, double y, const char *want, int32_t letters, double *box) {
     int32_t found = 0;
     @autoreleasepool {
         NSString *said = want ? [NSString stringWithUTF8String:want] : nil;
@@ -158,8 +180,10 @@ int32_t pw_text(int32_t pid, double x, double y, const char *want, double *box) 
                 if (seen && AXValueGetValue(seen, kAXValueTypeCFRange, &in_view) && in_view.location + in_view.length > (CFIndex)text.length) in_view = CFRangeMake(0, text.length);
                 if (seen) CFRelease(seen);
                 NSUInteger from = in_view.location, end = in_view.location + in_view.length;
-                BOOL alone = NO;
-                for (int tries = 0; tries < 200 && !alone && from < end; tries++) {
+                BOOL alone = NO, head = NO;
+                double wide = 0;
+                for (int tries = 0; tries < 200 && from < end; tries++) {
+                    if (alone && (letters == ANY_LETTERS || (letters == TEXT_LETTERS && !head))) break;
                     NSRange r = next_place(text, said, spaced, NSMakeRange(from, end - from));
                     if (r.location == NSNotFound || r.length == 0) break;
                     from = r.location + r.length;
@@ -167,10 +191,16 @@ int32_t pw_text(int32_t pid, double x, double y, const char *want, double *box) 
                     if (found && !word) continue;
                     CGRect b = CGRectZero;
                     if (!bounds_of(at, text, r, &b) || !CGRectIntersectsRect(view, b)) continue;
+                    if (alone && !better(letters, b.size.width / r.length, wide, head)) continue;
                     int32_t how = own_line(at, text, r, &b, whole);
                     /* An app that can't say is one that the picture is read of instead. */
-                    if (how == 0) break;
+                    if (how == 0) {
+                        found = 0;
+                        break;
+                    }
                     if (!CGRectContainsPoint(view, CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b)))) continue;
+                    wide = b.size.width / r.length;
+                    head = may_head([text substringWithRange:[text lineRangeForRange:r]]);
                     box[0] = b.origin.x;
                     box[1] = b.origin.y;
                     box[2] = b.size.width;
@@ -198,13 +228,14 @@ void pw_warm(void) {
     static uint8_t blank[200 * 60 * 4];
     memset(blank, 255, sizeof blank);
     double box[4];
-    pw_find(blank, 200, 60, "a", -1, -1, box);
+    pw_find(blank, 200, 60, "a", -1, -1, ANY_LETTERS, box);
 }
 
 /* Finds `want` in the picture (`w` by `h` pixels of RGBA), or with no words the line of text at
    (px, py). With both, the `want` nearest to the point. Its box, in pixels from the top left,
-   into `box`: 1, or 0 when it isn't there. Takes some tenths of a second; not on the main thread. */
-int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, double *box) {
+   into `box`: 1, or 0 when it isn't there; `letters` as in `pw_text`. Takes some tenths of a
+   second; not on the main thread. */
+int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, int32_t letters, double *box) {
     if (!rgba || w <= 0 || h <= 0) return 0;
     @autoreleasepool {
         NSData *pixels = [NSData dataWithBytes:rgba length:(size_t)w * h * 4];
@@ -226,13 +257,15 @@ int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, dou
         NSString *said = want ? [NSString stringWithUTF8String:want] : nil;
         NSString *looked = said.length > 0 ? plain(said) : nil;
         BOOL at_point = px >= 0 && py >= 0;
-        double best = 1e18;
+        double best = 1e18, wide = 0;
+        BOOL head = NO;
         int32_t found = 0;
         for (VNRecognizedTextObservation *line in ask.results) {
             VNRecognizedText *text = [line topCandidates:1].firstObject;
             if (!text) continue;
             CGRect at = line.boundingBox;
             double cost = 0;
+            BOOL alone = NO;
             if (looked) {
                 /* A word of its own before a part of one: "Harbour", and not "Harbourtown". */
                 NSString *has = text.string;
@@ -252,8 +285,10 @@ int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, dou
                     VNRectangleObservation *part = [text boundingBoxForRange:r error:NULL];
                     if (part && part.boundingBox.size.width > 0) at = part.boundingBox;
                 }
-                /* A line that says just this comes before one that has it among other words. */
-                cost = (double)text.string.length - (double)said.length + (whole ? 0 : 20) + (whole && !word ? 1e6 : 0);
+                /* A line that says just this comes before one that has it among other words, unless
+                   a word of the text is meant. */
+                alone = whole && word;
+                cost = (letters == TEXT_LETTERS ? 0 : (double)text.string.length - (double)said.length) + (whole ? 0 : 20) + ((whole && !word) || (letters != ANY_LETTERS && !alone) ? 1e6 : 0);
             }
             /* Vision counts from the bottom left, in parts of the whole. */
             double x = at.origin.x * w, y = (1 - at.origin.y - at.size.height) * h, bw = at.size.width * w, bh = at.size.height * h;
@@ -263,8 +298,15 @@ int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, dou
                 if (!looked && away > bh * NEAR) continue;
                 cost = away * 10 + cost;
             }
-            if (cost < best) {
+            double each = said.length > 0 ? bw / said.length : 0;
+            BOOL heads = alone && may_head(text.string);
+            BOOL ahead = alone && wide > 0 && better(letters, each, wide, head), behind = alone && wide > 0 && better(letters, wide, each, heads);
+            if (ahead || (!behind && cost < best)) {
                 best = cost;
+                if (alone) {
+                    wide = each;
+                    head = heads;
+                }
                 box[0] = x;
                 box[1] = y;
                 box[2] = bw;
