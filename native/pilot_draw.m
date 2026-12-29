@@ -10,6 +10,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -694,6 +695,8 @@ void pd_more(int64_t id_) {
     if (now_drawing) ((PilotDrawing *)now_drawing)->began = CACurrentMediaTime();
 }
 
+static void pen_goes_on(int32_t ms);
+
 static void finish(CALayer *l) {
     [l removeAllAnimations];
     for (CALayer *s in l.sublayers) finish(s);
@@ -732,6 +735,8 @@ void pd_settle(void) {
 void pd_ink(const double *path, const int32_t *lens, int32_t lines, const double *look, const char *text, int32_t after, int32_t takes) {
     PilotDrawing *d = now_drawing;
     if (!d || !d->paper) return;
+    /* The next shape comes a quarter of a second before its turn, so well within this. */
+    pen_goes_on(after + takes + 2500);
     @autoreleasepool {
         NSColor *line = rgb(look[0], look[1], look[2], look[3]), *fill = rgb(look[4], look[5], look[6], look[7]);
         [CATransaction begin];
@@ -858,6 +863,51 @@ double pd_moved_ms(void) {
     least = MIN(least, ago_ms(kCGEventRightMouseDown));
     least = MIN(least, ago_ms(kCGEventScrollWheel));
     return least;
+}
+
+/* Esc pressed twice within 0.7 s since this was last asked: watched here too, as the pen may go on
+   after the command is over, and a picture is one step of it. The keyboard is looked at 60 times a
+   second, and only from the first shape of a picture to its last. */
+static volatile int32_t escaped, pen_going;
+static double pen_until;
+
+static void *watch_escape(void *unused) {
+    (void)unused;
+    double last = -1e12;
+    int was_down = 0;
+    while (now_ms() < pen_until) {
+        int down = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, (CGKeyCode)53);
+        double now = now_ms();
+        if (down && !was_down) {
+            if (now - last < 700) {
+                escaped = 1;
+                last = -1e12;
+            } else {
+                last = now;
+            }
+        }
+        was_down = down;
+        usleep(16000);
+    }
+    pen_going = 0;
+    return NULL;
+}
+
+static void pen_goes_on(int32_t ms) {
+    double until = now_ms() + ms;
+    if (until > pen_until) pen_until = until;
+    if (pen_going) return;
+    pen_going = 1;
+    escaped = 0;
+    pthread_t t;
+    if (pthread_create(&t, NULL, watch_escape, NULL) == 0) pthread_detach(t);
+    else pen_going = 0;
+}
+
+int32_t pd_escaped(void) {
+    int32_t e = escaped;
+    escaped = 0;
+    return e;
 }
 
 /* A line for the agent. */

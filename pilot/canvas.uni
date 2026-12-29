@@ -38,7 +38,12 @@ pub struct Live implements Canvas {
     @blocking
     pub fn draw(mut self, act: Act, on: Node?, to: Node?, window: Rect): Result<void> {
         // What went meanwhile isn't there to be added to.
-        self.told.went(self.marks.gone())
+        const gone = self.marks.gone()
+        self.told.went(gone)
+        const shape = match act { Stroke(_) => true, _ => false }
+        if shape && gone.contains("stopped") {
+            return error(agent.STOPPED_THERE.copy())
+        }
         for m in marks_of(act, on, to, window) {
             self.marks.show(m)?
         }
@@ -81,14 +86,20 @@ pub struct Live implements Canvas {
         }
         // The window alone, at the display's own sharpness, without what is drawn over it.
         const w = front_window(window) ?? return None
+        var line: Rect? = None
         if words.len > 0 && x >= w.frame.x && y >= w.frame.y {
-            // In a text that is known, the app says where its words are: at once, and exactly.
-            var at = List<f64>.filled(0, 4)
+            // In a text that is known, the app says where its words are: at once, and exactly, or
+            // which line they are on.
+            const f = w.frame
+            var at: List<f64> = [f.x, f.y, f.width, f.height]
             const want = words.to_c()
             unsafe {
-                const f = w.frame
-                if pw_text(w.pid as i32, x, y, want.ptr, &at[0]) != 0 && at[0] >= f.x && at[1] >= f.y && at[0] + at[2] <= f.x + f.width + 2 && at[1] + at[3] <= f.y + f.height + 2 {
-                    return Some(Rect { x: at[0], y: at[1], w: at[2], h: at[3] })
+                const how = pw_text(w.pid as i32, x, y, want.ptr, &at[0])
+                if how != 0 {
+                    line = Some(Rect { x: at[0], y: at[1], w: at[2], h: at[3] })
+                }
+                if how == 1 {
+                    return line
                 }
             }
         }
@@ -97,6 +108,11 @@ pub struct Live implements Canvas {
             return None
         }
         const k = img.width as f64 / w.frame.width
+        const back = (r: Rect) => Rect { x: w.frame.x + r.x / k, y: w.frame.y + r.y / k, w: r.w / k, h: r.h / k }
+        if const l = line {
+            const of = Rect { x: (l.x - w.frame.x) * k, y: (l.y - w.frame.y) * k, w: l.w * k, h: l.h * k }
+            return Some(back(snug(img.pixels, img.width, img.height, of)))
+        }
         var box = List<f64>.filled(0, 4)
         const want = words.to_c()
         const at_point = x >= w.frame.x && y >= w.frame.y
@@ -105,7 +121,7 @@ pub struct Live implements Canvas {
                 return None
             }
         }
-        return Some(Rect { x: w.frame.x + box[0] / k, y: w.frame.y + box[1] / k, w: box[2] / k, h: box[3] / k })
+        return Some(back(snug(img.pixels, img.width, img.height, Rect { x: box[0], y: box[1], w: box[2], h: box[3] })))
     }
 
     pub fn guiding(mut self, on: bool) {
@@ -122,6 +138,108 @@ pub struct Live implements Canvas {
         }
         return Hand { click_ms: out[0], key_ms: out[1], x: out[2], y: out[3] }
     }
+}
+
+/// The box of a line of letters, drawn close round them: `r`, in the pixels of a picture (`w` by
+/// `h`, four bytes each), has the line with some room above and below it, and where lines are
+/// close that room is the next line's. Unchanged when no letters can be told from what is behind.
+fn snug(pixels: [u8], w: i64, h: i64, r: Rect): Rect {
+    const left = between(r.x as i64, 0, w)
+    const right = between((r.x + r.w) as i64, 0, w)
+    const room = (r.h * 0.3) as i64
+    const top = between(r.y as i64 - room, 0, h)
+    const bottom = between((r.y + r.h) as i64 + room, 0, h)
+    if right - left < 4 || bottom - top < 6 || pixels.len < w * h * 4 {
+        return r.copy()
+    }
+    // A row with letters has light and dark in it; one between two lines is all one shade.
+    var spans: List<i64> = []
+    var most = 0
+    for y in top..bottom {
+        var low = 255
+        var high = 0
+        for x in left..right {
+            const v = light(pixels, w, x, y)
+            low = if v < low { v } else { low }
+            high = if v > high { v } else { high }
+        }
+        spans.push(high - low)
+        most = if high - low > most { high - low } else { most }
+    }
+    if most < 40 {
+        return r.copy()
+    }
+    // The run of such rows round the middle of the box, or the one nearest to it. A gap as thin as
+    // the one under an i's dot doesn't end it.
+    var ink: List<bool> = []
+    for s in spans {
+        ink.push(s * 3 > most)
+    }
+    const thin = between((r.h * 0.06) as i64, 1, 6)
+    const middle = r.y + r.h / 2 - top as f64
+    var best_from = -1
+    var best_to = -1
+    var best = 1e9
+    var i = 0
+    while i < ink.len {
+        if !ink[i] {
+            i += 1
+            continue
+        }
+        const from = i
+        var to = i
+        while i < ink.len && i - to <= thin {
+            if ink[i] {
+                to = i
+            }
+            i += 1
+        }
+        const off = if middle < from as f64 { from as f64 - middle } else if middle > to as f64 { middle - to as f64 } else { 0.0 }
+        // A speck isn't a line of letters.
+        if (to - from + 1) as f64 >= r.h * 0.2 && off < best {
+            best = off
+            best_from = from
+            best_to = to
+        }
+        i = to + 1
+    }
+    if best_from < 0 || (best_to - best_from + 1) as f64 > r.h * 1.1 || best > r.h * 0.4 {
+        return r.copy()
+    }
+    // The room beside them goes too.
+    var from_x = left
+    var to_x = right
+    const side = (right - left) / 5
+    while from_x < left + side && !has_ink(pixels, w, from_x, top + best_from, top + best_to, most) {
+        from_x += 1
+    }
+    while to_x > right - side && !has_ink(pixels, w, to_x - 1, top + best_from, top + best_to, most) {
+        to_x -= 1
+    }
+    return Rect { x: from_x as f64, y: (top + best_from) as f64, w: (to_x - from_x) as f64, h: (best_to - best_from + 1) as f64 }
+}
+
+/// How light a pixel is, from 0 to 255.
+fn light(pixels: [u8], w: i64, x: i64, y: i64): i64 {
+    const at = (y * w + x) * 4
+    return (pixels[at] as i64 * 3 + pixels[at + 1] as i64 * 6 + pixels[at + 2] as i64) / 10
+}
+
+/// Whether a column has a part of a letter in it, between two rows. The rows above and below them
+/// are looked at too, for what is behind: a letter's stem may be as high as the line.
+fn has_ink(pixels: [u8], w: i64, x: i64, from: i64, to: i64, most: i64): bool {
+    var low = 255
+    var high = 0
+    for y in (if from > 0 { from - 1 } else { 0 })..(if (to + 2) * w * 4 <= pixels.len { to + 2 } else { to + 1 }) {
+        const v = light(pixels, w, x, y)
+        low = if v < low { v } else { low }
+        high = if v > high { v } else { high }
+    }
+    return (high - low) * 3 > most
+}
+
+fn between(v: i64, low: i64, high: i64): i64 {
+    return if v < low { low } else if v > high { high } else { v }
 }
 
 /// What `--warm-words` does, in a process of its own.
@@ -325,6 +443,35 @@ test "what is drawn is told in words until it has gone" {
     assert t.words().len < MOST_PICTURE + 200 && t.words().ends_with("(and more small shapes)")
     t.drew(Clear, None, None)
     assert t.empty()
+}
+
+test "a loose box round a word is drawn close to its letters, and off the next line" {
+    // White, with lines of black strokes: letters 14 high, 8 apart, and a part that hangs below.
+    const w = 200
+    const h = 120
+    var px = List<u8>.filled(255, w * h * 4)
+    const put = (mut px: List<u8>, x0: i64, y0: i64, x1: i64, y1: i64) => {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                for c in 0..3 {
+                    px[(y * w + x) * 4 + c] = 20
+                }
+            }
+        }
+    }
+    for line in 0..5 {
+        for k in 0..20 {
+            put(mut px, 6 + k * 9, 10 + line * 22, 9 + k * 9, 24 + line * 22)
+        }
+    }
+    // Loose, and reaching into the line below: the third line alone, without the room beside it.
+    const got = snug(px, w, h, Rect { x: 57, y: 50, w: 48, h: 26 })
+    assert got.y == 54 && got.h == 14 && got.x >= 57 && got.x <= 61 && got.x + got.w <= 105
+    // The line as counted, a little high.
+    assert snug(px, w, h, Rect { x: 60, y: 28, w: 40, h: 22 }).y == 32
+    // Nothing there to go by.
+    const none = Rect { x: 0, y: 0, w: 4, h: 100 }
+    assert snug(px, w, h, none) == none && snug(px, w, h, Rect { x: 500, y: 500, w: 40, h: 20 }) == Rect { x: 500, y: 500, w: 40, h: 20 }
 }
 
 test "an action is the marks the overlay takes" {

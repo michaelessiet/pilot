@@ -1853,6 +1853,9 @@ void pd_piece(int32_t kind, int32_t tone, const double *path, int32_t points, co
     (void)kind, (void)tone, (void)path, (void)points, (void)frame, (void)size, (void)text, (void)bold, (void)after, (void)takes;
 }
 void pd_settle(void) {}
+int32_t pd_escaped(void) {
+    return 0;
+}
 void pd_more(int64_t id) {
     (void)id;
 }
