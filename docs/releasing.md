@@ -123,6 +123,9 @@ agrees to give the permission again, take Pilot out of the list with **−** and
 7. Two fingers right on a message starts a reply to it.
 8. In a folder made for this, ask for six folders named after months, and while it works send "only up to March". The message must
    turn from Delivered to Read, and Pilot must stop at March and make none twice. On a call, say the same over it.
+9. "Circle the Apple menu" draws round it, and the mark goes away by itself. Ask a question that needs a website: the small card shows
+   the page, your own browser stays as it was, and the answer comes with the pages used. macOS may ask about the local network.
+10. Ask for a long answer: it shows as it is written, and nothing jumps at its end or when you scroll up.
 
 **F. The first start of someone new.** Quit Pilot, then move its data aside, so that the welcome and the 1.8 GB voice download run
 from nothing:
