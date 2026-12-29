@@ -22,6 +22,11 @@ and 148. Pilot needs 148: the views that are swiped, with a trackpad or a finger
 are made of. Before, Pilot's gestures were pinned to that pull request's own commit, which no fork
 could rely on once it was merged or rebased.
 
+For now it is moved on to `2d235cfb` (December 29, 2026), which is that commit and uni-lang's pull
+requests 151 and 152: a chat made narrower no longer jumps as it is scrolled up, and a reply's words
+fade in while the list glides (`.arriving()`, `glides:`). Both are unmerged; once they are on uni-lang's
+`main`, the pin goes to a commit there.
+
 ## Moving the pin
 
 1. A change Pilot needs in uni goes to uni-lang first, as a pull request of its own. Pilot's code

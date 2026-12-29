@@ -114,11 +114,18 @@ design tips") and from Pilot's own orb. Pictures and short GIFs of each are made
   while listening on a call and turns while thinking or working, in the colour of what Pilot
   is doing. Beside the chat's name, a line says what it is doing ("Working · step 2", "On a
   call · listening", "Needs your answer").
-- **The panel follows the work:** it slides in from the right when Pilot picks up a command,
-  its steps rise in one by one, and a task's ring turns while it works.
+- **The panel follows the work:** it slides in from the right at a command's first step (a
+  question answered in words leaves it shut), its steps rise in one by one, and a task's ring
+  turns while it works.
 - **Your message is in at once**, before the work is done.
-- **Skeleton, then words:** Pilot's place in the reply is three shimmering bars until its
-  words come, and they crossfade in.
+- **Thinking, in one line:** from Return on, three dots and "Thinking · 4 s" stand where the reply
+  will be, with the last whole sentence of the model's thinking under them when it sends any.
+- **The reply as it is written:** its words fade in one after another, evenly however large the
+  pieces a model sends, in the bubble they will stay in: Markdown shows no mark before it means
+  something (`md.so_far`). The chat glides to its end, and leaves you where you are once you
+  scroll up. When the reply ends nothing in it moves: the finished message has the same parts
+  in the same places, its steps over it, and its buttons fade in under it. Under Reduce Motion
+  the words are there at once.
 - **Button to progress:** the send arrow turns into the turning orb while Pilot works, the two
   crossfading with a slight scale.
 - **Steps:** each step's spinner turns into a check or a cross with a small pop.

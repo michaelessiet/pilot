@@ -1132,6 +1132,10 @@ pub struct Markdown implements ui.Component {
     pub selectable: bool = false
     /// How large the text is beside its usual size: 1 for the same.
     pub scale: f64 = 1.0
+    /// Whether the source is still being written: the words added to it fade in, one after
+    /// another (`.arriving()`), and marks not closed yet don't show as they are typed
+    /// (`so_far`).
+    pub arriving: bool = false
     /// What was copied last, and how many times anything was, which keys the copy.
     @state copied: String = ""
     @state copies: i64 = 0
@@ -1140,11 +1144,12 @@ pub struct Markdown implements ui.Component {
     @state said: i64 = -1
 
     fn view(self): ui.View<Markdown> {
-        const doc = document(self.source)
+        const doc = if self.arriving { document(so_far(self.source)) } else { document(self.source) }
+        const blocks = self.blocks_view(doc.blocks, 0, doc.blocks.len, 0)
         // Selectable as a whole too: a drag from a list's bullet or number, or from the room
         // between two blocks, selects from the block nearest it (it selected nothing).
         return selectable(Column(gap: 0) {
-            self.blocks_view(doc.blocks, 0, doc.blocks.len, 0)
+            if self.arriving { blocks.arriving() } else { blocks }
             if self.copies > 0 {
                 CopyToClipboard(self.copies, ui.ClipContent { text: Some(self.copied.copy()) })
                 if self.said >= 0 {
@@ -1566,6 +1571,176 @@ fn span(r: Run): ui.View<Markdown> {
     return Span(r.text, weight: weight, italic: r.emphasis, strikethrough: r.strike, code: if r.code { "raw" } else { "" }, mono: r.code)
 }
 
+// ---- A document still being written.
+
+/// `source` as it reads while its end is still being written: bold or code opened and not yet
+/// closed is closed, a link whose address is still coming is its words, and a line that isn't
+/// anything yet (a list's dash, a heading's hashes, a table's first rows, a fence) waits until
+/// it is. Without this a reply showed `**` before each bold word and lost them as the word
+/// ended, and a list's next line was a dash first.
+pub fn so_far(source: str): String {
+    var lines: List<String> = []
+    for l in source.split("\n") {
+        lines.push(l.copy())
+    }
+    const whole = source.ends_with("\n")
+    var fenced = false
+    for i in 0..lines.len - 1 {
+        const t = lines[i].trim()
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced
+        }
+    }
+    const end = lines[lines.len - 1].copy()
+    const t = end.trim().copy()
+    if fenced {
+        // In a code block all is as it is written, but for the fence that closes it, and a line
+        // with nothing in it yet.
+        if t.len == 0 || all_of(t, 96, 1, false) {
+            _ = lines.pop()
+        }
+        return lines.join("\n")
+    }
+    if t.len > 0 && unsettled(t) {
+        _ = lines.pop()
+    } else {
+        lines[lines.len - 1] = closed(end)
+    }
+    // A table's header is a line of bars until the row of dashes under it is whole.
+    var rows = 0
+    var at = lines.len - 1
+    while at >= 0 && lines[at].trim().len == 0 {
+        at -= 1
+    }
+    while at - rows >= 0 && lines[at - rows].trim().starts_with("|") {
+        rows += 1
+    }
+    // A row waits until it has all its cells: one shown half written lost them again as the next
+    // came.
+    const row_open = !whole && rows > 0 && (!lines[at].trim().ends_with("|") || split_cells(lines[at]).len < split_cells(lines[at - rows + 1]).len)
+    if rows > 0 && (rows < 2 || (rows == 2 && row_open)) {
+        while lines.len > at - rows + 1 {
+            _ = lines.pop()
+        }
+    } else if row_open {
+        while lines.len > at {
+            _ = lines.pop()
+        }
+    }
+    return lines.join("\n")
+}
+
+/// Whether a line's start says only that something is coming: marks, and nothing after them.
+fn unsettled(t: str): bool {
+    var digits = 0
+    while digits < t.len && is_digit(t[digits]) {
+        digits += 1
+    }
+    if digits > 0 && digits <= 3 && (digits == t.len || (digits == t.len - 1 && (t[digits] == 46 || t[digits] == 41))) {
+        return true
+    }
+    if t.starts_with("```") || t.starts_with("~~~") {
+        return true
+    }
+    for c in [35, 42, 45, 43, 62, 61, 95, 96, 126] {
+        if all_of(t, c as u8, 1, false) {
+            return true
+        }
+    }
+    return t == "- [" || t == "- [ ]" || t == "- [x]" || t == "* [" || t == "- [x" || t == "- **" || t == "* **"
+}
+
+/// A line with the marks open at its end closed; one with nothing after it yet isn't there.
+fn closed(line: str): String {
+    // The marks open, and where: the last opened is closed first.
+    var open: List<(String, i64)> = []
+    var bracket = -1
+    var i = 0
+    while i < line.len {
+        const c = line[i]
+        var mark = String.new()
+        if c == 92 {
+            i += 2
+            continue
+        } else if c == 96 {
+            var n = 0
+            while i + n < line.len && line[i + n] == 96 {
+                n += 1
+            }
+            const to = code_close(line, i + n, n)
+            if to < 0 {
+                open.push(("`".repeat(n), i))
+                break
+            }
+            i = to + n
+            continue
+        } else if c == 42 && i + 1 < line.len && line[i + 1] == 42 {
+            mark = "**".copy()
+        } else if c == 42 {
+            const bold = open.iter().any((o) => o.0 == "**")
+            const slant = open.iter().any((o) => o.0 == "*")
+            if i == line.len - 1 && bold && !slant {
+                // The first of the two stars that close the bold words.
+                return closed(line[0..i])
+            }
+            // A star with room after it is a star, unless it closes.
+            if slant || i == line.len - 1 || !is_space(line[i + 1]) {
+                mark = "*".copy()
+            }
+        } else if c == 126 && i + 1 < line.len && line[i + 1] == 126 {
+            mark = "~~".copy()
+        } else if c == 91 && bracket < 0 {
+            bracket = i
+        } else if c == 93 && bracket >= 0 {
+            // A link's words are whole; until its address is, it is its words.
+            if i + 1 < line.len && line[i + 1] == 40 && line[i..line.len].find(")") == None {
+                return closed("{line[0..bracket]}{line[bracket + 1..i]}")
+            }
+            if i == line.len - 1 {
+                return closed("{line[0..bracket]}{line[bracket + 1..i]}")
+            }
+            bracket = -1
+        }
+        if mark.len == 0 {
+            i += 1
+            continue
+        }
+        var had = -1
+        for k, o in open {
+            if o.0 == mark {
+                had = k
+            }
+        }
+        if had >= 0 {
+            _ = open.remove(had)
+        } else {
+            open.push((mark.copy(), i))
+        }
+        i += mark.len
+    }
+    if bracket >= 0 {
+        return closed("{line[0..bracket]}{line[bracket + 1..line.len]}")
+    }
+    if open.len == 0 {
+        return line.copy()
+    }
+    var out = line.copy()
+    var after = String.new()
+    while const o = open.pop() {
+        if out[o.1 + o.0.len..out.len].trim().len == 0 {
+            out = out[0..o.1].copy()
+        } else {
+            after.push(o.0)
+        }
+    }
+    // Room before the closing marks would keep them from closing.
+    var n = out.len
+    while after.len > 0 && n > 0 && is_space(out[n - 1]) {
+        n -= 1
+    }
+    return "{out[0..n]}{after}"
+}
+
 // ---- Tests.
 
 /// A document written back as one line a block, its runs marked: `**strong**`, `_emphasis_`,
@@ -1683,4 +1858,42 @@ test "a code block's Copy copies its code and says Copied on the button pressed"
     t.click(text: "Copy CSV")
     t.settle()
     assert t.clipboard() == "A,B\n1,2" && t.exists(text: "Copy") && t.exists(text: "Copied")
+}
+
+test "a document still being written shows no mark before it means something" {
+    const shows = [
+        ["**Northwind", "**Northwind**"], ["It was **Northwind St", "It was **Northwind St**"], ["It was **Northwind*", "It was **Northwind**"], ["It was **", "It was "], ["It was *", "It was "], ["**Northwind** and *so", "**Northwind** and *so*"], ["2 * 3 is 6", "2 * 3 is 6"], ["Run `ls -l", "Run `ls -l`"], ["Run `", "Run "], ["a **b `c", "a **b `c`**"], ["~~old", "~~old~~"], ["See [the th", "See the th"], ["See [the thread](https://exa", "See the thread"], ["See [the thread](https://example.com)", "See [the thread](https://example.com)"], ["See [the thread]", "See the thread"], ["One.\n-", "One."], ["One.\n- ", "One."], ["One.\n- a", "One.\n- a"], ["One.\n\n1.", "One.\n"], ["One.\n\n12", "One.\n"], ["##", ""], ["## Do", "## Do"], ["One.\n--", "One."], ["Look:\n```py", "Look:"], ["Look:\n```py\nx = \"**a", "Look:\n```py\nx = \"**a"], ["Look:\n```py\nx = 1\n``", "Look:\n```py\nx = 1"], ["| a | b |", ""], ["Two:\n\n| a | b |\n| --", "Two:\n"], ["| a | b |\n|---|---|", "| a | b |\n|---|---|"], ["| a | b |\n|---|---|\n| 1 | 2", "| a | b |\n|---|---|"], ["| a | b |\n|---|---|\n| 1 | 2 |\n", "| a | b |\n|---|---|\n| 1 | 2 |\n"], ["Whole.", "Whole."],
+    ]
+    for row in shows {
+        const got = so_far(row[0])
+        if got != row[1] {
+            print("{row[0]} -> {got}")
+        }
+        assert got == row[1]
+    }
+    // Every start of a reply reads as the start of the whole one: no word shown is taken back.
+    const reply = "You have **one invoice** left, *late*:\n\n1. Pay `Northwind` today.\n2. See [the thread](https://example.com/a).\n\n| Who | Sum |\n|---|---|\n| Ana | 3 |\n\n```sh\nls -l\n```\n\n## After\n\nDone."
+    var before = String.new()
+    for n in 1..reply.len + 1 {
+        const now = text_of(document(so_far(reply[0..n])))
+        if !now.starts_with(before) {
+            print("{before} | {now}")
+        }
+        assert now.starts_with(before)
+        before = now
+    }
+    assert before == text_of(document(reply))
+}
+
+/// A document's words, block by block.
+fn text_of(d: Document): String {
+    var out = String.new()
+    for b in d.blocks {
+        out.push(plain(b.runs))
+        out.push(b.code)
+        for r in b.cell_text() {
+            out.push(r.join(" "))
+        }
+    }
+    return out
 }
