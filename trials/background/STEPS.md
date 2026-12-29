@@ -2,7 +2,16 @@
 
 Can Pilot work in a window you aren't using, while you type in another one? This program finds out on a real Mac, before anything is built on it. It is no part of Pilot, and Pilot isn't changed by it.
 
-It was written and type-checked on Linux. **It has never run on a Mac**, so expect to mend something in the first run. A way of working that fails with its app in front is left out by itself: that says something about the trial, not about the background.
+Runs 1 to 3 were done on a Mac on December 29, 2026, in Calculator, Script Editor and Finder. **Runs 4 and 5 are left**, and both need a person. A way of working that fails with its app in front is left out by itself (Numbers, so far): that says something about the trial, not about the background.
+
+| | Behind another window | On another AeroSpace workspace | Minimized |
+|---|---|---|---|
+| press | 25/25 | 10/10 | 10/10 |
+| set | 25/25 | 10/10 | 10/10 |
+| keys | 50/50 | 20/20 | 0/20 |
+| menu, shortcut | 0/50 | none | none |
+
+Nothing took the front or moved the pointer, and everything typed in front arrived.
 
 ## What it does to the Mac
 
@@ -16,7 +25,8 @@ It was written and type-checked on Linux. **It has never run on a Mac**, so expe
 
 1. The terminal needs Accessibility and Screen Recording, under System Settings › Privacy & Security. macOS asks the person for both; nobody else can allow them.
 2. Close Calculator if it is open, and hide personal apps. **Never quit a browser that is open:** its tabs would be lost.
-3. Nobody uses the Mac during runs 1 to 3: the pointer moving would count as a fault.
+3. If Brave or Zed is open, add `--skip "Brave Browser,Zed"`: a second copy could hand its window to the one that is open.
+4. Nobody uses the Mac during runs 1 to 3: the pointer moving would count as a fault.
 
 ## The runs
 
