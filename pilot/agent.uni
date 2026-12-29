@@ -18,6 +18,7 @@ import time
 import pilot.auto
 import pilot.apps
 import pilot.appskills
+import pilot.closing
 import pilot.context
 import pilot.drawing
 import pilot.guard
@@ -690,6 +691,13 @@ pub struct Agent {
     seen: Screen = Screen {}
     planned: Screen = Screen {}
     stale: bool = true
+    /// The tabs there were before the last click, or step that closes one (`tab_step`), for a
+    /// command that asks for one to be closed (`closing`), and the title of the one that has gone.
+    tabs_before: closing.Tabs? = None
+    tab_step: bool = false
+    tab_gone: String? = None
+    /// The elements the model named by number since then, by path.
+    numbered: List<String> = []
     /// The steps that worked, with their elements by path, to save as a macro.
     done_steps: List<String> = []
     /// Beside each of `done_steps`: the app in front before it, and names on the screen then,
@@ -1063,6 +1071,9 @@ pub struct Agent {
         self.mark_missed = false
         self.last_step.clear()
         self.request = heard.copy()
+        self.tabs_before = None
+        self.tab_step = false
+        self.tab_gone = None
         self.auto_allowed.clear()
         self.check_ms.clear()
         self.read_text.clear()
@@ -1478,6 +1489,7 @@ pub struct Agent {
         var plan_said = String.new()
         self.history.push(Message { role: "user", content: user_message(s.outline(self.settings.max_elements, asked: said), greeted(said), named: extra, earlier: self.earlier_at(now)), images: images })
         self.planned = s.copy()
+        self.numbered.clear()
         self.yes_given = false
         // A look again isn't a try: a command that watches the screen goes on for as long as
         // `watch_ms`, however many looks that is.
@@ -1927,11 +1939,22 @@ pub struct Agent {
             self.stepped.clear()
             // Asked again: what went wrong, or that the plan ended without `done`, and what
             // changed on the screen since the model last saw it.
-            const after = match if again && stepped.len == 0 { self.glance() } else { self.look() } {
+            var after = match if again && stepped.len == 0 { self.glance() } else { self.look() } {
                 Ok(a) => a
                 Err(e) => return Failed("I can't see the screen: {e.message}")
             }
+            after.keep_numbers(self.planned, self.numbered, false)
             const d = screen.diff(self.planned, after)
+            if d.is_big {
+                after.keep_numbers(self.planned, self.numbered, true)
+            }
+            // The one tab asked for has gone: over, though the model didn't write done. Asked
+            // for what was left, it closed another.
+            self.see_tabs(after)
+            if !again && !news && !unread && off.len == 0 && check.len == 0 && words_written.len == 0 && self.tab_closed_is_all() {
+                self.person.note("over: {tab_closed(self.tab_gone.copy() ?? "")}")
+                return Finished(self.said.copy())
+            }
             // Whether the task is getting anywhere, for a long one to go on for as long as it
             // does (`max_stalls`, `max_misses`, `max_rounds`, `task_ms`). A look again counts as
             // neither.
@@ -1970,6 +1993,13 @@ pub struct Agent {
             } else {
                 told.push("The actions ran, but you didn't write done.\n")
             }
+            if const wanted = self.one_tab() {
+                if const went = self.tab_gone {
+                    if !closing.still_there(wanted, went, closing.tabs_of(after)) {
+                        told.push("Of the command, this is done: {tab_closed(went)}. Close no other.\n")
+                    }
+                }
+            }
             if self.ran.len > 0 {
                 told.push(self.ran)
                 self.ran.clear()
@@ -1986,7 +2016,7 @@ pub struct Agent {
                     told.push("The screen did not change.\n")
                 }
             } else {
-                told.push("Changes on the screen, with the new numbers:\n{d.text}")
+                told.push("Changes on the screen (+ new, ~ changed, - gone; all else is as it was, with the same numbers):\n{d.text}")
             }
             self.drew_now = false
             const (shot, shot_words) = self.picture_for(after, "", false, always: again && stepped.len == 0)
@@ -2009,6 +2039,7 @@ pub struct Agent {
             }
             self.history.push(Message { role: "user", content: told, images: pictures })
             self.planned = after
+            self.numbered.clear()
         }
         return Failed(self.stopped("unreachable"))
     }
@@ -2219,7 +2250,7 @@ pub struct Agent {
             if lines.len > 0 {
                 extra.push("Lines with words of the command, in the long texts on the screen:\n")
                 for l in lines {
-                    extra.push("e{l.0 + 1}: {l.1}\n")
+                    extra.push("e{s.number(l.0)}: {l.1}\n")
                 }
             }
         }
@@ -3080,11 +3111,18 @@ pub struct Agent {
         if plan.is_point(target) {
             return self.at_point(target)
         }
+        // What had that number went before the model wrote this: not waited for.
+        if plan.is_id(target) && self.planned.find(target) == None {
+            return find(self.planned, self.planned, target)
+        }
         const until = time.now_ms() + self.settings.find_ms
         while true {
             const s = match self.look() {
                 Ok(s) => s
                 Err(e) => return Err("I can't see the screen: {e.message}")
+            }
+            if const why = self.may_be_another(s, target) {
+                return Err(why)
             }
             const found = find(s, self.planned, target)
             match found {
@@ -3099,6 +3137,86 @@ pub struct Agent {
             self.stale = true
         }
         return None
+    }
+
+    /// Why a number may stand for another element by now, if it may. Elements called the same are
+    /// told apart by their order (the second "Close"), so once one that the model clicked has gone,
+    /// the next stands in its place: closing two tabs by their buttons closed a third.
+    fn may_be_another(self, s: Screen, target: str): String? {
+        if self.numbered.len == 0 || !plan.is_id(target) {
+            return None
+        }
+        const was = self.planned.find(target) ?? return None
+        return if screen.is_in(was.path, s.unsure(self.planned, self.numbered)) { Some("{target} ({screen.line(was)}) may be another one by now: one called the same is no longer on the screen") } else { None }
+    }
+
+    /// The one tab this command asks to have closed, if it asks for just one (`closing`). Not once
+    /// the user added something while it ran: that may name another.
+    fn one_tab(self): closing.OneTab? {
+        return if self.taken.len > 0 || self.plan_only || self.settings.dry { None } else { closing.one_tab(bare(addressed(self.request))) }
+    }
+
+    /// Why `act` isn't done, when it may close a tab, the command asks for one to be closed, and
+    /// one has gone. The tabs there are before a click or a key that may close one are noted, and
+    /// looked at again before the next.
+    @blocking
+    fn another_tab(mut self, act: Act): String? {
+        const asked = self.one_tab() ?? return None
+        const target = target_of(act)
+        const clicks = match act {
+            Click(_) | DoubleClick(_) => true
+            // Another window or app has other tabs.
+            Window(_) | Open(_) => {
+                if self.tabs_before != None {
+                    if const s = self.look().ok() {
+                        self.see_tabs(s)
+                    }
+                }
+                self.tabs_before = None
+                false
+            }
+            _ => false
+        }
+        if !clicks && !closing.may_close(act, None) {
+            return None
+        }
+        // The element by its number on the screen the model planned from: it may have gone.
+        var on: Node? = if plan.is_id(target) { self.planned.find(target) } else { None }
+        const s = self.look().ok() ?? return None
+        if target.len > 0 && !plan.is_id(target) {
+            const found = if plan.is_point(target) { self.at_point(target) } else { find(s, self.planned, target) }
+            on = found.ok() ?? None
+        }
+        self.see_tabs(s)
+        const closes = closing.may_close(act, on)
+        const now = closing.tabs_of(s)
+        if const went = self.tab_gone {
+            return if closes && !closing.still_there(asked, went, now) { Some(tab_closed(went)) } else { None }
+        }
+        if closes || !self.tab_step {
+            self.tabs_before = Some(now)
+            self.tab_step = closes
+        }
+        return None
+    }
+
+    /// Notes the tab that has gone by the look `s`, if one has since the last step that could
+    /// close one.
+    fn see_tabs(mut self, s: Screen) {
+        if self.tab_gone != None {
+            return
+        }
+        if const before = self.tabs_before {
+            self.tab_gone = closing.gone(before, closing.tabs_of(s), self.tab_step)
+        }
+    }
+
+    /// Whether the command asked for one tab to be closed and nothing more, and the tab it names
+    /// has gone.
+    fn tab_closed_is_all(self): bool {
+        const asked = self.one_tab() ?? return false
+        const went = self.tab_gone.copy() ?? return false
+        return asked.only && closing.names(asked, went)
     }
 
     /// A quick command (`quick`) for what was said, when it can be done without the model: an
@@ -3146,7 +3264,21 @@ pub struct Agent {
         const fresh = !self.stale
         const read_before = self.read_ms
         const before = self.done_steps.len
+        if const why = self.another_tab(act) {
+            self.person.note("not done: {plan.write(act)}, as {why}")
+            // All that was asked is done: the model isn't asked again only to say so.
+            if self.tab_closed_is_all() {
+                return End(Finished(self.said.copy()))
+            }
+            return Off("{why}. Close no other: do what else is left of the command, or write done")
+        }
         const r = self.do_step(act)
+        const target = target_of(act)
+        if plan.is_id(target) {
+            if const n = self.planned.find(target) {
+                self.numbered.push(n.path.copy())
+            }
+        }
         // Beside the steps this one added: the screen it was done on, when that was looked at
         // just before it (the look stays the screen until the next).
         while self.step_ctx.len > self.done_steps.len {
@@ -4644,7 +4776,7 @@ pub struct Agent {
 /// The element `target` names on screen `s`; `planned` is the look the model numbered from.
 fn find(s: Screen, planned: Screen, target: str): Result<Node?, String> {
     if plan.is_id(target) {
-        const was = planned.find(target) ?? return Err("there is no element {target}")
+        const was = planned.find(target) ?? return Err(if (i64.parse(target[1..target.len]) ?? 0) <= planned.highest { "there is no element {target} any more: it has gone since. Don't take another in its place; write done if the command is done" } else { "there is no element {target}" })
         return Some(s.find_path(was.path) ?? return Err("{target} ({screen.line(was)}) is no longer on the screen"))
     }
     if target.starts_with("@") {
@@ -4766,6 +4898,11 @@ fn is_run(act: Act): bool {
         Tool(_, _) => true
         _ => false
     }
+}
+
+/// What the model is told of the tab that has gone.
+fn tab_closed(title: str): String {
+    return "the one tab to close has gone{if title.len > 0 { " (“{screen.clip(title, 60)}”)" } else { "" }}"
 }
 
 /// The element an action acts on, as written in the plan; empty for none.
