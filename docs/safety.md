@@ -116,7 +116,8 @@ Auto's check is a model's judgement. It can be wrong in both directions.
 Esc twice stops Pilot anywhere. Stop in the window stops it, and so does "stop" or
 "never mind", written to it or said over it on a call; anything else said over it goes to its work. In the
 overlay look, moving the mouse stops it too; with the chat window it doesn't, so that you can use your Mac
-beside it. A command line that hangs is stopped at its time limit: 30 seconds, or longer for one that only
+beside it. Nor does it while Pilot [shows you a task step by step](features.md#drawing-on-the-screen), where the clicks are
+yours. A command line that hangs is stopped at its time limit: 30 seconds, or longer for one that only
 reads.
 
 ## What gets past the rules

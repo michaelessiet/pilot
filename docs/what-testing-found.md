@@ -59,6 +59,7 @@ Qwen4-35B-A3B on the Mac, 3.1 s with Claude Sonnet and 5.4 s with a Codex model.
 - A watch looks only while Pilot is open, and reads only through connectors. The watches have been tested with a made-up
   mailbox, not with a real one.
 - Pilot can't restart itself after a crash. Started again, it brings back the chat and offers the command that was cut short.
-- The marks it draws cover the main screen only.
+- Drawing on the screen ([features.md](features.md#drawing-on-the-screen)) has been tested without a Mac's screen: where
+  things go, how long they stay and when a guide goes on. How it looks and how smoothly it moves there isn't known yet.
 - Subagents don't stop when you move the mouse; Stop in the window stops them.
 - There is no cancelling of the Mac's own sound from other apps, so a loud video can still confuse it.

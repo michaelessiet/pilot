@@ -1,0 +1,1121 @@
+// A picture the model draws: a cat, a rocket, whatever the user names. The model writes it as
+// an SVG, which every model has seen a great many of, one shape at a time; each shape is read as
+// soon as it is whole, so that the first line is on the screen while the rest is still being
+// written (`Pen`). Here it is made into lines, fills and colours (`Ink`) and put on the paper;
+// `overlay` has it drawn (native/pilot_draw.m). Nothing here touches the Mac, and nothing in an
+// SVG but its shapes is taken: no scripts, pictures, links or files.
+import fs
+import math
+import os
+import pilot.drawing
+import pilot.drawing.{Frame, Measure, Piece, Point}
+
+/// A colour, each part from 0 to 1.
+pub struct Colour {
+    pub r: f64 = 0
+    pub g: f64 = 0
+    pub b: f64 = 0
+    pub a: f64 = 1
+}
+
+/// One shape: its lines (each a start, and three points for each curve), what they are drawn
+/// with and filled with, or words at a place.
+pub struct Ink {
+    pub lines: List<List<Point>> = []
+    pub stroke: Colour? = None
+    pub width: f64 = 1
+    pub fill: Colour? = None
+    /// Whether a line inside another is a hole (`fill-rule: evenodd`).
+    pub holes: bool = false
+    /// Words, their size, and where they are by `anchor`: -1 starts at the place, 0 has it in the
+    /// middle, 1 ends there. The place is the first point of the only line.
+    pub text: String = ""
+    pub size: f64 = 16
+    pub anchor: i64 = -1
+}
+
+/// The most shapes in a picture; and the most curves in one shape.
+pub const MOST_SHAPES = 240
+const MOST_CURVES = 1200
+/// The picture's own size when it gives none.
+const VIEW_W = 400.0
+const VIEW_H = 300.0
+
+/// How shapes are drawn where they don't say: by the group they are in.
+struct Style {
+    fill: Colour? = None
+    /// Whether a fill was given at all: a line that isn't closed and says nothing of a fill is a
+    /// line, though SVG would fill it black.
+    filled: bool = false
+    stroke: Colour? = None
+    width: f64 = 1
+    opacity: f64 = 1
+    fill_opacity: f64 = 1
+    stroke_opacity: f64 = 1
+    holes: bool = false
+    size: f64 = 16
+    anchor: i64 = -1
+    /// Where it puts its shapes: x' = a x + c y + e, y' = b x + d y + f.
+    m: Matrix = Matrix {}
+}
+
+struct Matrix {
+    a: f64 = 1
+    b: f64 = 0
+    c: f64 = 0
+    d: f64 = 1
+    e: f64 = 0
+    f: f64 = 0
+
+    fn at(self, x: f64, y: f64): Point {
+        return Point { x: self.a * x + self.c * y + self.e, y: self.b * x + self.d * y + self.f }
+    }
+
+    /// This, after `o`.
+    fn of(self, o: Matrix): Matrix {
+        return Matrix {
+            a: self.a * o.a + self.c * o.b,
+            b: self.b * o.a + self.d * o.b,
+            c: self.a * o.c + self.c * o.d,
+            d: self.b * o.c + self.d * o.d,
+            e: self.a * o.e + self.c * o.f + self.e,
+            f: self.b * o.e + self.d * o.f + self.f,
+        }
+    }
+
+    /// How much larger it makes things, on the whole.
+    fn scale(self): f64 {
+        return math.sqrt(math.abs(self.a * self.d - self.b * self.c))
+    }
+}
+
+/// Reads a picture, a tag at a time.
+pub struct Pen {
+    /// The part of the plane the picture is in, once its `<svg>` has come.
+    pub view: Frame = Frame { w: VIEW_W, h: VIEW_H }
+    /// How many shapes it has drawn.
+    pub count: i64 = 0
+    groups: List<Style> = [Style {}]
+    /// A part whose shapes aren't drawn where they stand (`defs`, `clipPath`), while in it.
+    apart: List<String> = []
+    /// The gradients, each by the colour in its middle, and the one being read.
+    shades: List<(String, Colour)> = []
+    shade: String = ""
+
+    /// Reads one tag (words between `<text>` and `</text>` with it): what it draws, if anything.
+    pub fn take(mut self, tag: str): Ink? {
+        const t = tag.trim()
+        const name = tag_name(t)
+        const closing = t.starts_with("</")
+        const alone = t.ends_with("/>")
+        if APART.contains(name) {
+            if closing {
+                _ = self.apart.pop()
+            } else if !alone {
+                self.apart.push(name)
+            }
+            return None
+        }
+        if name == "lineargradient" || name == "radialgradient" {
+            self.shade = if closing || alone { String.new() } else { value_of(attributes(t), "id") }
+            return None
+        }
+        if name == "stop" {
+            if self.shade.len > 0 {
+                const at = attributes(t)
+                if const c = colour(value_of(at, "stop-color"), Colour {}, self.shades) {
+                    self.blend(c)
+                }
+            }
+            return None
+        }
+        if name == "svg" {
+            if !closing {
+                self.see(attributes(t))
+            }
+            return None
+        }
+        if name == "g" || name == "a" {
+            if closing {
+                if self.groups.len > 1 {
+                    _ = self.groups.pop()
+                }
+            } else if !alone {
+                self.groups.push(self.styled(attributes(t)))
+            }
+            return None
+        }
+        if closing || self.apart.len > 0 || self.count >= MOST_SHAPES {
+            return None
+        }
+        const at = attributes(t)
+        const s = self.styled(at)
+        const ink = shape(name, t, at, s) ?? return None
+        self.count += 1
+        return Some(ink)
+    }
+
+    fn see(mut self, at: [(String, String)]) {
+        const v = numbers(value_of(at, "viewbox"))
+        if v.len == 4 && v[2] > 0 && v[3] > 0 {
+            self.view = Frame { x: v[0], y: v[1], w: v[2], h: v[3] }
+            return
+        }
+        const w = number_of(at, "width", 0)
+        const h = number_of(at, "height", 0)
+        if w > 0 && h > 0 {
+            self.view = Frame { w: w, h: h }
+        }
+    }
+
+    /// A gradient is drawn as one colour: the middle of its stops.
+    fn blend(mut self, c: Colour) {
+        for i in 0..self.shades.len {
+            if self.shades[i].0 == self.shade {
+                const o = self.shades[i].1.copy()
+                self.shades[i] = (self.shade.copy(), Colour { r: (o.r + c.r) / 2, g: (o.g + c.g) / 2, b: (o.b + c.b) / 2, a: (o.a + c.a) / 2 })
+                return
+            }
+        }
+        self.shades.push((self.shade.copy(), c))
+    }
+
+    /// The style a tag has: its group's, and what it says itself.
+    fn styled(self, at: [(String, String)]): Style {
+        var s = self.groups[self.groups.len - 1].copy()
+        for (name, value) in at {
+            const v = value.trim().to_lower()
+            match name {
+                "fill" => {
+                    s.fill = colour(v, s.fill ?? Colour {}, self.shades)
+                    s.filled = true
+                }
+                "stroke" => s.stroke = colour(v, s.stroke ?? Colour {}, self.shades)
+                "stroke-width" => s.width = numbers(v).first() ?? s.width
+                "opacity" => s.opacity = s.opacity * share(v)
+                "fill-opacity" => s.fill_opacity = share(v)
+                "stroke-opacity" => s.stroke_opacity = share(v)
+                "fill-rule" => s.holes = v == "evenodd"
+                "font-size" => s.size = numbers(v).first() ?? s.size
+                "text-anchor" => s.anchor = if v == "middle" { 0 } else if v == "end" { 1 } else { -1 }
+                "transform" => s.m = s.m.of(transform(v))
+                "display" => s.opacity = if v == "none" { 0.0 } else { s.opacity }
+                _ => {}
+            }
+        }
+        return s
+    }
+}
+
+/// Parts of an SVG whose shapes aren't drawn where they stand.
+const APART = ["defs", "clippath", "mask", "pattern", "symbol", "marker", "filter", "style", "script", "foreignobject", "metadata"]
+
+/// The tags of text that holds whole ones, and what is left after the last: a tag in the middle
+/// of being written, or nothing. Words come with their tag (`<text ...>Hi</text>`).
+pub fn tags(text: str): (List<String>, String) {
+    var out: List<String> = []
+    var rest = text.copy()
+    while true {
+        const lt = rest.find("<") ?? return (out, String.new())
+        rest = rest[lt..rest.len].copy()
+        if rest.starts_with("<!--") {
+            const end = rest.find("-->") ?? return (out, rest)
+            rest = rest[end + 3..rest.len].copy()
+            continue
+        }
+        const gt = tag_end(rest) ?? return (out, rest)
+        const tag = rest[0..gt + 1].copy()
+        const name = tag_name(tag)
+        if ["text", "title", "desc", "style", "script"].contains(name) && !tag.starts_with("</") && !tag.ends_with("/>") {
+            // With all it holds.
+            const close = "</{name}>"
+            const end = rest.to_lower().find(close) ?? return (out, rest)
+            if name == "text" {
+                out.push(rest[0..end + close.len].copy())
+            }
+            rest = rest[end + close.len..rest.len].copy()
+            continue
+        }
+        out.push(tag)
+        rest = rest[gt + 1..rest.len].copy()
+    }
+}
+
+/// Where a tag ends: its `>`, not one inside quotes.
+fn tag_end(t: str): i64? {
+    var quote = 0
+    const all = t.bytes().to_list()
+    for i in 0..all.len {
+        const c = all[i] as i64
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            }
+        } else if c == 34 || c == 39 {
+            quote = c
+        } else if c == 62 {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+/// A tag's name, in lower case, without a namespace (`svg:path`).
+fn tag_name(t: str): String {
+    var from = 1
+    if t.starts_with("</") {
+        from = 2
+    }
+    var name = String.new()
+    if from > t.len {
+        return name
+    }
+    for ch in t[from..t.len].chars() {
+        if ch == ' ' || ch == '>' || ch == '/' || ch == '\n' || ch == '\t' {
+            break
+        }
+        name.push_char(ch)
+    }
+    if const colon = name.find(":") {
+        return name[colon + 1..name.len].to_lower()
+    }
+    return name.to_lower()
+}
+
+/// A tag's attributes, their names in lower case, with what its `style` says among them.
+fn attributes(tag: str): List<(String, String)> {
+    var out: List<(String, String)> = []
+    const end = tag_end(tag) ?? tag.len
+    const cs = tag[0..end].chars().to_list()
+    var i = 0
+    while i < cs.len && cs[i] != ' ' && cs[i] != '\n' && cs[i] != '\t' {
+        i += 1
+    }
+    while i < cs.len {
+        var name = String.new()
+        while i < cs.len && cs[i] != '=' && cs[i] != ' ' && cs[i] != '\n' && cs[i] != '\t' {
+            name.push_char(cs[i])
+            i += 1
+        }
+        while i < cs.len && (cs[i] == ' ' || cs[i] == '\n' || cs[i] == '\t') {
+            i += 1
+        }
+        if i >= cs.len || cs[i] != '=' {
+            continue
+        }
+        i += 1
+        while i < cs.len && cs[i] == ' ' {
+            i += 1
+        }
+        if i >= cs.len || (cs[i] != '"' && cs[i] != '\'') {
+            continue
+        }
+        const quote = cs[i]
+        i += 1
+        var value = String.new()
+        while i < cs.len && cs[i] != quote {
+            value.push_char(cs[i])
+            i += 1
+        }
+        i += 1
+        const low = name.trim().to_lower()
+        if low == "style" {
+            for part in value.split(";") {
+                if const c = part.find(":") {
+                    out.push((part[0..c].trim().to_lower(), part[c + 1..part.len].trim().copy()))
+                }
+            }
+        } else if low.len > 0 {
+            out.push((low, value))
+        }
+    }
+    return out
+}
+
+fn value_of(at: [(String, String)], name: str): String {
+    for (n, v) in at {
+        if n == name {
+            return v.copy()
+        }
+    }
+    return String.new()
+}
+
+/// A number an attribute gives (`12`, `12px`), or `other`.
+fn number_of(at: [(String, String)], name: str, other: f64): f64 {
+    const v = value_of(at, name)
+    if v.contains("%") {
+        return other
+    }
+    return numbers(v).first() ?? other
+}
+
+/// A share, 0 to 1: `0.5` or `50%`.
+fn share(v: str): f64 {
+    const n = numbers(v).first() ?? return 1.0
+    return math.max(0.0, math.min(1.0, if v.contains("%") { n / 100 } else { n }))
+}
+
+/// The numbers in text, however they are parted: `1,2`, `1 2`, `1-2`, `.5.5`, `1e-3`.
+fn numbers(text: str): List<f64> {
+    var out: List<f64> = []
+    const b = text.bytes().to_list()
+    var i = 0
+    while i < b.len {
+        const from = i
+        if b[i] == 45 || b[i] == 43 {
+            i += 1
+        }
+        var digits = 0
+        var dot = false
+        while i < b.len && ((b[i] >= 48 && b[i] <= 57) || (b[i] == 46 && !dot)) {
+            if b[i] == 46 {
+                dot = true
+            } else {
+                digits += 1
+            }
+            i += 1
+        }
+        if digits == 0 {
+            i = from + 1
+            continue
+        }
+        if i + 1 < b.len && (b[i] == 101 || b[i] == 69) && ((b[i + 1] >= 48 && b[i + 1] <= 57) || (i + 2 < b.len && b[i + 1] == 45 && b[i + 2] >= 48 && b[i + 2] <= 57)) {
+            i += 2
+            while i < b.len && b[i] >= 48 && b[i] <= 57 {
+                i += 1
+            }
+        }
+        const word = text[from..i].trim()
+        const n = f64.parse(if word.starts_with("+") { word[1..word.len] } else { word }).ok() ?? 0.0
+        // Well inside what a picture could be, and a number at all.
+        if n == n && n < 1e6 && n > -1e6 {
+            out.push(n)
+        } else {
+            out.push(0)
+        }
+    }
+    return out
+}
+
+fn transform(v: str): Matrix {
+    var m = Matrix {}
+    var rest = v.copy()
+    while const open = rest.find("(") {
+        const close = rest.find(")") ?? break
+        if close < open {
+            break
+        }
+        const n = numbers(rest[open + 1..close])
+        const what = rest[0..open].trim()
+        const a = if n.len > 0 { n[0] } else { 0.0 }
+        const one = if what.ends_with("translate") && n.len > 0 {
+            Matrix { e: a, f: if n.len > 1 { n[1] } else { 0.0 } }
+        } else if what.ends_with("scale") && n.len > 0 {
+            Matrix { a: a, d: if n.len > 1 { n[1] } else { a } }
+        } else if what.ends_with("rotate") && n.len > 0 {
+            const r = a * TURN / 360
+            const turned = Matrix { a: math.cos(r), b: math.sin(r), c: -math.sin(r), d: math.cos(r) }
+            if n.len > 2 { Matrix { e: n[1], f: n[2] }.of(turned).of(Matrix { e: -n[1], f: -n[2] }) } else { turned }
+        } else if what.ends_with("skewx") && n.len > 0 {
+            Matrix { c: math.sin(a * TURN / 360) / math.cos(a * TURN / 360) }
+        } else if what.ends_with("matrix") && n.len == 6 {
+            Matrix { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5] }
+        } else {
+            Matrix {}
+        }
+        m = m.of(one)
+        rest = rest[close + 1..rest.len].copy()
+    }
+    return m
+}
+
+const TURN = 6.283185307179586
+
+// ---- Shapes.
+
+fn shape(name: str, tag: str, at: [(String, String)], s: Style): Ink? {
+    var lines: List<List<Point>> = []
+    var closed = true
+    match name {
+        "path" => {
+            lines = path(value_of(at, "d"))
+            closed = lines.iter().any((l) => is_closed(l))
+        }
+        "circle" | "ellipse" => {
+            const r = number_of(at, "r", 0)
+            lines.push(oval(number_of(at, "cx", 0), number_of(at, "cy", 0), number_of(at, "rx", r), number_of(at, "ry", r)))
+        }
+        "rect" => {
+            const w = number_of(at, "width", 0)
+            const h = number_of(at, "height", 0)
+            const rx = number_of(at, "rx", number_of(at, "ry", 0))
+            lines.push(rect(number_of(at, "x", 0), number_of(at, "y", 0), w, h, math.min(rx, math.min(w, h) / 2)))
+        }
+        "line" => {
+            closed = false
+            lines.push(joined([Point { x: number_of(at, "x1", 0), y: number_of(at, "y1", 0) }, Point { x: number_of(at, "x2", 0), y: number_of(at, "y2", 0) }], false))
+        }
+        "polyline" | "polygon" => {
+            const n = numbers(value_of(at, "points"))
+            var points: List<Point> = []
+            for i in 0..n.len / 2 {
+                points.push(Point { x: n[i * 2], y: n[i * 2 + 1] })
+            }
+            if points.len < 2 {
+                return None
+            }
+            closed = name == "polygon"
+            lines.push(joined(points, closed))
+        }
+        "text" => {
+            const said = words(tag)
+            if said.len == 0 {
+                return None
+            }
+            const size = s.size * s.m.scale()
+            return Some(Ink { lines: [[s.m.at(number_of(at, "x", 0), number_of(at, "y", 0))]], fill: Some(faded(s.fill ?? Colour {}, s.opacity * s.fill_opacity)), text: said, size: size, anchor: s.anchor })
+        }
+        _ => return None
+    }
+    var curves = 0
+    for i in 0..lines.len {
+        curves += lines[i].len / 3
+        for k in 0..lines[i].len {
+            lines[i][k] = s.m.at(lines[i][k].x, lines[i][k].y)
+        }
+    }
+    if curves == 0 || curves > MOST_CURVES {
+        return None
+    }
+    var fill: Colour? = None
+    if name != "line" && s.filled {
+        fill = s.fill.copy()
+    } else if name != "line" && (closed || s.stroke == None) {
+        // SVG fills with black what says nothing of it, also a closed line that has a colour, which
+        // the model seldom means.
+        fill = if s.stroke == None { Some(Colour {}) } else { None }
+    }
+    const seen_fill = if const c = fill { faded(c, s.opacity * s.fill_opacity) } else { Colour { a: 0 } }
+    const seen_stroke = if const c = s.stroke { faded(c, s.opacity * s.stroke_opacity) } else { Colour { a: 0 } }
+    const width = s.width * s.m.scale()
+    const has_stroke = seen_stroke.a > 0.01 && width > 0
+    if seen_fill.a <= 0.01 && !has_stroke {
+        return None
+    }
+    return Some(Ink {
+        lines: lines,
+        stroke: if has_stroke { Some(seen_stroke) } else { None },
+        width: width,
+        fill: if seen_fill.a > 0.01 { Some(seen_fill) } else { None },
+        holes: s.holes,
+    })
+}
+
+fn faded(c: Colour, by: f64): Colour {
+    return Colour { r: c.r, g: c.g, b: c.b, a: c.a * by }
+}
+
+/// The words of a `<text>`, without the tags in it.
+fn words(tag: str): String {
+    const from = tag_end(tag) ?? return String.new()
+    var out = String.new()
+    var inside = false
+    for ch in tag[from + 1..tag.len].chars() {
+        if ch == '<' {
+            inside = true
+        } else if ch == '>' {
+            inside = false
+        } else if !inside {
+            out.push_char(if ch == '\n' { ' ' } else { ch })
+        }
+    }
+    const said = out.trim().replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+    return if said.chars().to_list().len > 80 { String.new() } else { said }
+}
+
+fn is_closed(l: [Point]): bool {
+    if l.len < 4 {
+        return false
+    }
+    const a = l[0]
+    const b = l[l.len - 1]
+    return math.abs(a.x - b.x) < 0.01 && math.abs(a.y - b.y) < 0.01
+}
+
+fn line_to(mut l: List<Point>, p: Point) {
+    const from = l[l.len - 1].copy()
+    l.push(from)
+    l.push(p.copy())
+    l.push(p.copy())
+}
+
+fn joined(points: [Point], closed: bool): List<Point> {
+    var l: List<Point> = [points[0].copy()]
+    for p in points[1..points.len] {
+        line_to(mut l, p)
+    }
+    if closed && !is_closed(l) {
+        line_to(mut l, points[0])
+    }
+    return l
+}
+
+/// How far a curve's middle points are from its ends, for a quarter of a circle of radius 1.
+const ROUND = 0.5522847498
+
+fn oval(cx: f64, cy: f64, rx: f64, ry: f64): List<Point> {
+    if rx <= 0 || ry <= 0 {
+        return []
+    }
+    const kx = rx * ROUND
+    const ky = ry * ROUND
+    const p = (x: f64, y: f64) => Point { x: x, y: y }
+    // From the top, as a hand draws one.
+    return [
+        p(cx, cy - ry), p(cx + kx, cy - ry), p(cx + rx, cy - ky), p(cx + rx, cy),
+        p(cx + rx, cy + ky), p(cx + kx, cy + ry), p(cx, cy + ry),
+        p(cx - kx, cy + ry), p(cx - rx, cy + ky), p(cx - rx, cy),
+        p(cx - rx, cy - ky), p(cx - kx, cy - ry), p(cx, cy - ry),
+    ]
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64, r: f64): List<Point> {
+    if w <= 0 || h <= 0 {
+        return []
+    }
+    const p = (x: f64, y: f64) => Point { x: x, y: y }
+    if r <= 0 {
+        return joined([p(x, y), p(x + w, y), p(x + w, y + h), p(x, y + h)], true)
+    }
+    const k = r * (1 - ROUND)
+    var l: List<Point> = [p(x + r, y)]
+    line_to(mut l, p(x + w - r, y))
+    l.extend([p(x + w - k, y), p(x + w, y + k), p(x + w, y + r)])
+    line_to(mut l, p(x + w, y + h - r))
+    l.extend([p(x + w, y + h - k), p(x + w - k, y + h), p(x + w - r, y + h)])
+    line_to(mut l, p(x + r, y + h))
+    l.extend([p(x + k, y + h), p(x, y + h - k), p(x, y + h - r)])
+    line_to(mut l, p(x, y + r))
+    l.extend([p(x, y + k), p(x + k, y), p(x + r, y)])
+    return l
+}
+
+/// How many numbers each letter of a path takes.
+fn takes(letter: char): i64 {
+    return match letter {
+        'm' | 'l' | 't' => 2
+        'h' | 'v' => 1
+        'c' => 6
+        's' | 'q' => 4
+        'a' => 7
+        _ => 0
+    }
+}
+
+/// A path's lines, from its `d`. It is read as far as it can be: a browser does so too.
+fn path(d: str): List<List<Point>> {
+    var out: List<List<Point>> = []
+    var l: List<Point> = []
+    var x = 0.0
+    var y = 0.0
+    // The middle point of the last curve, for one that goes on smoothly from it, and its letter.
+    var mx = 0.0
+    var my = 0.0
+    var last = ' '
+    for (letter, args) in commands(d) {
+        const low = lower(letter)
+        const rel = letter == low
+        const need = takes(low)
+        if low == 'z' {
+            if l.len > 0 {
+                const start = l[0].copy()
+                if !is_closed(l) {
+                    line_to(mut l, start)
+                }
+                x = start.x
+                y = start.y
+                out.push(l)
+                l = [start]
+            }
+            last = 'z'
+            continue
+        }
+        var at = 0
+        while need > 0 && at + need <= args.len {
+            const n = args[at..at + need]
+            const ox = if rel { x } else { 0.0 }
+            const oy = if rel { y } else { 0.0 }
+            const from = Point { x: x, y: y }
+            if low == 'm' && at == 0 {
+                if l.len > 1 {
+                    out.push(l)
+                }
+                x = ox + n[0]
+                y = oy + n[1]
+                l = [Point { x: x, y: y }]
+            } else {
+                if l.len == 0 {
+                    l = [from.copy()]
+                }
+                // What a smooth curve starts with: the last one's middle point, turned round.
+                const smooth = (low == 's' && (last == 'c' || last == 's')) || (low == 't' && (last == 'q' || last == 't'))
+                const sx = if smooth { 2 * x - mx } else { x }
+                const sy = if smooth { 2 * y - my } else { y }
+                match low {
+                    'm' | 'l' => {
+                        x = ox + n[0]
+                        y = oy + n[1]
+                        line_to(mut l, Point { x: x, y: y })
+                    }
+                    'h' => {
+                        x = ox + n[0]
+                        line_to(mut l, Point { x: x, y: y })
+                    }
+                    'v' => {
+                        y = oy + n[0]
+                        line_to(mut l, Point { x: x, y: y })
+                    }
+                    'c' | 's' => {
+                        const k = if low == 'c' { 2 } else { 0 }
+                        l.push(if low == 'c' { Point { x: ox + n[0], y: oy + n[1] } } else { Point { x: sx, y: sy } })
+                        mx = ox + n[k]
+                        my = oy + n[k + 1]
+                        x = ox + n[k + 2]
+                        y = oy + n[k + 3]
+                        l.push(Point { x: mx, y: my })
+                        l.push(Point { x: x, y: y })
+                    }
+                    'q' | 't' => {
+                        const k = if low == 'q' { 2 } else { 0 }
+                        mx = if low == 'q' { ox + n[0] } else { sx }
+                        my = if low == 'q' { oy + n[1] } else { sy }
+                        x = ox + n[k]
+                        y = oy + n[k + 1]
+                        l.push(Point { x: from.x + (mx - from.x) * 2 / 3, y: from.y + (my - from.y) * 2 / 3 })
+                        l.push(Point { x: x + (mx - x) * 2 / 3, y: y + (my - y) * 2 / 3 })
+                        l.push(Point { x: x, y: y })
+                    }
+                    'a' => {
+                        x = ox + n[5]
+                        y = oy + n[6]
+                        arc(mut l, n[0], n[1], n[2], n[3] != 0, n[4] != 0, Point { x: x, y: y })
+                    }
+                    _ => {}
+                }
+            }
+            last = low
+            at += need
+        }
+    }
+    if l.len > 1 {
+        out.push(l)
+    }
+    return out
+}
+
+fn lower(c: char): char {
+    const n = c as u32
+    return if n >= 65 && n <= 90 { (n + 32) as char } else { c }
+}
+
+/// A path's letters with their numbers. An arc's two flags may stand without a space (`0 01`).
+fn commands(d: str): List<(char, List<f64>)> {
+    var out: List<(char, List<f64>)> = []
+    var letter = ' '
+    var args = String.new()
+    for ch in "{d} ".chars() {
+        const low = lower(ch)
+        if "mlhvcsqtaz".contains("{low}") {
+            if letter != ' ' {
+                out.push((letter, if lower(letter) == 'a' { arc_numbers(args) } else { numbers(args) }))
+            }
+            letter = ch
+            args.clear()
+        } else {
+            args.push_char(ch)
+        }
+    }
+    if letter != ' ' {
+        out.push((letter, if lower(letter) == 'a' { arc_numbers(args) } else { numbers(args) }))
+    }
+    return out
+}
+
+fn arc_numbers(text: str): List<f64> {
+    var out: List<f64> = []
+    const b = text.bytes().to_list()
+    var i = 0
+    while i < b.len {
+        const place = out.len % 7
+        if place == 3 || place == 4 {
+            // One digit, whatever follows it.
+            if b[i] == 48 || b[i] == 49 {
+                out.push(if b[i] == 49 { 1.0 } else { 0.0 })
+            }
+            i += 1
+            continue
+        }
+        const from = i
+        while i < b.len && (b[i] == 32 || b[i] == 44 || b[i] == 10 || b[i] == 9 || b[i] == 13) {
+            i += 1
+        }
+        if i >= b.len {
+            break
+        }
+        const start = i
+        var dot = false
+        while i < b.len && ((b[i] >= 48 && b[i] <= 57) || ((b[i] == 45 || b[i] == 43) && i == start) || (b[i] == 46 && !dot)) {
+            if b[i] == 46 {
+                dot = true
+            }
+            i += 1
+        }
+        if i == start {
+            i = from + 1
+            continue
+        }
+        out.push(numbers(text[start..i]).first() ?? 0.0)
+    }
+    return out
+}
+
+/// An arc from the end of `l` to `to`, as curves of a quarter turn at most.
+fn arc(mut l: List<Point>, rx0: f64, ry0: f64, tilt: f64, large: bool, sweep: bool, to: Point) {
+    const from = l[l.len - 1].copy()
+    var rx = math.abs(rx0)
+    var ry = math.abs(ry0)
+    if rx < 0.0001 || ry < 0.0001 || (math.abs(from.x - to.x) < 0.0001 && math.abs(from.y - to.y) < 0.0001) {
+        line_to(mut l, to)
+        return
+    }
+    const phi = tilt * TURN / 360
+    const cs = math.cos(phi)
+    const sn = math.sin(phi)
+    const dx = (from.x - to.x) / 2
+    const dy = (from.y - to.y) / 2
+    const px = cs * dx + sn * dy
+    const py = cs * dy - sn * dx
+    // Too small to reach: made large enough.
+    const over = px * px / (rx * rx) + py * py / (ry * ry)
+    if over > 1 {
+        rx = rx * math.sqrt(over)
+        ry = ry * math.sqrt(over)
+    }
+    const down = rx * rx * py * py + ry * ry * px * px
+    const up = math.max(0.0, rx * rx * ry * ry - down)
+    const k = math.sqrt(up / down) * (if large == sweep { -1.0 } else { 1.0 })
+    const qx = k * rx * py / ry
+    const qy = -k * ry * px / rx
+    const cx = cs * qx - sn * qy + (from.x + to.x) / 2
+    const cy = sn * qx + cs * qy + (from.y + to.y) / 2
+    const a0 = math.atan2((py - qy) / ry, (px - qx) / rx)
+    var turn = math.atan2((-py - qy) / ry, (-px - qx) / rx) - a0
+    if sweep && turn < 0 {
+        turn += TURN
+    } else if !sweep && turn > 0 {
+        turn -= TURN
+    }
+    const parts = math.ceil(math.abs(turn) / (TURN / 4) - 0.001) as i64
+    const step = turn / (if parts > 0 { parts as f64 } else { 1.0 })
+    const h = 4.0 / 3 * math.sin(step / 4) / math.cos(step / 4)
+    const m = Matrix { a: cs * rx, b: sn * rx, c: -sn * ry, d: cs * ry, e: cx, f: cy }
+    for i in 0..parts {
+        const a = a0 + step * (i as f64)
+        const b = a + step
+        l.push(m.at(math.cos(a) - h * math.sin(a), math.sin(a) + h * math.cos(a)))
+        l.push(m.at(math.cos(b) + h * math.sin(b), math.sin(b) - h * math.cos(b)))
+        l.push(if i == parts - 1 { to.copy() } else { m.at(math.cos(b), math.sin(b)) })
+    }
+}
+
+// ---- Colours.
+
+/// A colour as an SVG writes it; None for `none`, and black for a name that isn't known.
+/// `now` is what `currentColor` and `inherit` mean.
+fn colour(v0: str, now: Colour, shades: [(String, Colour)]): Colour? {
+    const v = v0.trim().to_lower()
+    if v.len == 0 || v == "none" || v == "transparent" {
+        return None
+    }
+    if v == "currentcolor" || v == "inherit" {
+        return Some(now.copy())
+    }
+    if v.starts_with("url(") {
+        const id = v[4..v.len].replace("#", "").replace(")", "").replace("'", "").replace("\"", "")
+        for (name, c) in shades {
+            if name.to_lower() == id.trim() {
+                return Some(c.copy())
+            }
+        }
+        return Some(Colour { r: 0.6, g: 0.6, b: 0.62 })
+    }
+    if v.starts_with("#") {
+        return Some(hex(v[1..v.len]))
+    }
+    if v.starts_with("rgb") {
+        const n = numbers(v)
+        if n.len >= 3 {
+            const whole = if v[0..v.len].contains("%") { 100.0 } else { 255.0 }
+            return Some(Colour { r: part(n[0] / whole), g: part(n[1] / whole), b: part(n[2] / whole), a: if n.len > 3 { part(n[3]) } else { 1.0 } })
+        }
+    }
+    if v.starts_with("hsl") {
+        const n = numbers(v)
+        if n.len >= 3 {
+            return Some(hsl(n[0], part(n[1] / 100), part(n[2] / 100)))
+        }
+    }
+    for (name, code) in NAMES {
+        if name == v {
+            return Some(hex(code))
+        }
+    }
+    return Some(Colour {})
+}
+
+fn part(v: f64): f64 {
+    return math.max(0.0, math.min(1.0, v))
+}
+
+fn hex(code: str): Colour {
+    var d: List<f64> = []
+    for b in code.bytes() {
+        const c = b as i64
+        d.push(if c >= 48 && c <= 57 { (c - 48) as f64 } else if c >= 97 && c <= 102 { (c - 87) as f64 } else { 0.0 })
+    }
+    if d.len == 3 || d.len == 4 {
+        return Colour { r: d[0] / 15, g: d[1] / 15, b: d[2] / 15, a: if d.len == 4 { d[3] / 15 } else { 1.0 } }
+    }
+    if d.len == 6 || d.len == 8 {
+        return Colour { r: (d[0] * 16 + d[1]) / 255, g: (d[2] * 16 + d[3]) / 255, b: (d[4] * 16 + d[5]) / 255, a: if d.len == 8 { (d[6] * 16 + d[7]) / 255 } else { 1.0 } }
+    }
+    return Colour {}
+}
+
+fn hsl(h: f64, s: f64, l: f64): Colour {
+    const a = s * math.min(l, 1 - l)
+    const at = (n: f64) => {
+        const t = n + h / 30
+        const k = t - math.floor(t / 12) * 12
+        return l - a * math.max(-1.0, math.min(math.min(k - 3, 9 - k), 1.0))
+    }
+    return Colour { r: at(0), g: at(8), b: at(4) }
+}
+
+/// The colours that models name.
+const NAMES: [(str, str); 74] = [
+    ("black", "000000"), ("white", "ffffff"), ("red", "ff0000"), ("green", "008000"), ("blue", "0000ff"), ("yellow", "ffff00"),
+    ("orange", "ffa500"), ("purple", "800080"), ("pink", "ffc0cb"), ("brown", "a52a2a"), ("gray", "808080"), ("grey", "808080"),
+    ("lightgray", "d3d3d3"), ("lightgrey", "d3d3d3"), ("darkgray", "a9a9a9"), ("darkgrey", "a9a9a9"), ("dimgray", "696969"), ("dimgrey", "696969"),
+    ("silver", "c0c0c0"), ("gainsboro", "dcdcdc"), ("whitesmoke", "f5f5f5"), ("slategray", "708090"), ("slategrey", "708090"), ("darkslategray", "2f4f4f"),
+    ("gold", "ffd700"), ("goldenrod", "daa520"), ("darkgoldenrod", "b8860b"), ("khaki", "f0e68c"), ("lightyellow", "ffffe0"), ("ivory", "fffff0"),
+    ("beige", "f5f5dc"), ("cornsilk", "fff8dc"), ("wheat", "f5deb3"), ("tan", "d2b48c"), ("burlywood", "deb887"), ("sandybrown", "f4a460"),
+    ("peru", "cd853f"), ("chocolate", "d2691e"), ("sienna", "a0522d"), ("saddlebrown", "8b4513"), ("maroon", "800000"), ("darkred", "8b0000"),
+    ("crimson", "dc143c"), ("firebrick", "b22222"), ("tomato", "ff6347"), ("orangered", "ff4500"), ("darkorange", "ff8c00"), ("coral", "ff7f50"),
+    ("salmon", "fa8072"), ("lightpink", "ffb6c1"), ("hotpink", "ff69b4"), ("deeppink", "ff1493"), ("magenta", "ff00ff"), ("violet", "ee82ee"),
+    ("plum", "dda0dd"), ("lavender", "e6e6fa"), ("indigo", "4b0082"), ("navy", "000080"), ("darkblue", "00008b"), ("royalblue", "4169e1"),
+    ("steelblue", "4682b4"), ("dodgerblue", "1e90ff"), ("deepskyblue", "00bfff"), ("skyblue", "87ceeb"), ("lightblue", "add8e6"), ("cyan", "00ffff"),
+    ("turquoise", "40e0d0"), ("teal", "008080"), ("darkgreen", "006400"), ("forestgreen", "228b22"), ("seagreen", "2e8b57"), ("limegreen", "32cd32"),
+    ("lime", "00ff00"), ("lightgreen", "90ee90"),
+]
+
+// ---- On the paper.
+
+/// The most a picture's paper takes, and the room round it and over it, for its title and the
+/// sheet's button.
+const PAPER_MOST_W = 560.0
+const PAPER_MOST_H = 440.0
+const PAPER_PAD = 14.0
+const PAPER_TOP = 44.0
+const TITLE_SIZE = 15.0
+const BUTTON_ROOM = 38.0
+
+/// A picture's sheet: how large it is, its paper (from the sheet's top left), and its title.
+pub fn sheet(view: Frame, title: str, measure: Measure, most_w: f64, most_h: f64): (Frame, Frame, List<Piece>) {
+    const k = math.min(math.min(PAPER_MOST_W, most_w - 2 * PAPER_PAD) / view.w, math.min(PAPER_MOST_H, most_h - PAPER_TOP - PAPER_PAD) / view.h)
+    const w = math.round(math.max(view.w * k, 160.0))
+    const h = math.round(math.max(view.h * k, 90.0))
+    const paper = Frame { x: PAPER_PAD, y: PAPER_TOP, w: w, h: h }
+    var pieces: List<Piece> = [Piece { kind: Paper, box: paper.copy() }]
+    if title.len > 0 {
+        const (tw, th) = measure(title, TITLE_SIZE, true, 10000)
+        const room = w + 2 * PAPER_PAD - 2 * BUTTON_ROOM
+        if tw <= room {
+            pieces.push(Piece { kind: Words, tone: Ink, box: Frame { x: (w + 2 * PAPER_PAD - tw) / 2, y: (PAPER_TOP - th) / 2, w: tw, h: th }, size: TITLE_SIZE, text: title.copy(), bold: true })
+        }
+    }
+    return (Frame { w: w + 2 * PAPER_PAD, h: h + PAPER_TOP + PAPER_PAD }, paper, pieces)
+}
+
+/// A shape where it goes on paper that is at `at`.
+pub fn placed(own ink: Ink, view: Frame, at: Frame): Ink {
+    const k = math.min(at.w / view.w, at.h / view.h)
+    const x0 = at.x + (at.w - view.w * k) / 2 - view.x * k
+    const y0 = at.y + (at.h - view.h * k) / 2 - view.y * k
+    for i in 0..ink.lines.len {
+        for n in 0..ink.lines[i].len {
+            const p = ink.lines[i][n].copy()
+            ink.lines[i][n] = Point { x: x0 + p.x * k, y: y0 + p.y * k }
+        }
+    }
+    ink.width = math.max(ink.width * k, 0.75)
+    ink.size = ink.size * k
+    return ink
+}
+
+/// How far the pen goes for a shape, in points.
+pub fn length(ink: Ink): f64 {
+    var all = 0.0
+    for l in ink.lines {
+        for i in 0..(l.len - 1) / 3 {
+            const a = l[i * 3]
+            const b = l[i * 3 + 3]
+            const c = l[i * 3 + 1]
+            const d = l[i * 3 + 2]
+            // Between the straight way and the way by the middle points.
+            all += (away(a, b) + away(a, c) + away(c, d) + away(d, b)) / 2
+        }
+    }
+    return all
+}
+
+fn away(a: Point, b: Point): f64 {
+    const dx = a.x - b.x
+    const dy = a.y - b.y
+    return math.sqrt(dx * dx + dy * dy)
+}
+
+/// How long the pen takes for a shape, in milliseconds: a dot at once, a long line longer.
+pub fn takes_ms(ink: Ink): i64 {
+    if ink.text.len > 0 {
+        return 220
+    }
+    return math.max(90.0, math.min(620.0, length(ink) / 1.5)) as i64
+}
+
+// ---- A picture of the picture, to look at without a Mac.
+
+/// What was read, written as an SVG again: `PILOT_SHOTS=dir uni test pilot/sketch.uni`.
+fn svg(inks: [Ink], view: Frame): String {
+    var out = "<svg xmlns='http://www.w3.org/2000/svg' width='{view.w * 2}' height='{view.h * 2}' viewBox='{view.x} {view.y} {view.w} {view.h}' font-family='Inter'><rect x='{view.x}' y='{view.y}' width='{view.w}' height='{view.h}' fill='white'/>\n"
+    const look = (c: Colour?) => {
+        const it = c ?? return "none".copy()
+        return "rgba({(it.r * 255) as i64},{(it.g * 255) as i64},{(it.b * 255) as i64},{it.a})"
+    }
+    for k in inks {
+        if k.text.len > 0 {
+            out.push("<text x='{k.lines[0][0].x}' y='{k.lines[0][0].y}' font-size='{k.size}' text-anchor='{if k.anchor == 0 { "middle" } else if k.anchor > 0 { "end" } else { "start" }}' fill='{look(k.fill)}'>{k.text}</text>\n")
+            continue
+        }
+        var d = String.new()
+        for l in k.lines {
+            for i, q in l {
+                d.push(if i == 0 { "M{q.x} {q.y}" } else if i % 3 == 1 { "C{q.x} {q.y}" } else { " {q.x} {q.y}" })
+            }
+            if is_closed(l) {
+                d.push("Z")
+            }
+        }
+        out.push("<path d='{d}' fill='{look(k.fill)}' fill-rule='{if k.holes { "evenodd" } else { "nonzero" }}' stroke='{look(k.stroke)}' stroke-width='{k.width}' stroke-linecap='round' stroke-linejoin='round'/>\n")
+    }
+    out.push("</svg>\n")
+    return out
+}
+
+/// All a picture draws.
+fn drawn(text: str): (List<Ink>, Frame) {
+    var pen = Pen {}
+    var out: List<Ink> = []
+    for t in tags(text).0 {
+        if const k = pen.take(t) {
+            out.push(k)
+        }
+    }
+    return (out, pen.view.copy())
+}
+
+@blocking
+fn shot(name: str, text: str) {
+    if const dir = os.env("PILOT_SHOTS") {
+        const (inks, view) = drawn(text)
+        _ = fs.create_dir(dir)
+        _ = fs.write_text("{dir}/{name}.svg", svg(inks, view))
+        _ = fs.write_text("{dir}/{name}-as-written.svg", text)
+    }
+}
+
+fn close_to(a: f64, b: f64): bool {
+    return math.abs(a - b) < 0.02
+}
+
+test "a picture is read a tag at a time, as it is written" {
+    const (whole, rest) = tags("<svg viewBox='0 0 100 50'><!-- a > b --><circle cx=\"5\" cy=\"5\" r=\"3\"/><text x='1' y='2'>a <tspan>b</tspan></text><title>No</title><path d='M0")
+    assert whole.len == 3 && rest == "<path d='M0" && whole[2].ends_with("</text>")
+    const (inks, view) = drawn("<svg viewBox='10 0 100 50'><g fill='red' transform='translate(10 20) scale(2)'><rect width='5' height='4'/></g><line x1='0' y1='0' x2='9' y2='0' stroke='#0f0' style='stroke-width:3;opacity:.5'/><text x='1' y='2' font-size='8' text-anchor='middle'>a <tspan>b &amp; c</tspan></text></svg>")
+    assert view == Frame { x: 10, w: 100, h: 50 } && inks.len == 3
+    assert inks[0].lines[0][0] == Point { x: 10, y: 20 } && inks[0].lines[0][3] == Point { x: 20, y: 20 } && inks[0].fill == Some(Colour { r: 1 }) && inks[0].stroke == None
+    assert inks[1].width == 3 && inks[1].fill == None && inks[1].stroke == Some(Colour { g: 1, a: 0.5 })
+    assert inks[2].text == "a b & c" && inks[2].anchor == 0 && inks[2].size == 8
+}
+
+test "a path's lines are where SVG puts them" {
+    // Together, apart, relative, smooth; and what follows a letter again and again.
+    const a = path("M10 10L20,10 30-5h5v5zm5 5 10 0")
+    assert a.len == 2 && a[0].len == 1 + 5 * 3 && a[0][6] == Point { x: 30, y: -5 } && is_closed(a[0])
+    assert a[1][0] == Point { x: 15, y: 15 } && a[1][3] == Point { x: 25, y: 15 }
+    const s = path("M0 0C0 10 10 10 10 0S20-10 20 0")
+    assert s[0][4] == Point { x: 10, y: -10 } && s[0][6] == Point { x: 20, y: 0 }
+    const q = path("M0 0Q5 10 10 0T20 0")
+    assert close_to(q[0][1].y, 20.0 / 3) && close_to(q[0][4].y, -20.0 / 3)
+    // Half a circle, its flags without a space, as two quarters: over the top or under.
+    const up = path("M0 0a5 5 0 0110 0")
+    assert up[0].len == 7 && close_to(up[0][3].x, 5) && close_to(up[0][3].y, -5) && up[0][6] == Point { x: 10, y: 0 }
+    const under = path("M0 0A5 5 0 1 0 10 0")
+    assert close_to(under[0][3].y, 5)
+    // Broken off, it is read as far as it goes.
+    assert path("M0 0 L10 10 L5").len == 1 && path("nonsense").len == 0 && path("").len == 0
+}
+
+test "only shapes are taken, and only so many" {
+    const (inks, _) = drawn("<svg><defs><linearGradient id='sky'><stop stop-color='#000'/><stop stop-color='#fff'/></linearGradient><circle r='5'/></defs><script>alert('<rect/>')</script><image href='http://x/y.png'/><use href='#a'/><foreignObject><p>hi</p></foreignObject><rect width='5' height='5' fill='url(#sky)'/><rect width='5' height='5' fill='none'/></svg>")
+    assert inks.len == 1 && inks[0].fill == Some(Colour { r: 0.5, g: 0.5, b: 0.5 })
+    var pen = Pen {}
+    for _ in 0..MOST_SHAPES + 50 {
+        _ = pen.take("<circle r='5'/>")
+    }
+    assert pen.count == MOST_SHAPES
+    // An open line that says nothing of a fill is a line; a shape without any colour is black.
+    const (open, _) = drawn("<path d='M0 0L5 5L9 0' stroke='black'/><path d='M0 0L5 5L9 0Z'/>")
+    assert open[0].fill == None && open[1].fill == Some(Colour {})
+    assert colour("rebeccapurple", Colour {}, []) == Some(Colour {}) && colour("#abc", Colour {}, []) == Some(hex("aabbcc")) && colour("rgb(255, 0, 0)", Colour {}, []) == Some(Colour { r: 1 })
+    assert close_to((colour("hsl(120, 100%, 50%)", Colour {}, []) ?? Colour {}).g, 1)
+}
+
+test "a picture fills its paper in its own shape, and the pen takes its time by the length" {
+    const (at, paper, pieces) = sheet(Frame { w: 200, h: 100 }, "A cat", drawing.about, 1200, 800)
+    assert paper.w == 560 && paper.h == 280 && at.w == 588 && pieces.len == 2
+    // On a small display, and a tall one: whole, in its shape.
+    const (small, tall, _) = sheet(Frame { w: 100, h: 200 }, "", drawing.about, 700, 300)
+    assert small.h <= 300 && math.abs(tall.h / tall.w - 2) < 0.6
+    const k = placed(Ink { lines: [[Point { x: 10, y: 0 }, Point { x: 10, y: 0 }, Point { x: 110, y: 100 }, Point { x: 110, y: 100 }]], width: 2 }, Frame { x: 10, w: 100, h: 100 }, Frame { x: 50, y: 20, w: 400, h: 200 })
+    assert k.lines[0][0] == Point { x: 150, y: 20 } && k.lines[0][3] == Point { x: 350, y: 220 } && k.width == 4
+    assert takes_ms(k) > 90 && takes_ms(k) < 620 && takes_ms(Ink { lines: [oval(0, 0, 2, 2)] }) == 90
+}
+
+/// Pictures as a model writes them.
+pub const A_CAT = "<svg viewBox=\"0 0 400 300\">\n<path d=\"M290 230 C350 220 360 150 330 130 C320 122 308 132 316 142 C334 165 316 196 280 204 Z\" fill=\"#e8923a\" stroke=\"#7a4412\" stroke-width=\"3\"/>\n<ellipse cx=\"200\" cy=\"215\" rx=\"95\" ry=\"62\" fill=\"#f2a24a\" stroke=\"#7a4412\" stroke-width=\"3\"/>\n<ellipse cx=\"200\" cy=\"232\" rx=\"52\" ry=\"38\" fill=\"#fde3c0\"/>\n<path d=\"M138 92 L128 30 L178 66 Z\" fill=\"#f2a24a\" stroke=\"#7a4412\" stroke-width=\"3\" stroke-linejoin=\"round\"/>\n<path d=\"M262 92 L272 30 L222 66 Z\" fill=\"#f2a24a\" stroke=\"#7a4412\" stroke-width=\"3\" stroke-linejoin=\"round\"/>\n<path d=\"M143 78 L138 46 L164 65 Z\" fill=\"#f7b7a3\"/>\n<path d=\"M257 78 L262 46 L236 65 Z\" fill=\"#f7b7a3\"/>\n<circle cx=\"200\" cy=\"115\" r=\"66\" fill=\"#f2a24a\" stroke=\"#7a4412\" stroke-width=\"3\"/>\n<ellipse cx=\"200\" cy=\"140\" rx=\"34\" ry=\"24\" fill=\"#fde3c0\"/>\n<ellipse cx=\"174\" cy=\"105\" rx=\"11\" ry=\"14\" fill=\"#fff\" stroke=\"#7a4412\" stroke-width=\"2\"/>\n<ellipse cx=\"226\" cy=\"105\" rx=\"11\" ry=\"14\" fill=\"#fff\" stroke=\"#7a4412\" stroke-width=\"2\"/>\n<ellipse cx=\"176\" cy=\"107\" rx=\"5\" ry=\"10\" fill=\"#1c1c1c\"/>\n<ellipse cx=\"224\" cy=\"107\" rx=\"5\" ry=\"10\" fill=\"#1c1c1c\"/>\n<path d=\"M192 128 L208 128 L200 137 Z\" fill=\"#d9607a\"/>\n<path d=\"M200 137 Q198 150 184 148 M200 137 Q202 150 216 148\" fill=\"none\" stroke=\"#7a4412\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n<path d=\"M160 134 L112 126 M160 142 L110 146 M240 134 L288 126 M240 142 L290 146\" stroke=\"#7a4412\" stroke-width=\"2\"/>\n<path d=\"M188 52 L190 72 M200 49 L200 70 M212 52 L210 72\" stroke=\"#c46a1c\" stroke-width=\"5\" stroke-linecap=\"round\"/>\n<ellipse cx=\"160\" cy=\"270\" rx=\"27\" ry=\"14\" fill=\"#fde3c0\" stroke=\"#7a4412\" stroke-width=\"3\"/>\n<ellipse cx=\"240\" cy=\"270\" rx=\"27\" ry=\"14\" fill=\"#fde3c0\" stroke=\"#7a4412\" stroke-width=\"3\"/>\n</svg>"
+pub const A_HAT = "<svg viewBox=\"0 0 400 300\">\n<path d=\"M150 58 Q200 30 250 58 L244 66 Q200 44 156 66 Z\" fill=\"#2b3a67\" stroke=\"#141c38\" stroke-width=\"2\"/>\n<path d=\"M168 48 L172 6 Q200 -4 228 6 L232 48 Q200 34 168 48 Z\" fill=\"#2b3a67\" stroke=\"#141c38\" stroke-width=\"3\"/>\n<path d=\"M170 34 Q200 22 230 34 L231 46 Q200 33 169 46 Z\" fill=\"#d8383f\"/>\n</svg>"
+const A_ROCKET = "<svg viewBox=\"0 0 400 300\" xmlns=\"http://www.w3.org/2000/svg\">\n<defs><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#1b2550\"/><stop offset=\"1\" stop-color=\"#3a2a6e\"/></linearGradient></defs>\n<rect width=\"400\" height=\"300\" fill=\"url(#g)\"/>\n<g fill=\"white\"><circle cx=\"50\" cy=\"40\" r=\"2\"/><circle cx=\"110\" cy=\"90\" r=\"1.5\"/><circle cx=\"330\" cy=\"50\" r=\"2\"/><circle cx=\"360\" cy=\"130\" r=\"1.5\"/><circle cx=\"60\" cy=\"170\" r=\"2\"/><circle cx=\"300\" cy=\"110\" r=\"1.5\"/></g>\n<circle cx=\"330\" cy=\"235\" r=\"90\" fill=\"#d9d6cf\"/>\n<circle cx=\"300\" cy=\"210\" r=\"14\" fill=\"#bdb9b0\"/>\n<circle cx=\"355\" cy=\"250\" r=\"20\" fill=\"#bdb9b0\"/>\n<g transform=\"translate(180 140) rotate(35)\">\n<path d=\"M-18 72 Q0 140 18 72 Z\" fill=\"#ff8a1f\"/>\n<path d=\"M-9 72 Q0 112 9 72 Z\" fill=\"#ffe066\"/>\n<path d=\"M-28 30 L-54 78 L-24 66 Z M28 30 L54 78 L24 66 Z\" fill=\"#d8383f\" stroke=\"#222\" stroke-width=\"2\"/>\n<path d=\"M0 -92 C34 -52 34 20 24 72 L-24 72 C-34 20 -34 -52 0 -92 Z\" fill=\"#f4f4f6\" stroke=\"#222\" stroke-width=\"3\"/>\n<path d=\"M0 -92 C14 -76 22 -58 26 -40 L-26 -40 C-22 -58 -14 -76 0 -92 Z\" fill=\"#d8383f\" stroke=\"#222\" stroke-width=\"3\"/>\n<circle cx=\"0\" cy=\"-8\" r=\"15\" fill=\"#7cc7f2\" stroke=\"#222\" stroke-width=\"4\"/>\n<path d=\"M-8 -12 a9 9 0 0 1 10 -5\" fill=\"none\" stroke=\"white\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n</g>\n<text x=\"200\" y=\"285\" font-size=\"16\" text-anchor=\"middle\" fill=\"#ffffff\">Off to the moon</text>\n</svg>"
+
+test "whole pictures come out as they were meant" {
+    const (cat, _) = drawn(A_CAT)
+    const (rocket, _) = drawn(A_ROCKET)
+    assert cat.len == 19 && rocket.len == 18
+    // The rocket's nose, turned with it: up and to the right of its middle.
+    const nose = rocket[13].lines[0][0]
+    assert nose.x > 230 && nose.y < 70
+    shot("cat", A_CAT)
+    shot("rocket", A_ROCKET)
+    shot("cat-with-hat", "{A_CAT.replace("</svg>", "")}{A_HAT.replace("<svg viewBox=\"0 0 400 300\">", "")}")
+}

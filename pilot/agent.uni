@@ -19,6 +19,7 @@ import pilot.auto
 import pilot.apps
 import pilot.appskills
 import pilot.context
+import pilot.drawing
 import pilot.guard
 import pilot.learn
 import pilot.macros.{Macros}
@@ -26,6 +27,7 @@ import pilot.native
 import pilot.plan
 import pilot.plan.{Act, Read, Reader}
 import pilot.screen
+import pilot.sketch
 import pilot.steer
 import pilot.steer.{Update}
 import pilot.stream
@@ -102,6 +104,9 @@ pub interface Brain {
     /// Stops the plan being written, when the agent will not use the rest.
     @blocking
     fn stop(mut self)
+    /// The next reply is likely a long one (a picture): it is given the room at once, rather than
+    /// being cut at its usual length and asked for again.
+    fn roomy(mut self)
     /// Where what the user sends while a task runs comes in: it, and Stop, end the reply being
     /// written, so that a model slow to answer isn't waited for (`next` fails with
     /// `steer.HUNG_UP`).
@@ -134,6 +139,50 @@ pub interface Brain {
 pub interface Archive {
     @blocking
     fn recall(mut self, query: str, now_ms: i64): String
+}
+
+/// Where Pilot draws (`canvas.Live`: over the Mac's screen, through `overlay`), and what it needs
+/// for that: words found in a picture, and what the user's hand does while a guide waits. An
+/// agent without one (a subagent, the tour) draws nothing.
+pub interface Canvas {
+    /// Draws what `act` says: at `on`, and for an arrow from one thing to another to `to`.
+    /// `window` is the window in front.
+    @blocking
+    fn draw(mut self, act: Act, on: Node?, to: Node?, window: screen.Rect): Result<void>
+    /// Takes the marks away, now that the screen under them is about to change; a diagram stays.
+    @blocking
+    fn clear_marks(mut self)
+    /// What is drawn on the screen now, in words for the model; empty for nothing.
+    @blocking
+    fn drawn(mut self): String
+    /// The pen stops where it is: shapes given to it and not begun aren't drawn.
+    @blocking
+    fn halt(mut self)
+    /// Where `words` are in the window in front, for what the outline has no element for, in the
+    /// text at (x, y) when that is given; with no words, the line of text there. None when they
+    /// aren't there. `among` says which, when they are in the text and in a heading.
+    @blocking
+    fn find_words(mut self, words: str, x: f64, y: f64, window: screen.Rect, among: Among): screen.Rect?
+    /// A guide starts, or is over: the mouse is the user's meanwhile, and moving it stops nothing.
+    fn guiding(mut self, on: bool)
+    /// What the user's hand did last.
+    fn hand(mut self): Hand
+}
+
+/// Which of the places that say some words is meant: the first, the first in the text itself, or the
+/// first in a heading, whose letters are larger.
+pub enum Among {
+    Anywhere
+    InText
+    InHeading
+}
+
+/// How long ago the user last clicked and typed, in milliseconds, and where the pointer is.
+pub struct Hand {
+    pub click_ms: f64 = 1e12
+    pub key_ms: f64 = 1e12
+    pub x: f64 = 0
+    pub y: f64 = 0
 }
 
 /// The person the agent works for: what it says to them, and their yes or no.
@@ -301,6 +350,12 @@ pub struct Settings {
     pub change_ms: i64 = 4000
     /// How long to keep looking for an element that isn't on the screen yet.
     pub find_ms: i64 = 2000
+    /// A guide: how long a step waits for the user, how often it looks what they did, how long
+    /// after a click it looks at the screen, and how long the keys rest once they have typed.
+    pub guide_ms: i64 = 180000
+    pub guide_look_ms: i64 = 50
+    pub guide_settle_ms: i64 = 350
+    pub guide_rest_ms: i64 = 1500
     /// A follow-up said within this many milliseconds continues the last command's
     /// conversation, so "the second one" means something.
     pub follow_up_ms: i64 = 120000
@@ -401,10 +456,11 @@ pub const SYSTEM = """
                          then, in the user's words. Never for something to do now
     ask "question"       ask the user something and stop
     ignore               what you heard wasn't said to you: do nothing
-    show e12 "label"     draw a ring around an element on the screen, the label optional
+    show e12 "label"     draw a box around an element on the screen, the label optional
     point e12 "label"    draw an arrow at an element, the label optional
     note e12 "text"      write a short note beside an element (note "text" for the top)
     clear                take away what was drawn
+    draw                 alone: be told how to draw pictures, diagrams, marks and guides
     click 412,300        click a point of the picture you were given, for what the outline
                          doesn't list: x,y in the picture's own pixels, from its top left.
                          double, right, type, scroll, show, point and note take a point too
@@ -540,6 +596,47 @@ pub const SYSTEM = """
       Don't say anything between looks unless the user should hear it.
     - End with done when the command is finished, after a say of a few words if the user
       asked a question or should hear a result. Never explain your actions.
+    """
+
+/// How to draw, told with a command that may want it (`wants_drawing`) and not in `SYSTEM`: there
+/// it made every request a tenth longer.
+const DRAWING = """
+    To draw on the screen, besides show, point and note, you can write:
+    circle, highlight or underline e12 "label"
+                         mark an element its own way; words in quotes do for the element:
+                         underline "March" goes under that word
+    arrow e3 e9 "words"  draw an arrow from one element to another (line: without a head)
+    diagram "Title" "A -> B: words; B -> C"
+                         draw a diagram on a sheet: boxes by name, arrows with a few words on
+                         them. Pilot lays it out. To change the one there, write it whole again
+    sketch "A cat"       draw a picture of something, on a sheet. An <svg viewBox="0 0 400 300">
+                         of it comes in the next lines: plain shapes, one a line, back to front,
+                         each with its colours, 12 to 30 of them, on white. To add to the one
+                         there: sketch more "a hat", and only the new shapes, same viewBox
+    move left            move the diagram or picture: left, right, top, bottom, middle, next
+                         display
+    keep                 leave what is drawn up until the user wants it gone
+    guide e12 "Click X"  show the user one step to do themselves: it points there, says the
+                         words (so no say of them too), and waits until they have done it. Stop
+                         there, without done: you get the new screen, for the next step
+    All of them take a point of the picture too.
+    - Asked where something is or how to do it, circle or point at it and say a few words; when
+      it takes several steps, guide them one step at a time.
+    - Asked to draw how something works, or a diagram, use diagram: the main 3 to 10 boxes, each
+      named in a few words, then say what it shows in a sentence or two. Asked to draw a thing (a
+      cat, a rocket, anything), use sketch, so that anyone would know it at once, its main shape
+      large, then say a few words.
+    - Asked to highlight, circle or mark something, in yellow too, write highlight or circle
+      yourself, with the words as they stand on the screen: highlight "Total: 1,240 euros" for
+      "highlight the total", and all the words of a table's row for a row. It is drawn over the
+      screen and changes no file. Never use the app's own highlighter for it, or its Find: Pilot
+      finds the words. If they aren't on the screen, say so and write done: don't look for them
+      in files.
+    - Asked to underline or bold words in a document they are writing, or to change the document
+      itself: double "March" selects that word, then key cmd+u or key cmd+b. In a page or a PDF,
+      which can't be changed so, underline is yours to draw.
+    - Pilot picks the place of a mark, and the user sees it. Say what you marked, not where it is
+      or how often ("Circled Riverside.", not "in the heading"), unless they named the place.
     """
 
 /// A step's result, as the plan runs.
@@ -789,6 +886,33 @@ pub struct Agent {
     admin_tried: List<String> = []
     /// When Pilot last asked whether the person took over.
     asked_hand_ms: i64 = 0
+    /// Where it draws (`Canvas`): one, or none, and then nothing is drawn.
+    pub canvas: List<Box<any Canvas>> = []
+    /// Whether marks may be on the screen: they go before a step changes what is under them.
+    marked: bool = false
+    /// Whether anything was drawn since Pilot started, by this command, a picture by this
+    /// command; and whether the model was told that it drew nothing.
+    marked_ever: bool = false
+    drew: bool = false
+    /// Whether a mark was put on the screen since the model was last told what happened.
+    drew_now: bool = false
+    sketched: bool = false
+    draw_nudged: bool = false
+    /// Whether the model was told to mark what it went to look for with the app's own tools; and
+    /// the words of a guide's last step, which aren't said twice.
+    mark_nudged: bool = false
+    /// Whether words to be marked weren't found: saying so is the answer then.
+    mark_missed: bool = false
+    last_step: String = ""
+    /// Whether this command guides the user, whose mouse is theirs then; and what they did in
+    /// answer to the last step shown, for the model.
+    guiding: bool = false
+    stepped: String = ""
+    /// The picture being drawn: what it has read of its SVG, how many shapes it has drawn (-1
+    /// before a `sketch`), and how many pictures there have been.
+    pen: sketch.Pen = sketch.Pen {}
+    inked: i64 = -1
+    sketches: i64 = 0
     /// The picture the model was last given: the part of the screen it shows, in points, and
     /// its size in pixels, for a point the model writes in it (`click 412,300`) to be found on
     /// the screen. No size for none yet.
@@ -870,6 +994,7 @@ pub struct Agent {
     @blocking
     pub fn run(mut self, command: str): Outcome {
         const o = self.run_task(command)
+        self.end_guide()
         return self.end_recordings(o)
     }
 
@@ -922,6 +1047,13 @@ pub struct Agent {
         self.last_miss.clear()
         self.began_ms = time.now_ms()
         self.by_eye = false
+        self.drew = false
+        self.drew_now = false
+        self.sketched = false
+        self.draw_nudged = false
+        self.mark_nudged = false
+        self.mark_missed = false
+        self.last_step.clear()
         self.request = heard.copy()
         self.auto_allowed.clear()
         self.check_ms.clear()
@@ -1347,6 +1479,9 @@ pub struct Agent {
             const system = self.history[0].content.copy()
             const with_model = self.with_model(system, quick)
             self.history[0].content = with_model
+            if asks_to_draw(command) {
+                self.brain.roomy()
+            }
             match self.brain.start(self.history, quick) {
                 Ok(_) => {}
                 Err(e) => return Failed("the model didn't answer: {e.message}")
@@ -1444,7 +1579,9 @@ pub struct Agent {
                     cut_saying = (reader.saying() ?? "").replace("\\n", "\n").replace("\\\"", "\"").copy()
                     reader.drop_rest()
                     was_cut = true
-                    if off.len == 0 && ended == None && !finished {
+                    if self.inked > 0 && reader.in_picture() && off.len == 0 && ended == None {
+                        off = "your reply was cut off at its length limit. The picture is drawn up to there, {self.inked} shapes: go on with sketch more \"the rest\", and an <svg> with the same viewBox and only the shapes still missing".copy()
+                    } else if off.len == 0 && ended == None && !finished {
                         off = "your reply was cut off at its length limit, so its last line wasn't done. Write the rest; a long file in one run with its whole heredoc".copy()
                     }
                     []
@@ -1454,6 +1591,11 @@ pub struct Agent {
                 for r in reads {
                     if off.len > 0 || ended != None || finished || again || dropped {
                         break
+                    }
+                    if const tag = stroke_of(r) {
+                        steps_read += 1
+                        self.stroke(tag)
+                        continue
                     }
                     match r {
                         Step(act) => {
@@ -1521,6 +1663,10 @@ pub struct Agent {
                         }
                         Problem(p) => {
                             const what = if p.starts_with("not an action: ") { p["not an action: ".len..p.len].copy() } else { String.new() }
+                            if what.trim() == "draw" && self.canvas.len > 0 {
+                                off = "here is how. {DRAWING.trim()}\n    Now draw it".copy()
+                                continue
+                            }
                             if what.len > 0 && !plan.starts_like_action(what) {
                                 // Words, not an action: kept. A reply of nothing else is the
                                 // answer; before actions, it was the model thinking aloud.
@@ -1576,6 +1722,11 @@ pub struct Agent {
                 }
             }
             self.brain.stop()
+            if self.inked == 0 && off.len == 0 && ended == None && !dropped && !self.plan_only {
+                off = "nothing was drawn: after the sketch line write the picture as an <svg>, one plain shape a line, each with its colours".copy()
+                finished = false
+            }
+            self.inked = -1
             // The model's whole answer goes to the log, so a run can be read back later.
             self.person.note("wrote: {written.trim()}")
             const how = self.brain.how_ended()
@@ -1622,6 +1773,18 @@ pub struct Agent {
             }
             // Only words, cut at the length limit: kept to its last whole line, and the model
             // writes only what comes after, which is joined to it. Not a step that went wrong.
+            // "Here's a cat.", and nothing on the screen.
+            if off.len == 0 && !was_cut && !again && !dropped && !news && (finished || (steps_read == 0 && words_written.len > 0)) && !self.drew && !self.draw_nudged && !self.plan_only && !self.settings.dry && self.canvas.len > 0 && !((self.mark_missed || says_absent(self.said)) && self.said.len > 0 && !claims_mark(self.said)) && (asks_for_mark(command) || (work_done(self.done_steps) == 0 && asks_for_drawing(command))) {
+                self.draw_nudged = true
+                finished = false
+                off = if asks_for_mark(command) { "nothing was marked: write highlight or circle with the words as they stand on the screen, in quotes; if they aren't there, say so, then done".copy() } else { "nothing was drawn: the user asked you to draw it on the screen. Write sketch \"what it is\" and its <svg> for a thing, diagram for how something works, or circle, underline or arrow for something on the screen; if you can't, say why, then done".copy() }
+            }
+            // "“March” is underlined.", after a search for it and nothing else.
+            if off.len == 0 && !was_cut && !again && !dropped && !news && finished && !self.drew && !self.draw_nudged && !self.plan_only && !self.settings.dry && asks_to_format(command) && !self.done_steps.iter().any((x) => may_format(x)) {
+                self.draw_nudged = true
+                finished = false
+                off = "nothing was changed: finding the words doesn't format them. double \"the word\" selects it, then key cmd+u underlines it (cmd+b bold, cmd+i italic); if it can't be done, say so, then done".copy()
+            }
             const words_cut = was_cut && !news && steps_read == 0 && (words_written.len > 0 || cut_saying.len > 0) && !self.plan_only
             if words_cut {
                 // Words, or a say cut before its closing quote.
@@ -1743,14 +1906,19 @@ pub struct Agent {
                     self.person.say(enough)
                     return Finished(enough.copy())
                 }
-                if self.wait_to_look() && self.stopping() {
+                if self.stepped.len > 0 {
+                    // The user took as long as they needed; watching starts over.
+                    self.from_ms = time.now_ms()
+                } else if self.wait_to_look() && self.stopping() {
                     return self.cut_off()
                 }
                 compact_looks(mut self.history)
             }
+            const stepped = self.stepped.copy()
+            self.stepped.clear()
             // Asked again: what went wrong, or that the plan ended without `done`, and what
             // changed on the screen since the model last saw it.
-            const after = match if again { self.glance() } else { self.look() } {
+            const after = match if again && stepped.len == 0 { self.glance() } else { self.look() } {
                 Ok(a) => a
                 Err(e) => return Failed("I can't see the screen: {e.message}")
             }
@@ -1782,6 +1950,8 @@ pub struct Agent {
                 told.push("That didn't go as planned: {off}\n")
             } else if check.len > 0 {
                 told.push("Not finished yet: {check}\n")
+            } else if stepped.len > 0 {
+                told.push("{stepped} The screen now.\n")
             } else if again {
                 told.push("The screen now.\n")
             } else if unread && self.owed.len > 0 {
@@ -1798,26 +1968,31 @@ pub struct Agent {
             if d.is_big {
                 told.push("The screen is now:\n{after.outline(self.settings.max_elements)}")
             } else if d.changes == 0 {
-                // After a look the picture says what changed, where the outline can't.
-                if !again {
+                // After a look the picture says what changed, where the outline can't. A mark is
+                // drawn over the screen, in neither: told only that nothing changed, the model drew
+                // the same underline nine times over and gave up.
+                if self.drew_now && off.len == 0 {
+                    told.push("Your marks are drawn on the screen: they show in neither the outline nor the picture. If they are what the user asked for, write done.\n")
+                } else if !again || stepped.len > 0 {
                     told.push("The screen did not change.\n")
                 }
             } else {
                 told.push("Changes on the screen, with the new numbers:\n{d.text}")
             }
-            const (shot, shot_words) = self.picture_for(after, "", false, always: again)
+            self.drew_now = false
+            const (shot, shot_words) = self.picture_for(after, "", false, always: again && stepped.len == 0)
             if shot_words.len > 0 {
                 told.push("({shot_words})\n")
-            } else if again {
+            } else if again && stepped.len == 0 {
                 told.push("(No picture: Pilot may not record the screen, or the model's pictures are off. Go by the outline, or say you can't watch the screen.)\n")
             }
             // The command again, at every round: with only the screen in the later ones, the one
             // before it in the conversation took over (asked for a date in Slack, the model searched
             // for a while, then went to the web for the command before and answered that).
             told.push(if self.taken.len > 0 { steer.now_asked(command, self.taken) } else { now_asked(command) })
-            told.push(if again { "Write the actions for what you see, then look again, or done when it is over." } else { "Write the actions that are left, or done." })
+            told.push(if stepped.len > 0 { "Write the next step as guide, or this one again in other words if it isn't done yet. When it all is, say so in a few words, then done." } else if again { "Write the actions for what you see, then look again, or done when it is over." } else { "Write the actions that are left, or done." })
             // Looks come several a second: only the tries are noted for the window.
-            if !again {
+            if !again || stepped.len > 0 {
                 self.person.note("asking the model again ({self.rounds - self.looks}){if shot.len > 0 { ", with a picture" } else { "" }}")
             }
             if shot.len > 0 {
@@ -1982,12 +2157,67 @@ pub struct Agent {
         return (url, words)
     }
 
+    /// Whether anything in the window moves: what changes in it in half a second, where that is in
+    /// the picture the model has. "Is the video playing?" was answered from one picture, or from a
+    /// search for a way to find out.
+    @blocking
+    fn moving(mut self, s: Screen): String {
+        const win = window_area(s) ?? return String.new()
+        stream.mark()
+        time.sleep_blocking(500)
+        const all = stream.changed() ?? return if !stream.recent() { String.new() } else { "Two pictures of the window, half a second apart, are the same: nothing in it moves.\n".copy() }
+        const part = all.within(win)
+        // A sliver at the window's edge (a strip two pixels high along its top, with the video
+        // paused) is no part of what is in it.
+        if part.empty() || part.w < 8 || part.h < 8 {
+            return "Two pictures of the window, half a second apart, are the same: nothing in it moves.\n"
+        }
+        const where_to = if self.pic_w > 0 && self.pic.w > 0 {
+            const k = self.pic_w as f64 / self.pic.w
+            ", from {((part.x - self.pic.x) * k) as i64},{((part.y - self.pic.y) * k) as i64} to {((part.x + part.w - self.pic.x) * k) as i64},{((part.y + part.h - self.pic.y) * k) as i64} in the picture"
+        } else {
+            String.new()
+        }
+        return "Two pictures of the window, half a second apart, differ{where_to}: what is there moves.\n"
+    }
+
     /// What the model is told with the command besides the screen: the elements it names, what
     /// the Mac has besides this window (so that "open Brave", "my browser" and "that file" can
     /// be read as meant), and `note`, how it was heard.
     @blocking
     fn extra_for(mut self, s: Screen, command: str, note: str): String {
         var extra = s.named_lines(command)
+        if self.canvas.len > 0 {
+            const drawn = self.canvas[0].drawn()
+            if drawn.len > 0 && about_seeing(command) && !speaks_of_drawn(command) {
+                extra.push("What you drew over the screen is no part of it: don't speak of it.\n")
+            } else if drawn.len > 0 {
+                extra.push("Drawn over the screen by you, now (no part of the screen: leave it out when asked what is there):\n{drawn}\n")
+                if wants_rest(command) && drawn.contains("drawn as:\n<") {
+                    // "Draw the rest", after a stop: the model began the whole picture again.
+                    extra.push("They want that picture finished: write sketch more \"the rest\" and an <svg> with the same viewBox and only the shapes still missing, and leave what is there as it is.\n")
+                }
+            }
+        }
+        if asks_if_moving(command) && self.settings.see_screen && stream.running() {
+            extra.push(self.moving(s))
+        }
+        if self.canvas.len > 0 && (wants_drawing(command) || self.canvas[0].drawn().len > 0) && !self.history.iter().any((m) => m.content.contains(DRAWING.trim())) {
+            extra.push("{DRAWING.trim()}\n")
+        }
+        if self.canvas.len > 0 && (asks_for_mark(command) || names_mark(command)) {
+            const lines = s.lines_with(without_marks(command))
+            if lines.len > 0 {
+                extra.push("Lines with words of the command, in the long texts on the screen:\n")
+                for l in lines {
+                    extra.push("e{l.0 + 1}: {l.1}\n")
+                }
+            }
+        }
+        if const thing = drawn_at_will(command, time.now_ms() / 3600000 + self.sketches * 7) {
+            // Left to itself a model draws the same thing every time.
+            extra.push("They leave it to you what to draw. This time: {thing}.\n")
+        }
         // The installed apps the command names, so that a short or lower-case name ("can you
         // open signal?") isn't taken for an app that isn't on the Mac: the model missed Signal
         // in the list of a hundred in the system message and said it wasn't installed.
@@ -2505,7 +2735,7 @@ pub struct Agent {
         const before = self.asked_hand_ms
         self.asked_hand_ms = time.now_ms()
         if const why = self.person.took_over() {
-            if why == native.MOUSE_MOVED && (self.sure || self.moving_on(before)) {
+            if why == native.MOUSE_MOVED && (self.sure || self.guiding || self.moving_on(before)) {
                 return false
             }
             self.taken_over = why.copy()
@@ -2811,7 +3041,11 @@ pub struct Agent {
         }
     }
 
+    @blocking
     fn cut_off(mut self): Outcome {
+        if self.canvas.len > 0 {
+            self.canvas[0].halt()
+        }
         if self.taken_over.len > 0 {
             self.heard_note = if self.taken_over == TOLD_STOP { "You were stopped there: the user told you to stop.".copy() } else { "You were stopped there: the user took over the Mac ({self.taken_over})." }
             self.taken_over.clear()
@@ -2864,7 +3098,22 @@ pub struct Agent {
     fn quick_for(mut self, said: str): Act? {
         // "Okay, stop, that's enough": Pilot has stopped talking already (`is_stop`).
         if is_stop(said) {
+            // The model is done long before the pen may be.
+            if self.canvas.len > 0 {
+                self.canvas[0].halt()
+            }
             return Some(Say("Okay."))
+        }
+        if self.canvas.len > 0 {
+            const up = self.canvas[0].drawn()
+            if const act = quick_drawing(said, up) {
+                return act
+            }
+            // Asked to take away what has gone by itself. Only once Pilot has drawn: before that
+            // it is another app's drawing that is meant.
+            if up.len == 0 && self.marked_ever && quick_drawing(said, "the diagram or the picture ") == Some(Clear) {
+                return Some(Say("There's nothing drawn on the screen now."))
+            }
         }
         const act = quick(said) ?? return None
         match act {
@@ -2943,7 +3192,33 @@ pub struct Agent {
                 Ok(_) => {}
             }
         }
+        if plan.draws(act) {
+            return self.draw(self.as_meant(act))
+        }
+        // Asked to highlight the total, the model searched for it with the app's Find, or used the
+        // app's own highlighter, which changes the file: it is told what there is, once, and never
+        // gets to that highlighter.
+        if self.canvas.len > 0 && !self.settings.dry && !self.drew && asks_for_mark(self.request) {
+            const theirs = is_highlighter(act, self.planned)
+            if theirs || looks_in_files(act, self.request) || (!self.mark_nudged && goes_looking(act, self.request)) {
+                self.mark_nudged = true
+                return Off("not done: {if theirs { "the app's own highlighter changes the file" } else { "no Find or click is needed" }}. Write highlight or circle with the words as they stand on the screen, in quotes, and Pilot finds and marks them; scroll first if they are out of view. If they aren't in what is open, say so, then done")
+            }
+        }
+        // It wants to see: nobody asked for a picture of the screen in a file.
+        const a_shot = match act { Screenshot(_) => true, _ => false }
+        if a_shot && !asks_for_shot(self.request) && self.settings.see_screen && !self.settings.dry && stream.running() {
+            return self.step(Look(0))
+        }
+        // What is about to change isn't what the marks were put on.
+        if self.marked && changes_screen(act) {
+            self.marked = false
+            if self.canvas.len > 0 {
+                self.canvas[0].clear_marks()
+            }
+        }
         match act {
+            Guide(target, text) => return self.guide(act, target, text)
             Run(c) => return self.run_command(c)
             Tool(name, args) => return self.tool_call(name, args)
             Search(q) => return self.web_search(q)
@@ -3128,9 +3403,22 @@ pub struct Agent {
                 _ => {}
             }
         }
-        const node = match self.resolve(target) {
-            Ok(n) => n
+        var node = match self.resolve(target) {
+            Ok(n) => n.copy()
             Err(why) => return Off(why)
+        }
+        // A word of a longer text is double-clicked itself, which selects it; the middle of the
+        // text is anywhere in it.
+        const doubled = match act { DoubleClick(t) => !plan.is_id(t) && !plan.is_point(t) && !t.starts_with("@"), _ => false }
+        if doubled {
+            const text = self.text_meant(target)
+            if const n = if text != None { text } else { node.copy() } {
+                if says_more(n, target) && self.can_find() {
+                    const f = shared_rect(n.frame, window_rect(self.seen))
+                    const r = self.words_at(target, f.x + f.w / 2, f.y + f.h / 2) ?? return Off("“{target}” wasn't found in the text on the screen: scroll to it if it is further down")
+                    node = Some(Node { role: "text", title: target.copy(), frame: r })
+                }
+            }
         }
         // For a window that shows each step as it is done, in plain words.
         self.person.note("step: {words(act, node)}")
@@ -3141,27 +3429,6 @@ pub struct Agent {
             if !self.ask_first("I'm about to {why}. Should I?", why, "app\t{s.app}\t{guard.kind(why)}", "", carried(act, node)) {
                 return self.wont(plan.write(act))
             }
-        }
-        if plan.draws(act) {
-            // Drawing changes nothing under it, so the screen needs no new look; and when the
-            // overlay can't draw, the command goes on without it.
-            match self.desktop.act(act, node) {
-                Ok(_) => {}
-                Err(e) => self.person.note("couldn't draw: {e.message}")
-            }
-            // A caption comes with every look: the last one is what the command leaves.
-            match act {
-                Caption(_) => {
-                    if self.did.len > 0 && self.did[self.did.len - 1].starts_with("Caption ") {
-                        _ = self.did.pop()
-                        _ = self.done_steps.pop()
-                    }
-                }
-                _ => {}
-            }
-            self.done_steps.push(saved(act, node))
-            self.did.push(words(act, node))
-            return Went
         }
         match self.desktop.act(act, node) {
             Ok(_) => {}
@@ -3181,6 +3448,453 @@ pub struct Agent {
         self.done_steps.push(saved(act, node))
         self.did.push(words(act, node))
         return Went
+    }
+
+    /// A drawing as the command means it: the shape it names where the model wrote only `draw`,
+    /// and a new picture where the model adds one to the picture there and nobody asked it to.
+    fn as_meant(self, act: Act): Act {
+        return match act {
+            Draw(shape, t, l) => if shape.len > 0 { act.copy() } else {
+                match shape_asked(self.request) {
+                    "box" => Show(t.copy(), l.copy())
+                    "arrow" => Point(t.copy(), l.copy())
+                    s => Draw(s.copy(), t.copy(), l.copy())
+                }
+            }
+            Sketch(title, more) => if more && !self.sketched && draws_anew(self.request) { Sketch(title.copy(), false) } else { act.copy() }
+            _ => act.copy()
+        }
+    }
+
+    /// Where a mark goes, and with which words: on the words it is about where they are in a text
+    /// that says much more ("a line under the word March" is no box round the whole document).
+    @blocking
+    fn on_words(mut self, act: Act, own n: Node): Result<(Act, Node), String> {
+        const (label, target) = match act {
+            Show(t, l) => (l.copy(), t.copy())
+            Draw(_, t, l) => (l.copy(), t.copy())
+            Point(t, l) => (l.copy(), t.copy())
+            _ => return Ok((act.copy(), n))
+        }
+        var word = String.new()
+        if holds(n, label) {
+            word = label.copy()
+        } else if const w = word_asked(self.request) {
+            if w.to_lower() != target.to_lower() && (holds(n, w) || has_words(n, w)) {
+                word = w
+            }
+        }
+        if word.len == 0 {
+            return Ok((act.copy(), n))
+        }
+        const whole = if const t = self.text_meant(word) { t.frame.copy() } else { n.frame.copy() }
+        const f = shared_rect(whole, window_rect(self.seen))
+        const near = if f.is_empty() { whole } else { f }
+        const r = if const at = self.words_at(word, near.x + near.w / 2, near.y + near.h / 2) { at } else {
+            // A ring round a whole page isn't one round the word.
+            if self.can_find() && near.h > 80 {
+                return Err("“{word}” wasn't found in what is on the screen: scroll to it if it is further down")
+            }
+            return Ok((act.copy(), n))
+        }
+        // The label only said which words: they stand there already.
+        const left = if label == word { String.new() } else { label }
+        const meant = match act {
+            Show(_, _) => Act.Show(word.copy(), left)
+            Point(_, _) => Act.Point(word.copy(), left)
+            Draw(shape, _, _) => Act.Draw(shape.copy(), word.copy(), left)
+            _ => act.copy()
+        }
+        return Ok((meant, Node { role: "text", title: word, frame: r }))
+    }
+
+    /// Draws over the screen. It changes nothing under it, so the screen needs no new look; and
+    /// when it can't be drawn, the command goes on without it.
+    @blocking
+    fn draw(mut self, own act: Act): Ran {
+        var on: Node? = None
+        var to: Node? = None
+        match act {
+            Diagram(title, text) => {
+                // Read here first, so that the model is told what is wrong with it.
+                if const e = drawing.parse(title, text).err() {
+                    return Off("the diagram wasn't drawn: {e.message}")
+                }
+                if self.canvas.len == 0 && !self.settings.dry {
+                    return Off(NO_CANVAS.copy())
+                }
+                // Nothing of the app in front, whose skill it became: asked again, the same
+                // diagram came back without a word.
+                self.by_eye = true
+            }
+            Sketch(_, more) => {
+                if self.canvas.len == 0 && !self.settings.dry {
+                    return Off(NO_CANVAS.copy())
+                }
+                self.pen = sketch.Pen {}
+                self.inked = 0
+                if !more {
+                    self.sketches += 1
+                }
+                self.sketched = true
+                // Another time it is to be another cat: not a step to save and do again.
+                self.by_eye = true
+            }
+            Link(_, a, b, _) => {
+                on = match self.spot(a) {
+                    Ok(n) => n
+                    Err(why) => return Off(why)
+                }
+                to = match self.spot(b) {
+                    Ok(n) => n
+                    Err(why) => return Off(why)
+                }
+            }
+            _ => {
+                on = match self.spot(target_of(act)) {
+                    Ok(n) => n
+                    Err(why) => {
+                        self.mark_missed = true
+                        return Off(why)
+                    }
+                }
+                if const n = on.copy() {
+                    const (meant, there) = match self.on_words(act, n) {
+                        Ok(m) => m
+                        Err(why) => {
+                            self.mark_missed = true
+                            return Off(why)
+                        }
+                    }
+                    act = meant
+                    on = Some(there)
+                }
+            }
+        }
+        // A mark is about what is on the screen now: done again without the model, it would be put
+        // where it was, on another document too, with nobody looking.
+        if on != None {
+            self.by_eye = true
+        }
+        self.drew = true
+        self.drew_now = true
+        self.person.note("step: {words(act, on)}")
+        if self.canvas.len > 0 && !self.settings.dry {
+            if const n = on {
+                // For the log: where it went, should it look wrong.
+                if !n.frame.is_empty() {
+                    self.person.note("mark: {n.frame.x as i64},{n.frame.y as i64} {n.frame.w as i64}x{n.frame.h as i64}")
+                }
+            }
+            match self.canvas[0].draw(act, on, to, window_rect(self.seen)) {
+                Ok(_) => {
+                    self.marked = true
+                    self.marked_ever = true
+                }
+                Err(e) => self.person.note("couldn't draw: {e.message}")
+            }
+        }
+        // A caption comes with every look: the last one is what the command leaves.
+        match act {
+            Caption(_) => {
+                if self.did.len > 0 && self.did[self.did.len - 1].starts_with("Caption ") {
+                    _ = self.did.pop()
+                    _ = self.done_steps.pop()
+                }
+            }
+            _ => {}
+        }
+        self.done_steps.push(saved_mark(act, on, to))
+        self.did.push(words(act, on))
+        return Went
+    }
+
+    /// The next tag of the picture being drawn: on the screen at once.
+    @blocking
+    fn stroke(mut self, tag: str) {
+        if self.inked < 0 {
+            return
+        }
+        if self.pen.take(tag) != None {
+            self.inked += 1
+        }
+        if self.canvas.len > 0 && !self.settings.dry {
+            if const e = self.canvas[0].draw(Stroke(tag.copy()), None, None, screen.Rect {}).err() {
+                // Esc twice, which the pen itself watches for.
+                if e.message == STOPPED_THERE && self.taken_over.len == 0 {
+                    self.taken_over = "you pressed Esc twice".copy()
+                    self.person.note("stopped: {self.taken_over}")
+                }
+            }
+        }
+    }
+
+    /// Where a mark goes: the element a target names, the words where only the picture has them,
+    /// or a point with what is there. A mark a little off is a mark on the wrong thing, so a
+    /// point is taken to the element, or the line of text, it is in.
+    @blocking
+    fn spot(mut self, target: str): Result<Node?, String> {
+        if target.len == 0 {
+            return None
+        }
+        if plan.is_point(target) {
+            const n = match self.at_point(target) {
+                Ok(n) => n.copy() ?? return None
+                Err(why) => return Err(why.copy())
+            }
+            return Some(self.taken_to(n))
+        }
+        if !plan.is_id(target) && !target.starts_with("@") {
+            // Words: on an element of their own, or in one that says much more than them, or in
+            // no element at all.
+            if self.stale {
+                _ = self.look()
+            }
+            var named = self.seen.find_text(target)
+            if named == None || (if const n = named.copy() { n.role == "window" } else { false }) {
+                // A table's row: its words are cells beside each other, or lines of one long text.
+                if const row = row_of(self.seen, target) {
+                    return Some(row)
+                }
+                const all = screen.fold(target)
+                for m in self.seen.nodes {
+                    if m.role != "window" && all.contains(" ") && m.value.len > all.len && screen.fold(m.value).contains(all) {
+                        named = Some(m.copy())
+                        break
+                    }
+                }
+            }
+            // Not the one with the words in a longer name, but one that has them as words.
+            if const n = named {
+                if n.role != "window" && !stands_alone(n, target) {
+                    for m in self.seen.nodes {
+                        if m.role != "window" && stands_alone(m, target) {
+                            named = Some(m.copy())
+                            break
+                        }
+                    }
+                }
+            }
+            if const n = self.text_meant(target) {
+                named = Some(n)
+            }
+            // "Circle the word Riverside" isn't the whole heading it is in.
+            const only = if const n = named { has_words(n, target) && self.word_meant(target) } else { false }
+            const close = !only && if const n = named { n.role != "window" && (n.title.to_lower() == target.to_lower() || (!says_more(n, target) && stands_alone(n, target))) } else { false }
+            if !close {
+                var x = -1.0
+                var y = -1.0
+                var large = false
+                if const n = named {
+                    const in_view = shared_rect(n.frame, window_rect(self.seen))
+                    if n.role != "window" && !in_view.is_empty() {
+                        x = in_view.x + in_view.w / 2
+                        y = in_view.y + in_view.h / 2
+                        large = in_view.h > 80
+                    }
+                }
+                if const r = self.words_at(target, x, y) {
+                    return Some(Node { role: "text", title: target.copy(), frame: r })
+                }
+                if large && self.can_find() {
+                    return Err("“{target}” wasn't found in what is on the screen: scroll to it if it is further down")
+                }
+            }
+        }
+        const n = match self.resolve(target) {
+            Ok(n) => n.copy() ?? return None
+            Err(why) => return Err(if asks_for_mark(self.request) || names_mark(self.request) { "{why}. If it isn't in what is open, say so, then done: don't look for it in files" } else { why.copy() })
+        }
+        // Scrolled out of view, a mark would be on something else.
+        const w = window_rect(self.seen)
+        if n.role == "window" || w.is_empty() {
+            return Some(n)
+        }
+        // Mostly out of view, it would be a sliver at the window's edge that shows nothing of it.
+        const seen = shared_rect(n.frame, w)
+        if !shows_enough(seen, n.frame) {
+            return Err("{target} is out of view: scroll to it first, then draw on it")
+        }
+        var out = n.copy()
+        out.frame = seen
+        return Some(out)
+    }
+
+    /// The text that has the word the command means ("the word Riverside"), when that isn't one in a
+    /// heading: the outline's shortest name with it is the heading's.
+    fn text_meant(self, target: str): Node? {
+        return match among(self.request, target) {
+            InText => in_text(self.seen, target)
+            _ => None
+        }
+    }
+
+    /// Whether the command means these words alone, not all of the line they are in: it calls them a
+    /// word, or writes them as a name.
+    fn word_meant(self, target: str): bool {
+        if const w = word_asked(self.request) {
+            return w.to_lower() == target.to_lower()
+        }
+        const first = if target.len > 0 { target[0] } else { 0 }
+        return first >= 65 && first <= 90 && self.request.contains(target)
+    }
+
+    /// A point, taken to what it is in: a small enough element, else the line of text there,
+    /// else a little room round the point itself.
+    @blocking
+    fn taken_to(mut self, n: Node): Node {
+        var out = n.copy()
+        const x = n.frame.x
+        const y = n.frame.y
+        const w = window_rect(self.seen)
+        if const under = self.seen.at(x, y) {
+            const f = shared_rect(under.frame, w)
+            if !under.role.contains("area") && !WIDE_ROLES.contains(under.role.copy()) && f.w * f.h < w.w * w.h * 0.25 {
+                out.frame = f
+                return out
+            }
+        }
+        if const r = self.words_at("", x, y) {
+            out.frame = r
+            return out
+        }
+        out.frame = screen.Rect { x: x - 18, y: y - 18, w: 36, h: 36 }
+        return out
+    }
+
+    /// Whether words can be looked for beyond the outline.
+    fn can_find(self): bool {
+        return self.canvas.len > 0 && !self.settings.dry && self.settings.see_screen
+    }
+
+    @blocking
+    fn words_at(mut self, text: str, x: f64, y: f64): screen.Rect? {
+        if !self.can_find() {
+            return None
+        }
+        return self.canvas[0].find_words(text, x, y, window_rect(self.seen), among(self.request, text))
+    }
+
+    /// Shows the user one step, says it, and waits for them to do it: the model is asked again
+    /// with the screen as it is then, so that the next step is placed on what is really there.
+    @blocking
+    fn guide(mut self, act: Act, target: str, text: str): Ran {
+        if self.canvas.len == 0 || self.settings.dry {
+            return Off("you can't show steps from here: tell the user how to do it with say, then done")
+        }
+        const on = match self.spot(target) {
+            Ok(n) => n.copy()
+            Err(why) => return Off(why)
+        }
+        if !self.guiding {
+            self.guiding = true
+            self.canvas[0].guiding(true)
+        }
+        self.canvas[0].clear_marks()
+        // Its words are said, and stand beside the mark: they aren't a line of the work as well.
+        self.person.note("step: {if const n = on { "Show you {if n.title.len > 0 { "“{n.title}”" } else { "the {n.role}" }}" } else { "Show you what to do" }}")
+        match self.canvas[0].draw(act, on, None, window_rect(self.seen)) {
+            Ok(_) => self.marked = true
+            // The words say it by themselves.
+            Err(e) => self.person.note("couldn't draw: {e.message}")
+        }
+        // The same step again, not done yet: shown, and not said a second time.
+        if bare(text) != self.last_step {
+            self.last_step = bare(text)
+            self.person.say(text)
+            self.said_all = if self.said_all.len > 0 { "{self.said_all}\n{text}" } else { text.copy() }
+            self.note_said(text.copy())
+        }
+        self.did.push(words(act, on))
+        // Shown to the user, not done by Pilot: not a step to save and do again.
+        self.by_eye = true
+        const before = self.seen.copy()
+        var from = time.now_ms()
+        const began = from
+        var typed = false
+        // A click elsewhere may open something that takes a moment to show.
+        var once_more: i64 = 0
+        if thin(before) && stream.running() {
+            stream.mark()
+        }
+        while time.now_ms() - began < self.settings.guide_ms {
+            if self.held() {
+                self.canvas[0].clear_marks()
+                return if self.stopping() { End(self.cut_off()) } else { Told }
+            }
+            const h = self.canvas[0].hand()
+            const since = (time.now_ms() - from) as f64
+            if h.click_ms < since {
+                from = time.now_ms()
+                const there = if const n = on { near(n.frame, h.x, h.y, 14) } else { false }
+                // A moment for what the click does.
+                self.pause(self.settings.guide_settle_ms)
+                if there {
+                    return self.did_step("The user clicked there.")
+                }
+                if self.moved_on(before) {
+                    return self.did_step("The user clicked something else, and the screen changed.")
+                }
+                once_more = time.now_ms() + self.settings.guide_settle_ms * 4
+            } else if once_more > 0 && time.now_ms() > once_more {
+                once_more = 0
+                if self.moved_on(before) {
+                    return self.did_step("The user clicked something else, and the screen changed.")
+                }
+            } else if h.key_ms < since {
+                typed = true
+            }
+            // Typing is over once the keys have rested.
+            if typed && h.key_ms > self.settings.guide_rest_ms as f64 {
+                typed = false
+                from = time.now_ms()
+                if self.moved_on(before) {
+                    return self.did_step("The user typed something.")
+                }
+            }
+            time.sleep_blocking(self.settings.guide_look_ms)
+        }
+        self.canvas[0].clear_marks()
+        const enough = "I'll stop here. Say “go on” when you want the next step."
+        self.person.say(enough)
+        return End(Finished(enough.copy()))
+    }
+
+    /// A step the user did: the model is asked for the next one.
+    @blocking
+    fn did_step(mut self, what: str): Ran {
+        self.canvas[0].clear_marks()
+        self.marked = false
+        self.stepped = what.copy()
+        self.stale = true
+        self.moved = true
+        self.after = 1
+        return Again
+    }
+
+    /// Whether the screen isn't as it was when a step was shown.
+    @blocking
+    fn moved_on(mut self, before: Screen): bool {
+        if thin(self.seen) && stream.running() {
+            return stream.changed() != None
+        }
+        const now = self.read_screen().ok() ?? return true
+        return !same_words(now, before)
+    }
+
+    /// The command is over, and so is a guide it was.
+    @blocking
+    fn end_guide(mut self) {
+        if !self.guiding {
+            return
+        }
+        self.guiding = false
+        if self.canvas.len > 0 {
+            self.canvas[0].guiding(false)
+            self.canvas[0].clear_marks()
+        }
+        // The hand that did the last step is still moving on.
+        self.hand_answered()
     }
 
     /// Waits, for `ms` or until the person stops Pilot or sends it something.
@@ -4003,7 +4717,7 @@ fn place_words(path: str): String? {
 /// than talk, wait or check.
 fn does_something(act: Act): bool {
     return match act {
-        Say(_) | Done | Wait(_) | Expect(_) | Look(_) | Ask(_) | Confirm(_) | Remember(_) | Recall(_) | Ignore | Caption(_) | Show(_, _) | Point(_, _) | Note(_, _) | Clear => false
+        Say(_) | Done | Wait(_) | Expect(_) | Look(_) | Ask(_) | Confirm(_) | Remember(_) | Recall(_) | Ignore | Caption(_) | Show(_, _) | Point(_, _) | Note(_, _) | Draw(_, _, _) | Link(_, _, _, _) | Diagram(_, _) | Sketch(_, _) | Stroke(_) | Move(_) | Keep | Guide(_, _) | Clear => false
         _ => true
     }
 }
@@ -4034,6 +4748,8 @@ fn target_of(act: Act): String {
         Show(t, _) => t.copy()
         Point(t, _) => t.copy()
         Note(t, _) => t.copy()
+        Draw(_, t, _) => t.copy()
+        Guide(t, _) => t.copy()
         _ => String.new()
     }
 }
@@ -4049,9 +4765,26 @@ fn saved(act: Act, node: Node?): String {
         Scroll(_, down, n) => plan.write(Scroll(path, down, n))
         Show(_, l) => plan.write(Show(path, l.copy()))
         Point(_, l) => plan.write(Point(path, l.copy()))
+        Draw(shape, _, l) => plan.write(Draw(shape.copy(), path, l.copy()))
         Note(t, text) => plan.write(Note(if t.len == 0 { String.new() } else { path }, text.copy()))
         _ => plan.write(act)
     }
+}
+
+/// A mark as it is saved, to be drawn again: on the elements by their paths, as their numbers are
+/// others by then, and on words found in a picture by the words.
+fn saved_mark(act: Act, on: Node?, to: Node?): String {
+    match act {
+        Link(shape, a, b, l) => return plan.write(Link(shape.copy(), path_or(a, on), path_or(b, to), l.copy()))
+        _ => {}
+    }
+    const n = on ?? return plan.write(act)
+    return if n.path.len > 0 { saved(act, n.copy()) } else { plan.write(act) }
+}
+
+fn path_or(target: str, node: Node?): String {
+    const n = node ?? return target.copy()
+    return if n.path.len > 0 { "@{n.path}" } else { target.copy() }
 }
 
 /// How long a conversation sent to the model may grow, in characters (about 4 to a token),
@@ -4454,6 +5187,205 @@ fn touches_screen(act: Act): bool {
         Click(_) | DoubleClick(_) | RightClick(_) | Type(_, _) | Key(_) | Run(_) | Drag(_, _) | Hold(_, _) => true
         _ => false
     }
+}
+
+/// Whether a step changes what is on the screen, and so what marks on it were about.
+fn changes_screen(act: Act): bool {
+    return match act {
+        Click(_) | DoubleClick(_) | RightClick(_) | Type(_, _) | Key(_) | Drag(_, _) | Hold(_, _) | Open(_) | Url(_) | File(_) | Window(_) => true
+        _ => is_scroll(act)
+    }
+}
+
+/// Roles that hold much of a window: a point in one says nothing of what it is on.
+const WIDE_ROLES = ["window", "web page", "group", "split group", "table", "list", "outline", "canvas", "image", "text area"]
+
+/// The window read, or nothing when the look has none.
+fn window_rect(s: Screen): screen.Rect {
+    const a = window_area(s) ?? return screen.Rect {}
+    return screen.Rect { x: a.x, y: a.y, w: a.w, h: a.h }
+}
+
+/// The part two rectangles share; empty when they don't meet.
+fn shared_rect(a: screen.Rect, b: screen.Rect): screen.Rect {
+    const c = stream.Area { x: a.x, y: a.y, w: a.w, h: a.h }.within(stream.Area { x: b.x, y: b.y, w: b.w, h: b.h })
+    return screen.Rect { x: c.x, y: c.y, w: c.w, h: c.h }
+}
+
+/// Whether (x, y) is in `r`, or within `by` points of it.
+fn near(r: screen.Rect, x: f64, y: f64, by: f64): bool {
+    return x >= r.x - by && y >= r.y - by && x <= r.x + r.w + by && y <= r.y + r.h + by
+}
+
+/// Whether two looks at the screen say the same, element for element: a box ticked is a change,
+/// which `Screen.signature` doesn't tell.
+fn same_words(a: Screen, b: Screen): bool {
+    if a.app != b.app || a.window != b.window || a.nodes.len != b.nodes.len {
+        return false
+    }
+    for i in 0..a.nodes.len {
+        if a.nodes[i].title != b.nodes[i].title || a.nodes[i].value != b.nodes[i].value {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether what is in view of something is enough of it to be marked: half of it, or a large part
+/// where it is longer than its window (a document's text, a table).
+fn shows_enough(seen: screen.Rect, whole: screen.Rect): bool {
+    if seen.is_empty() {
+        return false
+    }
+    const wide = seen.w >= whole.w / 2 || seen.w >= 120
+    const high = seen.h >= whole.h / 2 || seen.h >= 120
+    return wide && high
+}
+
+/// Whether an element is a text that has these words among others: not a button or a row, which is
+/// one thing whatever its name says.
+fn has_words(n: Node, words: str): bool {
+    const text = if n.value.len > n.title.len { n.value.trim() } else { n.title.trim() }
+    return ["text", "heading", "text area", "paragraph", "cell"].contains(n.role.copy()) && text.len > words.trim().len + 1 && stands_alone(n, words)
+}
+
+/// The cells beside each other that say the words of `target` between them, as one place: a
+/// table's row. None when no line of the window has them all.
+pub fn row_of(s: Screen, target: str): Node? {
+    const want = screen.fold(target).split(" ").to_list()
+    if want.len < 2 {
+        return None
+    }
+    const w = window_rect(s)
+    var cells: List<(Node, List<String>)> = []
+    for n in s.nodes {
+        const text = screen.fold(if n.title.len > 0 { n.title } else { n.value })
+        const f = shared_rect(n.frame, w)
+        if n.role == "window" || text.len == 0 || text.len > 80 || f.is_empty() || f.h > 120 {
+            continue
+        }
+        var parts: List<String> = []
+        for p in text.split(" ") {
+            parts.push(p.copy())
+        }
+        if parts.iter().all((p) => want.contains(p)) {
+            cells.push((n.copy(), parts))
+        }
+    }
+    for c in cells {
+        const middle = c.0.frame.y + c.0.frame.h / 2
+        var all = c.0.frame.copy()
+        var said: List<String> = []
+        for d in cells {
+            const f = d.0.frame
+            if f.y <= middle && f.y + f.h >= middle {
+                const right = if all.x + all.w > f.x + f.w { all.x + all.w } else { f.x + f.w }
+                const bottom = if all.y + all.h > f.y + f.h { all.y + all.h } else { f.y + f.h }
+                all.x = if f.x < all.x { f.x } else { all.x }
+                all.y = if f.y < all.y { f.y } else { all.y }
+                all.w = right - all.x
+                all.h = bottom - all.y
+                for p in d.1 {
+                    said.push(p.copy())
+                }
+            }
+        }
+        if want.iter().all((p) => said.contains(p.copy())) {
+            return Some(Node { role: "row", title: target.copy(), frame: all })
+        }
+    }
+    return None
+}
+
+/// Whether an element holds `text` among much more than it: a mark on it would be on the page.
+fn holds(n: Node, text: str): bool {
+    const want = text.trim().to_lower()
+    return want.len > 1 && says_more(n, want) && (n.value.to_lower().contains(want) || n.title.to_lower().contains(want))
+}
+
+/// The word a command asks to have marked ("the word March", in quotes), when it names one.
+fn word_asked(command: str): String? {
+    for (open, close) in [("“", "”"), ("\"", "\"")] {
+        if const a = command.find(open) {
+            const rest = command[a + open.len..command.len]
+            if const b = rest.find(close) {
+                if b > 0 {
+                    return Some(rest[0..b].trim().copy())
+                }
+            }
+        }
+    }
+    const low = command.to_lower()
+    if low.len != command.len {
+        return None
+    }
+    const at = low.find("the word ") ?? return None
+    var word = String.new()
+    for c in command[at + "the word ".len..command.len].trim().split(" ") {
+        word = c.trim().copy()
+        break
+    }
+    while word.len > 0 && [".", ",", "?", "!", ":"].contains(word[word.len - 1..word.len].copy()) {
+        word = word[0..word.len - 1].copy()
+    }
+    return if word.len > 0 { Some(word) } else { None }
+}
+
+/// Which place of `text` a command means. "The word Riverside" is one in the text, where someone
+/// reading would look for it, before one in a heading; unless the command names the heading.
+fn among(command: str, text: str): Among {
+    const w = word_asked(command) ?? return Among.Anywhere
+    if w.to_lower() != text.trim().to_lower() {
+        return Among.Anywhere
+    }
+    const heading = bare(command).split(" ").any((p) => ["heading", "headings", "title", "headline", "header"].contains(p))
+    return if heading { Among.InHeading } else { Among.InText }
+}
+
+/// The first text of the window that has `text` as a word of its sentences: not a heading, a button
+/// or a name, which have no sentences.
+pub fn in_text(s: Screen, text: str): Node? {
+    const w = window_rect(s)
+    for n in s.nodes {
+        if n.role == "heading" || !has_words(n, text) {
+            continue
+        }
+        const said = if n.value.len > n.title.len { n.value.trim() } else { n.title.trim() }
+        if (said.len > 80 || said.ends_with(".") || said.contains(". ")) && shows_enough(shared_rect(n.frame, w), n.frame) {
+            return Some(n.copy())
+        }
+    }
+    return None
+}
+
+/// Whether `text` is in what `n` says as words of their own, not a part of a longer name:
+/// "circle the word harbour" isn't the document named harbour-report.rtf in the title bar.
+fn stands_alone(n: Node, text: str): bool {
+    const w = text.to_lower()
+    for t in [n.title.to_lower(), n.value.to_lower()] {
+        var from = 0
+        while const at = t[from..t.len].find(w) {
+            const start = from + at
+            const end = start + w.len
+            if (start == 0 || !in_name(t[start - 1])) && (end >= t.len || !in_name(t[end]) || (t[end] == 46 && (end + 1 >= t.len || !in_name(t[end + 1])))) {
+                return true
+            }
+            from = end
+        }
+    }
+    return false
+}
+
+/// A letter, a digit, or what joins the parts of a file's name.
+fn in_name(b: u8): bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+}
+
+/// Whether an element says a good deal more than `text`, so that a mark round all of it isn't
+/// one round those words: a paragraph, a document.
+fn says_more(n: Node, text: str): bool {
+    const long = if n.title.len > n.value.len { n.title.len } else { n.value.len }
+    return long > text.len * 3 + 20
 }
 
 /// How a task told to stop in words was stopped (`taken_over`).
@@ -5029,14 +5961,297 @@ pub fn thin(s: Screen): bool {
 /// Words of a command about what is seen on the screen.
 const SEEING = ["see", "look", "looks", "screen", "picture", "image", "photo", "chart", "graph", "diagram", "drawing", "colour", "color", "video", "board", "watch", "watching", "caption", "captions", "camera", "game", "signing", "timeline", "clip", "canvas"]
 
-/// Whether a command is about what is seen: "what's on my screen", "describe this picture".
-pub fn about_seeing(command: str): bool {
+/// What a command that asks for a drawing calls it.
+const DRAWN = ["diagram", "drawing", "chart", "graph", "picture", "board", "screen"]
+
+fn asks_to_draw(command: str): bool {
     for w in bare(command).split(" ") {
-        if SEEING.contains(w.copy()) {
+        if w == "draw" || w == "sketch" {
             return true
         }
     }
     return false
+}
+
+/// The mark a command names, else a line under what it is about.
+fn shape_asked(command: str): String {
+    for w in bare(command).split(" ") {
+        if w == "box" || w == "arrow" || w == "highlight" || w == "circle" {
+            return w.copy()
+        }
+        if w == "round" || w == "around" {
+            return "circle".copy()
+        }
+    }
+    return "underline".copy()
+}
+
+/// Whether a command is an order to draw: "draw a cat", "can you sketch a rocket", and not a
+/// question with the word in it.
+fn asks_for_drawing(command: str): bool {
+    for w in bare(addressed(command)).split(" ") {
+        if ["please", "can", "could", "would", "will", "you", "just", "now", "okay", "ok", "and", "then"].contains(w) {
+            continue
+        }
+        return w == "draw" || w == "sketch" || w == "doodle"
+    }
+    return false
+}
+
+/// Whether a command asks for a drawing of its own, not for something in the one there: "draw a
+/// dog", and not "draw a hat on it" or "draw some more trees".
+fn draws_anew(command: str): bool {
+    if drawn_at_will(command, 0) != None {
+        return true
+    }
+    const adds = ["add", "more", "also", "too", "it", "its", "him", "his", "her", "them", "their", "on", "onto", "in", "under", "beside", "behind", "next", "with", "rest", "finish", "continue", "again", "same", "there"]
+    return asks_for_drawing(command) && !bare(command).split(" ").any((w) => adds.contains(w))
+}
+
+/// Whether a command asks for a drawing to be gone on with: "draw the rest", "finish it", "go on".
+fn wants_rest(command: str): bool {
+    const said = bare(addressed(command))
+    const words = said.split(" ").filter((w) => w.len > 0 && !["please", "can", "could", "would", "will", "you", "just", "now", "okay", "ok", "and", "then"].contains(w)).to_list()
+    const goes_on = ["rest", "finish", "continue", "remaining", "missing"].iter().any((w) => words.contains(w)) || ["go on", "carry on", "keep going", "keep drawing"].iter().any((p) => said.contains(p))
+    return goes_on && (words.len <= 3 || words.iter().any((w) => ["draw", "drawing", "sketch", "picture"].contains(w)))
+}
+
+/// What a canvas answers a shape with once the person stopped the pen on the screen itself.
+pub const STOPPED_THERE = "the person stopped the drawing"
+
+/// Told to a model that draws where nothing can be drawn (a subagent).
+const NO_CANVAS = "you can't draw on the screen from here: tell it in words with say, then done"
+
+/// The tag of a picture that a line read is, if it is one.
+fn stroke_of(r: Read): String? {
+    return match r {
+        Step(Stroke(tag)) => Some(tag.copy())
+        _ => None
+    }
+}
+
+/// What to draw when the user leaves it open ("draw something random", "draw me anything"): one
+/// of a list, by `turn`; None when they name it.
+fn drawn_at_will(command: str, turn: i64): String? {
+    if !asks_to_draw(command) {
+        return None
+    }
+    var rest: List<String> = []
+    for w in bare(addressed(command)).split(" ") {
+        if w.len > 0 && !WILL_FILLER.contains(w.copy()) {
+            rest.push(w.copy())
+        }
+    }
+    const open = rest.iter().any((w) => ["something", "anything", "whatever", "random", "randomly", "surprise"].contains(w))
+    // Nothing else is said of it: "something with wheels" is the model's to think of.
+    const more = rest.iter().any((w) => !["something", "anything", "whatever", "random", "randomly", "surprise", "draw", "sketch", "fun", "cool", "nice", "cute", "thing", "picture", "drawing"].contains(w))
+    if !open || more {
+        return None
+    }
+    return Some(AT_WILL[turn % AT_WILL.len].copy())
+}
+
+const WILL_FILLER = ["a", "an", "the", "me", "on", "my", "screen", "please", "can", "could", "you", "just", "of", "for", "us", "now", "and", "it", "up", "to", "want", "like", "i", "with"]
+
+const AT_WILL = ["a sailboat on the sea at sunset", "a cat asleep on a cushion", "a rocket over the moon", "an owl on a branch", "a hot air balloon over hills", "a robot watering a plant", "a lighthouse at night", "a snail with a house on its shell", "a bicycle with a basket of flowers", "a whale with a small boat on its back", "a cactus in a pot, wearing sunglasses", "a fox in the snow", "a steam train on a bridge", "a penguin with an umbrella", "a treehouse", "an octopus playing drums", "a mug of coffee with steam", "a dinosaur eating leaves", "a jellyfish", "a campfire under the stars", "a toucan", "a teapot pouring tea", "a hedgehog with an apple", "an island with one palm tree", "a turtle on a skateboard"]
+
+/// What is said of a drawing on the screen that needs no model: to take it away, to leave it, or
+/// to move the diagram. Only when it is plain that the drawing is meant: "clear it" may be a
+/// form's, and "close it" a window's, so without the word they are for the model.
+pub fn quick_drawing(said: str, drawn: str): Act? {
+    if drawn.len == 0 {
+        return None
+    }
+    var words: List<String> = []
+    for w in bare(addressed(said)).split(" ") {
+        if w.len > 0 && !["please", "the", "your", "that", "this", "those", "all", "to", "it", "and", "now", "okay", "ok"].contains(w) {
+            words.push(w.copy())
+        }
+    }
+    if words.len == 0 || words.len > 5 {
+        return None
+    }
+    const named = words.iter().any((w) => ["drawing", "drawings", "diagram", "sketch", "marks", "mark", "circle", "circles", "arrow", "arrows", "annotations", "highlight", "highlights"].contains(w) || (w == "picture" && drawn.contains("the picture ")))
+    if !named {
+        return None
+    }
+    const rest = words[1..words.len]
+    if ["clear", "remove", "erase", "hide", "close", "delete", "dismiss"].contains(words[0]) && rest.len == 1 {
+        return Some(Clear)
+    }
+    if (words[0] == "keep" || words[0] == "leave") && (rest.len == 1 || (rest.len == 2 && ["up", "there", "on", "open"].contains(rest[1]))) {
+        return Some(Keep)
+    }
+    if words[0] == "move" && (drawn.contains("the diagram ") || drawn.contains("the picture ")) && rest.len >= 2 && ["diagram", "drawing", "sketch", "picture"].contains(rest[0]) {
+        const to = rest[1..rest.len].join(" ")
+        if ["left", "right", "top", "bottom", "up", "down", "middle", "center", "top left", "top right", "bottom left", "bottom right", "next display", "other display", "other screen", "next screen"].contains(to) {
+            return Some(Move(to))
+        }
+    }
+    return None
+}
+
+/// Whether a command is about what is seen: "what's on my screen", "describe this picture".
+pub fn about_seeing(command: str): bool {
+    // "Draw a diagram of how it works" is about what isn't there yet.
+    const to_draw = asks_to_draw(command)
+    for w in bare(command).split(" ") {
+        if to_draw && DRAWN.contains(w.copy()) {
+            continue
+        }
+        if SEEING.contains(w.copy()) {
+            return true
+        }
+    }
+    // "What does the sign say?": the outline has the words of the page, not of its pictures.
+    const words = bare(command).split(" ").to_list()
+    for i, w in words {
+        if (w == "sign" || w == "signs" || w == "poster" || w == "label") && i > 0 && ["the", "that", "this", "which", "what"].contains(words[i - 1]) {
+            return true
+        }
+    }
+    return words.len > 3 && words[0] == "what" && (words[1] == "does" || words[1] == "do") && words[words.len - 1] == "say"
+}
+
+/// Whether a command speaks of what Pilot drew: a question about the screen that doesn't is about
+/// what the apps show.
+fn speaks_of_drawn(command: str): bool {
+    return bare(command).split(" ").any((w) => ["draw", "drew", "drawn", "drawing", "drawings", "diagram", "sketch", "picture", "mark", "marks", "marked", "circle", "circles", "circled", "arrow", "arrows", "box", "highlight", "highlighted", "underline", "underlined", "note", "your"].contains(w))
+}
+
+/// Words that ask for a mark rather than say what to mark.
+const MARK_WORDS = ["highlight", "highlighted", "circle", "circled", "encircle", "underline", "underlined", "mark", "marked", "arrow", "box", "line", "under", "round", "around", "draw", "point", "word", "words", "put"]
+
+/// Whether a command names a mark ("with a line under it").
+fn names_mark(command: str): bool {
+    return bare(command).split(" ").any((w) => ["highlight", "circle", "encircle", "underline", "mark", "arrow", "box", "line", "point"].contains(w))
+}
+
+fn without_marks(command: str): String {
+    var out: List<String> = []
+    for w in command.split(" ") {
+        if !MARK_WORDS.contains(bare(w)) {
+            out.push(w.copy())
+        }
+    }
+    return out.join(" ")
+}
+
+/// Whether a command is an order to mark something on the screen: "highlight the total", "circle
+/// the word Riverside". "In yellow" too: that is
+/// the colour Pilot marks with. Not one about formatting ("the selected text", "fill the row"),
+/// which is the app's.
+fn asks_for_mark(command: str): bool {
+    const words = bare(addressed(command)).split(" ").to_list()
+    if words.iter().any((w) => ["bold", "italic", "format", "formatting", "selected", "selection", "permanently", "save", "fill", "background"].contains(w)) {
+        return false
+    }
+    for w in words {
+        if ["please", "can", "could", "would", "will", "you", "just", "now", "okay", "ok", "and", "then"].contains(w) {
+            continue
+        }
+        return w == "highlight" || w == "circle" || w == "encircle"
+    }
+    return false
+}
+
+/// Whether a step is the app's own highlighter.
+fn is_highlighter(act: Act, s: Screen): bool {
+    const target = match act {
+        Click(t) => t.copy()
+        DoubleClick(t) => t.copy()
+        RightClick(t) => t.copy()
+        _ => return false
+    }
+    if const n = s.find(target) {
+        return plan.is_id(target) && n.title.to_lower().contains("highlight")
+    }
+    return target.to_lower().contains("highlight")
+}
+
+/// Whether a step looks for something with an app's own tools, or opens what wasn't named, where
+/// a mark was asked for.
+fn goes_looking(act: Act, command: str): bool {
+    const opened = match act {
+        Key(k) => return !["pagedown", "pageup", "down", "up", "home", "end", "space", "escape"].contains(k.to_lower())
+        Click(_) | DoubleClick(_) | RightClick(_) | Type(_, _) | Run(_) => return true
+        Open(name) => name.copy()
+        File(name) => name.copy()
+        _ => return false
+    }
+    const said = bare(command)
+    return !bare(opened).split(" ").any((w) => w.len > 2 && said.contains(w))
+}
+
+/// Whether a step looks for what is to be marked in the user's files, which a mark on the screen
+/// never needs: a word that isn't there isn't in another document instead.
+fn looks_in_files(act: Act, command: str): bool {
+    const files = match act {
+        Run(_) | File(_) | Search(_) => true
+        _ => false
+    }
+    return files && !bare(command).split(" ").any((w) => ["file", "files", "folder", "open", "find", "run", "web", "search"].contains(w))
+}
+
+/// Whether a command may want more than a box or an arrow drawn, so that the model is told how
+/// (`DRAWING`).
+fn wants_drawing(command: str): bool {
+    const said = bare(command)
+    if asks_to_draw(command) || names_mark(command) || asks_to_format(command) {
+        return true
+    }
+    if said.split(" ").any((w) => ["diagram", "diagrams", "flowchart", "doodle", "picture", "illustrate", "annotate", "marks", "lesson", "teach", "learn", "guide", "drawing", "sketches", "arrows"].contains(w)) {
+        return true
+    }
+    return ["how do ", "how to ", "how can ", "how does ", "how is ", "show me", "walk me through", "step by step", "steps"].iter().any((p) => said.contains(p))
+}
+
+/// Whether a command asks for words of a document to be formatted: "underline the word March",
+/// "make the title bold".
+fn asks_to_format(command: str): bool {
+    const words = bare(addressed(command)).split(" ").to_list()
+    for w in words {
+        if ["please", "can", "could", "would", "will", "you", "just", "now", "okay", "ok", "and", "then"].contains(w) {
+            continue
+        }
+        if ["underline", "bold", "italicize", "italicise"].contains(w) {
+            return true
+        }
+        return w == "make" && words.iter().any((x) => ["bold", "italic", "underlined"].contains(x))
+    }
+    return false
+}
+
+/// Whether what was said is that the thing isn't there: "There's no “Osprey” in this document".
+/// Asked to mark it anyway, the model said so a second time.
+fn says_absent(said: str): bool {
+    return bare(said).split(" ").any((w) => ["no", "not", "isn", "isnt", "nowhere", "cannot", "couldn", "couldnt", "doesn", "doesnt"].contains(w))
+}
+
+/// Whether an answer says that something was marked.
+fn claims_mark(said: str): bool {
+    return bare(said).split(" ").any((w) => ["circled", "highlighted", "underlined", "marked", "done"].contains(w))
+}
+
+/// Whether a command asks if what is in the window moves: one picture can't tell.
+fn asks_if_moving(command: str): bool {
+    const words = bare(command).split(" ").to_list()
+    return asks_for_answer(command) && words.iter().any((w) => ["playing", "paused", "moving", "frozen", "stuck", "loading", "buffering", "animated", "spinning"].contains(w))
+}
+
+/// Whether a step done may have formatted something: anything but looking for it.
+fn may_format(step: str): bool {
+    if step.starts_with("key ") {
+        const k = step["key ".len..step.len].to_lower()
+        return !["cmd+f", "escape", "return", "enter", "tab", "cmd+g", "cmd+a", "down", "up", "left", "right"].contains(k.trim())
+    }
+    return ["click ", "run ", "tool ", "underline ", "highlight ", "circle "].iter().any((v) => step.starts_with(v))
+}
+
+/// Whether a command asks for a picture of the screen to be taken, or for a file of one.
+fn asks_for_shot(command: str): bool {
+    const said = bare(command)
+    return said.split(" ").any((w) => ["screenshot", "screenshots", "screengrab", "screencap", "capture", "snapshot", "snap", "grab", "shot", "picture", "photo", "image", "save", "record", "copy", "clipboard", "file"].contains(w)) || said.contains("print screen")
 }
 
 /// A command from an earlier chat, for `recall`: which chat, when, what was said and what
@@ -5384,7 +6599,15 @@ pub fn words(act: Act, node: Node?): String {
         Wait(_) => "Wait a moment"
         Expect(text) => "Wait for “{text}”"
         ReadText(_) => if name.len > 0 { "Read {name} in full" } else { "Read the page in full" }
-        Show(_, _) => "Circle {name}"
+        Show(_, _) => "Show {name}"
+        Draw(shape, _, _) => if shape == "highlight" { "Highlight {name}" } else if shape == "underline" { "Underline {name}" } else { "Circle {name}" }
+        Link(_, _, _, _) => "Draw an arrow from {name}"
+        Diagram(title, _) => if title.len > 0 { "Draw “{title}”" } else { "Draw a diagram" }
+        Sketch(title, _) => if title.len > 0 { "Draw “{title}”" } else { "Draw a picture" }
+        Stroke(_) => "Draw a shape"
+        Move(to) => "Move the drawing ({to})"
+        Keep => "Keep the drawing"
+        Guide(_, text) => "Show a step: “{text}”"
         Point(_, _) => "Point at {name}"
         Note(_, text) => "Write “{text}”"
         Clear => "Clear the drawings"
@@ -5815,5 +7038,54 @@ test "a command that watches keeps its newest picture and its last looks" {
     // The turns still take turns.
     for i in 1..h.len {
         assert h[i].role != h[i - 1].role
+    }
+}
+
+test "the word a command names is one of the text, unless it names the heading" {
+    const which = (said: str) => match among(said, "Riverside") { InText => "text", InHeading => "heading", Anywhere => "any" }
+    assert which("circle the word Riverside") == "text" && which("circle the word Riverside in the heading") == "heading"
+    assert which("circle Riverside") == "any" && which("circle the word March") == "any"
+}
+
+test "an answer that the thing to mark isn't there is the end of it" {
+    assert says_absent("There's no “Osprey” in this document.") && says_absent("Osprey isn't on the screen")
+    assert !says_absent("I can circle it once it shows") && !says_absent("Here it is")
+}
+
+test "words for a mark stand alone in what an element says, not in a longer name" {
+    assert stands_alone(Node { role: "text", title: "harbour" }, "harbour")
+    assert stands_alone(Node { role: "button", title: "Open the harbour map" }, "harbour")
+    assert !stands_alone(Node { role: "image", title: "harbour-report.rtf" }, "harbour")
+    assert !stands_alone(Node { role: "text", title: "Harbourtown" }, "harbour")
+    // A full stop after it ends a sentence, not a name.
+    assert stands_alone(Node { role: "text", title: "It opened in March." }, "march") && stands_alone(Node { role: "text", title: "Back in March. Then" }, "march")
+}
+
+test "a mark is saved by what it is on, not by a number that is another element's next time" {
+    const b = Node { role: "button", title: "Export", path: "window/button:Export" }
+    const c = Node { role: "text", title: "Chart", path: "window/text:1" }
+    assert saved_mark(Draw("circle", "e2", "here"), Some(b.copy()), None) == "circle @window/button:Export \"here\""
+    assert saved_mark(Link("arrow", "e2", "e5", ""), Some(b), Some(c)) == "arrow @window/button:Export to @window/text:1"
+    // Words only a picture has are found again.
+    assert saved_mark(Draw("underline", "March", ""), Some(Node { role: "text", title: "March" }), None) == "underline \"March\""
+}
+
+test "a request to draw isn't one about what is on the screen, unless it says so" {
+    assert !about_seeing("draw a diagram of how DNS works") && !about_seeing("draw how the parts fit on my screen")
+    assert about_seeing("What does the sign say?") && about_seeing("what's on that sign") && !about_seeing("sign in to Slack") && !about_seeing("what do I do now")
+    assert asks_for_mark("highlight the total") && asks_for_mark("can you circle the word Riverside") && asks_for_mark("highlight the row in yellow") && !asks_for_mark("highlight the selected text") && !asks_for_mark("open the highlight reel") && !asks_for_mark("underline the title")
+    assert without_marks("show me where the word March is, with a line under it").contains("March") && names_mark("put a box round it") && !names_mark("open Mail")
+    assert asks_for_shot("take a screenshot") && !asks_for_shot("what does the sign say") && asks_if_moving("Is the video playing?") && !asks_if_moving("open my playlist") && !asks_if_moving("play the next song") && speaks_of_drawn("what did you draw") && !speaks_of_drawn("what's on my screen?")
+    assert about_seeing("what does this diagram say") && about_seeing("draw a circle round what you see")
+}
+
+test "what to draw is chosen for the model only when the user leaves it open" {
+    for said in ["Draw me something on my screen", "can you sketch anything you like", "draw a random thing"] {
+        assert drawn_at_will(said, 3) != None
+    }
+    assert drawn_at_will("draw something random", 3) != None && drawn_at_will("Draw me something on my screen", 3) != None
+    assert drawn_at_will("draw something random", 3) != drawn_at_will("draw something random", 10)
+    for said in ["draw a cat", "draw something with wheels", "draw how DNS works", "pick something random", "draw a random cat"] {
+        assert drawn_at_will(said, 3) == None
     }
 }
