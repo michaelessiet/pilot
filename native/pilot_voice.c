@@ -1636,6 +1636,33 @@ int32_t pv_screen_permission(void) {
     return CGPreflightScreenCaptureAccess() ? 1 : 0;
 }
 
+/* What macOS lets Pilot control, without asking the user: 0 nothing, 1 only the apps the user
+   picked, 2 every app. Since macOS 27.3 (System & App Protection Override) AXIsProcessTrusted
+   says yes as soon as one app is picked, and a check for all of them needs two constants that
+   earlier systems and SDKs don't have, so they are looked up as Pilot runs. */
+static CFTypeRef ax_constant(const char *name) {
+    CFTypeRef *at = (CFTypeRef *)dlsym(RTLD_DEFAULT, name);
+    return at ? *at : NULL;
+}
+
+int32_t pv_control_permission(void) {
+    if (!AXIsProcessTrusted()) return 0;
+    const void *key = ax_constant("kAXTrustedCheckOptionTargetBundleIdentifier");
+    const void *all = ax_constant("kAXTrustedCheckTargetAllApplications");
+    if (!key || !all) return 2;
+    CFDictionaryRef options = CFDictionaryCreate(NULL, &key, &all, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                 &kCFTypeDictionaryValueCallBacks);
+    if (!options) return 2;
+    Boolean every = AXIsProcessTrustedWithOptions(options);
+    CFRelease(options);
+    return every ? 2 : 1;
+}
+
+/* Whether this macOS gives that permission app by app, or for all of them: 27.3 and later. */
+int32_t pv_control_by_app(void) {
+    return ax_constant("kAXTrustedCheckTargetAllApplications") ? 1 : 0;
+}
+
 /* Whether Pilot's voice was stopped for the user taking over since this was last asked. */
 int32_t pv_hushed_for_user(void) {
     int32_t h = hushed_for_user;
@@ -1777,6 +1804,12 @@ int32_t pv_mic_permission(void) {
 }
 int32_t pv_screen_permission(void) {
     return 1;
+}
+int32_t pv_control_permission(void) {
+    return 2;
+}
+int32_t pv_control_by_app(void) {
+    return 0;
 }
 void pv_screen_hint(int32_t pid) {
     (void)pid;
