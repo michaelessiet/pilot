@@ -89,12 +89,18 @@ stops it; the bin removes it.
 
 There is one screen, one mouse and one model server, so they are shared (`subagents.uni`):
 
-- **The screen is taken in turns.** A subagent that clicks or types takes the screen when it
-  looks, keeps it while it works, and gives it back when its command is done; another waits
+- **The screen is taken in turns.** A subagent takes the screen at its first click or key,
+  keeps it while it works, and gives it back when its command is done; another waits
   ("Waiting · for the screen"). Your own commands come first: Pilot takes the screen at once,
   waiting only for the one step a subagent has in hand, and the subagent waits until your
   command is done. A subagent whose screen was changed under it looks again before its next
   step.
+- **A command line waits for nobody** unless it uses the screen. A subagent builds, tests or
+  searches while you and Pilot use the screen, for up to 15 minutes a line (its whole task has
+  20). One that opens an app or a page, runs AppleScript or uses the clipboard takes its turn,
+  for up to 30 seconds (`guard.uses_screen`). Pilot can't see what a script or a build opens from
+  inside itself: that comes up whoever has the screen. What a subagent runs is stopped with it,
+  and when Pilot quits.
 - **Subagents that only read** never click, type or press keys, so they run beside Pilot and
   each other without waiting.
 - **The model serves Pilot first:** a subagent doesn't start a request while one of Pilot's
