@@ -90,6 +90,25 @@ static NSString *refused(NSURL *url) {
     return is_near(url) ? @"pages of this Mac and its own network aren't opened" : nil;
 }
 
+/* What a page may not load either, in a picture, a script or a socket: the same places. A site that
+   tries them (some look for what is on your network) had macOS ask you whether Pilot may find
+   devices on it. Compiled once, before the first page. */
+static WKContentRuleList *far_only;
+
+static NSString *near_rules(void) {
+    NSMutableArray *rules = [NSMutableArray array];
+    for (NSString *host in @[@"localhost[:/]", @"[^/]*\\.localhost[:/]", @"[^/]*\\.local[:/]", @"[^/]*\\.internal[:/]", @"[^/]*\\.lan[:/]", @"[^/]*\\.home[:/]", @"[^/]*\\.home\\.arpa[:/]", @"[^/]*\\.intranet[:/]", @"[^/]*\\.corp[:/]",
+                             @"\\[", @"0\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]", @"10\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]", @"127\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]", @"169\\.254\\.[0-9]+\\.[0-9]+[:/]", @"192\\.168\\.[0-9]+\\.[0-9]+[:/]",
+                             @"172\\.1[6-9]\\.[0-9]+\\.[0-9]+[:/]", @"172\\.2[0-9]\\.[0-9]+\\.[0-9]+[:/]", @"172\\.3[01]\\.[0-9]+\\.[0-9]+[:/]", @"2[2-5][0-9]\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]"])
+        [rules addObject:@{@"trigger": @{@"url-filter": [@"^[a-z]+://" stringByAppendingString:host]}, @"action": @{@"type": @"block"}}];
+    NSData *d = [NSJSONSerialization dataWithJSONObject:rules options:0 error:NULL];
+    return [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] autorelease];
+}
+
+/* Calls between browsers (WebRTC), which reading needs none of, announce this Mac on its network to
+   find a way to the other side. Taken from every page and frame before its own scripts run. */
+static NSString *const NO_CALLS = @"for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'RTCIceCandidate', 'RTCSessionDescription']) { try { delete globalThis[k]; } catch (_) {} }";
+
 // ---- Small parts of the card.
 
 /* A button that takes the first click though another app is in front. */
@@ -332,6 +351,8 @@ static NSString *engine(void) {
     if (@available(macOS 14.0, *)) c.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
     WKUserScript *s = [[[WKUserScript alloc] initWithSource:script ?: @"" injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:[WKContentWorld worldWithName:@"pilot"]] autorelease];
     [c.userContentController addUserScript:s];
+    [c.userContentController addUserScript:[[[WKUserScript alloc] initWithSource:NO_CALLS injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:WKContentWorld.pageWorld] autorelease]];
+    if (far_only) [c.userContentController addContentRuleList:far_only];
     web = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, PAGE_W, PAGE_H) configuration:c];
     web.navigationDelegate = self;
     web.UIDelegate = self;
@@ -985,7 +1006,15 @@ static void handle(NSDictionary *m) {
     if ([what isEqualToString:@"start"]) {
         [script release];
         script = [text_of(m, @"script") copy];
-        done(n, @"");
+        if (far_only || getenv("PILOT_BROWSER_NEAR")) {
+            done(n, @"");
+            return;
+        }
+        [WKContentRuleListStore.defaultStore compileContentRuleListForIdentifier:@"pilot-far-only" encodedContentRuleList:near_rules() completionHandler:^(WKContentRuleList *list, NSError *error) {
+            far_only = [list retain];
+            if (list) done(n, @"");
+            else failed(n, error.localizedDescription ?: @"its rules didn't compile");
+        }];
         return;
     }
     if ([what isEqualToString:@"forget"]) {

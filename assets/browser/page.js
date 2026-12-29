@@ -169,6 +169,25 @@
 
   const SEARCHING = /(^|[^a-z])(search|find|query|filter|lookup|suche|buscar|recherche|cerca|zoek|sok|søk)([^a-z]|$)/i;
 
+  /** A "+" or "−" by its name, and whether the "+" only counts how many are asked about: a "−" and a
+   *  number stand beside it, and the page isn't an order. One by itself puts a dish in a basket. */
+  const MORE = /^(button )?(\+|＋|plus|add|add one|increase|increment|increase quantity|erhöhen|hinzufügen|augmenter|ajouter|aumentar|añadir|agregar|adicionar|aumenta|aggiungi|verhogen|toevoegen)( button)?$/i;
+  const LESS = /(^|\s)(-|−|–|minus|less|decrease|decrement|remove|reduce|verringern|diminuer|disminuir|diminuir|diminuisci|verlagen)(\s|$)/i;
+  const ONE_LESS = /^(button )?(-|−|–|minus|decrease|decrement|decrease quantity|verringern|diminuer|disminuir|diminuir|diminuisci|verlagen)( button)?$/i;
+  const ORDER = /(^|[/._-])(cart|basket|bag|trolley|checkout|order|orders|warenkorb|kasse|panier|commande|carrito|cesta|pedido|carrinho|carrello|cassa|ordine|winkelwagen|winkelmand|bestelling)([/._-]|$)/i;
+  const counts = (el) => {
+    if (ORDER.test(location.pathname)) return false;
+    for (let box = el.parentElement, up = 0; box && up < 4; box = box.parentElement, up++) {
+      const buttons = [...box.querySelectorAll('button, [role="button"], input[type="button"]')];
+      // Further out than its own pair is another's.
+      if (buttons.length > 3 || buttons.some((b) => b !== el && MORE.test(nameOf(b, 'button')))) return false;
+      const less = buttons.some((b) => b !== el && LESS.test(nameOf(b, 'button')));
+      const number = /(^|\s)\d{1,3}(\s|$)/.test(words(box)) || [...box.querySelectorAll('input')].some((i) => /^\d{1,3}$/.test(i.value));
+      if (less && number) return true;
+    }
+    return false;
+  };
+
   /** What decides whether Pilot may press or type into an element (`browser.refusal`). */
   const factsOf = (el, role) => {
     const f = {};
@@ -191,6 +210,10 @@
       if (b) f.sends = nameOf(b, 'button').slice(0, 80);
     }
     if (t === 'a' && el.hasAttribute('download')) f.download = true;
+    if (role === 'button' && !el.hasAttribute('aria-expanded')) {
+      const name = nameOf(el, role);
+      if ((MORE.test(name) && !counts(el)) || (ONE_LESS.test(name) && ORDER.test(location.pathname))) f.adds = true;
+    }
     if (role === 'text area') f.long = true;
     return f;
   };
@@ -218,6 +241,23 @@
       if (c.children.length && !runsOn(c, seen)) return false;
     }
     return true;
+  };
+
+  /** A calendar's price is pressed by itself, beside its day ("29", "€43.12"), and the day before it
+   *  may have none ("28"): by its price alone it was taken for that one's. It is named with what is
+   *  in the same small box ("29 €43.12"), and said to be selected when it or the box is. */
+  const PRICE = /[€$£¥]|\d[.,]\d\d\b/;
+  const CHOSEN = /(^|[-_\s])(selected|chosen|checked)([-_\s]|$)/i;
+  const dayOf = (el, name) => {
+    let said = name, chosen = false;
+    for (let box = el, up = 0; box && up < 3; box = box.parentElement, up++) {
+      const all = words(box);
+      if (all.length > 40) break;
+      if ([...box.querySelectorAll('*')].filter((x) => x !== el && !el.contains(x) && !x.contains(el) && PRICE.test(words(x))).length) break;
+      said = all || said;
+      if (CHOSEN.test(attr(box, 'class')) || ['aria-selected', 'aria-pressed', 'aria-checked'].some((a) => attr(box, a) === 'true')) chosen = true;
+    }
+    return [said, chosen];
   };
 
   /** The page as a list of elements, in order, those over it first. */
@@ -330,9 +370,10 @@
 
     /** One element that is pressed or typed into. */
     const one = (el, role, depth, as) => {
-      const name = nameOf(el, role);
+      let name = nameOf(el, role), chosen = false;
+      if (role === 'button' && name.length <= 20 && PRICE.test(name)) [name, chosen] = dayOf(el, name);
       if (/^\s*(log|sign)[\s-]?(out|off)\s*$/i.test(name)) signed = true;
-      const value = valueOf(el, role);
+      const value = valueOf(el, role) || (chosen ? 'selected' : '');
       if (!name && !value && role !== 'field' && role !== 'text area') return;
       const extra = { f: factsOf(el, role) };
       if (role === 'link' && el.href) extra.u = String(el.href).slice(0, 2000);

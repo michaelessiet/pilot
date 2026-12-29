@@ -123,6 +123,8 @@ permission from macOS.
 - **It reads pages as text**, their headings, words, links, fields and filters, as Pilot reads a
   window. That is quick, works with every model, and costs little. A picture is sent only when a
   page's text says too little.
+- **Prices are read on the page that has them**, not taken from a search's results, which may be months old. The
+  answer says which price it is: for what day, for how many, and whether it is only the lowest.
 - **It only reads.** It opens pages, follows links, types in a site's search box, and presses
   filters, tabs, "Show more" and "Reject all". It never buys, books, posts, sends a form, signs up,
   deletes or agrees to terms: those are refused in Pilot itself, whatever the model or a page says

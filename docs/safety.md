@@ -119,17 +119,22 @@ A research ([docs/features.md](features.md#research-in-the-background)) reads we
 What it may do there is decided by `pilot/browser.uni`, not by the model, and the same in Ask and Auto:
 
 - **Allowed:** opening pages, following links, typing in a search box and sending it, choosing from a menu that
-  sorts or filters, ticking a filter, sending a price range, tabs, "Show more", closing a banner and refusing cookies.
-- **Refused:** a button or link that says it buys, orders, books, pays, subscribes, posts, sends, deletes, signs
-  up, signs in, agrees or accepts, in ten languages; every button that sends a form other than a search; typing in any
+  sorts or filters, ticking a filter, sending a price range, choosing a day, counting for how many a price is asked
+  ("+" and "−" with a number between them), tabs, "Show more", closing a banner and refusing cookies.
+- **Refused:** a button or link that says it buys, orders, books, reserves, pays, subscribes, posts, sends, deletes, signs
+  up, signs in, agrees or accepts, in ten languages; a "+" by itself or on an order's page, which adds something to
+  it; an address that is a cart's "add", a checkout or a way out of an account; every button that sends a form other than a search; typing in any
   field that asks who you are, or for a password, a card or a code; a download (tests: *what a research may press*,
   *a step that would buy is refused in the middle of a research, and the model told why*, *what a model tries on a page
   that sells or asks to agree is refused before it is pressed*).
+  A link such as "Book now" isn't pressed, but the page behind it may be opened by its address to read its prices.
 - **Left alone:** a page that asks whether a person is there, or turns Pilot away. It isn't answered and nothing on it
   is pressed: the research goes on with other sites and says which one it couldn't read (test: *a site that asks for a
   person is left, and is no source*).
 - **Refused by the browser too**, if a page tries another way: a form sent by the page's own code, a file, the
-  camera, the microphone, and any address of your Mac or the network it is on, wherever a link or a redirect leads.
+  camera, the microphone, and any address of your Mac or the network it is on, wherever a link or a redirect leads,
+  also for a picture, a script or a socket of the page. Pages can't make calls to other browsers (WebRTC) either, which
+  announce your Mac on its network.
 - **Asked first:** once it has read a site you are signed in to in its browser, any words it would give to another
   site, in an address, a search or a field, unless you wrote those words yourself (test: *what a site shows only you
   isn't carried to another without a yes*).
