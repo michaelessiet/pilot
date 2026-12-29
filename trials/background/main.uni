@@ -1,0 +1,923 @@
+// The background-window trial: can a program press, type and scroll in a window you aren't
+// using, while you type in another one? A program of its own, no part of Pilot. STEPS.md says
+// how to run it and what it does to the Mac.
+//
+// It opens made-up windows only, and works in no other. Each way of working in each app is first
+// tried with the app in front: a way that fails there says something about the trial, not about
+// the background, and is left out. Then TextEdit is put in front, a typist types digits into it
+// as a keyboard would, and the same ways are tried in the windows behind. What counts is what
+// can be read back afterwards: a file, a folder, a title, a field.
+//
+// Public calls only: Accessibility, and events posted to one program (CGEventPostToPid).
+import args
+@experimental import assets
+import file
+import fs
+import os
+import process
+import time
+@experimental import accessibility
+@experimental import accessibility.{Element, Node, Value}
+
+@experimental import input
+@experimental import screen
+
+extern fn trial_click(pid: i32, window: i64, x: f64, y: f64)
+extern fn trial_wheel(pid: i32, window: i64, x: f64, y: f64, lines: i32)
+
+/// How long what a step did may take to show, in milliseconds.
+const LANDS_MS = 1500
+
+/// An app of the trial, and its window once it is open.
+struct Subject {
+    name: String
+    /// `Mac app`, `Electron`, `web page`, `drawn` (it draws its window itself, so only keys,
+    /// clicks and pictures reach it).
+    kind: String
+    ways: List<String>
+    pid: i64 = 0
+    window: i64 = 0
+    at: Element
+    /// Whether this program started the app, and so may end it.
+    ours: bool = false
+    /// The file the window is of, where what was typed can be read back.
+    path: String = ""
+}
+
+/// What came of one way in one app.
+struct Score {
+    app: String
+    kind: String
+    way: String
+    /// With the app in front: tried, and landed.
+    front: i64 = 0
+    front_ok: i64 = 0
+    behind: i64 = 0
+    behind_ok: i64 = 0
+    /// Steps after which another app was in front, or the pointer had moved.
+    stole: i64 = 0
+    pointer: i64 = 0
+    /// Pictures of the window before and after a step that landed: taken, and different.
+    pictures: i64 = 0
+    pictures_ok: i64 = 0
+    ms: i64 = 0
+    /// The first thing that went wrong.
+    why: String = ""
+}
+
+/// What the typist and the watcher share with the steps.
+struct Shared {
+    /// The app that should stay in front.
+    front: Atomic<i64> = Atomic.new(0)
+    typing: Atomic<bool> = Atomic.new(false)
+    watching: Atomic<bool> = Atomic.new(false)
+    over: Atomic<bool> = Atomic.new(false)
+    /// Whether another app came to the front, or the pointer moved, since last asked.
+    stole: Atomic<bool> = Atomic.new(false)
+    moved: Atomic<bool> = Atomic.new(false)
+    /// What the typist has typed.
+    typed: Mutex<String> = Mutex.new(String.new())
+}
+
+@blocking
+fn main(): Result<void> {
+    var p = args.parser("background-trial", about: "Tries working in windows that aren't in front, with made-up windows of its own.")
+    p.option("rounds", default: "25", help: "how often each way is tried in each app")
+    p.option("place", default: "covered", choices: ["covered", "minimized", "workspace"], help: "where the windows are: behind TextEdit, in the Dock, or on another AeroSpace workspace")
+    p.option("workspace", default: "9", help: "the AeroSpace workspace for --place workspace")
+    p.option("only", default: "", help: "one app by its name")
+    p.flag("me", help: "you type in TextEdit yourself, and may move the pointer")
+    p.flag("locked", help: "wait 20 seconds for the Mac to be locked, then try with nobody typing")
+    const a = p.parse_or_exit(os.args())
+    if !accessibility.available() {
+        return error("this trial is for macOS")
+    }
+    if !accessibility.is_trusted() || !input.is_trusted() {
+        accessibility.ask_trust()
+        return error("allow the terminal this runs in under System Settings › Privacy & Security › Accessibility, then run it again")
+    }
+    if !screen.is_allowed() {
+        print("(No pictures: the terminal may not record the screen. The rest runs.)")
+    }
+    const dir = file.temp_dir("pilot-background-trial-")?
+    const rounds = a.int("rounds")? ?? 25
+    const place = a.get("place") ?? "covered"
+    const only = a.get("only") ?? ""
+    const result = trial(dir, rounds, place, a.get("workspace") ?? "9", only, a.flag("me"), a.flag("locked"))
+    // The copies of apps started with a folder of the trial's, and no other: its name is in how
+    // they were started.
+    _ = process.run_blocking("/usr/bin/pkill", ["-f", dir])
+    time.sleep_blocking(1000)
+    _ = file.remove_all(dir)
+    return result
+}
+
+@blocking
+fn trial(dir: str, rounds: i64, place: str, workspace: str, only: str, me: bool, locked: bool): Result<void> {
+    var subjects: List<Subject> = []
+    for name in ["Calculator", "Script Editor", "Finder", "Numbers", "Visual Studio Code", "Brave Browser", "Google Chrome", "Zed"] {
+        if only.len > 0 && only != name {
+            continue
+        }
+        match open_subject(name, dir) {
+            Ok(s) => subjects.push(s)
+            Err(e) => print("{name}: left out ({e.message})")
+        }
+    }
+    const done = tried(dir, subjects, rounds, place, workspace, me, locked)
+    for s in subjects {
+        close(s)
+    }
+    return done
+}
+
+@blocking
+fn tried(dir: str, subjects: [Subject], rounds: i64, place: str, workspace: str, me: bool, locked: bool): Result<void> {
+    if subjects.len == 0 {
+        return error("no app to try")
+    }
+    var scores: List<Score> = []
+    // Every step has a word of its own.
+    var words = 0
+    print("In front, to see which ways work at all:")
+    for s in subjects {
+        to_front(s)
+        for w in s.ways {
+            var score = Score { app: s.name.copy(), kind: s.kind.copy(), way: w.copy() }
+            for n in 0..4 {
+                score.front += 1
+                words += 1
+                match step(s, w, word_of(words)) {
+                    Ok(_) => score.front_ok += 1
+                    Err(e) => if score.why.len == 0 {
+                        score.why = "in front: {e.message}"
+                    }
+                }
+            }
+            print("  {s.name}, {w}: {score.front_ok} of {score.front}")
+            scores.push(score)
+        }
+    }
+
+    // The window you are in.
+    const notes = "{dir}/typing.txt"
+    fs.write_text(notes, "")?
+    const (front_pid, front_window, front_at, _) = open_window("TextEdit", ["-a", "TextEdit", notes])?
+    front_at.set_timeout_ms(1000)
+    const area = find(front_at, (n) => n.role == "AXTextArea") ?? return error("TextEdit has no text to type in")
+    for s in subjects {
+        hide(s, place, workspace)
+    }
+    float(front_window)
+    _ = front_at.move_to(0, 40)
+    _ = front_at.resize(4000, 4000)
+    front_app(front_pid, front_at, area)
+    if place == "covered" {
+        for s in subjects {
+            print("  {s.name}: {covered(s, front_window)}% of it is behind TextEdit")
+        }
+    }
+
+    const sh = Shared {}
+    sh.front.store(front_pid)
+    if locked {
+        print("Lock the Mac now (⌃⌘Q). The steps start in 20 seconds and take about {rounds * scores.len / 2} seconds.")
+        time.sleep_blocking(20000)
+    } else if me {
+        print("Type in the TextEdit window until this says it is done. The steps start in 5 seconds.")
+        time.sleep_blocking(5000)
+    }
+    const for_watch = share(sh)
+    const watcher = spawn(() => watch(for_watch, me))
+    const for_typist = share(sh)
+    const typist = spawn(() => type_on(for_typist))
+    sh.watching.store(!locked)
+    sh.typing.store(!locked && !me)
+    print("Behind, {place}{if locked { ", the Mac locked" } else if me { ", you typing" } else { ", the typist typing" }}:")
+    for n in 0..rounds {
+        // Round by round over every app, so that one that is slow for a while spoils no score alone.
+        for i in 0..scores.len {
+            if scores[i].front_ok == 0 {
+                continue
+            }
+            const s = subject(subjects, scores[i].app) ?? continue
+            words += 1
+            behind(s, mut scores[i], word_of(words), n % 5 == 0, sh)
+            if sh.stole.load() || sh.moved.load() {
+                if sh.stole.load() {
+                    scores[i].stole += 1
+                }
+                if sh.moved.load() {
+                    scores[i].pointer += 1
+                }
+                if !me && !locked {
+                    front_app(front_pid, front_at, area)
+                }
+                sh.stole.store(false)
+                sh.moved.store(false)
+            }
+        }
+        if n % 5 == 4 {
+            print("  {n + 1} of {rounds} rounds")
+        }
+    }
+    sh.typing.store(false)
+    time.sleep_blocking(400)
+    sh.watching.store(false)
+    sh.over.store(true)
+    typist.wait()
+    watcher.wait()
+
+    var typing = "not looked at".copy()
+    if !me && !locked {
+        const want = sh.typed.lock().copy()
+        const got = area.value_text().ok() ?? ""
+        typing = if got == want { "all {want.len} characters arrived, in order" } else { "NOT whole: {want.len} typed, {got.len} arrived" }
+    }
+    const said = report(scores, place, typing)
+    print(said)
+    const out = "{os.home() ?? "."}/pilot-background-trial-{place}{if locked { "-locked" } else if me { "-me" } else { "" }}.md"
+    fs.write_text(out, said)?
+    print("Kept in {out}")
+    close_window(front_at)
+    return
+}
+
+/// The handles of `sh`, for a thread.
+fn share(sh: Shared): Shared {
+    return Shared { front: sh.front, typing: sh.typing, watching: sh.watching, over: sh.over, stole: sh.stole, moved: sh.moved, typed: sh.typed }
+}
+
+fn subject(all: [Subject], name: str): Subject? {
+    for s in all {
+        if s.name == name {
+            return s.copy()
+        }
+    }
+    return None
+}
+
+/// Four digits that differ from step to step, so that what is read back is this step's.
+fn word_of(n: i64): String {
+    return "{1000 + (n * 1237 + 411) % 9000}"
+}
+
+// ---- The windows.
+
+/// Opens an app's made-up window. An app that would open it in a window or a program you
+/// already have is left out rather than touched.
+@blocking
+fn open_subject(name: str, dir: str): Result<Subject> {
+    var kind = "Mac app"
+    var ways: List<String> = []
+    var path = String.new()
+    var how: List<String> = []
+    match name {
+        "Calculator" => {
+            how = ["-a".copy(), name.copy()]
+            ways = ["press".copy(), "keys".copy()]
+        }
+        "Script Editor" => {
+            path = "{dir}/trial.applescript"
+            fs.write_text(path, "-- made up\n")?
+            how = ["-a".copy(), name.copy(), path.copy()]
+            ways = ["set".copy(), "keys".copy(), "menu".copy(), "shortcut".copy()]
+        }
+        "Finder" => {
+            path = "{dir}/pilot trial folder"
+            fs.create_dir(path)?
+            how = ["-a".copy(), name.copy(), path.copy()]
+            ways = ["menu".copy(), "shortcut".copy()]
+        }
+        "Numbers" => {
+            path = "{dir}/trial.csv"
+            fs.write_text(path, "day,count\nMonday,1\nTuesday,2\n")?
+            how = ["-a".copy(), name.copy(), path.copy()]
+            ways = ["keys".copy()]
+        }
+        "Visual Studio Code" => {
+            kind = "Electron"
+            path = "{dir}/code.txt"
+            fs.write_text(path, "made up\n")?
+            // A copy of its own, with settings of its own.
+            how = ["-n".copy(), "-a".copy(), name.copy(), "--args".copy(), "--user-data-dir={dir}/code", "--extensions-dir={dir}/code-ext", "--disable-workspace-trust".copy(), "--skip-welcome".copy(), "--skip-release-notes".copy(), path.copy()]
+            ways = ["keys".copy(), "menu".copy()]
+        }
+        "Zed" => {
+            kind = "drawn"
+            path = "{dir}/zed.txt"
+            fs.write_text(path, "made up\n")?
+            how = ["-n".copy(), "-a".copy(), name.copy(), "--args".copy(), "--user-data-dir={dir}/zed", path.copy()]
+            ways = ["keys".copy(), "menu".copy()]
+        }
+        _ => {
+            kind = "web page"
+            path = "{dir}/page.html"
+            fs.write_text(path, assets.text("page.html")?)?
+            // A browser of its own, with a profile of its own: your tabs are in another.
+            how = ["-n".copy(), "-a".copy(), name.copy(), "--args".copy(), "--user-data-dir={dir}/{name}", "--no-first-run".copy(), "--no-default-browser-check".copy(), "file://{path}"]
+            ways = ["press".copy(), "set".copy(), "keys".copy(), "reach".copy(), "wheel".copy(), "click".copy(), "drawn click".copy()]
+        }
+    }
+    if !fs.exists("/Applications/{name}.app") && !fs.exists("/System/Applications/{name}.app") && !fs.exists("/System/Applications/Utilities/{name}.app") && !fs.exists("/System/Library/CoreServices/{name}.app") {
+        return error("not installed")
+    }
+    const (pid, window, at, ours) = open_window(name, how)?
+    if how[0] == "-n" && !ours {
+        close_window(at)
+        return error("it opened in the copy that was running")
+    }
+    const app = accessibility.application(pid)
+    app.set_timeout_ms(2000)
+    at.set_timeout_ms(2000)
+    if kind != "Mac app" {
+        _ = app.enable_full_tree()
+        time.sleep_blocking(1500)
+    }
+    return Subject { name: name.copy(), kind: kind.copy(), ways: ways, pid: pid, window: window, at: at, ours: ours, path: path }
+}
+
+/// Runs `open` with `how` and waits for the new window of `app`: its program, its number, the
+/// window, and whether the program is new too.
+@blocking
+fn open_window(app: str, how: [str]): Result<(i64, i64, Element, bool)> {
+    var old: List<i64> = []
+    // Every program running, so that one that was, even with no window open, is never ended.
+    var old_pids: List<i64> = []
+    for line in process.output_blocking("/bin/ps", ["-axo", "pid="])?.split("\n") {
+        old_pids.push(i64.parse(line.trim()).ok() ?? continue)
+    }
+    for w in screen.windows(on_screen_only: false) {
+        if w.app == app || w.app == short_name(app) {
+            old.push(w.id)
+        }
+    }
+    if process.run_blocking("/usr/bin/open", how)? != 0 {
+        return error("it didn't open")
+    }
+    const until = time.now_ms() + 25000
+    while time.now_ms() < until {
+        time.sleep_blocking(300)
+        for w in screen.windows() {
+            if (w.app != app && w.app != short_name(app)) || w.layer != 0 || w.frame.width < 150 || old.contains(w.id) {
+                continue
+            }
+            // Settled, so that the window read is the one that stays.
+            time.sleep_blocking(1500)
+            const at = window_at(w.pid, w.id) ?? continue
+            return (w.pid, w.id, at, !old_pids.contains(w.pid))
+        }
+    }
+    return error("no new window came")
+}
+
+/// The name the window server gives some apps' windows.
+fn short_name(app: str): String {
+    return if app == "Visual Studio Code" { "Code".copy() } else { app.copy() }
+}
+
+/// The window numbered `id` as Accessibility has it: the one in the same place.
+@blocking
+fn window_at(pid: i64, id: i64): Element? {
+    var frame: screen.Frame? = None
+    for w in screen.windows(pid: pid) {
+        if w.id == id {
+            frame = Some(w.frame.copy())
+        }
+    }
+    const f = frame ?? return None
+    for e in accessibility.application(pid).elements("AXWindows").ok() ?? [] {
+        const g = (e.frame().ok() ?? None) ?? continue
+        if near(f.x, g.x) && near(f.y, g.y) && near(f.width, g.width) && near(f.height, g.height) {
+            return e.copy()
+        }
+    }
+    return None
+}
+
+fn near(a: f64, b: f64): bool {
+    return a - b < 3.0 && b - a < 3.0
+}
+
+@blocking
+fn to_front(s: Subject) {
+    _ = accessibility.application(s.pid).set("AXFrontmost", Value.Flag(true))
+    _ = s.at.raise()
+    time.sleep_blocking(700)
+}
+
+@blocking
+fn front_app(pid: i64, window: Element, area: Element) {
+    _ = accessibility.application(pid).set("AXFrontmost", Value.Flag(true))
+    _ = window.raise()
+    _ = area.focus()
+    time.sleep_blocking(500)
+}
+
+/// Lets a window lie over the others where AeroSpace would set them side by side.
+@blocking
+fn float(window: i64) {
+    if const bin = aerospace() {
+        _ = process.command(bin, ["layout", "--window-id", "{window}", "floating"]).timeout_ms(3000).output_blocking()
+    }
+}
+
+@blocking
+fn aerospace(): String? {
+    for p in ["/opt/homebrew/bin/aerospace", "/usr/local/bin/aerospace"] {
+        if fs.exists(p) {
+            return p.copy()
+        }
+    }
+    return None
+}
+
+@blocking
+fn hide(s: Subject, place: str, workspace: str) {
+    match place {
+        "minimized" => {
+            _ = s.at.set("AXMinimized", Value.Flag(true))
+        }
+        "workspace" => if const bin = aerospace() {
+            _ = process.command(bin, ["move-node-to-workspace", "--window-id", "{s.window}", workspace]).timeout_ms(3000).output_blocking()
+        } else {
+            print("  no AeroSpace here: {s.name} stays on this workspace")
+        }
+        _ => {
+            float(s.window)
+            _ = s.at.move_to(80, 120)
+        }
+    }
+    time.sleep_blocking(400)
+}
+
+/// How much of a window's own area is behind the window numbered `front`, in percent.
+fn covered(s: Subject, front: i64): i64 {
+    var over: screen.Frame? = None
+    var under: screen.Frame? = None
+    for w in screen.windows() {
+        if w.id == front {
+            over = Some(w.frame.copy())
+        }
+        if w.id == s.window {
+            under = Some(w.frame.copy())
+        }
+    }
+    const o = over ?? return 0
+    const u = under ?? return 0
+    const left = if o.x > u.x { o.x } else { u.x }
+    const top = if o.y > u.y { o.y } else { u.y }
+    const right = if o.x + o.width < u.x + u.width { o.x + o.width } else { u.x + u.width }
+    const bottom = if o.y + o.height < u.y + u.height { o.y + o.height } else { u.y + u.height }
+    if right <= left || bottom <= top || u.width * u.height <= 0.0 {
+        return 0
+    }
+    return ((right - left) * (bottom - top) * 100.0 / (u.width * u.height)) as i64
+}
+
+/// Ends what this program started, and closes its window in what was running already.
+@blocking
+fn close(s: Subject) {
+    if s.ours {
+        _ = process.run_blocking("/bin/kill", ["{s.pid}"])
+    } else {
+        close_window(s.at)
+    }
+}
+
+@blocking
+fn close_window(at: Element) {
+    if const b = at.element("AXCloseButton").ok() {
+        _ = b.press()
+        time.sleep_blocking(300)
+    }
+}
+
+// ---- The typist and the watcher.
+
+/// Types digits as a keyboard would, eight a second, only while TextEdit is in front: into any
+/// other app nothing is typed.
+@blocking
+fn type_on(sh: Shared) {
+    var n = 0
+    while !sh.over.load() {
+        if sh.typing.load() && front_pid() == sh.front.load() {
+            const c = if n % 11 == 10 { " ".copy() } else { "{n % 11}" }
+            input.type_text(c)
+            sh.typed.lock().push(c)
+            n += 1
+        }
+        time.sleep_blocking(125)
+    }
+}
+
+@blocking
+fn front_pid(): i64 {
+    const app = accessibility.focused_application().ok() ?? return 0
+    return app.pid().ok() ?? 0
+}
+
+/// Notes when another app comes to the front, and when the pointer moves by itself.
+@blocking
+fn watch(sh: Shared, me: bool) {
+    var last = input.mouse_position()
+    while !sh.over.load() {
+        if sh.watching.load() {
+            const pid = front_pid()
+            if pid != 0 && pid != sh.front.load() {
+                sh.stole.store(true)
+            }
+            const now = input.mouse_position()
+            if !me && (!near(now.0, last.0) || !near(now.1, last.1)) {
+                sh.moved.store(true)
+            }
+            last = now
+        }
+        time.sleep_blocking(10)
+    }
+}
+
+// ---- The steps.
+
+/// One step behind the window in front, its time, and now and then a picture before and after.
+@blocking
+fn behind(s: Subject, mut score: Score, word: str, picture: bool, sh: Shared) {
+    const before = if picture { looks(s) } else { None }
+    const from = time.now_ms()
+    score.behind += 1
+    match step(s, score.way, word) {
+        Ok(_) => {
+            score.behind_ok += 1
+            score.ms += time.now_ms() - from
+            if const old = before {
+                score.pictures += 1
+                time.sleep_blocking(300)
+                if const new = looks(s) {
+                    if new != old {
+                        score.pictures_ok += 1
+                    }
+                }
+            }
+        }
+        Err(e) => if score.why.len == 0 || score.why.starts_with("in front") {
+            score.why = "behind: {e.message}"
+        }
+    }
+    // Long enough for the watcher to have looked after it.
+    time.sleep_blocking(60)
+}
+
+/// A number for how the window looks now; `None` when it can't be pictured.
+@blocking
+fn looks(s: Subject): i64? {
+    if !screen.is_allowed() {
+        return None
+    }
+    const img = screen.window(s.window, timeout_ms: 3000).ok() ?? return None
+    var sum = 7
+    var i = 0
+    while i < img.pixels.len {
+        sum = (sum * 31 + img.pixels[i] as i64) % 1000000007
+        i += 41
+    }
+    return Some(sum)
+}
+
+/// Does one step in the window, and waits for what it did to show.
+@blocking
+fn step(s: Subject, way: str, word: str): Result<void> {
+    match s.name {
+        "Calculator" => return calculate(s, way, word)
+        "Script Editor" => return write(s, way, word)
+        "Finder" => return make_folder(s, way)
+        "Numbers" => return fill_cell(s, word)
+        "Visual Studio Code" => return write_file(s, way, word)
+        "Zed" => return write_file(s, way, word)
+        _ => return on_page(s, way, word)
+    }
+}
+
+/// Waits until `holds`, for `LANDS_MS` at most.
+@blocking
+fn until(what: str, holds: fn(): bool): Result<void> {
+    const end = time.now_ms() + LANDS_MS
+    while time.now_ms() < end {
+        if holds() {
+            return
+        }
+        time.sleep_blocking(40)
+    }
+    return error(what.copy())
+}
+
+@blocking
+fn find(at: Element, want: fn(Node): bool): Element? {
+    const tree = at.snapshot(max_depth: 40, max_nodes: 3000, actions: false).ok() ?? return None
+    for n in tree.all() {
+        if want(n) {
+            return n.element.copy()
+        }
+    }
+    return None
+}
+
+/// Whether some text in the window has `word`, its other characters than digits left out.
+@blocking
+fn shows(at: Element, word: str): bool {
+    const tree = at.snapshot(max_depth: 40, max_nodes: 3000, actions: false).ok() ?? return false
+    for n in tree.all() {
+        if digits(n.value).contains(word) || digits(n.title).contains(word) || digits(n.description).contains(word) {
+            return true
+        }
+    }
+    return false
+}
+
+fn digits(text: str): String {
+    var out = String.new()
+    for c in text.chars() {
+        if c >= '0' && c <= '9' {
+            out.push_char(c)
+        }
+    }
+    return out
+}
+
+/// Presses an item of a menu of the app's, by their names, without opening the menu.
+@blocking
+fn menu(pid: i64, name: str, item: str): Result<void> {
+    const bar = accessibility.application(pid).element("AXMenuBar")?
+    for m in bar.children()? {
+        if (m.title().ok() ?? "") != name {
+            continue
+        }
+        for list in m.children()? {
+            for i in list.children()? {
+                if (i.title().ok() ?? "") == item {
+                    return i.press()
+                }
+            }
+        }
+    }
+    return error("no {name} › {item} in its menus")
+}
+
+@blocking
+fn calculate(s: Subject, way: str, word: str): Result<void> {
+    if way == "press" {
+        const clear = find(s.at, (n) => n.role == "AXButton" && ["All Clear", "Clear", "AC", "C"].contains(label(n))) ?? return error("no Clear button")
+        clear.press()?
+        for c in word.chars() {
+            const name = "{c}"
+            const b = find(s.at, (n) => n.role == "AXButton" && label(n) == name) ?? return error("no button {name}")
+            b.press()?
+        }
+    } else {
+        input.press("esc", to: s.pid)?
+        input.press("esc", to: s.pid)?
+        for c in word.chars() {
+            input.press("{c}", to: s.pid)?
+            time.sleep_blocking(20)
+        }
+    }
+    return until("the number didn't show", () => shows(s.at, word))
+}
+
+fn label(n: Node): String {
+    return if n.description.len > 0 { n.description.copy() } else { n.title.copy() }
+}
+
+@blocking
+fn write(s: Subject, way: str, word: str): Result<void> {
+    const area = find(s.at, (n) => n.role == "AXTextArea") ?? return error("no text area")
+    match way {
+        "set" => {
+            area.set_text(word)?
+            return until("the text didn't change", () => (area.value_text().ok() ?? "") == word)
+        }
+        "keys" => {
+            area.focus()?
+            input.type_text(" {word}", to: s.pid)
+            return until("what was typed didn't show", () => (area.value_text().ok() ?? "").contains(" {word}"))
+        }
+        _ => {
+            area.set_text(word)?
+            area.set("AXSelectedTextRange", Value.Range(0, 0))?
+            area.focus()?
+            if way == "menu" {
+                menu(s.pid, "Edit", "Select All")?
+            } else {
+                input.press("cmd+a", to: s.pid)?
+            }
+            return until("the text wasn't selected", () => (area.text("AXSelectedText").ok() ?? "") == word)
+        }
+    }
+}
+
+/// A new folder in the made-up folder, and only there: a Finder window of yours would get it
+/// instead if it were Finder's own front window.
+@blocking
+fn make_folder(s: Subject, way: str): Result<void> {
+    const main = accessibility.application(s.pid).element("AXMainWindow")?
+    if !main.is_same(s.at) {
+        return error("another Finder window is its front one, so nothing was tried")
+    }
+    if way == "menu" {
+        menu(s.pid, "File", "New Folder")?
+    } else {
+        input.press("cmd+shift+n", to: s.pid)?
+    }
+    const r = until("no folder was made", () => folders(s.path).len > 0)
+    // Out of its name's field, and gone, for the next step.
+    input.press("esc", to: s.pid)?
+    for name in folders(s.path) {
+        _ = file.remove_all("{s.path}/{name}")
+    }
+    time.sleep_blocking(150)
+    return r
+}
+
+/// What is in the made-up folder, but for what Finder keeps there for itself.
+@blocking
+fn folders(dir: str): List<String> {
+    var out: List<String> = []
+    for name in fs.list_dir(dir).ok() ?? [] {
+        if !name.starts_with(".") {
+            out.push(name.copy())
+        }
+    }
+    return out
+}
+
+@blocking
+fn fill_cell(s: Subject, word: str): Result<void> {
+    if const cell = find(s.at, (n) => n.role == "AXCell") {
+        _ = cell.focus()
+        _ = cell.press()
+    }
+    input.type_text(word, to: s.pid)
+    input.press("return", to: s.pid)?
+    return until("the cell didn't change", () => shows(s.at, word))
+}
+
+/// Types in an editor and saves; the file says what arrived.
+@blocking
+fn write_file(s: Subject, way: str, word: str): Result<void> {
+    if const area = find(s.at, (n) => n.role == "AXTextArea") {
+        _ = area.focus()
+    }
+    // A space before it keeps it apart from the words before.
+    input.type_text(" {word}", to: s.pid)
+    time.sleep_blocking(80)
+    if way == "menu" {
+        menu(s.pid, "File", "Save")?
+    } else {
+        input.press("cmd+s", to: s.pid)?
+    }
+    return until("the file didn't change", () => (fs.read_text(s.path).ok() ?? "").contains(" {word}"))
+}
+
+/// What the page says of itself in its title: `n=1 c=0 s=0 w=; Pilot trial`.
+@blocking
+fn told(s: Subject, name: str): String {
+    const title = s.at.title().ok() ?? return String.new()
+    const at = title.find("{name}=") ?? return String.new()
+    const rest = title[at + name.len + 1..title.len]
+    var out = String.new()
+    for c in rest.chars() {
+        if c == ' ' || c == ';' {
+            break
+        }
+        out.push_char(c)
+    }
+    return out
+}
+
+@blocking
+fn on_page(s: Subject, way: str, word: str): Result<void> {
+    match way {
+        "set" => {
+            const field = find(s.at, (n) => n.role == "AXTextField" && label(n) == "Word") ?? return error("no field")
+            field.set_text(word)?
+            return until("the page didn't get the text", () => told(s, "w") == word)
+        }
+        "keys" => {
+            const field = find(s.at, (n) => n.role == "AXTextField" && label(n) == "Word") ?? return error("no field")
+            field.focus()?
+            input.press("cmd+a", to: s.pid)?
+            input.type_text(word, to: s.pid)
+            return until("the page didn't get the keys", () => told(s, "w") == word)
+        }
+        "reach" => {
+            // To the far button and back, whichever way is left to go.
+            const was = told(s, "s")
+            const name = if (i64.parse(was).ok() ?? 0) > 100 { "Count" } else { "Far down" }
+            const b = find(s.at, (n) => n.role == "AXButton" && label(n) == name) ?? return error("no button {name}")
+            b.perform("AXScrollToVisible")?
+            return until("the page didn't scroll", () => told(s, "s") != was)
+        }
+        _ => {}
+    }
+    // The rest are at the top of the page.
+    if way != "wheel" && told(s, "s") != "0" {
+        const up = find(s.at, (n) => n.role == "AXButton" && label(n) == "Count") ?? return error("no button Count")
+        _ = up.perform("AXScrollToVisible")
+        time.sleep_blocking(200)
+    }
+    if way == "wheel" {
+        const was = told(s, "s")
+        const f = (s.at.frame().ok() ?? None) ?? return error("the window has no place")
+        const (x, y) = f.center()
+        const down = (i64.parse(was).ok() ?? 0) < 200
+        unsafe {
+            trial_wheel(s.pid as i32, s.window, x, y, if down { -10 } else { 10 })
+        }
+        return until("the page didn't scroll", () => told(s, "s") != was)
+    }
+    const name = if way == "drawn click" { "c" } else { "n" }
+    const was = told(s, name)
+    const it = if way == "drawn click" { find(s.at, (n) => label(n) == "Drawn") } else { find(s.at, (n) => n.role == "AXButton" && label(n) == "Count") }
+    const e = it ?? return error("not found on the page")
+    if way == "press" {
+        e.press()?
+    } else {
+        const f = (e.frame().ok() ?? None) ?? return error("it has no place on the page")
+        const (x, y) = f.center()
+        unsafe {
+            trial_click(s.pid as i32, s.window, x, y)
+        }
+    }
+    return until("the page didn't get the click", () => told(s, name) != was && told(s, name).len > 0)
+}
+
+// ---- What came of it.
+
+/// The results, as a page: a line for each way in each app, and for each kind of app and way
+/// whether 95 in 100 landed with nothing taken from the window in front.
+fn report(scores: [Score], place: str, typing: str): String {
+    var out = "# Background windows: {place}\n\nTyping in front: {typing}.\n\n".copy()
+    out.push("| App | Way | In front | Behind | Took the front | Moved the pointer | Pictures changed | Time | First fault |\n|---|---|---|---|---|---|---|---|---|\n")
+    for s in scores {
+        const took = if s.behind_ok > 0 { "{s.ms / s.behind_ok} ms" } else { "" }
+        out.push("| {s.app} | {s.way} | {s.front_ok}/{s.front} | {s.behind_ok}/{s.behind} | {s.stole} | {s.pointer} | {s.pictures_ok}/{s.pictures} | {took} | {s.why} |\n")
+    }
+    out.push("\n## By kind of app\n\n")
+    var seen: List<String> = []
+    for s in scores {
+        const key = "{s.kind}, {s.way}"
+        if seen.contains(key) {
+            continue
+        }
+        seen.push(key.copy())
+        var tries = 0
+        var ok = 0
+        var took = 0
+        for t in scores {
+            if "{t.kind}, {t.way}" == key {
+                tries += t.behind
+                ok += t.behind_ok
+                took += t.stole + t.pointer
+            }
+        }
+        out.push("- {key}: {verdict(ok, tries, took)}\n")
+    }
+    return out
+}
+
+/// Whether a way may work in the background: at least 95 in 100, over at least 20 tries, and the
+/// window in front lost nothing by it.
+fn verdict(ok: i64, tries: i64, took: i64): String {
+    if tries == 0 {
+        return "not known: it didn't work in front either".copy()
+    }
+    const share = "{ok} of {tries}"
+    if took > 0 {
+        return "no: {share} landed, and {took} took the front or moved the pointer"
+    }
+    if ok * 100 >= tries * 95 {
+        return if tries >= 20 { "yes: {share} landed" } else { "maybe: {share} landed, too few to say" }
+    }
+    return "no: {share} landed"
+}
+
+test "95 in 100 is the line, and taking the front once is a no" {
+    assert verdict(95, 100, 0).starts_with("yes") && verdict(94, 100, 0).starts_with("no")
+    assert verdict(100, 100, 1).starts_with("no") && verdict(5, 5, 0).starts_with("maybe")
+    assert verdict(0, 0, 0).starts_with("not known")
+}
+
+test "each step has digits of its own" {
+    var seen: List<String> = []
+    for n in 0..2000 {
+        const w = word_of(n)
+        assert w.len == 4 && !seen.contains(w)
+        seen.push(w)
+    }
+    assert digits("\u{200E}4,821") == "4821"
+}
+
+test "the report has a line for each way, and one for each kind" {
+    const r = report([Score { app: "Brave Browser", kind: "web page", way: "press", front: 4, front_ok: 4, behind: 25, behind_ok: 25, ms: 2500 }, Score { app: "Google Chrome", kind: "web page", way: "press", front: 4, front_ok: 4, behind: 25, behind_ok: 20 }], "covered", "all 90 characters arrived, in order")
+    assert r.contains("| Brave Browser | press | 4/4 | 25/25 | 0 | 0 | 0/0 | 100 ms |  |")
+    assert r.contains("- web page, press: no: 45 of 50 landed")
+}
