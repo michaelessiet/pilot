@@ -1,0 +1,1993 @@
+// What Pilot draws, worked out as shapes before any of it is on the screen: a diagram laid out
+// from the words the model wrote, and the marks round things on the screen with their labels
+// where there is room for them. Nothing here touches the Mac: `overlay` has it drawn
+// (native/pilot_draw.m), and the tests look at the shapes, or at a picture of them (`svg`).
+//
+// A diagram is written as what leads to what, and Pilot decides where everything goes, so the
+// model says nothing of places, and one that can't see the screen draws as well as one that can:
+//
+//   Microphone -> Speech to text -> Model: words; Model -> Screen: clicks; Screen -> Model
+//
+// Boxes are put in ranks along the arrows, across or down, whichever fits the screen better;
+// within a rank they are ordered so that few arrows cross; and an arrow that passes a rank is
+// given a lane of its own through it, so that it goes round the boxes there.
+import fs
+import math
+import os
+import random
+
+/// A place, in points.
+pub struct Point {
+    pub x: f64 = 0
+    pub y: f64 = 0
+}
+
+/// A rectangle, in points, from the top left.
+pub struct Frame {
+    pub x: f64 = 0
+    pub y: f64 = 0
+    pub w: f64 = 0
+    pub h: f64 = 0
+
+    pub fn right(self): f64 { return self.x + self.w }
+    pub fn bottom(self): f64 { return self.y + self.h }
+    pub fn mid_x(self): f64 { return self.x + self.w / 2 }
+    pub fn mid_y(self): f64 { return self.y + self.h / 2 }
+
+    /// Grown by `dx` on its left and right and `dy` above and below.
+    pub fn grown(self, dx: f64, dy: f64): Frame {
+        return Frame { x: self.x - dx, y: self.y - dy, w: self.w + 2 * dx, h: self.h + 2 * dy }
+    }
+
+    pub fn moved(self, dx: f64, dy: f64): Frame {
+        return Frame { x: self.x + dx, y: self.y + dy, w: self.w, h: self.h }
+    }
+
+    pub fn holds(self, x: f64, y: f64): bool {
+        return x >= self.x && y >= self.y && x <= self.right() && y <= self.bottom()
+    }
+
+    /// The area this rectangle and `other` have in common.
+    pub fn shared(self, other: Frame): f64 {
+        const w = math.min(self.right(), other.right()) - math.max(self.x, other.x)
+        const h = math.min(self.bottom(), other.bottom()) - math.max(self.y, other.y)
+        return if w > 0 && h > 0 { w * h } else { 0.0 }
+    }
+
+    /// Moved, as little as it takes, to be inside `area`; one larger than it starts where it does.
+    pub fn within(self, area: Frame): Frame {
+        const x = math.max(area.x, math.min(self.x, area.right() - self.w))
+        const y = math.max(area.y, math.min(self.y, area.bottom() - self.h))
+        return Frame { x: x, y: y, w: self.w, h: self.h }
+    }
+}
+
+/// How a piece is drawn.
+pub enum Kind {
+    /// A line along `path`, `size` wide.
+    Line
+    /// `path`, filled: an arrow's head.
+    Fill
+    /// A marker's wash over `box`.
+    Wash
+    /// A box of a diagram, with nothing in it.
+    Card
+    /// Words in the middle of `box`, `size` points high.
+    Words
+    /// Words on a pill of their own, which stands out from what is behind it.
+    Pill
+    /// The white paper a picture is drawn on (`sketch`), over `box`.
+    Paper
+}
+
+/// The colours a piece may have: the renderer gives each its colour, for a light or dark Mac.
+pub enum Tone {
+    /// What points at things: Pilot's terracotta.
+    Accent
+    /// A marker's yellow.
+    Marker
+    /// Words, and a diagram's arrows.
+    Ink
+    /// Words that say less: an arrow's, a box's second line.
+    Soft
+    /// A note's pill, dark whatever the Mac's look.
+    Dark
+}
+
+/// One thing drawn. `path` is a start and then three points for each curve (two that bend it
+/// and its end), as every drawing system takes them.
+pub struct Piece {
+    pub kind: Kind
+    pub tone: Tone = Tone.Accent
+    pub path: List<Point> = []
+    pub box: Frame = Frame {}
+    pub size: f64 = 0
+    pub text: String = ""
+    /// Whether the words are the heavier weight.
+    pub bold: bool = false
+    /// When it starts to be drawn after the drawing appears, and how long that takes, in
+    /// milliseconds. 0 and 0: it is there at once.
+    pub after: i64 = 0
+    pub takes: i64 = 0
+}
+
+/// How wide and high words are: the words, their size, whether they are bold, and the width at
+/// which they wrap.
+pub type Measure = fn(str, f64, bool, f64): (f64, f64)
+
+// ---- A diagram, from its words.
+
+/// The most boxes a diagram may have: more is no picture any more, and the model is told so.
+pub const MOST_BOXES = 24
+const MOST_ARROWS = 48
+/// The longest a box's words, or an arrow's, may be, in characters.
+const LONGEST = 90
+
+pub struct Node {
+    pub name: String
+    /// A second line, smaller.
+    pub detail: String = ""
+}
+
+pub struct Edge {
+    pub from: i64
+    pub to: i64
+    pub words: String = ""
+    /// A head at its start too.
+    pub both: bool = false
+    /// No head at all: the two belong together.
+    pub plain: bool = false
+}
+
+pub struct Diagram {
+    pub title: String = ""
+    pub nodes: List<Node> = []
+    pub edges: List<Edge> = []
+    /// Down or across, when the words say so ("graph TD"); else whichever fits.
+    pub down: bool? = None
+
+    /// The box called `name`, added if there is none.
+    fn node(mut self, name: str): i64 {
+        const key = name.to_lower()
+        for i, n in self.nodes {
+            if n.name.to_lower() == key {
+                return i
+            }
+        }
+        self.nodes.push(Node { name: clip(name, LONGEST) })
+        return self.nodes.len - 1
+    }
+}
+
+/// The arrows a diagram may be written with, the longer first: how long each is, whether it has
+/// a head at both ends, and whether it has none.
+const ARROWS: [(str, bool, bool); 14] = [("<-->", true, false), ("<==>", true, false), ("-.->", false, false), ("<->", true, false), ("<=>", true, false), ("-->", false, false), ("==>", false, false), ("---", false, true), ("->", false, false), ("=>", false, false), ("↔", true, false), ("→", false, false), ("⟶", false, false), (" -- ", false, true)]
+
+/// Reads a diagram: statements between semicolons or on lines of their own, each a chain of
+/// boxes joined by arrows with the last arrow's words after a colon, or a box alone, with its
+/// second line after a colon. What a model writes out of habit from Mermaid reads too:
+/// `graph LR`, `a[Microphone] -->|words| b`.
+pub fn parse(title: str, text: str): Result<Diagram> {
+    var d = Diagram { title: clip(title.trim(), LONGEST) }
+    var ids: List<(String, String)> = []
+    for piece in statements(text) {
+        const s = piece.trim()
+        const low = s.to_lower()
+        if s.len == 0 || low == "end" || low.starts_with("style ") || low.starts_with("classdef ") || low.starts_with("```") {
+            continue
+        }
+        if const down = direction(low) {
+            d.down = Some(down)
+            continue
+        }
+        read_statement(s, mut d, mut ids)
+        if d.nodes.len > MOST_BOXES || d.edges.len > MOST_ARROWS {
+            return error("that is too much for one diagram: at most {MOST_BOXES} boxes. Draw the main ones")
+        }
+    }
+    if d.nodes.len == 0 {
+        return error("a diagram needs boxes: write diagram \"Title\" \"A -> B: words; B -> C\"")
+    }
+    return d
+}
+
+/// Whether a line only says which way a diagram runs, as Mermaid's first line does: true for
+/// down.
+fn direction(low: str): bool? {
+    var rest = low.trim()
+    for head in ["graph", "flowchart", "direction"] {
+        if rest == head {
+            return Some(false)
+        }
+        if rest.starts_with("{head} ") {
+            rest = rest[head.len..rest.len].trim()
+            return match rest {
+                "td" | "tb" | "bt" | "down" => Some(true)
+                "lr" | "rl" | "right" | "across" => Some(false)
+                _ => None
+            }
+        }
+    }
+    return None
+}
+
+/// The statements of a diagram's words: cut at semicolons and line ends, but not inside a
+/// bracket or quotes.
+fn statements(text: str): List<String> {
+    var out: List<String> = []
+    var now = String.new()
+    var deep = 0
+    var quoted = false
+    for ch in text.chars() {
+        if ch == '"' {
+            quoted = !quoted
+        } else if ch == '[' || ch == '(' {
+            deep += 1
+        } else if (ch == ']' || ch == ')') && deep > 0 {
+            deep -= 1
+        }
+        if ch == '\n' || (ch == ';' && deep == 0 && !quoted) {
+            out.push(now.copy())
+            now.clear()
+            deep = 0
+            quoted = false
+        } else {
+            now.push_char(ch)
+        }
+    }
+    out.push(now)
+    return out
+}
+
+/// The first arrow in `s` from byte `at`, outside quotes and brackets: where it starts, and
+/// which of `ARROWS` it is.
+fn next_arrow(s: str, at: i64): (i64, i64)? {
+    const b = s.bytes().to_list()
+    var deep = 0
+    var quoted = false
+    var i = at
+    while i < b.len {
+        const c = b[i]
+        if c == 34 {
+            quoted = !quoted
+        } else if c == 91 || c == 40 {
+            deep += 1
+        } else if (c == 93 || c == 41) && deep > 0 {
+            deep -= 1
+        } else if !quoted && deep == 0 {
+            for k, a in ARROWS {
+                const mark = a.0.bytes().to_list()
+                if i + mark.len <= b.len {
+                    var same = true
+                    for j in 0..mark.len {
+                        if b[i + j] != mark[j] {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        return Some((i, k))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+fn read_statement(s: str, mut d: Diagram, mut ids: List<(String, String)>) {
+    var from = -1
+    var at = 0
+    var pending: (String, bool, bool)? = None
+    while true {
+        const arrow = next_arrow(s, at)
+        const end = if const a = arrow { a.0 } else { s.len }
+        var part = s[at..end].trim().copy()
+        var words = String.new()
+        // `-->|words| b`.
+        if pending != None && part.starts_with("|") {
+            if const close = part[1..part.len].find("|") {
+                words = part[1..close + 1].trim().copy()
+                part = part[close + 2..part.len].trim().copy()
+            }
+        }
+        if arrow == None {
+            // The last box: after its name, a colon and the words of the arrow to it (or, for a
+            // box alone, its second line).
+            const (name, more) = named(part)
+            part = name
+            if more.len > 0 {
+                words = more
+            }
+        }
+        const name = box_name(part, mut ids)
+        if name.len > 0 {
+            const n = d.node(name)
+            if const p = pending {
+                if from >= 0 && from != n {
+                    d.edges.push(Edge { from: from, to: n, words: clip(words, LONGEST), both: p.1, plain: p.2 })
+                }
+            } else if arrow == None && words.len > 0 {
+                d.nodes[n].detail = clip(words, LONGEST)
+            }
+            from = n
+        }
+        const a = arrow ?? return
+        const mark = ARROWS[a.1]
+        pending = Some((String.new(), mark.1, mark.2))
+        at = a.0 + mark.0.len
+    }
+}
+
+/// A box's name and what follows the colon after it: "Model: words" is "Model" and "words". A
+/// colon inside quotes or brackets, or with no space after it ("10:30"), is part of the name.
+fn named(part: str): (String, String) {
+    const b = part.bytes().to_list()
+    var deep = 0
+    var quoted = false
+    for i, c in b {
+        if c == 34 {
+            quoted = !quoted
+        } else if c == 91 || c == 40 {
+            deep += 1
+        } else if (c == 93 || c == 41) && deep > 0 {
+            deep -= 1
+        } else if c == 58 && deep == 0 && !quoted && i > 0 && (i + 1 == b.len || b[i + 1] == 32) {
+            return (part[0..i].trim().copy(), unquoted(part[i + 1..part.len].trim()))
+        }
+    }
+    return (part.trim().copy(), String.new())
+}
+
+/// The words in a box as the model wrote it: without quotes, and for Mermaid's `id[Words]`,
+/// `id(Words)` and `id{Words}` the words, which the bare `id` stands for from then on.
+fn box_name(part: str, mut ids: List<(String, String)>): String {
+    const p = part.trim()
+    if p.starts_with("\"") {
+        return unquoted(p)
+    }
+    var open = -1
+    for i, c in p.bytes().to_list() {
+        if c == 91 || c == 40 || c == 123 {
+            open = i
+            break
+        }
+        // An id is one word: "Speech to text (Parakeet)" is a name as it stands.
+        if c == 32 {
+            break
+        }
+    }
+    if open > 0 && (p.ends_with("]") || p.ends_with(")") || p.ends_with("\}")) {
+        const id = p[0..open].to_lower()
+        var words = p[open..p.len].copy()
+        while words.len >= 2 && (words.starts_with("[") || words.starts_with("(") || words.starts_with("\{")) {
+            words = words[1..words.len - 1].trim().copy()
+        }
+        words = unquoted(words)
+        if words.len > 0 {
+            ids.push((id, words.copy()))
+            return words
+        }
+    }
+    const low = p.to_lower()
+    for pair in ids {
+        if pair.0 == low {
+            return pair.1.copy()
+        }
+    }
+    return p.copy()
+}
+
+fn unquoted(s: str): String {
+    const t = s.trim()
+    if t.len >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len - 1].trim().copy()
+    }
+    return t.copy()
+}
+
+fn clip(s: str, most: i64): String {
+    const cs = s.chars().to_list()
+    if cs.len <= most {
+        return s.copy()
+    }
+    var out = String.new()
+    for i in 0..most - 1 {
+        out.push_char(cs[i])
+    }
+    out.push("…")
+    return out
+}
+
+/// A diagram as the words that draw it again, for the model to be told what is on the screen.
+pub fn written(d: Diagram): String {
+    var out: List<String> = []
+    var joined: List<i64> = []
+    for e in d.edges {
+        joined.push(e.from)
+        joined.push(e.to)
+        const mark = if e.plain { "--" } else if e.both { "<->" } else { "->" }
+        out.push("{d.nodes[e.from].name} {mark} {d.nodes[e.to].name}{if e.words.len > 0 { ": {e.words}" } else { "" }}")
+    }
+    for i, n in d.nodes {
+        if n.detail.len > 0 {
+            out.push("{n.name}: {n.detail}")
+        } else if !joined.contains(i) {
+            out.push(n.name.copy())
+        }
+    }
+    return out.join("; ")
+}
+
+// ---- Where everything goes.
+
+const NAME_SIZE = 14.0
+const DETAIL_SIZE = 12.0
+const WORDS_SIZE = 12.0
+const TITLE_SIZE = 17.0
+/// Words in a box wrap at this width, and an arrow's at that.
+const NAME_WRAP = 170.0
+const WORDS_WRAP = 120.0
+const BOX_PAD_X = 16.0
+const BOX_PAD_Y = 11.0
+const BOX_LEAST_W = 84.0
+const BOX_LEAST_H = 40.0
+/// Between two ranks at least, and between two boxes of one.
+const RANK_GAP = 46.0
+const NEXT_GAP = 26.0
+/// The lane of an arrow that passes a rank, and between it and what is beside it.
+const LANE = 8.0
+const LANE_GAP = 14.0
+/// Round the drawing on its sheet, and the room the title takes with what is under it.
+const SHEET_PAD = 24.0
+const TITLE_UNDER = 18.0
+/// Smaller than this it can't be read: a diagram that needs it is cut off by the screen.
+const LEAST_SCALE = 0.6
+/// Room at the sheet's right for its close button, beside the title.
+const CLOSE_ROOM = 34.0
+/// How wide lines are, and an arrow's head: its length, and half its width.
+const ARROW_WIDTH = 1.8
+const HEAD_LENGTH = 9.0
+const HEAD_HALF = 4.6
+
+/// A diagram laid out: its size, and its pieces, from the top left of its sheet.
+pub struct Sheet {
+    pub w: f64 = 0
+    pub h: f64 = 0
+    pub pieces: List<Piece> = []
+    /// Where each box is, in the order of `Diagram.nodes`.
+    pub boxes: List<Frame> = []
+    /// Where each arrow's words are; an empty box for none.
+    pub words: List<Frame> = []
+    pub scale: f64 = 1
+    /// How much its words are in each other's way, or an arrow's: 0 for not at all.
+    pub clash: f64 = 0
+}
+
+/// One place in a rank: a box, or the lane of an arrow that passes by.
+struct Spot {
+    node: i64 = -1
+    /// Its size along the way the diagram runs, and across it.
+    long: f64 = 0
+    wide: f64 = LANE
+    /// Its middle, across.
+    at: f64 = 0
+}
+
+/// Lays a diagram out in at most `most_w` by `most_h` points. `before` are the boxes the drawing
+/// it takes the place of had, by name: those are there at once, and only what is new is drawn.
+pub fn lay_out(d: Diagram, measure: Measure, most_w: f64, most_h: f64, before: [String] = []): Sheet {
+    const across = try_way(d, measure, false, most_w, most_h, before)
+    const down = try_way(d, measure, true, most_w, most_h, before)
+    if const way = d.down {
+        const (asked, other) = if way { (down, across) } else { (across, down) }
+        return if asked.scale >= 0.8 || asked.scale >= other.scale { asked } else { other }
+    }
+    // One that fits before one that doesn't, however small it is made.
+    const fits_across = across.w <= most_w && across.h <= most_h
+    const fits_down = down.w <= most_w && down.h <= most_h
+    if fits_across != fits_down {
+        return if fits_across { across } else { down }
+    }
+    // The one that can be drawn larger; with both at full size, the one whose words are in
+    // nothing's way; and with both clear, the one whose shape is nearer a screen's.
+    if math.abs(across.scale - down.scale) > 0.1 {
+        return if across.scale > down.scale { across } else { down }
+    }
+    if math.abs(across.clash - down.clash) > 30 {
+        return if across.clash < down.clash { across } else { down }
+    }
+    const a = math.abs(math.ln(across.w / math.max(1.0, across.h) / 1.7))
+    const b = math.abs(math.ln(down.w / math.max(1.0, down.h) / 1.7))
+    return if a <= b { across } else { down }
+}
+
+/// Laid out one way, at full size, then smaller if it must be to fit.
+fn try_way(d: Diagram, measure: Measure, down: bool, most_w: f64, most_h: f64, before: [String]): Sheet {
+    const full = place(d, measure, down, 1.0, before)
+    if full.w <= most_w && full.h <= most_h {
+        return full
+    }
+    // Words don't shrink quite evenly (they wrap), so it is measured again at the smaller size.
+    var scale = math.min(most_w / full.w, most_h / full.h)
+    var s = place(d, measure, down, math.max(LEAST_SCALE, scale), before)
+    for _ in 0..3 {
+        if s.scale <= LEAST_SCALE || (s.w <= most_w && s.h <= most_h) {
+            break
+        }
+        scale = s.scale * math.min(most_w / s.w, most_h / s.h) * 0.99
+        s = place(d, measure, down, math.max(LEAST_SCALE, scale), before)
+    }
+    return s
+}
+
+fn place(d: Diagram, measure: Measure, down: bool, k: f64, before: [String]): Sheet {
+    const n = d.nodes.len
+    // Each box, sized to its words.
+    var sizes: List<(f64, f64)> = []
+    var name_heights: List<f64> = []
+    for node in d.nodes {
+        const (tw, th) = measure(node.name, NAME_SIZE * k, true, NAME_WRAP * k)
+        var w = tw
+        var h = th
+        if node.detail.len > 0 {
+            const (dw, dh) = measure(node.detail, DETAIL_SIZE * k, false, NAME_WRAP * k)
+            w = math.max(w, dw)
+            h += dh + 2 * k
+        }
+        name_heights.push(th)
+        sizes.push((math.max(BOX_LEAST_W * k, w + 2 * BOX_PAD_X * k), math.max(BOX_LEAST_H * k, h + 2 * BOX_PAD_Y * k)))
+    }
+    if d.edges.len == 0 {
+        return in_rows(d, sizes, name_heights, measure, k, before)
+    }
+
+    // An arrow's words, and the room it takes on a box's side.
+    var word_sizes: List<(f64, f64)> = []
+    var needs: List<f64> = []
+    for edge in d.edges {
+        if edge.words.len == 0 {
+            word_sizes.push((0, 0))
+            needs.push(18 * k)
+            continue
+        }
+        const (w, h) = measure(edge.words, WORDS_SIZE * k, false, WORDS_WRAP * k)
+        const size = (w + 10 * k, h + 4 * k)
+        word_sizes.push(size)
+        needs.push((if down { size.0 } else { size.1 }) + 5 * k)
+    }
+
+    // The way each arrow runs through the ranks: one that would close a circle runs backwards.
+    const back = backwards(d)
+    const rank = ranks(d, back)
+    // A box is as wide as the arrows on either side of it need, for their words to stand beside
+    // each other.
+    for i in 0..n {
+        var out = 0.0
+        var into = 0.0
+        for e, edge in d.edges {
+            const (a, b) = if back[e] { (edge.to, edge.from) } else { (edge.from, edge.to) }
+            if a == i {
+                out += needs[e]
+            }
+            if b == i {
+                into += needs[e]
+            }
+        }
+        const room = math.min(math.max(out, into), 280 * k)
+        const (w, h) = sizes[i]
+        sizes[i] = if down { (math.max(w, room), h) } else { (w, math.max(h, room)) }
+    }
+    var most_rank = 0
+    for r in rank {
+        most_rank = if r > most_rank { r } else { most_rank }
+    }
+
+    // The ranks, each with its boxes and the lanes of the arrows that pass it. `via` has each
+    // arrow's lanes, by rank.
+    var rows: List<List<Spot>> = []
+    for _ in 0..most_rank + 1 {
+        rows.push([])
+    }
+    var spot_of: List<i64> = List<i64>.filled(0, n)
+    for i in 0..n {
+        const (w, h) = sizes[i]
+        spot_of[i] = rows[rank[i]].len
+        rows[rank[i]].push(Spot { node: i, long: if down { h } else { w }, wide: if down { w } else { h } })
+    }
+    var via: List<List<i64>> = []
+    for e, edge in d.edges {
+        const (a, b) = if back[e] { (edge.to, edge.from) } else { (edge.from, edge.to) }
+        var lanes: List<i64> = []
+        for r in rank[a] + 1..rank[b] {
+            lanes.push(rows[r].len)
+            rows[r].push(Spot { node: -1 - e, wide: LANE * k })
+        }
+        via.push(lanes)
+    }
+
+    // What each spot leads to in the next rank, by place in the lists above.
+    var links: List<List<(i64, i64)>> = []
+    for _ in 0..most_rank {
+        links.push([])
+    }
+    for e, edge in d.edges {
+        const (a, b) = if back[e] { (edge.to, edge.from) } else { (edge.from, edge.to) }
+        var last = spot_of[a]
+        var r = rank[a]
+        for lane in via[e] {
+            links[r].push((last, lane))
+            last = lane
+            r += 1
+        }
+        links[r].push((last, spot_of[b]))
+    }
+
+    const order = untangled(rows, links)
+    spread(mut rows, links, order, k)
+
+    // The room between two ranks: more where an arrow's words have to fit.
+    var gaps = List<f64>.filled(RANK_GAP * k, most_rank)
+    for e, edge in d.edges {
+        const size = word_sizes[e]
+        if size.0 <= 0 {
+            continue
+        }
+        // The words go where the arrow leaves its box.
+        const first = if back[e] { rank[edge.to] } else { rank[edge.from] }
+        const need = (if down { size.1 } else { size.0 }) + 30 * k
+        if gaps[first] < need {
+            gaps[first] = need
+        }
+    }
+    var starts: List<f64> = []
+    var depth: List<f64> = []
+    var at = 0.0
+    for r in 0..most_rank + 1 {
+        var long = 0.0
+        for s in rows[r] {
+            long = math.max(long, s.long)
+        }
+        starts.push(at)
+        depth.push(long)
+        at += long + (if r < most_rank { gaps[r] } else { 0.0 })
+    }
+
+    // From along and across to the sheet.
+    var least = 1e9
+    for row in rows {
+        for s in row {
+            least = math.min(least, s.at - s.wide / 2)
+        }
+    }
+    var boxes: List<Frame> = []
+    for i in 0..n {
+        const s = rows[rank[i]][spot_of[i]]
+        const along = starts[rank[i]] + (depth[rank[i]] - s.long) / 2
+        const over = s.at - s.wide / 2 - least
+        boxes.push(if down { Frame { x: over, y: along, w: s.wide, h: s.long } } else { Frame { x: along, y: over, w: s.long, h: s.wide } })
+    }
+
+    // The arrows: out of a box's side and into the next one's, each at a place of its own there.
+    const outs = ends(d, back, rank, rows, spot_of, via, needs, true, k)
+    const ins = ends(d, back, rank, rows, spot_of, via, needs, false, k)
+    var paths: List<List<Point>> = []
+    for e, edge in d.edges {
+        const (a, b) = if back[e] { (edge.to, edge.from) } else { (edge.from, edge.to) }
+        const from = rows[rank[a]][spot_of[a]]
+        const to = rows[rank[b]][spot_of[b]]
+        // Along and across: straight out to the end of the rank, then a bend in the gap, straight
+        // through each rank it passes, and straight in.
+        var p: List<(f64, f64)> = [(starts[rank[a]] + (depth[rank[a]] + from.long) / 2, outs[e] - least), (starts[rank[a]] + depth[rank[a]], outs[e] - least)]
+        for i, lane in via[e] {
+            const r = rank[a] + 1 + i
+            const c = rows[r][lane].at - least
+            p.push((starts[r], c))
+            p.push((starts[r] + depth[r], c))
+        }
+        p.push((starts[rank[b]], ins[e] - least))
+        p.push((starts[rank[b]] + (depth[rank[b]] - to.long) / 2, ins[e] - least))
+        var path = smooth(p, down)
+        if back[e] {
+            path.reverse()
+        }
+        paths.push(path)
+    }
+    return sheet_of(d, boxes, name_heights, paths, word_sizes, rank, back, measure, k, before)
+}
+
+/// Which arrows run against the rest: taking those the other way round leaves no circle.
+fn backwards(d: Diagram): List<bool> {
+    var back = List<bool>.filled(false, d.edges.len)
+    // 0 not come to yet, 1 on the way here, 2 done.
+    var state = List<i64>.filled(0, d.nodes.len)
+    for start in 0..d.nodes.len {
+        if state[start] != 0 {
+            continue
+        }
+        // Each box on the way here, and the next of its arrows to follow.
+        var path: List<(i64, i64)> = [(start, 0)]
+        state[start] = 1
+        while path.len > 0 {
+            const (at, next) = path[path.len - 1]
+            if next >= d.edges.len {
+                state[at] = 2
+                _ = path.pop()
+                continue
+            }
+            path[path.len - 1] = (at, next + 1)
+            const e = d.edges[next]
+            if e.from != at {
+                continue
+            }
+            if state[e.to] == 1 {
+                back[next] = true
+            } else if state[e.to] == 0 {
+                state[e.to] = 1
+                path.push((e.to, 0))
+            }
+        }
+    }
+    return back
+}
+
+/// The rank of each box: one past the furthest of what leads to it. A box nothing leads to
+/// stands just before the first it leads to.
+fn ranks(d: Diagram, back: [bool]): List<i64> {
+    const n = d.nodes.len
+    var rank = List<i64>.filled(0, n)
+    for _ in 0..n {
+        var moved = false
+        for e, edge in d.edges {
+            const (a, b) = if back[e] { (edge.to, edge.from) } else { (edge.from, edge.to) }
+            if rank[b] < rank[a] + 1 {
+                rank[b] = rank[a] + 1
+                moved = true
+            }
+        }
+        if !moved {
+            break
+        }
+    }
+    for i in 0..n {
+        var led = false
+        var first = 1000000
+        for e, edge in d.edges {
+            const (a, b) = if back[e] { (edge.to, edge.from) } else { (edge.from, edge.to) }
+            if b == i {
+                led = true
+            } else if a == i && rank[b] < first {
+                first = rank[b]
+            }
+        }
+        if !led && first < 1000000 {
+            rank[i] = first - 1
+        }
+    }
+    // The first rank is 0, whatever was moved.
+    var least = 1000000
+    for r in rank {
+        least = if r < least { r } else { least }
+    }
+    for i in 0..n {
+        rank[i] -= least
+    }
+    return rank
+}
+
+/// The order of the spots in each rank, by place in the lists, that crosses few arrows: each
+/// rank is sorted by the middle of what its spots join in the rank beside it, down and up a few
+/// times, and the best order seen is kept.
+fn untangled(rows: [List<Spot>], links: [List<(i64, i64)>]): List<List<i64>> {
+    var order: List<List<i64>> = []
+    for row in rows {
+        var o: List<i64> = []
+        for i in 0..row.len {
+            o.push(i)
+        }
+        order.push(o)
+    }
+    var best = order.copy()
+    var fewest = crossings(order, links)
+    for sweep in 0..12 {
+        if fewest == 0 {
+            break
+        }
+        const downwards = sweep % 2 == 0
+        for step in 1..rows.len {
+            const r = if downwards { step } else { rows.len - 1 - step }
+            const beside = if downwards { r - 1 } else { r + 1 }
+            const place = places(order[beside])
+            var key: List<f64> = []
+            for i in 0..rows[r].len {
+                var sum = 0.0
+                var count = 0
+                for l in links[if downwards { r - 1 } else { r }] {
+                    const (mine, theirs) = if downwards { (l.1, l.0) } else { (l.0, l.1) }
+                    if mine == i {
+                        sum += place[theirs] as f64
+                        count += 1
+                    }
+                }
+                key.push(if count > 0 { sum / count as f64 } else { -1.0 })
+            }
+            // One that joins nothing there stays about where it is.
+            const now = places(order[r])
+            for i in 0..key.len {
+                if key[i] < 0 {
+                    key[i] = now[i] as f64
+                }
+            }
+            order[r].sort_by((a, b) => key[a] < key[b])
+        }
+        const crossed = crossings(order, links)
+        if crossed < fewest {
+            fewest = crossed
+            best = order.copy()
+        }
+    }
+    return best
+}
+
+/// Where each spot is in an order.
+fn places(order: [i64]): List<i64> {
+    var out = List<i64>.filled(0, order.len)
+    for at, i in order {
+        out[i] = at
+    }
+    return out
+}
+
+fn crossings(order: [List<i64>], links: [List<(i64, i64)>]): i64 {
+    var count = 0
+    for r, l in links {
+        const a = places(order[r])
+        const b = places(order[r + 1])
+        for i in 0..l.len {
+            for j in i + 1..l.len {
+                const over = (a[l[i].0] - a[l[j].0]) * (b[l[i].1] - b[l[j].1])
+                if over < 0 {
+                    count += 1
+                }
+            }
+        }
+    }
+    return count
+}
+
+/// Gives every spot its place across: as near as it can be to the middle of what it joins, with
+/// the room it needs between it and its neighbours.
+fn spread(mut rows: List<List<Spot>>, links: [List<(i64, i64)>], order: [List<i64>], k: f64) {
+    for r in 0..rows.len {
+        var at = 0.0
+        for i, s in order[r] {
+            if i > 0 {
+                at += apart(rows[r][order[r][i - 1]], rows[r][s], k)
+            }
+            rows[r][s].at = at
+        }
+        // Round its own middle.
+        for s in order[r] {
+            rows[r][s].at -= at / 2
+        }
+    }
+    for sweep in 0..16 {
+        const downwards = sweep % 2 == 0
+        for step in 0..rows.len {
+            const r = if downwards { step } else { rows.len - 1 - step }
+            var want: List<f64> = []
+            for i in order[r] {
+                var sum = 0.0
+                var count = 0.0
+                if r > 0 {
+                    for l in links[r - 1] {
+                        if l.1 == i {
+                            const pull = pulls(rows[r][i], rows[r - 1][l.0])
+                            sum += rows[r - 1][l.0].at * pull
+                            count += pull
+                        }
+                    }
+                }
+                if r < links.len {
+                    for l in links[r] {
+                        if l.0 == i {
+                            const pull = pulls(rows[r][i], rows[r + 1][l.1])
+                            sum += rows[r + 1][l.1].at * pull
+                            count += pull
+                        }
+                    }
+                }
+                want.push(if count > 0 { sum / count } else { rows[r][i].at })
+            }
+            const got = settled(want, rows[r], order[r], k)
+            for i, s in order[r] {
+                rows[r][s].at = got[i]
+            }
+        }
+    }
+    // A chain runs straight: from the last rank up, then down again, a box that leads to one
+    // other, which only it leads to, stands right before it.
+    for down in [false, true] {
+        for step in 0..links.len {
+            const r = if down { step } else { links.len - 1 - step }
+            const mine = if down { r + 1 } else { r }
+            const other = if down { r } else { r + 1 }
+            var want: List<f64> = []
+            for i in order[mine] {
+                var at = rows[mine][i].at
+                for l in links[r] {
+                    const (a, b) = if down { (l.1, l.0) } else { (l.0, l.1) }
+                    if a == i && only(links[r], rows[r], rows[r + 1], l) {
+                        at = rows[other][b].at
+                    }
+                }
+                want.push(at)
+            }
+            const got = settled(want, rows[mine], order[mine], k)
+            for i, s in order[mine] {
+                rows[mine][s].at = got[i]
+            }
+        }
+    }
+}
+
+/// Whether two boxes are joined only to each other, between their two ranks; lanes don't count.
+fn only(links: [(i64, i64)], from: [Spot], to: [Spot], link: (i64, i64)): bool {
+    if from[link.0].node < 0 || to[link.1].node < 0 {
+        return false
+    }
+    for l in links {
+        const boxes = from[l.0].node >= 0 && to[l.1].node >= 0
+        if boxes && l != link && (l.0 == link.0 || l.1 == link.1) {
+            return false
+        }
+    }
+    return true
+}
+
+/// How hard a spot is pulled towards one it joins: a long arrow runs straight from lane to lane,
+/// and boxes line up with the boxes they join rather than with an arrow that goes round.
+fn pulls(it: Spot, other: Spot): f64 {
+    if it.node < 0 {
+        return if other.node < 0 { 4.0 } else { 1.0 }
+    }
+    return if other.node < 0 { 0.1 } else { 1.0 }
+}
+
+/// From the middle of one spot to the middle of the next.
+fn apart(a: Spot, b: Spot, k: f64): f64 {
+    return a.wide / 2 + b.wide / 2 + (if a.node < 0 || b.node < 0 { LANE_GAP * k } else { NEXT_GAP * k })
+}
+
+/// The places nearest to those wanted that keep the order and the room between neighbours: spots
+/// that would be too close are moved together, as one, to the mean of what they want.
+fn settled(want: [f64], row: [Spot], order: [i64], k: f64): List<f64> {
+    var offset: List<f64> = []
+    var at = 0.0
+    for i in 0..want.len {
+        if i > 0 {
+            at += apart(row[order[i - 1]], row[order[i]], k)
+        }
+        offset.push(at)
+    }
+    // Runs that move as one: their mean, and how many they are.
+    var runs: List<(f64, i64)> = []
+    for i in 0..want.len {
+        runs.push((want[i] - offset[i], 1))
+        while runs.len > 1 && runs[runs.len - 2].0 > runs[runs.len - 1].0 {
+            const (m2, n2) = runs[runs.len - 1]
+            const (m1, n1) = runs[runs.len - 2]
+            _ = runs.pop()
+            runs[runs.len - 1] = ((m1 * n1 as f64 + m2 * n2 as f64) / (n1 + n2) as f64, n1 + n2)
+        }
+    }
+    var out: List<f64> = []
+    for run in runs {
+        for _ in 0..run.1 {
+            out.push(run.0 + offset[out.len])
+        }
+    }
+    return out
+}
+
+/// Where each arrow leaves its first box (`first`) or comes to its last, across: the arrows on
+/// one side of a box are spread over it, in the order of where they go.
+fn ends(d: Diagram, back: [bool], rank: [i64], rows: [List<Spot>], spot_of: [i64], via: [List<i64>], needs: [f64], first: bool, k: f64): List<f64> {
+    var out = List<f64>.filled(0, d.edges.len)
+    for n in 0..d.nodes.len {
+        var here: List<(f64, i64)> = []
+        for e, edge in d.edges {
+            const (a, b) = if back[e] { (edge.to, edge.from) } else { (edge.from, edge.to) }
+            if (if first { a } else { b }) != n {
+                continue
+            }
+            const lanes = via[e]
+            const toward = if first && lanes.len > 0 {
+                rows[rank[a] + 1][lanes[0]].at
+            } else if first {
+                rows[rank[b]][spot_of[b]].at
+            } else if lanes.len > 0 {
+                rows[rank[b] - 1][lanes[lanes.len - 1]].at
+            } else {
+                rows[rank[a]][spot_of[a]].at
+            }
+            here.push((toward, e))
+        }
+        if here.len == 0 {
+            continue
+        }
+        here.sort_by((a, b) => a.0 < b.0 || (a.0 == b.0 && a.1 < b.1))
+        const s = rows[rank[n]][spot_of[n]]
+        // Beside each other, each with the room it needs, and closer where the box is too small.
+        var whole = 0.0
+        for h in here {
+            whole += needs[h.1]
+        }
+        const closer = math.min(1.0, s.wide / math.max(1.0, whole))
+        var at = s.at - whole * closer / 2
+        for h in here {
+            out[h.1] = at + needs[h.1] * closer / 2
+            at += needs[h.1] * closer
+        }
+    }
+    return out
+}
+
+/// A path through places along and across, bending only between the second and the third, the
+/// fourth and the fifth, and so on, and leaving and arriving straight.
+fn smooth(p: [(f64, f64)], down: bool): List<Point> {
+    const at = (long: f64, wide: f64) => if down { Point { x: wide, y: long } } else { Point { x: long, y: wide } }
+    var out: List<Point> = [at(p[0].0, p[0].1)]
+    for i in 1..p.len {
+        const (l0, w0) = p[i - 1]
+        const (l1, w1) = p[i]
+        const mid = (l0 + l1) / 2
+        out.push(at(mid, w0))
+        out.push(at(mid, w1))
+        out.push(at(l1, w1))
+    }
+    return out
+}
+
+/// Boxes with no arrows: in rows, as near to a screen's shape as they come.
+fn in_rows(d: Diagram, sizes: [(f64, f64)], name_heights: [f64], measure: Measure, k: f64, before: [String]): Sheet {
+    const n = d.nodes.len
+    var columns = 1
+    while columns * columns * 2 < n * 3 && columns < n {
+        columns += 1
+    }
+    var w = 0.0
+    var h = 0.0
+    for s in sizes {
+        w = math.max(w, s.0)
+        h = math.max(h, s.1)
+    }
+    var boxes: List<Frame> = []
+    for i in 0..n {
+        boxes.push(Frame { x: (i % columns) as f64 * (w + 16 * k), y: (i / columns) as f64 * (h + 16 * k), w: w, h: h })
+    }
+    return sheet_of(d, boxes, name_heights, [], [], List<i64>.filled(0, n), [], measure, k, before)
+}
+
+/// The sheet: everything moved to under the title, with the pieces in the order a person would
+/// draw them, and when each is drawn.
+fn sheet_of(d: Diagram, boxes: [Frame], name_heights: [f64], paths: [List<Point>], word_sizes: [(f64, f64)], rank: [i64], back: [bool], measure: Measure, k: f64, before: [String]): Sheet {
+    // An arrow's words, on it: where they cover no box and no other words.
+    var words: List<Frame> = []
+    var clashes = 0.0
+    for e in 0..d.edges.len {
+        const (w, h) = word_sizes[e]
+        if w <= 0 {
+            words.push(Frame {})
+            continue
+        }
+        var best = Frame {}
+        var least = 1e18
+        var clash = 0.0
+        for t in [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82] {
+            const p = along(paths[e], t)
+            const b = Frame { x: p.x - w / 2, y: p.y - h / 2, w: w, h: h }
+            var cost = math.abs(t - 0.5)
+            for o in boxes {
+                cost += b.grown(3 * k, 3 * k).shared(o) * 4
+            }
+            for o in words {
+                cost += b.grown(2 * k, 2 * k).shared(o) * 4
+            }
+            // And other arrows run under it as little as they can.
+            for f in 0..d.edges.len {
+                if f != e {
+                    for i in 0..21 {
+                        const q = along(paths[f], i as f64 / 20)
+                        if b.holds(q.x, q.y) {
+                            cost += 40
+                        }
+                    }
+                }
+            }
+            if cost < least {
+                least = cost
+                best = b
+                clash = cost - math.abs(t - 0.5)
+            }
+        }
+        clashes += clash
+        words.push(best)
+    }
+
+    // All of it, with the arrows that go round the outside.
+    var all: List<Frame> = boxes.copy()
+    for b in words {
+        if b.w > 0 {
+            all.push(b.copy())
+        }
+    }
+    for p in paths {
+        for q in p {
+            all.push(Frame { x: q.x, y: q.y })
+        }
+    }
+    var x0 = 1e9
+    var y0 = 1e9
+    var x1 = -1e9
+    var y1 = -1e9
+    for b in all {
+        x0 = math.min(x0, b.x)
+        y0 = math.min(y0, b.y)
+        x1 = math.max(x1, b.right())
+        y1 = math.max(y1, b.bottom())
+    }
+
+    const pad = SHEET_PAD * k
+    var top = pad
+    var title_size = (0.0, 0.0)
+    if d.title.len > 0 {
+        title_size = measure(d.title, TITLE_SIZE * math.max(k, 0.8), true, math.max(260.0, x1 - x0 - CLOSE_ROOM * 2))
+        top = pad * 0.75 + title_size.1 + TITLE_UNDER * k
+    } else {
+        top = math.max(pad, 30.0)
+    }
+    const w = math.max(x1 - x0 + 2 * pad, title_size.0 + 2 * CLOSE_ROOM + 12)
+    const h = top + (y1 - y0) + pad
+    const dx = (w - (x1 - x0)) / 2 - x0
+    const dy = top - y0
+
+    var s = Sheet { w: math.ceil(w), h: math.ceil(h), scale: k, clash: clashes }
+    const had = before.copy()
+    const known = (name: str) => had.contains(name.copy())
+    if d.title.len > 0 {
+        s.pieces.push(Piece { kind: Words, tone: Ink, box: Frame { x: (w - title_size.0) / 2, y: pad * 0.75, w: title_size.0, h: title_size.1 }, size: TITLE_SIZE * math.max(k, 0.8), text: d.title.copy(), bold: true, takes: if before.len > 0 { 0 } else { 180 } })
+    }
+    for b in boxes {
+        s.boxes.push(b.moved(dx, dy))
+    }
+    for b in words {
+        s.words.push(if b.w > 0 { b.moved(dx, dy) } else { b.copy() })
+    }
+
+    // Frame by box, rank by rank, and each arrow once both its boxes are there.
+    var turn: List<i64> = []
+    for i in 0..d.nodes.len {
+        turn.push(i)
+    }
+    turn.sort_by((a, b) => rank[a] < rank[b] || (rank[a] == rank[b] && a < b))
+    var there = List<bool>.filled(false, d.nodes.len)
+    var drawn = List<bool>.filled(false, d.edges.len)
+    for i in turn {
+        const node = d.nodes[i]
+        const b = s.boxes[i]
+        const takes = if known(node.name) { 0 } else { 160 }
+        s.pieces.push(Piece { kind: Card, box: b.copy(), takes: takes })
+        const inner = b.grown(-BOX_PAD_X * k + 1, -BOX_PAD_Y * k + 1)
+        if node.detail.len > 0 {
+            const (_, dh) = measure(node.detail, DETAIL_SIZE * k, false, NAME_WRAP * k)
+            const y = b.mid_y() - (name_heights[i] + 2 * k + dh) / 2
+            s.pieces.push(Piece { kind: Words, tone: Ink, box: Frame { x: inner.x, y: y, w: inner.w, h: name_heights[i] }, size: NAME_SIZE * k, text: node.name.copy(), bold: true, takes: takes })
+            s.pieces.push(Piece { kind: Words, tone: Soft, box: Frame { x: inner.x, y: y + name_heights[i] + 2 * k, w: inner.w, h: dh }, size: DETAIL_SIZE * k, text: node.detail.copy(), takes: takes })
+        } else {
+            s.pieces.push(Piece { kind: Words, tone: Ink, box: Frame { x: inner.x, y: b.mid_y() - name_heights[i] / 2, w: inner.w, h: name_heights[i] }, size: NAME_SIZE * k, text: node.name.copy(), bold: true, takes: takes })
+        }
+        there[i] = true
+        for e, edge in d.edges {
+            if drawn[e] || !there[edge.from] || !there[edge.to] {
+                continue
+            }
+            drawn[e] = true
+            const old = known(d.nodes[edge.from].name) && known(d.nodes[edge.to].name)
+            var path: List<Point> = []
+            for p in paths[e] {
+                path.push(Point { x: p.x + dx, y: p.y + dy })
+            }
+            for p in arrow(path, HEAD_LENGTH * k, HEAD_HALF * k, ARROW_WIDTH * math.max(k, 0.8), Tone.Ink, edge.both, edge.plain, if old { 0 } else { 240 }) {
+                s.pieces.push(p.copy())
+            }
+            if edge.words.len > 0 {
+                s.pieces.push(Piece { kind: Pill, tone: Soft, box: s.words[e].copy(), size: WORDS_SIZE * k, text: edge.words.copy(), takes: if old { 0 } else { 120 } })
+            }
+        }
+    }
+    in_turn(mut s.pieces)
+    // Words lie on every line, whenever each was drawn.
+    s.pieces.sort_by((a, b) => layer(a.kind) < layer(b.kind))
+    return s
+}
+
+/// What lies on what: a box under the arrows, and words on both.
+fn layer(k: Kind): i64 {
+    return match k {
+        Wash | Paper => 0
+        Card => 1
+        Line => 2
+        Fill => 3
+        Pill => 4
+        Words => 5
+    }
+}
+
+/// An arrow's line along `path` and its heads. The line stops inside the head, so that its end
+/// doesn't show past the point.
+fn arrow(own path: List<Point>, long: f64, half: f64, width: f64, tone: Tone, both: bool, plain: bool, takes: i64): List<Piece> {
+    var out: List<Piece> = []
+    var heads: List<Piece> = []
+    if !plain {
+        const tip = path[path.len - 1]
+        const from = back_from(path, long * 1.4)
+        heads.push(Piece { kind: Fill, tone: tone, path: head(from, tip, long, half), takes: if takes > 0 { 60 } else { 0 } })
+        path = cut_end(path, long * 0.7)
+        if both {
+            path.reverse()
+            const start = path[path.len - 1]
+            const toward = back_from(path, long * 1.4)
+            heads.push(Piece { kind: Fill, tone: tone, path: head(toward, start, long, half), takes: if takes > 0 { 60 } else { 0 } })
+            path = cut_end(path, long * 0.7)
+            path.reverse()
+        }
+    }
+    out.push(Piece { kind: Line, tone: tone, path: path, size: width, takes: takes })
+    for h in heads {
+        out.push(h.copy())
+    }
+    return out
+}
+
+/// The point on a path about `d` before its end.
+fn back_from(path: [Point], d: f64): Point {
+    const end = path[path.len - 1]
+    for i in 1..200 {
+        const p = along(path, 1.0 - i as f64 / 200)
+        const dx = p.x - end.x
+        const dy = p.y - end.y
+        if math.sqrt(dx * dx + dy * dy) >= d {
+            return p
+        }
+    }
+    return path[0].copy()
+}
+
+/// A path ending `d` sooner: its last point, and the one that bends it there, drawn back.
+fn cut_end(path: [Point], d: f64): List<Point> {
+    var out = path.copy()
+    const end = out[out.len - 1]
+    const from = back_from(path, d * 1.5)
+    const dx = end.x - from.x
+    const dy = end.y - from.y
+    const l = math.sqrt(dx * dx + dy * dy)
+    if l < 0.01 {
+        return out
+    }
+    const by = Point { x: dx / l * d, y: dy / l * d }
+    out[out.len - 1] = Point { x: end.x - by.x, y: end.y - by.y }
+    if out.len >= 4 {
+        const c = out[out.len - 2]
+        out[out.len - 2] = Point { x: c.x - by.x, y: c.y - by.y }
+    }
+    return out
+}
+
+/// An arrow's head: a triangle with its point at `tip`, coming from `from`.
+fn head(from: Point, tip: Point, long: f64, half: f64): List<Point> {
+    const dx = tip.x - from.x
+    const dy = tip.y - from.y
+    const l = math.max(0.01, math.sqrt(dx * dx + dy * dy))
+    const ux = dx / l
+    const uy = dy / l
+    const bx = tip.x - ux * long
+    const by = tip.y - uy * long
+    return polygon([tip.copy(), Point { x: bx - uy * half, y: by + ux * half }, Point { x: bx + uy * half, y: by - ux * half }])
+}
+
+/// Straight lines through points and back to the first, as a path.
+fn polygon(points: [Point]): List<Point> {
+    var out: List<Point> = [points[0].copy()]
+    for i in 1..points.len + 1 {
+        const p = points[i % points.len]
+        out.push(out[out.len - 1].copy())
+        out.push(p.copy())
+        out.push(p.copy())
+    }
+    return out
+}
+
+/// The point at `t` of a path, 0 its start and 1 its end, by its curves' lengths.
+pub fn along(path: [Point], t: f64): Point {
+    const curves = (path.len - 1) / 3
+    if curves <= 0 {
+        return path[0].copy()
+    }
+    var lengths: List<f64> = []
+    var all = 0.0
+    for c in 0..curves {
+        var l = 0.0
+        var last = path[c * 3]
+        for i in 1..9 {
+            const p = on_curve(path, c, i as f64 / 8)
+            const dx = p.x - last.x
+            const dy = p.y - last.y
+            l += math.sqrt(dx * dx + dy * dy)
+            last = p
+        }
+        lengths.push(l)
+        all += l
+    }
+    var left = all * math.max(0.0, math.min(1.0, t))
+    for c in 0..curves {
+        if left <= lengths[c] || c == curves - 1 {
+            return on_curve(path, c, if lengths[c] > 0 { math.min(1.0, left / lengths[c]) } else { 1.0 })
+        }
+        left -= lengths[c]
+    }
+    return path[path.len - 1].copy()
+}
+
+fn on_curve(path: [Point], c: i64, t: f64): Point {
+    const a = path[c * 3]
+    const b = path[c * 3 + 1]
+    const e = path[c * 3 + 2]
+    const f = path[c * 3 + 3]
+    const u = 1.0 - t
+    const k0 = u * u * u
+    const k1 = 3 * u * u * t
+    const k2 = 3 * u * t * t
+    const k3 = t * t * t
+    return Point { x: a.x * k0 + b.x * k1 + e.x * k2 + f.x * k3, y: a.y * k0 + b.y * k1 + e.y * k2 + f.y * k3 }
+}
+
+/// The longest a drawing takes to be drawn, in milliseconds: with more in it, each piece is
+/// drawn faster.
+pub const LONGEST_MS = 2200
+
+/// One piece after the other: a box's words come with the box, and an arrow's head as its line
+/// gets there.
+fn in_turn(mut pieces: List<Piece>) {
+    var now = 0
+    var whole = 0
+    for i in 0..pieces.len {
+        const with_last = pieces[i].kind == Kind.Words && i > 0 && (pieces[i - 1].kind == Kind.Card || pieces[i - 1].kind == Kind.Words)
+        if with_last && pieces[i].takes > 0 {
+            pieces[i].after = pieces[i - 1].after
+        } else {
+            pieces[i].after = now
+        }
+        const ends = pieces[i].after + pieces[i].takes
+        whole = if ends > whole { ends } else { whole }
+        // The next starts before this one is quite done.
+        now = pieces[i].after + pieces[i].takes * 3 / 4
+    }
+    if whole > LONGEST_MS {
+        for i in 0..pieces.len {
+            pieces[i].after = pieces[i].after * LONGEST_MS / whole
+            pieces[i].takes = pieces[i].takes * LONGEST_MS / whole
+        }
+    }
+}
+
+// ---- Marks round what is on the screen.
+
+/// How wide a mark's line is, and the arrow's head on one.
+const MARK_WIDTH = 3.5
+const MARK_HEAD = 15.0
+const MARK_HEAD_HALF = 7.5
+const LABEL_SIZE = 14.0
+const LABEL_WRAP = 280.0
+const PILL_PAD_X = 12.0
+const PILL_PAD_Y = 6.0
+/// Kept free at the edges of a display.
+const EDGE = 8.0
+
+/// The shapes a mark may have.
+pub const SHAPES = ["box", "circle", "highlight", "underline", "arrow", "step"]
+
+/// A mark of one shape on `target` with its label beside it, on the display `screen`. `taken` is
+/// what is there already (other marks' targets and labels), which the label keeps clear of; what
+/// this mark takes is added to it.
+pub fn mark(shape: str, target: Frame, label: str, screen: Frame, measure: Measure, mut taken: List<Frame>): List<Piece> {
+    var out: List<Piece> = []
+    const inside = screen.grown(-EDGE, -EDGE)
+    if shape == "arrow" {
+        return pointer(target, label, inside, measure, mut taken)
+    }
+    var round = target.grown(5, 5)
+    match shape {
+        "circle" => {
+            // Round what is long and flat an ellipse would take in its neighbours: that gets a
+            // capsule.
+            if target.w > target.h * 3.2 || target.h > target.w * 3.2 {
+                round = target.grown(9, 7)
+                out.push(Piece { kind: Line, path: rounded(round, math.min(round.w, round.h) / 2), size: MARK_WIDTH, takes: 420 })
+            } else if math.min(target.w, target.h) > 130 {
+                // And round something large (a chart, a panel) it would take in all that is beside it.
+                round = target.grown(9, 9)
+                out.push(Piece { kind: Line, path: rounded(round, 30), size: MARK_WIDTH, takes: 420 })
+            } else {
+                round = target.grown(target.w * 0.2 + 7, target.h * 0.2 + 7)
+                out.push(Piece { kind: Line, path: ellipse(round), size: MARK_WIDTH, takes: 420 })
+            }
+        }
+        "highlight" => {
+            round = target.grown(4, 2)
+            out.push(Piece { kind: Wash, tone: Marker, box: round.copy(), takes: 320 })
+        }
+        "underline" => {
+            round = target.grown(2, 4)
+            const y = target.bottom() + 3
+            out.push(Piece { kind: Line, path: straight(Point { x: target.x - 1, y: y }, Point { x: target.right() + 1, y: y }), size: MARK_WIDTH, takes: 260 })
+        }
+        _ => out.push(Piece { kind: Line, path: rounded(round, math.min(10.0, math.min(round.w, round.h) / 2)), size: MARK_WIDTH, takes: 420 })
+    }
+    taken.push(round.copy())
+    if label.trim().len > 0 {
+        out.push(beside(round, label.trim(), if shape == "step" { 15.0 } else { LABEL_SIZE }, inside, measure, mut taken))
+    }
+    in_turn(mut out)
+    return out
+}
+
+/// A label's pill beside `round`: to its right, left, above or under it, or in a corner, where
+/// it is on the screen and covers least.
+fn beside(round: Frame, label: str, size: f64, inside: Frame, measure: Measure, mut taken: List<Frame>): Piece {
+    const (tw, th) = measure(label, size, true, LABEL_WRAP)
+    const w = tw + 2 * PILL_PAD_X
+    const h = th + 2 * PILL_PAD_Y
+    const gap = 9.0
+    const places: List<Frame> = [
+        Frame { x: round.right() + gap, y: round.mid_y() - h / 2, w: w, h: h },
+        Frame { x: round.x - gap - w, y: round.mid_y() - h / 2, w: w, h: h },
+        Frame { x: round.mid_x() - w / 2, y: round.bottom() + gap, w: w, h: h },
+        Frame { x: round.mid_x() - w / 2, y: round.y - gap - h, w: w, h: h },
+        Frame { x: round.x, y: round.bottom() + gap, w: w, h: h },
+        Frame { x: round.right() - w, y: round.y - gap - h, w: w, h: h },
+        // Nothing beside it is free (a whole window): inside, at its top left.
+        Frame { x: round.x + gap, y: round.y + gap, w: w, h: h },
+    ]
+    const p = least_taken(places, inside, taken, 0)
+    taken.push(p.copy())
+    return Piece { kind: Pill, tone: Accent, box: p, size: size, text: label.copy(), bold: true, takes: 160 }
+}
+
+/// Of some places for a label, the first that is on the screen and covers nothing taken; else
+/// the one that is off it and covers least.
+fn least_taken(places: [Frame], inside: Frame, taken: [Frame], but: i64): Frame {
+    var best = places[0].copy()
+    var least = 1e18
+    for i, p in places {
+        const at = p.within(inside)
+        // Moved back onto the screen, it isn't where it was meant to be.
+        var cost = (math.abs(at.x - p.x) + math.abs(at.y - p.y)) * 30 + i as f64
+        for t in taken {
+            cost += at.shared(t)
+        }
+        if cost < least {
+            least = cost
+            best = at
+        }
+    }
+    return best
+}
+
+/// An arrow at `target` from where there is room, its label at its tail.
+fn pointer(target: Frame, label: str, inside: Frame, measure: Measure, mut taken: List<Frame>): List<Piece> {
+    const words = label.trim()
+    var w = 0.0
+    var h = 0.0
+    if words.len > 0 {
+        const (tw, th) = measure(words, LABEL_SIZE, true, LABEL_WRAP)
+        w = tw + 2 * PILL_PAD_X
+        h = th + 2 * PILL_PAD_Y
+    }
+    // From below right first, as a hand points; then the other corners and sides.
+    var best = Frame {}
+    var best_way = (1.0, 1.0)
+    var least = 1e18
+    // A narrow thing, such as one button of a row, is pointed at from below or above, never from
+    // the side: there the tip would be past its edge, on the button next to it. Its label may
+    // then have to move along, which a wide one near the screen's edge does.
+    const ways: [(f64, f64); 8] = if target.w < 48 {
+        [(0.3, 0.95), (-0.3, 0.95), (0.3, -0.95), (-0.3, -0.95), (0.0, 1.0), (0.0, -1.0), (0.15, -0.99), (-0.15, -0.99)]
+    } else {
+        [(0.8, 0.6), (-0.8, 0.6), (0.8, -0.6), (-0.8, -0.6), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+    }
+    const long = 86.0
+    for i, way in ways {
+        const tip = edge_of(target, way)
+        const tail = Point { x: tip.x + way.0 * long, y: tip.y + way.1 * long }
+        // The pill past the tail, on the arrow's own line.
+        const at = Frame { x: tail.x + way.0 * w / 2 - w / 2, y: tail.y + way.1 * h / 2 - h / 2, w: w, h: h }
+        const spot = if words.len > 0 { at.within(inside) } else { Frame { x: tail.x, y: tail.y }.within(inside) }
+        var cost = (math.abs(spot.x - (if words.len > 0 { at.x } else { tail.x })) + math.abs(spot.y - (if words.len > 0 { at.y } else { tail.y }))) * 40 + i as f64
+        cost += spot.grown(2, 2).shared(target) * 6
+        for t in taken {
+            cost += spot.shared(t)
+        }
+        if cost < least {
+            least = cost
+            best = spot
+            best_way = way
+        }
+    }
+    const tip = edge_of(target, best_way)
+    const centre = Point { x: best.mid_x(), y: best.mid_y() }
+    const tail = if words.len > 0 { edge_toward(best.grown(3, 3), tip) } else { centre }
+    var out: List<Piece> = []
+    if words.len > 0 {
+        out.push(Piece { kind: Pill, tone: Accent, box: best.copy(), size: LABEL_SIZE, text: words.copy(), bold: true, takes: 160 })
+        taken.push(best)
+    }
+    for p in arrow(bowed(tail, tip), MARK_HEAD, MARK_HEAD_HALF, MARK_WIDTH, Tone.Accent, false, false, 300) {
+        out.push(p.copy())
+    }
+    taken.push(target.copy())
+    in_turn(mut out)
+    return out
+}
+
+/// The point just outside `target` on the side `way` comes from.
+fn edge_of(target: Frame, way: (f64, f64)): Point {
+    const o = target.grown(5, 5)
+    const tx = if math.abs(way.0) > 0.01 { o.w / 2 / math.abs(way.0) } else { 1e9 }
+    const ty = if math.abs(way.1) > 0.01 { o.h / 2 / math.abs(way.1) } else { 1e9 }
+    const t = math.min(tx, ty)
+    return Point { x: o.mid_x() + way.0 * t, y: o.mid_y() + way.1 * t }
+}
+
+/// Where the line from the middle of `b` to `p` leaves `b`; `p` when it is inside.
+fn edge_toward(b: Frame, p: Point): Point {
+    if b.holds(p.x, p.y) {
+        return p.copy()
+    }
+    return edge_of(b.grown(-5, -5), (p.x - b.mid_x(), p.y - b.mid_y()))
+}
+
+/// An arrow or a line from one thing on the screen to another, with words at its middle.
+pub fn joined(shape: str, from: Frame, to: Frame, label: str, screen: Frame, measure: Measure, mut taken: List<Frame>): List<Piece> {
+    const a = edge_toward(from.grown(5, 5), Point { x: to.mid_x(), y: to.mid_y() })
+    const b = edge_toward(to.grown(5, 5), Point { x: from.mid_x(), y: from.mid_y() })
+    const path = if shape == "line" { straight(a, b) } else { bowed(a, b) }
+    const mid = along(path, 0.5)
+    var out = arrow(path, MARK_HEAD, MARK_HEAD_HALF, MARK_WIDTH, Tone.Accent, false, shape == "line", 380)
+    taken.push(from.copy())
+    taken.push(to.copy())
+    if label.trim().len > 0 {
+        const (tw, th) = measure(label.trim(), LABEL_SIZE, true, LABEL_WRAP)
+        const w = tw + 2 * PILL_PAD_X
+        const h = th + 2 * PILL_PAD_Y
+        const on = Frame { x: mid.x - w / 2, y: mid.y - h / 2, w: w, h: h }
+        const places: List<Frame> = [on.copy(), on.moved(0, -h / 2 - 12), on.moved(0, h / 2 + 12), on.moved(w / 2 + 12, 0), on.moved(-w / 2 - 12, 0)]
+        const p = least_taken(places, screen.grown(-EDGE, -EDGE), taken, 0)
+        taken.push(p.copy())
+        out.push(Piece { kind: Pill, tone: Accent, box: p, size: LABEL_SIZE, text: label.trim().copy(), bold: true, takes: 160 })
+    }
+    in_turn(mut out)
+    return out
+}
+
+/// A note on a pill of its own: under `target`, or with none at the top of the display.
+pub fn note(target: Frame?, text: str, screen: Frame, measure: Measure, mut taken: List<Frame>): List<Piece> {
+    const (tw, th) = measure(text.trim(), LABEL_SIZE, false, 360)
+    const w = tw + 2 * PILL_PAD_X
+    const h = th + 2 * PILL_PAD_Y
+    const inside = screen.grown(-EDGE, -EDGE)
+    var places: List<Frame> = []
+    if const t = target {
+        places = [
+            Frame { x: t.x, y: t.bottom() + 10, w: w, h: h },
+            Frame { x: t.x, y: t.y - 10 - h, w: w, h: h },
+            Frame { x: t.right() + 10, y: t.mid_y() - h / 2, w: w, h: h },
+            Frame { x: t.x - 10 - w, y: t.mid_y() - h / 2, w: w, h: h },
+        ]
+    } else {
+        // Notes with no place of their own go under each other.
+        for i in 0..8 {
+            places.push(Frame { x: screen.mid_x() - w / 2, y: screen.y + 60 + i as f64 * (h + 8), w: w, h: h })
+        }
+    }
+    const p = least_taken(places, inside, taken, 0)
+    taken.push(p.copy())
+    return [Piece { kind: Pill, tone: Dark, box: p, size: LABEL_SIZE, text: text.trim().copy(), takes: 160 }]
+}
+
+/// Words at the foot of a display, `up` from its bottom: a caption, there at once.
+pub fn caption(text: str, screen: Frame, up: f64, measure: Measure): List<Piece> {
+    const (tw, th) = measure(text, 17, false, math.min(760.0, screen.w * 0.7))
+    const w = tw + 2 * PILL_PAD_X + 6
+    const h = th + 2 * PILL_PAD_Y + 4
+    return [Piece { kind: Pill, tone: Dark, box: Frame { x: screen.mid_x() - w / 2, y: screen.bottom() - up - h, w: w, h: h }, size: 17, text: text.copy() }]
+}
+
+fn straight(a: Point, b: Point): List<Point> {
+    const third = Point { x: a.x + (b.x - a.x) / 3, y: a.y + (b.y - a.y) / 3 }
+    const later = Point { x: a.x + (b.x - a.x) * 2 / 3, y: a.y + (b.y - a.y) * 2 / 3 }
+    return [a.copy(), third, later, b.copy()]
+}
+
+/// From a to b with a slight bend, as a hand draws it.
+fn bowed(a: Point, b: Point): List<Point> {
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const by = 0.1
+    // To the side that goes up, so that a long arrow arches rather than sags.
+    const side = if dx >= 0 { 1.0 } else { -1.0 }
+    const nx = dy * by * side
+    const ny = -dx * by * side
+    return [a.copy(), Point { x: a.x + dx / 3 + nx, y: a.y + dy / 3 + ny }, Point { x: a.x + dx * 2 / 3 + nx, y: a.y + dy * 2 / 3 + ny }, b.copy()]
+}
+
+/// How far a curve's bends are from its ends for a quarter of a circle.
+const QUARTER = 0.5523
+
+/// An ellipse in `b`, from its top, clockwise.
+fn ellipse(b: Frame): List<Point> {
+    const q = QUARTER
+    const round: [(f64, f64); 13] = [(0.0, -1.0), (q, -1.0), (1.0, -q), (1.0, 0.0), (1.0, q), (q, 1.0), (0.0, 1.0), (-q, 1.0), (-1.0, q), (-1.0, 0.0), (-1.0, -q), (-q, -1.0), (0.0, -1.0)]
+    var out: List<Point> = []
+    for p in round {
+        out.push(Point { x: b.mid_x() + p.0 * b.w / 2, y: b.mid_y() + p.1 * b.h / 2 })
+    }
+    return out
+}
+
+/// A rounded rectangle, from the start of its top side, clockwise.
+fn rounded(b: Frame, r: f64): List<Point> {
+    const c = r * (1 - QUARTER)
+    var out: List<Point> = [Point { x: b.x + r, y: b.y }]
+    side(mut out, b.right() - r, b.y)
+    turn(mut out, b.right() - c, b.y, b.right(), b.y + c, b.right(), b.y + r)
+    side(mut out, b.right(), b.bottom() - r)
+    turn(mut out, b.right(), b.bottom() - c, b.right() - c, b.bottom(), b.right() - r, b.bottom())
+    side(mut out, b.x + r, b.bottom())
+    turn(mut out, b.x + c, b.bottom(), b.x, b.bottom() - c, b.x, b.bottom() - r)
+    side(mut out, b.x, b.y + r)
+    turn(mut out, b.x, b.y + c, b.x + c, b.y, b.x + r, b.y)
+    return out
+}
+
+/// On from the end of a path, straight to (x, y).
+fn side(mut out: List<Point>, x: f64, y: f64) {
+    const line = straight(out[out.len - 1], Point { x: x, y: y })
+    for i in 1..4 {
+        out.push(line[i].copy())
+    }
+}
+
+/// On from the end of a path, in one curve to (x, y).
+fn turn(mut out: List<Point>, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) {
+    out.push(Point { x: x1, y: y1 })
+    out.push(Point { x: x2, y: y2 })
+    out.push(Point { x: x, y: y })
+}
+
+// ---- Tests. Words are measured here by a rule of thumb, near enough to the Mac's own font.
+
+/// About how large words are: half their size a letter, wrapped at spaces.
+pub fn about(text: str, size: f64, bold: bool, most: f64): (f64, f64) {
+    const letter = size * (if bold { 0.57 } else { 0.53 })
+    var widest = 0.0
+    var lines = 0
+    for part in text.split("\n") {
+        var now = 0.0
+        lines += 1
+        for word in part.split(" ") {
+            const w = word.chars().to_list().len as f64 * letter
+            if now > 0 && now + letter / 2 + w > most {
+                lines += 1
+                now = w
+            } else {
+                now += w + (if now > 0 { letter / 2 } else { 0.0 })
+            }
+            widest = math.max(widest, now)
+        }
+    }
+    return (math.ceil(math.min(widest, most)), math.ceil(lines as f64 * size * 1.22))
+}
+
+/// The pieces as a picture (SVG), to look at without a Mac: `PILOT_SHOTS=dir uni test
+/// pilot/drawing.uni` writes some.
+pub fn svg(pieces: [Piece], w: f64, h: f64, back: str): String {
+    var out = "<svg xmlns='http://www.w3.org/2000/svg' width='{w * 2}' height='{h * 2}' viewBox='0 0 {w} {h}' font-family='Inter'><rect width='{w}' height='{h}' rx='22' fill='{back}'/>\n"
+    for p in pieces {
+        const colour = match p.tone {
+            Accent => "#C8684A"
+            Marker => "#FFD60A"
+            Ink => "#1d1d1f"
+            Soft => "#55555a"
+            Dark => "#1b1917"
+        }
+        var path = String.new()
+        for i, q in p.path {
+            path.push(if i == 0 { "M{q.x} {q.y}" } else if i % 3 == 1 { "C{q.x} {q.y}" } else { " {q.x} {q.y}" })
+        }
+        const b = p.box
+        match p.kind {
+            Line => out.push("<path d='{path}' fill='none' stroke='{colour}' stroke-width='{p.size}' stroke-linecap='round'/>\n")
+            Fill => out.push("<path d='{path}' fill='{colour}'/>\n")
+            Wash => out.push("<rect x='{b.x}' y='{b.y}' width='{b.w}' height='{b.h}' rx='4' fill='{colour}' opacity='0.4'/>\n")
+            Paper => out.push("<rect x='{b.x}' y='{b.y}' width='{b.w}' height='{b.h}' rx='14' fill='white'/>\n")
+            Card => out.push("<rect x='{b.x}' y='{b.y}' width='{b.w}' height='{b.h}' rx='10' fill='white' stroke='#0002'/>\n")
+            Words | Pill => {
+                const pill = p.kind == Kind.Pill
+                if pill {
+                    out.push("<rect x='{b.x}' y='{b.y}' width='{b.w}' height='{b.h}' rx='{math.min(b.h / 2, 15.0)}' fill='{if p.tone == Tone.Soft { "#ececee" } else { colour }}'/>\n")
+                }
+                // Wrapped as `about` counts it.
+                const letter = p.size * (if p.bold { 0.57 } else { 0.53 })
+                const most = if pill && p.tone != Tone.Soft { b.w - 2 * PILL_PAD_X } else if pill { b.w - 8 } else { b.w }
+                var lines: List<String> = [String.new()]
+                var now = 0.0
+                for word in p.text.split(" ") {
+                    const long = word.chars().to_list().len as f64 * letter
+                    if now > 0 && now + letter / 2 + long > most + 1.5 {
+                        lines.push(word.copy())
+                        now = long
+                    } else {
+                        if now > 0 {
+                            lines[lines.len - 1].push(" ")
+                        }
+                        lines[lines.len - 1].push(word)
+                        now += long + (if now > 0 { letter / 2 } else { 0.0 })
+                    }
+                }
+                for i, l in lines {
+                    const y = b.mid_y() + (i as f64 - (lines.len - 1) as f64 / 2) * p.size * 1.22 + p.size * 0.36
+                    out.push("<text x='{b.mid_x()}' y='{y}' font-size='{p.size}' text-anchor='middle' font-weight='{if p.bold { 600 } else { 400 }}' fill='{if pill && p.tone != Tone.Soft { "white" } else { colour }}'>{l.replace("&", "&amp;").replace("<", "&lt;")}</text>\n")
+                }
+            }
+        }
+    }
+    out.push("</svg>\n")
+    return out
+}
+
+@blocking
+fn shot(name: str, pieces: [Piece], w: f64, h: f64, back: str = "#f3f3f5") {
+    if const dir = os.env("PILOT_SHOTS") {
+        _ = fs.create_dir(dir)
+        _ = fs.write_text("{dir}/{name}.svg", svg(pieces, w, h, back))
+    }
+}
+
+/// A diagram that is known to read.
+fn read(title: str, text: str): Diagram {
+    return match parse(title, text) {
+        Ok(d) => d
+        Err(e) => Diagram { title: e.message.copy() }
+    }
+}
+
+test "a diagram is read as a model writes it" {
+    const d = read("How it works", "Microphone -> Speech to text -> Model: the words; Model -> Screen: clicks\nScreen -> Model; Model: Qwen or DeepSeek")
+    assert d.nodes.len == 4 && d.edges.len == 4
+    assert d.nodes[1].name == "Speech to text" && d.nodes[2].detail == "Qwen or DeepSeek"
+    assert d.edges[1].words == "the words" && d.edges[0].words == "" && d.edges[2].words == "clicks"
+    // The same box whatever its case, and the words that write it again.
+    assert read("", "a -> B; b -> C").nodes.len == 3
+    assert read("", written(d)) == Diagram { title: "", nodes: d.nodes.copy(), edges: d.edges.copy(), down: None }
+    // Both ways, no head, and a box alone.
+    const e = read("", "A <-> B: talk; B -- C; D")
+    assert e.edges[0].both && e.edges[1].plain && e.nodes.len == 4
+    // Colons and dashes that are part of a name.
+    const f = read("", "Text-to-speech -> 10:30 train: \"at last\"")
+    assert f.nodes[0].name == "Text-to-speech" && f.nodes[1].name == "10:30 train" && f.edges[0].words == "at last"
+}
+
+test "Mermaid, which models know, reads as a diagram too" {
+    const d = read("", "graph TD\n  a[Browser] -->|asks| b(DNS server)\n  b --> c\{Known?\}\n  c -->|yes| a\n  style a fill:#fff\n")
+    assert d.down == Some(true) && d.nodes.len == 3 && d.edges.len == 3
+    assert d.nodes[0].name == "Browser" && d.nodes[1].name == "DNS server" && d.nodes[2].name == "Known?"
+    assert d.edges[0].words == "asks" && d.edges[2].to == 0
+    // A name with something in brackets is a name.
+    assert read("", "Speech to text (Parakeet) -> Model").nodes[0].name == "Speech to text (Parakeet)"
+}
+
+test "nothing to draw, or too much, is said rather than drawn" {
+    assert parse("x", " ; ").is_error()
+    var many: List<String> = []
+    for i in 0..MOST_BOXES + 2 {
+        many.push("box {i} -> box {i + 1}")
+    }
+    assert parse("", many.join("; ")).is_error()
+}
+
+/// What is wrong with a sheet: boxes that meet, words over a box, anything off the sheet.
+fn wrong(d: Diagram, s: Sheet): String {
+    const all = Frame { w: s.w + 1, h: s.h + 1, x: -0.5, y: -0.5 }
+    for i, a in s.boxes {
+        if a.shared(all) < a.w * a.h - 1 {
+            return "a box off the sheet"
+        }
+        for j in i + 1..s.boxes.len {
+            if a.shared(s.boxes[j]) > 0.5 {
+                return "boxes {i} and {j} meet"
+            }
+        }
+        for w in s.words {
+            if w.w > 0 && a.shared(w) > 1 {
+                return "words over box {i}"
+            }
+        }
+    }
+    for p in s.pieces {
+        if p.kind != Kind.Line {
+            continue
+        }
+        // An arrow runs through no box; it only touches the two it joins, at their edges.
+        for t in 0..61 {
+            const q = along(p.path, t as f64 / 60)
+            if !all.holds(q.x, q.y) {
+                return "an arrow off the sheet"
+            }
+            for i, b in s.boxes {
+                if b.grown(-1.5, -1.5).holds(q.x, q.y) {
+                    return "an arrow through box {i}"
+                }
+            }
+        }
+    }
+    return String.new()
+}
+
+@blocking
+fn try_out(name: str, title: str, text: str): Sheet {
+    const d = read(title, text)
+    const s = lay_out(d, about, 1100, 700)
+    shot(name, s.pieces, s.w, s.h)
+    const w = wrong(d, s)
+    if w.len > 0 {
+        print("{name}: {w}")
+    }
+    assert w.len == 0
+    assert s.w <= 1101 && s.h <= 701
+    return s
+}
+
+test "diagrams are laid out with room for every box, arrow and word" {
+    _ = try_out("pilot", "How Pilot works", "You -> Microphone -> Speech to text -> Model: your words; Model -> Actions: a plan; Actions -> Screen: clicks and keys; Screen -> Model: what changed; Model -> Voice: a reply; Model: local or online")
+    _ = try_out("dns", "How a web page opens", "Browser -> DNS server: what is example.com?; DNS server -> Browser: 93.184.215.14; Browser -> Web server: GET /; Web server -> Database: the page's words; Database -> Web server; Web server -> Browser: HTML")
+    _ = try_out("tree", "A small company", "Ana -> Ben; Ana -> Cleo; Ana -> Dev; Ben -> Eli; Ben -> Femi; Dev -> Gus; Dev -> Hana; Dev -> Ivo")
+    _ = try_out("circle", "The water cycle", "Sea -> Cloud: evaporates; Cloud -> Rain: cools; Rain -> River: runs off; River -> Sea")
+    _ = try_out("choice", "Does it ask first?", "Step -> Sends or deletes? -> Ask you: yes; Sends or deletes? -> Do it: no; Ask you -> Do it: you say yes; Ask you -> Stop: you say no")
+    _ = try_out("list", "What to pack", "Passport; Charger; Rain jacket; Good shoes; Book; Headphones: the small pair; Water bottle")
+    _ = try_out("two", "", "Draft -> Merged")
+    _ = try_out("long", "A long chain", "Idea -> Sketch -> Plan -> Build -> Test -> Fix -> Review -> Merge -> Release -> Announce -> Listen -> Idea: again")
+    _ = try_out("skips", "Lanes round boxes", "A -> B -> C -> D -> E; A -> E: straight there; B -> E; A -> D; E -> B: back")
+}
+
+test "a wide drawing gets smaller to fit, and one kept from before is there at once" {
+    const d = read("", "one -> two -> three -> four -> five -> six -> seven: on")
+    const s = lay_out(d, about, 520, 430)
+    assert s.w <= 521 && s.h <= 431 && s.scale < 1 && s.scale >= LEAST_SCALE
+    // Drawn within its time.
+    for p in lay_out(d, about, 1100, 700).pieces {
+        assert p.after + p.takes <= LONGEST_MS
+    }
+    const more = lay_out(read("", "a -> b; b -> c"), about, 900, 600, ["a", "b"])
+    var fresh = 0
+    for p in more.pieces {
+        if p.kind == Kind.Card && p.takes > 0 {
+            fresh += 1
+        }
+        if p.kind == Kind.Card && p.takes == 0 {
+            assert p.after == 0
+        }
+    }
+    assert fresh == 1
+}
+
+test "any diagram is laid out without boxes meeting or arrows through them" {
+    var rng = random.seeded(7)
+    for round in 0..150 {
+        const n = rng.int(2, 13)
+        var parts: List<String> = []
+        for _ in 0..rng.int(1, n * 2) {
+            const a = rng.int(0, n)
+            const b = rng.int(0, n)
+            const words = if rng.int(0, 3) == 0 { ": some words {a}" } else { "" }
+            parts.push("box number {a} -> box number {b}{words}")
+        }
+        const d = read("Round {round}", parts.join("; "))
+        const s = lay_out(d, about, 1e6, 1e6)
+        const w = wrong(d, s)
+        if w.len > 0 && !w.starts_with("words") {
+            print("{round}: {w}: {parts.join("; ")}")
+            shot("wrong", s.pieces, s.w, s.h)
+        }
+        // Words may have to share room where many arrows meet; boxes and arrows never.
+        assert w.len == 0 || w.starts_with("words")
+    }
+}
+
+test "an arrow at one button of a row ends under that button, not the next" {
+    const screen = Frame { w: 1440, h: 900 }
+    // A Bold button 20 points wide, with Italic just right of it.
+    const bold = Frame { x: 60, y: 40, w: 20, h: 22 }
+    for label in ["Bold", "Bold — select the text first, then click this or press cmd+b"] {
+        var taken: List<Frame> = []
+        for p in mark("arrow", bold, label, screen, about, mut taken) {
+            if p.kind == Kind.Fill {
+                // The head's point nearest the button is the tip.
+                var tip = p.path[0]
+                for q in p.path {
+                    if math.abs(q.x - bold.mid_x()) + math.abs(q.y - bold.mid_y()) < math.abs(tip.x - bold.mid_x()) + math.abs(tip.y - bold.mid_y()) {
+                        tip = q
+                    }
+                }
+                assert tip.x >= bold.x && tip.x <= bold.right()
+            }
+        }
+    }
+}
+
+test "marks go round their target, with labels that cover nothing" {
+    const screen = Frame { w: 1440, h: 900 }
+    const exports = Frame { x: 1290, y: 60, w: 84, h: 28 }
+    const search = Frame { x: 500, y: 60, w: 380, h: 30 }
+    const row = Frame { x: 40, y: 300, w: 220, h: 24 }
+    const words = Frame { x: 420, y: 420, w: 300, h: 20 }
+    const chart = Frame { x: 420, y: 500, w: 420, h: 260 }
+    var taken: List<Frame> = []
+    var all: List<Piece> = []
+    for step in [("circle", exports.copy(), "Export is here"), ("box", search.copy(), "Search"), ("arrow", row.copy(), "Your folder"), ("highlight", words.copy(), ""), ("underline", words.moved(0, 40), "This is what changed"), ("circle", chart.copy(), "Sales fell in March"), ("step", Frame { x: 900, y: 860, w: 60, h: 34 }, "1. Click Save")] {
+        const pieces = mark(step.0, step.1, step.2, screen, about, mut taken)
+        for p in pieces {
+            all.push(p.copy())
+            if p.kind == Kind.Pill {
+                // On the screen, and clear of what it names.
+                assert p.box.x >= 0 && p.box.y >= 0 && p.box.right() <= 1440 && p.box.bottom() <= 900
+                assert p.box.shared(step.1) == 0
+            }
+        }
+    }
+    for p in joined("arrow", search, chart, "fills this in", screen, about, mut taken) {
+        all.push(p.copy())
+    }
+    for p in note(None, "A note at the top", screen, about, mut taken) {
+        all.push(p.copy())
+    }
+    for p in caption("Hello, how are you?", screen, 110, about) {
+        all.push(p.copy())
+    }
+    var pills: List<Frame> = []
+    for p in all {
+        if p.kind == Kind.Pill {
+            for q in pills {
+                assert q.shared(p.box) < 1
+            }
+            pills.push(p.box.copy())
+        }
+    }
+    var under: List<Piece> = []
+    for f in [exports, search, row, words, words.moved(0, 40), chart, Frame { x: 900, y: 860, w: 60, h: 34 }] {
+        under.push(Piece { kind: Card, box: f.copy() })
+    }
+    for p in all {
+        under.push(p.copy())
+    }
+    shot("marks", under, 1440, 900, "#e4e4e8")
+}
+
+test "a whole window's label goes inside it" {
+    const screen = Frame { w: 1000, h: 700 }
+    var taken: List<Frame> = []
+    const p = mark("box", Frame { x: 4, y: 4, w: 992, h: 692 }, "This window", screen, about, mut taken)
+    const pill = p[p.len - 1]
+    assert pill.kind == Kind.Pill && pill.box.x >= 8 && pill.box.bottom() <= 692
+}

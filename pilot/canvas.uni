@@ -1,0 +1,494 @@
+// Where Pilot draws on a Mac: over the screen, through the overlay's process (`overlay`), which
+// starts with the first mark. It keeps what is drawn in words, so that the model is told what is
+// there ("move it", "add the cache to it"), finds words in a picture of the window in front for
+// a mark on what the Accessibility API has no element for, and says what the user's hand did
+// while a guide waits for them.
+@experimental import apple
+@experimental import screen
+@experimental import image
+import process
+import time
+import pilot.agent
+import pilot.agent.{Among, Canvas, Hand}
+import pilot.drawing
+import pilot.drawing.{Frame}
+import pilot.native
+import pilot.overlay
+import pilot.overlay.{Mark, Overlay}
+import pilot.plan.{Act}
+import pilot.screen.{Node, Rect}
+
+extern fn pd_hand(out: *f64)
+extern fn pw_text(pid: i32, x: f64, y: f64, want: *u8, letters: i32, box: *f64): i32
+extern fn pw_warm()
+extern fn pw_find(rgba: *u8, w: i32, h: i32, want: *u8, px: f64, py: f64, letters: i32, box: *f64): i32
+
+/// The marks told of at most: the newest.
+const MOST_TOLD = 8
+/// The most of a picture's SVG told of, in characters.
+const MOST_PICTURE = 3500
+
+pub struct Live implements Canvas {
+    marks: Overlay = Overlay {}
+    /// What is drawn, in words: each mark, and the diagram.
+    told: Told = Told {}
+    /// Whether a step of a guide is shown: it is kept, and isn't among `told`'s marks.
+    stepped: bool = false
+
+    @blocking
+    pub fn draw(mut self, act: Act, on: Node?, to: Node?, window: Rect): Result<void> {
+        // What went meanwhile isn't there to be added to.
+        const gone = self.marks.gone()
+        self.told.went(gone)
+        const shape = match act { Stroke(_) => true, _ => false }
+        if shape && gone.contains("stopped") {
+            return error(agent.STOPPED_THERE.copy())
+        }
+        for m in marks_of(act, on, to, window) {
+            self.marks.show(m)?
+        }
+        if match act { Guide(_, _) => true, _ => false } {
+            self.stepped = true
+        }
+        self.told.drew(act, on, to)
+        return
+    }
+
+    @blocking
+    pub fn clear_marks(mut self) {
+        if self.told.marks.len > 0 || self.stepped {
+            _ = self.marks.show(Mark.ClearMarks)
+            self.told.marks.clear()
+            self.stepped = false
+        }
+    }
+
+    @blocking
+    pub fn halt(mut self) {
+        if self.told.picture.len > 0 {
+            self.marks.halt()
+        }
+    }
+
+    @blocking
+    pub fn drawn(mut self): String {
+        if self.told.empty() {
+            return String.new()
+        }
+        self.told.went(self.marks.gone())
+        return self.told.words()
+    }
+
+    @blocking
+    pub fn find_words(mut self, words: str, x: f64, y: f64, window: Rect, among: Among): Rect? {
+        if !apple.available() || !screen.is_allowed() {
+            return None
+        }
+        const letters: i32 = match among { Anywhere => 0, InText => 1, InHeading => 2 }
+        // The window alone, at the display's own sharpness, without what is drawn over it.
+        const w = front_window(window) ?? return None
+        var line: Rect? = None
+        if words.len > 0 && x >= w.frame.x && y >= w.frame.y {
+            // In a text that is known, the app says where its words are: at once, and exactly, or
+            // which line they are on.
+            const f = w.frame
+            var at: List<f64> = [f.x, f.y, f.width, f.height]
+            const want = words.to_c()
+            unsafe {
+                const how = pw_text(w.pid as i32, x, y, want.ptr, letters, &at[0])
+                if how != 0 {
+                    line = Some(Rect { x: at[0], y: at[1], w: at[2], h: at[3] })
+                }
+                if how == 1 {
+                    return line
+                }
+            }
+        }
+        const img = screen.window(w.id, 1500).ok() ?? return None
+        if img.width <= 0 || img.height <= 0 || w.frame.width <= 0 {
+            return None
+        }
+        const k = img.width as f64 / w.frame.width
+        const back = (r: Rect) => Rect { x: w.frame.x + r.x / k, y: w.frame.y + r.y / k, w: r.w / k, h: r.h / k }
+        if const l = line {
+            const of = Rect { x: (l.x - w.frame.x) * k, y: (l.y - w.frame.y) * k, w: l.w * k, h: l.h * k }
+            return Some(back(snug(img.pixels, img.width, img.height, of)))
+        }
+        var box = List<f64>.filled(0, 4)
+        const want = words.to_c()
+        const at_point = x >= w.frame.x && y >= w.frame.y
+        unsafe {
+            if pw_find(&img.pixels[0], img.width as i32, img.height as i32, want.ptr, if at_point { (x - w.frame.x) * k } else { -1.0 }, if at_point { (y - w.frame.y) * k } else { -1.0 }, letters, &box[0]) == 0 {
+                return None
+            }
+        }
+        return Some(back(snug(img.pixels, img.width, img.height, Rect { x: box[0], y: box[1], w: box[2], h: box[3] })))
+    }
+
+    pub fn guiding(mut self, on: bool) {
+        native.guiding(on)
+    }
+
+    pub fn hand(mut self): Hand {
+        if !apple.available() {
+            return Hand {}
+        }
+        var out = List<f64>.filled(0, 4)
+        unsafe {
+            pd_hand(&out[0])
+        }
+        return Hand { click_ms: out[0], key_ms: out[1], x: out[2], y: out[3] }
+    }
+}
+
+/// The box of a line of letters, drawn close round them: `r`, in the pixels of a picture (`w` by
+/// `h`, four bytes each), has the line with some room above and below it, and where lines are
+/// close that room is the next line's. Unchanged when no letters can be told from what is behind.
+fn snug(pixels: [u8], w: i64, h: i64, r: Rect): Rect {
+    const left = between(r.x as i64, 0, w)
+    const right = between((r.x + r.w) as i64, 0, w)
+    const room = (r.h * 0.3) as i64
+    const top = between(r.y as i64 - room, 0, h)
+    const bottom = between((r.y + r.h) as i64 + room, 0, h)
+    if right - left < 4 || bottom - top < 6 || pixels.len < w * h * 4 {
+        return r.copy()
+    }
+    // A row with letters has light and dark in it; one between two lines is all one shade.
+    var spans: List<i64> = []
+    var most = 0
+    for y in top..bottom {
+        var low = 255
+        var high = 0
+        for x in left..right {
+            const v = light(pixels, w, x, y)
+            low = if v < low { v } else { low }
+            high = if v > high { v } else { high }
+        }
+        spans.push(high - low)
+        most = if high - low > most { high - low } else { most }
+    }
+    if most < 40 {
+        return r.copy()
+    }
+    // The run of such rows round the middle of the box, or the one nearest to it. A gap as thin as
+    // the one under an i's dot doesn't end it.
+    var ink: List<bool> = []
+    for s in spans {
+        ink.push(s * 3 > most)
+    }
+    const thin = between((r.h * 0.06) as i64, 1, 6)
+    const middle = r.y + r.h / 2 - top as f64
+    var best_from = -1
+    var best_to = -1
+    var best = 1e9
+    var i = 0
+    while i < ink.len {
+        if !ink[i] {
+            i += 1
+            continue
+        }
+        const from = i
+        var to = i
+        while i < ink.len && i - to <= thin {
+            if ink[i] {
+                to = i
+            }
+            i += 1
+        }
+        const off = if middle < from as f64 { from as f64 - middle } else if middle > to as f64 { middle - to as f64 } else { 0.0 }
+        // A speck isn't a line of letters.
+        if (to - from + 1) as f64 >= r.h * 0.2 && off < best {
+            best = off
+            best_from = from
+            best_to = to
+        }
+        i = to + 1
+    }
+    if best_from < 0 || (best_to - best_from + 1) as f64 > r.h * 1.1 || best > r.h * 0.4 {
+        return r.copy()
+    }
+    // The room beside them goes too.
+    var from_x = left
+    var to_x = right
+    const side = (right - left) / 5
+    while from_x < left + side && !has_ink(pixels, w, from_x, top + best_from, top + best_to, most) {
+        from_x += 1
+    }
+    while to_x > right - side && !has_ink(pixels, w, to_x - 1, top + best_from, top + best_to, most) {
+        to_x -= 1
+    }
+    return Rect { x: from_x as f64, y: (top + best_from) as f64, w: (to_x - from_x) as f64, h: (best_to - best_from + 1) as f64 }
+}
+
+/// How light a pixel is, from 0 to 255.
+fn light(pixels: [u8], w: i64, x: i64, y: i64): i64 {
+    const at = (y * w + x) * 4
+    return (pixels[at] as i64 * 3 + pixels[at + 1] as i64 * 6 + pixels[at + 2] as i64) / 10
+}
+
+/// Whether a column has a part of a letter in it, between two rows. The rows above and below them
+/// are looked at too, for what is behind: a letter's stem may be as high as the line.
+fn has_ink(pixels: [u8], w: i64, x: i64, from: i64, to: i64, most: i64): bool {
+    var low = 255
+    var high = 0
+    for y in (if from > 0 { from - 1 } else { 0 })..(if (to + 2) * w * 4 <= pixels.len { to + 2 } else { to + 1 }) {
+        const v = light(pixels, w, x, y)
+        low = if v < low { v } else { low }
+        high = if v > high { v } else { high }
+    }
+    return (high - low) * 3 > most
+}
+
+fn between(v: i64, low: i64, high: i64): i64 {
+    return if v < low { low } else if v > high { high } else { v }
+}
+
+/// What `--warm-words` does, in a process of its own.
+@blocking
+pub fn warm() {
+    unsafe {
+        pw_warm()
+    }
+}
+
+/// Has the Mac load its text recognition, so that the first mark on words in a picture doesn't
+/// wait for it: about 25 s, once each time the Mac has started, and a moment after that. In a
+/// process that ends, so that none of its memory stays with Pilot.
+@blocking
+pub fn warm_ahead() {
+    if !apple.available() || !screen.is_allowed() {
+        return
+    }
+    // Not while Pilot itself starts. A wait on a channel, which uni counts as waiting: with
+    // `time.sleep_blocking` this thread kept Pilot's start queued behind it for the 20 s.
+    _ = Channel<bool>.new().receive_timeout_blocking(20000)
+    var c = process.command(overlay.own_path(), ["--warm-words"]).spawn() ?? return
+    _ = c.wait_blocking()
+}
+
+/// The window the outline was read from: the first in front whose frame is the same.
+fn front_window(r: Rect): screen.Window? {
+    for w in screen.windows() {
+        const f = w.frame
+        if near(f.x, r.x) && near(f.y, r.y) && near(f.width, r.w) && near(f.height, r.h) {
+            return Some(w.copy())
+        }
+    }
+    return None
+}
+
+fn near(a: f64, b: f64): bool {
+    return a - b < 3 && b - a < 3
+}
+
+fn frame_of(n: Node?): Frame {
+    const it = n ?? return Frame {}
+    return Frame { x: it.frame.x, y: it.frame.y, w: it.frame.w, h: it.frame.h }
+}
+
+/// The marks an action is, as the overlay takes them. A mark needs something to be on; a note, a
+/// diagram and a step in words alone don't.
+fn marks_of(act: Act, on: Node?, to: Node?, window: Rect): List<Mark> {
+    const at = frame_of(on)
+    const middle = (window.x + window.w / 2, window.y + window.h / 2)
+    return match act {
+        Show(_, label) => if on == None { [] } else { [Mark.Shape("box", at, label.copy())] }
+        Point(_, label) => if on == None { [] } else { [Mark.Shape("arrow", at, label.copy())] }
+        Draw(shape, _, label) => if on == None { [] } else { [Mark.Shape(shape.copy(), at, label.copy())] }
+        Link(shape, _, _, label) => if on == None || to == None { [] } else { [Mark.Link(shape.copy(), at, frame_of(to), label.copy())] }
+        Note(_, text) => [Mark.Note(at, text.copy())]
+        Caption(text) => [Mark.Caption(text.copy())]
+        Diagram(title, text) => [Mark.Diagram(middle.0, middle.1, title.copy(), text.copy())]
+        Sketch(title, more) => [Mark.Sketch(middle.0, middle.1, title.copy(), more)]
+        Stroke(tag) => [Mark.Stroke(tag.copy())]
+        Move(place) => [Mark.Move(place.copy())]
+        Keep => [Mark.Keep]
+        // It stays until the step is done (`Agent.guide`).
+        Guide(_, text) => [if on == None { Mark.Note(at, text.copy()) } else { Mark.Shape("step", at, text.copy()) }, Mark.Keep]
+        Clear => [Mark.Clear]
+        _ => []
+    }
+}
+
+/// What is drawn on the screen now, in words.
+struct Told {
+    marks: List<String> = []
+    title: String = ""
+    diagram: String = ""
+    /// The picture there, as its SVG was written, and how long that was after each tag.
+    picture: String = ""
+    cuts: List<i64> = []
+
+    fn empty(self): bool {
+        return self.marks.len == 0 && self.diagram.len == 0 && self.picture.len == 0
+    }
+
+    fn went(mut self, gone: [String]) {
+        for g in gone {
+            if g == "marks" {
+                self.marks.clear()
+            } else if g == "diagram" {
+                self.diagram.clear()
+                self.picture.clear()
+            } else if g.starts_with("picture ") {
+                // Stopped: only so many of its tags are on the screen.
+                const n = i64.parse(g["picture ".len..g.len].trim()) ?? continue
+                if n >= 0 && n < self.cuts.len {
+                    const end = if n > 0 { self.cuts[n - 1] } else { 0 }
+                    self.picture = self.picture[0..end].copy()
+                    self.cuts = self.cuts[0..n].copy()
+                    if self.picture.len == 0 {
+                        self.picture = " ".copy()
+                    }
+                }
+            }
+        }
+    }
+
+    fn drew(mut self, act: Act, on: Node?, to: Node?) {
+        const name = called(on)
+        match act {
+            Show(_, l) => self.mark("a box round {name}", l)
+            Point(_, l) => self.mark("an arrow at {name}", l)
+            Draw(shape, _, l) => self.mark("{if shape == "circle" { "a circle round" } else if shape == "highlight" { "a highlight on" } else { "a line under" }} {name}", l)
+            Link(shape, _, _, l) => self.mark("{if shape == "line" { "a line" } else { "an arrow" }} from {name} to {called(to)}", l)
+            Note(_, text) => self.mark("a note", text)
+            Diagram(title, text) => {
+                const d = drawing.parse(title, text).ok() ?? return
+                self.title = d.title.copy()
+                self.diagram = drawing.written(d)
+                self.picture.clear()
+            }
+            Sketch(title, more) => {
+                if !more || self.picture.len == 0 {
+                    self.title = title.copy()
+                    self.picture = " ".copy()
+                    self.cuts.clear()
+                }
+                self.diagram.clear()
+            }
+            Stroke(tag) => {
+                if self.picture.len > 0 && !tag.starts_with("</svg") && !(tag.starts_with("<svg") && self.picture.len > 1) {
+                    self.picture.push("{tag.trim()}\n")
+                }
+                self.cuts.push(self.picture.len)
+            }
+            Clear => {
+                self.marks.clear()
+                self.diagram.clear()
+                self.picture.clear()
+            }
+            _ => {}
+        }
+    }
+
+    fn mark(mut self, what: String, label: str) {
+        self.marks.push(if label.len > 0 { "{what}: \"{label}\"" } else { what.copy() })
+        while self.marks.len > MOST_TOLD {
+            _ = self.marks.remove(0)
+        }
+    }
+
+    fn words(self): String {
+        var out: List<String> = []
+        if self.diagram.len > 0 {
+            out.push("the diagram \"{self.title}\" \"{self.diagram}\"")
+        }
+        if self.picture.len > 0 {
+            // The start says where most of it is, should it be too long to say whole.
+            var end = if self.picture.len > MOST_PICTURE { MOST_PICTURE } else { self.picture.len }
+            while end < self.picture.len && self.picture[end] != 10 {
+                end -= 1
+            }
+            out.push("the picture \"{self.title}\", drawn as:\n{self.picture[0..end].trim()}{if end < self.picture.len { "\n(and more small shapes)" } else { "" }}")
+        }
+        for m in self.marks {
+            out.push(m.copy())
+        }
+        return out.join("\n")
+    }
+}
+
+fn called(n: Node?): String {
+    const it = n ?? return "something".copy()
+    return if it.title.len > 0 { "“{it.title}”" } else { "the {it.role}" }
+}
+
+test "what is drawn is told in words until it has gone" {
+    var t = Told {}
+    assert t.empty() && t.words() == ""
+    const node = Node { role: "button", title: "Export" }
+    t.drew(Draw("circle", "e3", "Here"), Some(node.copy()), None)
+    t.drew(Link("arrow", "e3", "e4", ""), Some(node.copy()), Some(Node { role: "table" }))
+    t.drew(Diagram("How", "graph LR\nA -> B: words"), None, None)
+    assert t.words() == "the diagram \"How\" \"A -> B: words\"\na circle round “Export”: \"Here\"\nan arrow from “Export” to the table"
+    t.went(["marks"])
+    assert t.words() == "the diagram \"How\" \"A -> B: words\""
+    t.went(["diagram"])
+    assert t.empty()
+    // A picture is told as it was written, so that a hat is put where the head is.
+    t.drew(Sketch("A cat", false), None, None)
+    t.drew(Stroke("<svg viewBox='0 0 9 9'>"), None, None)
+    t.drew(Stroke("<circle r='5'/>"), None, None)
+    t.drew(Stroke("</svg>"), None, None)
+    t.drew(Sketch("a hat", true), None, None)
+    t.drew(Stroke("<svg viewBox='0 0 9 9'>"), None, None)
+    t.drew(Stroke("<path d='M0 0L3 3'/>"), None, None)
+    assert t.words() == "the picture \"A cat\", drawn as:\n<svg viewBox='0 0 9 9'>\n<circle r='5'/>\n<path d='M0 0L3 3'/>"
+    // Stopped after its first shape, that is all there is: "draw the rest" is the rest of that.
+    t.went(["picture 3"])
+    assert t.words() == "the picture \"A cat\", drawn as:\n<svg viewBox='0 0 9 9'>\n<circle r='5'/>"
+    for _ in 0..400 {
+        t.drew(Stroke("<circle cx='1' cy='1' r='5'/>"), None, None)
+    }
+    assert t.words().len < MOST_PICTURE + 200 && t.words().ends_with("(and more small shapes)")
+    t.drew(Clear, None, None)
+    assert t.empty()
+}
+
+test "a loose box round a word is drawn close to its letters, and off the next line" {
+    // White, with lines of black strokes: letters 14 high, 8 apart, and a part that hangs below.
+    const w = 200
+    const h = 120
+    var px = List<u8>.filled(255, w * h * 4)
+    const put = (mut px: List<u8>, x0: i64, y0: i64, x1: i64, y1: i64) => {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                for c in 0..3 {
+                    px[(y * w + x) * 4 + c] = 20
+                }
+            }
+        }
+    }
+    for line in 0..5 {
+        for k in 0..20 {
+            put(mut px, 6 + k * 9, 10 + line * 22, 9 + k * 9, 24 + line * 22)
+        }
+    }
+    // Loose, and reaching into the line below: the third line alone, without the room beside it.
+    const got = snug(px, w, h, Rect { x: 57, y: 50, w: 48, h: 26 })
+    assert got.y == 54 && got.h == 14 && got.x >= 57 && got.x <= 61 && got.x + got.w <= 105
+    // The line as counted, a little high.
+    assert snug(px, w, h, Rect { x: 60, y: 28, w: 40, h: 22 }).y == 32
+    // Nothing there to go by.
+    const none = Rect { x: 0, y: 0, w: 4, h: 100 }
+    assert snug(px, w, h, none) == none && snug(px, w, h, Rect { x: 500, y: 500, w: 40, h: 20 }) == Rect { x: 500, y: 500, w: 40, h: 20 }
+}
+
+test "an action is the marks the overlay takes" {
+    const node = Some(Node { role: "button", title: "Export", frame: Rect { x: 10, y: 20, w: 80, h: 30 } })
+    const window = Rect { x: 0, y: 0, w: 1000, h: 800 }
+    const at = Frame { x: 10, y: 20, w: 80, h: 30 }
+    assert marks_of(Show("e1", "Here"), node, None, window) == [Mark.Shape("box", at.copy(), "Here")]
+    assert marks_of(Guide("e1", "Click Export"), node, None, window) == [Mark.Shape("step", at.copy(), "Click Export"), Mark.Keep]
+    assert marks_of(Guide("", "Type your name"), None, None, window) == [Mark.Note(Frame {}, "Type your name"), Mark.Keep]
+    assert marks_of(Diagram("T", "a -> b"), None, None, window) == [Mark.Diagram(500, 400, "T", "a -> b")]
+    assert marks_of(Show("", ""), None, None, window).len == 0
+    // Each goes through the overlay's line and back.
+    const acts: List<Act> = [Show("e1", "x"), Point("e1", ""), Draw("underline", "e1", ""), Link("line", "e1", "e2", "y"), Move("left"), Keep, Clear, Caption("hi")]
+    for a in acts {
+        for m in marks_of(a, node, node, window) {
+            assert overlay.decode(overlay.encode(m)) == Some(m.copy())
+        }
+    }
+}

@@ -1381,6 +1381,8 @@ static volatile int32_t took_over;
 /* Whether the mouse counts: not with Pilot in its chat window, where the user goes on using
    their Mac beside it (`pv_mouse_takes_over`). Esc twice always does. */
 static volatile int32_t mouse_counts = 1;
+/* Whether Pilot guides the user, who does the steps with the mouse (`pv_guiding`). */
+static volatile int32_t guiding;
 static volatile int32_t hushed_for_user;
 static int watching_user;
 int32_t pv_hush(int64_t *ids, int32_t cap);
@@ -1400,10 +1402,34 @@ static double since_ms(CGEventType t) {
     return CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, t) * 1000.0;
 }
 
+int32_t pd_watch_escape(void);
+void pd_stop_pen(void);
+
+/* Esc was pressed `ago_ms` ago, seen in `where`. The same press may be told of more than once, by
+   the windows it goes through (`pd_watch_escape`) and by the look at the keyboard below, and later
+   than the next one is. Twice within 0.7 s, the user takes over, and the pen stops, which may draw
+   on after the command is over. PILOT_KEY_TRACE=1 says what was seen. */
+void pv_escape_pressed(double ago_ms, const char *where) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static double seen = -1e12, last = -1e12;
+    double at = now_ms() - ago_ms;
+    int twice = 0;
+    pthread_mutex_lock(&lock);
+    if (at > seen + 60 && at > own_input_at + 500) {
+        seen = at;
+        twice = at - last < 700;
+        last = twice ? -1e12 : at;
+        if (getenv("PILOT_KEY_TRACE")) fprintf(stderr, "esc in %s%s\n", where, twice ? ", twice" : "");
+    }
+    pthread_mutex_unlock(&lock);
+    if (!twice) return;
+    user_took_over(2);
+    pd_stop_pen();
+}
+
 static void *watch_user(void *unused) {
     (void)unused;
-    double esc_last = -1e12;
-    int esc_was_down = 0;
+    int esc_was_down = 0, looks = 0, esc_watched = 0;
     for (;;) {
         double now = now_ms();
         double idle = since_ms(kCGEventMouseMoved);
@@ -1413,17 +1439,11 @@ static void *watch_user(void *unused) {
         if (d < idle) idle = d;
         d = since_ms(kCGEventRightMouseDown);
         if (d < idle) idle = d;
-        if (mouse_counts && idle < 100 && now - idle > own_input_at + 500 && took_over != 1) user_took_over(1);
+        if (mouse_counts && !guiding && idle < 100 && now - idle > own_input_at + 500 && took_over != 1) user_took_over(1);
         int down = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, (CGKeyCode)53);
-        if (down && !esc_was_down && now > own_input_at + 500) {
-            if (now - esc_last < 700) {
-                user_took_over(2);
-                esc_last = -1e12;
-            } else {
-                esc_last = now;
-            }
-        }
+        if (down && !esc_was_down) pv_escape_pressed(0, "the keyboard");
         esc_was_down = down;
+        if (!esc_watched && looks++ % 32 == 0) esc_watched = pd_watch_escape();
         usleep(30000);
     }
     return NULL;
@@ -1443,6 +1463,13 @@ void pv_watch_user(void) {
 void pv_mouse_takes_over(int32_t on) {
     mouse_counts = on ? 1 : 0;
     if (!on && took_over == 1) took_over = 0;
+}
+
+/* A guide starts or is over: meanwhile moving the mouse is doing what Pilot shows, not taking
+   over. A move already noted is forgotten. */
+void pv_guiding(int32_t on) {
+    guiding = on ? 1 : 0;
+    if (on && took_over == 1) took_over = 0;
 }
 
 /* Pilot is about to click, type or press keys itself: what follows isn't the user. */
@@ -1593,6 +1620,22 @@ void pv_watch_screen(void) {
 /* The app Pilot reads, when it isn't the one in front, is watched too. */
 void pv_screen_hint(int32_t pid) {
     screen_hint = pid;
+}
+
+/* The displays, four numbers each (x, y, width, height), in points from the top left of the main
+   one. How many there are. */
+int32_t pv_displays(double *out, int32_t cap) {
+    CGDirectDisplayID ids[16];
+    uint32_t n = 0;
+    if (CGGetActiveDisplayList(cap < 16 ? (uint32_t)cap : 16, ids, &n) != kCGErrorSuccess) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        CGRect r = CGDisplayBounds(ids[i]);
+        out[i * 4] = r.origin.x;
+        out[i * 4 + 1] = r.origin.y;
+        out[i * 4 + 2] = r.size.width;
+        out[i * 4 + 3] = r.size.height;
+    }
+    return (int32_t)n;
 }
 
 /* Whether an app is being watched; when not, changes aren't counted and Pilot looks as before. */
@@ -1794,6 +1837,9 @@ int32_t pv_echo_cancelled(void) {
 }
 
 void pv_watch_user(void) {}
+void pv_guiding(int32_t on) {
+    (void)on;
+}
 void pv_mouse_takes_over(int32_t on) {
     (void)on;
 }
@@ -1814,27 +1860,31 @@ int32_t pv_control_by_app(void) {
 void pv_screen_hint(int32_t pid) {
     (void)pid;
 }
+int32_t pv_displays(double *out, int32_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
+}
 int32_t pv_screen_watched(void) {
     return 0;
 }
 int64_t pv_screen_changes(void) {
     return 0;
 }
-/* The live picture of the screen is macOS's (pilot_stream.m): elsewhere it never runs. */
-int32_t ps_stream_start(int32_t width, int32_t fps) {
+/* Pictures of the screen are macOS's (pilot_stream.m): elsewhere there are none. */
+int32_t ps_stream_start(int32_t width) {
     (void)width;
-    (void)fps;
     return 0;
 }
 void ps_stream_stop(void) {}
 int32_t ps_stream_state(void) {
     return 0;
 }
-int64_t ps_stream_changes(void) {
+void ps_stream_ready(void) {}
+int32_t ps_stream_take(int64_t age, int64_t wait) {
+    (void)age;
+    (void)wait;
     return 0;
-}
-int64_t ps_stream_quiet_ms(void) {
-    return -1;
 }
 int32_t ps_stream_changed(double *box) {
     (void)box;
@@ -1853,7 +1903,81 @@ int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, 
     return 0;
 }
 int64_t ps_stream_stats(int32_t *size) {
-    size[0] = size[1] = 0;
+    size[0] = size[1] = size[2] = 0;
+    return 0;
+}
+
+/* Drawing on the screen (native/pilot_draw.m) and finding words in a picture
+   (native/pilot_words.m): macOS only. */
+void pd_open(void) {}
+int32_t pd_displays(double *out, int32_t cap) {
+    (void)out, (void)cap;
+    return 0;
+}
+void pd_measure(const char *text, double size, int32_t bold, double most, double *out) {
+    (void)text, (void)size, (void)bold, (void)most;
+    out[0] = out[1] = 0;
+}
+void pd_begin(int64_t id, int32_t sheet, double x, double y, double w, double h) {
+    (void)id, (void)sheet, (void)x, (void)y, (void)w, (void)h;
+}
+void pd_piece(int32_t kind, int32_t tone, const double *path, int32_t points, const double *frame, double size, const char *text, int32_t bold, int32_t after, int32_t takes) {
+    (void)kind, (void)tone, (void)path, (void)points, (void)frame, (void)size, (void)text, (void)bold, (void)after, (void)takes;
+}
+void pd_settle(void) {}
+/* In one process here, as a test has them. */
+static int32_t pen_draws, pen_told;
+void pd_pen(int32_t draws) {
+    pen_draws = draws;
+}
+int32_t pd_pen_draws(void) {
+    return pen_draws;
+}
+void pd_stop_pen(void) {
+    pen_told = 1;
+}
+int32_t pd_escaped(void) {
+    int32_t told = pen_told;
+    pen_told = 0;
+    return told;
+}
+void pd_more(int64_t id) {
+    (void)id;
+}
+void pd_ink(const double *path, const int32_t *lens, int32_t lines, const double *look, const char *text, int32_t after, int32_t takes) {
+    (void)path, (void)lens, (void)lines, (void)look, (void)text, (void)after, (void)takes;
+}
+void pd_end(void) {}
+void pd_remove(int64_t id, int32_t ms) {
+    (void)id, (void)ms;
+}
+void pd_move(int64_t id, double x, double y) {
+    (void)id, (void)x, (void)y;
+}
+int32_t pd_place(int64_t id, double *out) {
+    (void)id, (void)out;
+    return 0;
+}
+int32_t pd_closed(void) {
+    return 0;
+}
+double pd_moved_ms(void) {
+    return 1e12;
+}
+void pd_say(const char *line) {
+    (void)line;
+}
+void pd_hand(double *out) {
+    out[0] = out[1] = 1e12;
+    out[2] = out[3] = 0;
+}
+int32_t pw_text(int32_t pid, double x, double y, const char *want, int32_t letters, double *box) {
+    (void)pid, (void)x, (void)y, (void)want, (void)box;
+    return 0;
+}
+void pw_warm(void) {}
+int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, int32_t letters, double *box) {
+    (void)rgba, (void)w, (void)h, (void)want, (void)px, (void)py, (void)box;
     return 0;
 }
 int64_t pv_screen_quiet_ms(void) {

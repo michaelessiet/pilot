@@ -62,6 +62,7 @@ Pilot.app has permissions of its own: turn them on from its Settings › Permiss
 | `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in, and whether your OpenRouter and Together AI keys work |
 | `scripts/uni run . --bench` | Times each model server with Pilot's prompts (`--bench pilot,omlx` for only those) |
 | `scripts/uni run . --look-check 5` | Reads the screen five times and times each read |
+| `scripts/uni run . --picture-check 25` | Takes 25 pictures of the screen, five a second, times each, and leaves the last in `picture.png`: what a command that needs one waits, and whether an animation elsewhere keeps its frame rate meanwhile |
 | `scripts/uni run . --voice-check command.wav` | Plays a recording to the voice and says what it heard |
 
 Start with `--dry-run`. It is the safest way to see what a model makes of your screen.

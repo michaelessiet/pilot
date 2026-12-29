@@ -18,14 +18,15 @@ import pilot.apps
 import pilot.context
 import pilot.front
 import pilot.native
+import pilot.subagents
 import pilot.front.{Candidate, Shown}
 import pilot.agent
 import pilot.agent.{Desktop, Shell}
-import pilot.overlay
-import pilot.overlay.{Mark, Overlay}
 import pilot.plan
 import pilot.plan.{Act}
-import pilot.screen.{Node, Rect, Screen}
+import pilot.screen.{Node, Rect, Screen, said, steady}
+import pilot.inview
+import pilot.inview.{Placed}
 
 /// Containers that say nothing themselves: left out of the outline, with what they hold
 /// lifted a level.
@@ -53,6 +54,8 @@ pub struct Mac implements Desktop {
     /// The command line running (`run_start`), and what it has printed so far.
     job: process.Child? = None
     job_out: String = ""
+    /// When it started.
+    job_ms: i64 = 0
     /// The app read in place of the one in front, when it didn't answer: brought to the front
     /// before anything is clicked or typed, so the keys go where the model meant them.
     stand_in: i64 = 0
@@ -68,8 +71,6 @@ pub struct Mac implements Desktop {
     read_pid: i64 = 0
     /// The apps already asked to build their whole tree (Electron apps, Chromium browsers).
     asked: Set<i64> = Set<i64>.new()
-    /// The clear window above everything that Pilot draws its rings, arrows and notes on.
-    marks: Overlay = Overlay {}
     /// Told true just before Pilot clicks or types in an app and false just after, for the
     /// floating chat: it lets that app have the keys for the step, and takes them back.
     pub lend_keys: Channel<bool>? = None
@@ -260,11 +261,50 @@ pub struct Mac implements Desktop {
                 self.this_window = at
             }
         }
+        // Which of them the user can't see: by title, as the window server knows it, or by place.
+        // An app with one window, as most have, isn't asked.
+        var unseen: List<bool> = []
+        var parked: List<bool> = []
+        if front_first.len > 1 {
+            const placed = placed_windows()
+            const displays = native.displays()
+            const seen = inview.in_view(placed, displays)
+            for i in order {
+                var shows = i == 0
+                // A window the window server knows by its title is out of view when that says so.
+                var by_title = false
+                for k, w in placed {
+                    if w.pid == c.pid && titles[i].len > 0 && w.title == titles[i] {
+                        by_title = true
+                        shows = shows || seen[k]
+                    }
+                }
+                // Else by place, against the app's windows that no title names: another one in view
+                // at the same place (windows stacked by a window manager) isn't this one.
+                if !shows && !by_title {
+                    if const f = front_first[i].frame().ok() ?? None {
+                        const r = Rect { x: f.x, y: f.y, w: f.width, h: f.height }
+                        for k, w in placed {
+                            shows = shows || (seen[k] && w.pid == c.pid && !titles.contains(w.title.copy()) && inview.same_place(w.frame, r))
+                        }
+                    }
+                }
+                unseen.push(!shows)
+                // Out of view, and put away on another workspace.
+                var away = false
+                if const f = front_first[i].frame().ok() ?? None {
+                    away = inview.parked([Placed { pid: c.pid, app: "", frame: Rect { x: f.x, y: f.y, w: f.width, h: f.height } }], displays)[0]
+                }
+                parked.push(!shows && away)
+            }
+        }
         var tries = if first { 4 } else { 1 }
         while true {
             const root = window.snapshot(max_depth: self.max_depth, max_nodes: self.max_nodes, actions: false)?
             s.window = if root.title.len > 0 { root.title.copy() } else { s.app.copy() }
             s.windows = named.copy()
+            s.unseen = unseen.copy()
+            s.parked = parked.copy()
             s.this_window = self.this_window
             if self.this_window < s.windows.len {
                 s.windows[self.this_window] = s.window.copy()
@@ -294,7 +334,7 @@ pub struct Mac implements Desktop {
             path = parent.copy()
         } else {
             const role = short_role(n)
-            var name = if n.identifier.len > 0 { n.identifier.copy() } else if n.title.len > 0 { n.title.copy() } else if n.description.len > 0 { n.description.copy() } else { String.new() }
+            var name = if n.identifier.len > 0 { steady(n.identifier) } else if n.title.len > 0 { n.title.copy() } else if n.description.len > 0 { n.description.copy() } else { String.new() }
             if name.len > 40 {
                 name = name[0..byte_floor(name, 40)].copy()
             }
@@ -305,12 +345,10 @@ pub struct Mac implements Desktop {
             if seen > 1 {
                 path = "{path}#{seen}"
             }
-            var node = Node { role: role, path: path.copy(), depth: depth, enabled: n.is_enabled, focused: n.is_focused }
-            const text_like = n.role == "AXStaticText" || n.role == "AXHeading"
-            node.title = if n.title.len > 0 { n.title.copy() } else if n.description.len > 0 { n.description.copy() } else if text_like { n.value.copy() } else { String.new() }
-            if !text_like {
-                node.value = n.value.copy()
-            }
+            var node = Node { role: role.copy(), path: path.copy(), depth: depth, enabled: n.is_enabled, focused: n.is_focused }
+            const (called, holds) = said(role, n.title, n.description, n.value)
+            node.title = called
+            node.value = holds
             if const f = n.frame {
                 node.frame = Rect { x: f.x, y: f.y, w: f.width, h: f.height }
             }
@@ -471,7 +509,8 @@ pub struct Mac implements Desktop {
                     args.push("-l{id}")
                 }
                 const to_clipboard = what.contains("copy") || what.contains("clipboard")
-                const path = screenshot_path()
+                const folder = screenshot_folder()
+                const path = "{folder}/Screenshot {date.now_local().format("%Y-%m-%d at %H.%M.%S")}.png"
                 if to_clipboard {
                     args.push("-c")
                 } else {
@@ -479,6 +518,10 @@ pub struct Mac implements Desktop {
                 }
                 const o = process.command("screencapture", args).output_blocking()?
                 if !o.status.is_success() || (!to_clipboard && !fs.exists(path)) {
+                    if screen.is_allowed() {
+                        const why = o.error_text().trim()
+                        return error("the screenshot wasn't taken{if to_clipboard { "" } else { ": it couldn't be saved in {folder}" }}{if why.len > 0 { " ({why})" } else { "" }}")
+                    }
                     return error("the screenshot wasn't taken: Pilot may not be allowed to record the screen yet (System Settings, Privacy & Security, Screen & System Audio Recording)")
                 }
             }
@@ -510,6 +553,10 @@ pub struct Mac implements Desktop {
                 _ = process.command("open", [u]).output_blocking()?
             }
             Window(t) => {
+                // A window of another app, by its title: what the model was told is open.
+                if !plan.is_window(t) && !self.window_named(t).is_some() && raise_other_window(t) {
+                    return
+                }
                 const w = self.window_named(t) ?? return error("there is no window \"{t}\": the app has {self.windows.len}")
                 _ = w.set("AXMinimized", accessibility.Value.Flag(false))
                 _ = w.raise()
@@ -550,27 +597,6 @@ pub struct Mac implements Desktop {
                 // way round, so "scroll up" went down (by pixels, until uni-lang #133).
                 input.scroll(if down { -amount } else { amount })
             }
-            Show(_, label) => {
-                const n = node ?? return error("nothing to show")
-                self.marks.show(Mark.Ring(n.frame.x, n.frame.y, n.frame.w, n.frame.h, label.copy()))?
-            }
-            Point(_, label) => {
-                const n = node ?? return error("nothing to point at")
-                const tip = arrow_tail(n.frame)
-                self.marks.show(Mark.Arrow(tip.0, tip.1, tip.2, tip.3))?
-                if !label.is_empty() {
-                    self.marks.show(Mark.Note(tip.0, tip.1 + 12, label.copy()))?
-                }
-            }
-            Note(_, text) => {
-                if const n = node {
-                    self.marks.show(Mark.Note(n.frame.x, n.frame.y + n.frame.h + 10, text.copy()))?
-                } else {
-                    self.marks.show(Mark.Note(60, 60, text.copy()))?
-                }
-            }
-            Clear => self.marks.clear()
-            Caption(text) => self.marks.show(Mark.Caption(text.copy()))?
             Drag(from, to) => {
                 // The agent gives both ends as places on the screen, in points.
                 const (x0, y0) = plan.point(from) ?? return error("nowhere to drag from")
@@ -613,6 +639,7 @@ pub struct Mac implements Desktop {
         // video is kept.
         self.job = Some(process.command("/bin/zsh", ["-lc", run_line(command)]).cwd(home).env("HOME", home).stdin(process.Stdio.Null).stdout(process.Stdio.Piped).new_process_group().spawn()?)
         self.job_out.clear()
+        self.job_ms = time.now_ms()
         return
     }
 
@@ -620,8 +647,13 @@ pub struct Mac implements Desktop {
     pub fn run_poll(mut self, ms: i64): Result<Shell> {
         const c = self.job ?? return Shell { code: -1, out: self.job_out.copy() }
         const until = time.now_ms() + ms
+        // Reading what a program prints doesn't count as a wait to uni, which then starts no
+        // thread for work that is queued (`subagents.rest`): a second subagent didn't start until
+        // the first one's ten-minute line was over. A line that takes longer than a moment is
+        // looked at twenty times a second, with counted waits between.
+        const patient = time.now_ms() - self.job_ms > 1000
         while true {
-            const left = until - time.now_ms()
+            const left = if patient { 1 } else { until - time.now_ms() }
             match c.stdout.with_timeout(if left > 0 { left } else { 1 }).read_blocking() {
                 Ok(bytes) => {
                     if bytes.len == 0 {
@@ -632,7 +664,9 @@ pub struct Mac implements Desktop {
                     }
                     self.job_out.push(String.from_utf8_lossy(bytes))
                 }
-                Err(_) => {}
+                Err(_) => if patient {
+                    subagents.rest(50)
+                }
             }
             if time.now_ms() >= until {
                 break
@@ -679,37 +713,19 @@ pub struct Mac implements Desktop {
     }
 
     /// The Mac beyond the front window, for the model: the apps open front to back with their
-    /// windows, the browser, the files touched lately.
+    /// windows, the browser, the files touched lately. Windows that the user can't see are told by
+    /// their app alone, but for those that `command` is about.
     @blocking
-    pub fn about(mut self): String {
-        var open: List<context.Open> = []
-        for w in screen.windows() {
-            if w.layer != 0 || w.app.len == 0 {
-                continue
-            }
-            var found = false
-            for i in 0..open.len {
-                if open[i].app == w.app {
-                    found = true
-                    if w.title.len > 0 {
-                        open[i].titles.push(w.title.copy())
-                    }
-                }
-            }
-            if !found && open.len < 8 {
-                var titles: List<String> = []
-                if w.title.len > 0 {
-                    titles.push(w.title.copy())
-                }
-                open.push(context.Open { app: w.app.copy(), titles: titles })
-            }
-        }
+    pub fn about(mut self, command: str): String {
+        const placed = placed_windows()
+        const displays = native.displays()
+        const (open, unseen) = context.sorted(placed, inview.in_view(placed, displays), command, parked: inview.parked(placed, displays))
         const now = time.now_ms()
         if now - self.recent_ms > 60000 {
             self.recent = context.recent(os.home() ?? "", now)
             self.recent_ms = now
         }
-        return context.line(open, self.default_browser(), self.recent, now)
+        return context.line(open, self.default_browser(), self.recent, now, unseen: unseen)
     }
 
     /// The apps installed, read once.
@@ -835,6 +851,42 @@ pub struct Mac implements Desktop {
     }
 }
 
+/// The apps' windows, front to back, without Pilot's own: what is behind the chat is what the
+/// user means.
+@blocking
+fn placed_windows(): List<Placed> {
+    const me = signal.pid()
+    var out: List<Placed> = []
+    for w in screen.windows() {
+        if w.layer == 0 && w.pid != me {
+            out.push(Placed { pid: w.pid, app: w.app.copy(), title: w.title.copy(), frame: Rect { x: w.frame.x, y: w.frame.y, w: w.frame.width, h: w.frame.height } })
+        }
+    }
+    return out
+}
+
+/// Brings forward another app's window whose title has `t` in it, front to back; false when
+/// there is none.
+@blocking
+fn raise_other_window(t: str): bool {
+    const want = t.to_lower()
+    for w in placed_windows() {
+        if !w.title.to_lower().contains(want) {
+            continue
+        }
+        for e in accessibility.application(w.pid).elements("AXWindows") ?? [] {
+            if (e.title() ?? "").to_lower().contains(want) {
+                _ = e.set("AXMinimized", accessibility.Value.Flag(false))
+                _ = e.raise()
+                _ = e.set("AXMain", accessibility.Value.Flag(true))
+                _ = accessibility.application(w.pid).set("AXFrontmost", accessibility.Value.Flag(true))
+                return true
+            }
+        }
+    }
+    return false
+}
+
 /// Whether the window on top is one of Pilot's own, of those on screen front to back.
 fn mine_in_front(shown: [Shown]): bool {
     for w in shown {
@@ -891,20 +943,26 @@ fn mine_on_top(): bool {
     return mine_in_front(shown)
 }
 
-/// Where a screenshot is saved: the folder the Mac keeps screenshots in (Screenshot's
-/// Options, else the Desktop), named as macOS names them.
+/// Where a screenshot is saved: the folder the Mac keeps screenshots in (Screenshot's Options,
+/// else the Desktop). One that isn't there any more (a drive taken out, a folder deleted) is
+/// passed over for the Desktop, as macOS does.
 @blocking
-fn screenshot_path(): String {
+fn screenshot_folder(): String {
     const home = os.home() ?? "/tmp"
-    var folder = "{home}/Desktop".copy()
+    const desktop = "{home}/Desktop"
     if const o = process.command("defaults", ["read", "com.apple.screencapture", "location"]).output_blocking().ok() {
         const set = o.text().trim()
         if o.status.is_success() && set.len > 0 {
-            folder = if set.starts_with("~") { "{home}{set[1..set.len]}" } else { set.copy() }
+            const folder = if set.starts_with("~") { "{home}{set[1..set.len]}" } else { set.copy() }
+            if fs.is_dir(folder) {
+                return folder
+            }
         }
     }
-    const now = date.now_local()
-    return "{folder}/Screenshot {now.format("%Y-%m-%d at %H.%M.%S")}.png"
+    if !fs.is_dir(desktop) {
+        _ = fs.create_dir(desktop)
+    }
+    return desktop
 }
 
 /// The window server's number for the ordinary window on top that isn't Pilot's own.
@@ -1159,6 +1217,56 @@ test "a run stops a screen recording with an interrupt, so that its video is kep
     _ = file.remove_all(dir)
 }
 
+/// Whether work given to a thread starts within a second and a half while every other thread of
+/// Pilot's waits and `lines` of them read what a long command line prints, as subagents do.
+@blocking
+fn starts_beside(line: str, lines: i64): bool {
+    const over = Channel<bool>.new()
+    var waiting: List<Task<void>> = []
+    // As many as Pilot has at least, on any Mac: with a thread each, none is idle.
+    for _ in 0..40 {
+        waiting.push(spawn(() => {
+            _ = over.receive_blocking()
+        }))
+    }
+    time.sleep_blocking(200)
+    const stop = Atomic.new(false)
+    const text = line.copy()
+    for _ in 0..lines {
+        const mine = text.copy()
+        waiting.push(spawn(() => {
+            const c = process.command("/bin/sh", ["-c", mine]).stdin(process.Stdio.Null).stdout(process.Stdio.Piped).new_process_group().spawn().ok() ?? return
+            var m = Mac { job: Some(c), job_ms: time.now_ms() - 5000 }
+            while !stop.load() {
+                const r = m.run_poll(500).ok() ?? break
+                if r.ended {
+                    break
+                }
+            }
+            m.run_stop()
+        }))
+    }
+    time.sleep_blocking(300)
+    const started = Channel<bool>.new()
+    const second = spawn(() => started.send(true))
+    const soon = started.receive_timeout_blocking(1500).is_ok()
+    stop.store(true)
+    over.close()
+    second.wait()
+    while waiting.len > 0 {
+        var t = waiting.remove(0)
+        t.wait()
+    }
+    return soon
+}
+
+test "another subagent starts while one's command line runs, quiet or printing" {
+    // Reading what the line printed didn't count as a wait, so uni started no thread for the
+    // second one: it was "Waiting · to start" for all of a ten-minute line.
+    assert starts_beside("sleep 6", 1)
+    assert starts_beside("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo $i; sleep 0.3; done", 3)
+}
+
 test "keys from the plan are named as input reads them" {
     assert key_name("cmd+L") == "cmd+l"
     assert key_name("escape") == "esc"
@@ -1175,16 +1283,4 @@ test "only a window that may still be filling in is read again" {
 
 test "roles are written short" {
     assert plain("AXSplitGroup") == "split group"
-}
-
-/// Where an arrow at `r` starts and ends: from below and to the left of it, or to the right
-/// when it sits near the left edge, to just outside its left or right middle.
-fn arrow_tail(r: Rect): (f64, f64, f64, f64) {
-    const y1 = r.center_y()
-    if r.x < 200 {
-        const x1 = r.x + r.w + 6
-        return (x1 + 140, y1 + 90, x1, y1)
-    }
-    const x1 = r.x - 6
-    return (x1 - 140, y1 + 90, x1, y1)
 }

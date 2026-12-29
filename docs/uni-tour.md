@@ -2,7 +2,7 @@
 
 Pilot is written in [uni](https://github.com/michaelessiet/uni-lang), a small language that compiles to C. The agent,
 the plan reader, the windows, the MCP client and the tests are all uni, about 50,000 lines of it; C and Objective-C are
-used only for the microphone, the speech models and the screen stream. If you know TypeScript, Python, Go or Rust you
+used only for the microphone, the speech models and pictures of the screen. If you know TypeScript, Python, Go or Rust you
 can read most of it now. This tour goes through real files in the order that teaches the most.
 
 Useful beside it: uni's [first program](https://github.com/michaelessiet/uni-lang/blob/main/website/src/content/docs/start/first-program.md),
@@ -136,8 +136,9 @@ extern fn pv_mic_open(): i32
 ```
 
 The other side is [`native/pilot_voice.c`](../native/pilot_voice.c); [`uni.toml`](../uni.toml) says which C files and
-frameworks to build in, for each system. [`pilot/overlay.uni`](../pilot/overlay.uni) needs no C at all: it draws arrows and
-rings over other apps by calling AppKit through [`std/apple`](https://github.com/michaelessiet/uni-lang/blob/main/docs/std/apple.md).
+frameworks to build in, for each system. [`pilot/overlay.uni`](../pilot/overlay.uni) does both: what Pilot draws over other
+apps is worked out in uni ([`drawing.uni`](../pilot/drawing.uni)) and put on the screen by
+[`native/pilot_draw.m`](../native/pilot_draw.m), while its bar needs no C at all: it calls AppKit through [`std/apple`](https://github.com/michaelessiet/uni-lang/blob/main/docs/std/apple.md).
 → [Native code](https://github.com/michaelessiet/uni-lang/blob/main/docs/guide/native-code.md)
 
 ## A first change
@@ -175,11 +176,14 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | [`main.uni`](../main.uni) | The options, and the tour |
 | **The agent** | |
 | [`agent.uni`](../pilot/agent.uni) | The loop: plan, run, check, plan again; what is asked; saved commands |
+| [`closing.uni`](../pilot/closing.uni) | One tab asked for is one tab closed |
 | [`plan.uni`](../pilot/plan.uni), [`guard.uni`](../pilot/guard.uni), [`shell.uni`](../pilot/shell.uni) | The plan language; what needs a yes; how a command line is split |
 | [`screen.uni`](../pilot/screen.uni), [`mac.uni`](../pilot/mac.uni), [`front.uni`](../pilot/front.uni) | The outline the model reads; this Mac; which app to read |
-| [`stream.uni`](../pilot/stream.uni), [`look.uni`](../pilot/look.uni), [`overlay.uni`](../pilot/overlay.uni) | The live picture of the screen; pictures; what is drawn over it |
+| [`stream.uni`](../pilot/stream.uni), [`look.uni`](../pilot/look.uni), [`overlay.uni`](../pilot/overlay.uni) | Pictures of the screen, and what changed since the last; pictures; what is drawn over it |
+| [`drawing.uni`](../pilot/drawing.uni), [`sketch.uni`](../pilot/sketch.uni), [`canvas.uni`](../pilot/canvas.uni) | Where the lines, labels and boxes of a drawing go; a picture's shapes, read from an SVG; the agent's way to draw |
 | [`context.uni`](../pilot/context.uni), [`apps.uni`](../pilot/apps.uni) | What the model is told of the Mac; app names, misheard ones too |
 | [`subagents.uni`](../pilot/subagents.uni) | Work handed off, and turns at the one screen |
+| [`browser.uni`](../pilot/browser.uni) | Research on websites: Pilot's own browser, and what may be pressed in it |
 | **Models** | |
 | [`llm.uni`](../pilot/llm.uni), [`servers.uni`](../pilot/servers.uni), [`models.uni`](../pilot/models.uni) | The model server, streamed; which servers there are; the model library |
 | [`providers.uni`](../pilot/providers.uni), [`frontier.uni`](../pilot/frontier.uni) | Claude Code and Codex as the planner |

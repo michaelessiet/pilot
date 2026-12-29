@@ -89,19 +89,62 @@ stops it; the bin removes it.
 
 There is one screen, one mouse and one model server, so they are shared (`subagents.uni`):
 
-- **The screen is taken in turns.** A subagent that clicks or types takes the screen when it
-  looks, keeps it while it works, and gives it back when its command is done; another waits
+- **The screen is taken in turns.** A subagent takes the screen at its first click or key,
+  keeps it while it works, and gives it back when its command is done; another waits
   ("Waiting · for the screen"). Your own commands come first: Pilot takes the screen at once,
   waiting only for the one step a subagent has in hand, and the subagent waits until your
   command is done. A subagent whose screen was changed under it looks again before its next
   step.
+- **A command line waits for nobody** unless it uses the screen. A subagent builds, tests or
+  searches while you and Pilot use the screen, for up to 15 minutes a line. That time doesn't
+  count toward the 20 minutes its whole task has, up to four hours. One that opens an app or a
+  page, runs AppleScript or uses the clipboard takes its turn, for up to 30 seconds
+  (`guard.uses_screen`), and one that does both (`make && open out.app`) is written as two lines
+  (`guard.mixes_work`). Pilot can't see what a script or a build opens from
+  inside itself: that comes up whoever has the screen. What a subagent runs is stopped with it,
+  and when Pilot quits.
 - **Subagents that only read** never click, type or press keys, so they run beside Pilot and
   each other without waiting.
 - **The model serves Pilot first:** a subagent doesn't start a request while one of Pilot's
   own is being written, so the voice path keeps its speed.
 
 Not yet: subagents don't stop when you move the mouse (Stop in the window stops them), and
-they read files and web pages only through the screen, as Pilot does.
+they read files and web pages only through the screen, as Pilot does, apart from research:
+
+### Research in the background
+
+Ask for something that takes a few websites to answer ("research which e-bikes under €2,000 have a
+belt drive"), and Pilot can leave it to a subagent that browses, while you and Pilot go on. Or start
+one yourself: `/research` and the question, or + in the box, *Research in the Background*. The
+answer comes back to the chat, with the pages it used under it.
+
+It has a small browser of its own (`browser.uni`, `native/pilot_browser.m`), apart from yours, with
+Safari's engine. Your mouse, your keyboard and the app you are in are never touched, and it needs no
+permission from macOS.
+
+- **You see what it does.** The page it is on is live on a small card in the corner, on every Space,
+  with the step it is on, and clear of Pilot's floating chat. Drag it anywhere, make it small, or stop
+  it there. When the answer is found the card says so and goes after 12 seconds.
+- **You can step in.** Click the card, or *Show Page* in the panel, and the page opens in a window:
+  look, sign in, get past a question the site asks. The research waits while it is open, and goes on
+  from where you left it when you press *Give Back to Pilot*.
+- **It reads pages as text**, their headings, words, links, fields and filters, as Pilot reads a
+  window. That is quick, works with every model, and costs little. A picture is sent only when a
+  page's text says too little.
+- **Prices are read on the page that has them**, not taken from a search's results, which may be months old. The
+  answer says which price it is: for what day, for how many, and whether it is only the lowest.
+- **It only reads.** It opens pages, follows links, types in a site's search box, and presses
+  filters, tabs, "Show more" and "Reject all". It never buys, books, posts, sends a form, signs up,
+  deletes or agrees to terms: those are refused in Pilot itself, whatever the model or a page says
+  ([docs/safety.md](safety.md#research-on-websites)).
+- **Three at once.** Another waits for one to be done. One that finds its answer in the search
+  results or in a page's text never opens a browser at all.
+
+It is signed in nowhere until you sign in there yourself, in its window. Settings › Web lists the
+sites you used in it and forgets them all with a button, and turns research off: a question that needs
+a site is then a command like any other, for which Pilot opens it in your own browser. When the search
+is limited, a research looks at another search engine's page of results. A research isn't kept if
+Pilot quits in the middle: write to it in the panel to start it again.
 
 ### How the chat window moves
 
@@ -114,11 +157,18 @@ design tips") and from Pilot's own orb. Pictures and short GIFs of each are made
   while listening on a call and turns while thinking or working, in the colour of what Pilot
   is doing. Beside the chat's name, a line says what it is doing ("Working · step 2", "On a
   call · listening", "Needs your answer").
-- **The panel follows the work:** it slides in from the right when Pilot picks up a command,
-  its steps rise in one by one, and a task's ring turns while it works.
+- **The panel follows the work:** it slides in from the right at a command's first step (a
+  question answered in words leaves it shut), its steps rise in one by one, and a task's ring
+  turns while it works.
 - **Your message is in at once**, before the work is done.
-- **Skeleton, then words:** Pilot's place in the reply is three shimmering bars until its
-  words come, and they crossfade in.
+- **Thinking, in one line:** from Return on, three dots and "Thinking · 4 s" stand where the reply
+  will be, with the last whole sentence of the model's thinking under them when it sends any.
+- **The reply as it is written:** its words fade in one after another, evenly however large the
+  pieces a model sends, in the bubble they will stay in: Markdown shows no mark before it means
+  something (`md.so_far`). The chat glides to its end, and leaves you where you are once you
+  scroll up. When the reply ends nothing in it moves: the finished message has the same parts
+  in the same places, its steps over it, and its buttons fade in under it. Under Reduce Motion
+  the words are there at once.
 - **Button to progress:** the send arrow turns into the turning orb while Pilot works, the two
   crossfading with a slight scale.
 - **Steps:** each step's spinner turns into a check or a cross with a small pop.
@@ -261,6 +311,41 @@ Connectors has them, and **the library** to add more:
 **Skills** are folders in ~/.pilot/skills with a SKILL.md (the Agent Skills format: a `name` and
 a `description` at its top, then the steps). The model is told each one's name and description,
 and reads a skill (`skill "name"`) when a command fits it. Settings › Skills lists them.
+
+## Drawing on the screen
+
+Pilot can show you things over any app instead of only telling you. Ask "where do I export this?", "draw how DNS works" or
+"teach me to make a pivot table", or just "draw a cat". It works with every model, on your Mac or online: a model only names
+what to mark, or writes a diagram as a few lines of text or a picture as simple shapes, and Pilot places and draws it.
+
+- **Marks.** A circle, a box, an underline, a highlight, an arrow at something or from one thing to another, and short notes.
+  A mark goes on the element itself. Where the window's outline has none, on the words found in a picture of the window,
+  read on your Mac by macOS (Vision). "The word Riverside" is the one in the text rather than in
+  the heading over it, unless you say the heading. Something scrolled out of view isn't marked: Pilot scrolls to it first. "Highlight the
+  total", or a table's row, is drawn over the screen too, in yellow, and changes no file. Asked to underline or bold a word
+  of a document you are writing, Pilot selects that word and uses the app's own keys. A mark
+  isn't kept as a way to do the command again: it is placed anew each time, on what is there.
+- **Diagrams.** "Draw a diagram of…" puts boxes and arrows on a sheet of their own, up to 24 boxes. Pilot lays them out
+  itself, so that none lie over each other. Added to ("now add the cache"), it keeps its place and only what is new is
+  drawn. Drag the sheet, close it with its ×, or say "move the diagram to the left" or "to the next display".
+- **Pictures.** "Draw a cat", "draw a rocket", or "draw something random". The model writes the picture as an SVG, and Pilot
+  draws each shape as soon as it is written, line by line in its colours, on white paper on such a sheet. "Add a hat" goes on with
+  the picture there. How good it is depends on the model. Only shapes and words are taken from what the model writes, never a
+  script, a link or a file. Esc twice stops the pen, whatever app is in
+  front and also when the model has finished writing; in the floating chat one Esc does, and the chat stays.
+- **One step at a time.** Asked to teach you something, Pilot shows one step, says it, and waits for you to do it. After your
+  click or typing it looks at the screen again and shows the next one. You do the clicking, so moving your mouse doesn't stop
+  it here; Esc twice, Stop, or "stop" does. A step that isn't done yet is shown again, and said once. After three minutes without a step it stops by itself.
+- **They go away by themselves.** Marks go after seven seconds and the time to read them, or at once when you click, scroll,
+  or change app or Space. A diagram stays between half a minute and two. A picture stays a minute. "Keep the drawing" leaves it up, "clear the
+  drawing" takes it away; neither asks the model.
+- **Never in your way.** Clicks go through everything but the sheet, which doesn't take the keyboard. What Pilot draws isn't
+  in the pictures its model gets, and Pilot takes its marks away before it clicks there itself. Subagents don't draw.
+
+Labels and the sheet are Liquid Glass on macOS 26 and later, and the system's older material before that or with
+`UNI_UI_GLASS=off`. With Reduce Motion on, nothing is drawn stroke by stroke. A mark doesn't follow a window that you move,
+and a diagram or a picture can't be resized. Run four times on a real Mac, with one display; what the fourth run found
+(Esc twice, and a word that is in a heading too) is fixed and not yet tried there.
 
 ## Pilot in the background
 

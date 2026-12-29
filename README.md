@@ -164,8 +164,10 @@ You change these in System Settings › Privacy & Security. Pilot never answers 
 Write or talk to it while it works, and it takes that into account without starting over:
 [docs/features.md](docs/features.md#writing-to-pilot-while-it-works).
 
-It also keeps chats and channels, remembers what you tell it, learns how your apps work, hands work to subagents, runs
-things on a schedule and points things out on your screen. [docs/features.md](docs/features.md) goes through all of it.
+It also keeps chats and channels, remembers what you tell it, learns how your apps work, hands work to subagents,
+[researches on websites in the background](docs/features.md#research-in-the-background), runs things on a schedule, and
+[draws on your screen](docs/features.md#drawing-on-the-screen): a circle round the button you asked about, a diagram, a
+cat, or a task shown one step at a time. [docs/features.md](docs/features.md) goes through all of it.
 
 ## The menu bar and the hotkey
 
@@ -217,11 +219,11 @@ those requests; subagents and watches use Pilot's.
 
 | What | Where to | When |
 |---|---|---|
-| What you say, the window's outline, and its picture when the model gets one | Anthropic or OpenAI | Only if you pick Claude or Codex, for Pilot or for a channel |
+| What you say, the window's outline, and its picture when the model gets one; the names of the apps open and of the files touched lately, and the titles of the windows you can see. A window out of sight (minimized, behind another, on another Space) is told by its app alone, unless you name it or ask about your windows | Anthropic or OpenAI | Only if you pick Claude or Codex, for Pilot or for a channel |
 | Parts of the chat, what Pilot remembers about you, and what a watched connector answered, for the short requests above | The same | The same: after a command, and when a watch finds something new. Settings › Memory and Automation turn off remembering, learning and watches |
 | All of that | OpenRouter, which passes it to a company that runs the model, or Together AI | Only if you pick one of their models, for Pilot or for a channel |
 | Your API key, to check it and list the models | OpenRouter or Together AI | Only once you keep a key for them: when you save it, open Settings › Providers, or start Pilot with no list kept |
-| Search words, and the addresses of pages it reads | DuckDuckGo (or Brave, or your own SearXNG), and those sites | When a command needs the web. **On by default**; `web = false` turns it off |
+| Search words, and the addresses of pages it reads | DuckDuckGo (or Brave, or your own SearXNG), and those sites | When a command needs the web, or a research does. **On by default**; `web = false` turns both off, `research = false` only the browsing |
 | What a connector's tool is called with | That service | When a command uses a connector, and on its own for connected mail, calendars and chats, which Pilot checks for news (`watch = false` turns that off) |
 | What you look for in the connector library | The MCP Registry and GitHub's | When you open it |
 | A request for the latest release | GitHub | Once a day; off in Settings › General |
@@ -232,6 +234,8 @@ those requests; subagents and watches use Pilot's.
 **What is kept on your Mac**, unencrypted, in `~/.pilot` and `~/Library/Application Support/Pilot`: your chats, what Pilot
 remembers about you, small pictures of the screen for the newest 40 commands, a voiceprint, what it learned of your apps,
 and a log of the last 2 MB with what you said and what was on the screen. `history = false` stops the chats and pictures.
+The cookies of the sites you use in Pilot's own browser are kept by macOS's WebKit, and their names in
+`~/.pilot/browser.json`; Settings › Web forgets them.
 Connector tokens and the keys you type into Settings › Providers are in the login keychain; an API key you type into
 `settings.toml` is plain text there.
 
@@ -250,7 +254,8 @@ off screen. They can't show how well a real model does on real apps. There is no
 
 - Apple silicon only for the voice. Developed and tried on one Mac.
 - Only as good as its model. Small models misread screens and long output.
-- Games and canvases work from the picture alone, which is slower and less sure. Notes are drawn on the main screen only.
+- Games and canvases work from the picture alone, which is slower and less sure. The
+  model gets pictures of the main display only.
 - The voice is set for English.
 - `Pilot.app` isn't notarized, so macOS stops its first opening on another Mac until its owner allows it. An update comes
   as a new disk image that you install yourself.

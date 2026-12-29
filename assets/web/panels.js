@@ -151,7 +151,7 @@ export function memory() {
 
 export const working = (s) => ['queued', 'working', 'waiting', 'asking'].includes(s.state);
 const tone = (s) => ({ asking: 'ask', done: '', failed: 'bad', stopped: 'idle', queued: 'idle' }[s.state] ?? 'busy');
-const doing = (s) => ({ queued: 'Waiting to start', waiting: 'Waiting for the screen', asking: 'Needs your answer', stopped: 'Stopped', failed: "Didn't finish" }[s.state] || (working(s) ? s.steps.at(-1) || 'Thinking' : plainWords(s.entries.at(-1)?.answer || 'Done')));
+const doing = (s) => ({ queued: 'Waiting to start', waiting: s.yours ? 'You have its page open' : s.web ? 'Waiting for a page' : 'Waiting for the screen', asking: 'Needs your answer', stopped: 'Stopped', failed: "Didn't finish" }[s.state] || (working(s) ? s.steps.at(-1) || 'Thinking' : plainWords(s.entries.at(-1)?.answer || 'Done')));
 
 export function tasks() {
   sheet('Tasks', (me) => {
