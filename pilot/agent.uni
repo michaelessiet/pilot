@@ -661,6 +661,14 @@ pub struct Agent {
     pub first_word_ms: i64 = 0
     /// The beginning of the `say` line being written that has been spoken already.
     spoken_early: String = ""
+    /// Whether the command is checked part by part (`needs_part_check`): what is said of each
+    /// part is kept, one under the other.
+    in_parts: bool = false
+    /// How much work was done (`work_done`) when something was last said.
+    said_at: i64 = 0
+    /// Whether what is being said now says again what was said (`says_again`); `None` until
+    /// enough of it is written to tell.
+    again: bool? = None
     /// When the screen was last looked at for a warm-up, so a command soon after plans from
     /// the same look the server has read.
     warmed_ms: i64 = 0
@@ -1255,6 +1263,9 @@ pub struct Agent {
         self.ran_unread = false
         self.answer_nudged = false
         self.part_checks = 0
+        self.in_parts = needs_part_check(self.request)
+        self.said_at = 0
+        self.again = None
         self.said_all.clear()
         self.read_told.clear()
         self.checked_at = (0, 0)
@@ -1341,6 +1352,7 @@ pub struct Agent {
             // of the model's own, not a `say`.
             var writing_next = 0
             var words_shown = false
+            self.again = None
             var off = String.new()
             var ended: Outcome? = None
             var finished = false
@@ -1511,21 +1523,22 @@ pub struct Agent {
                 }
                 // The reply as it grows, for the chat: a `say`, or words that are the answer.
                 if words_shown && steps_read > 0 {
-                    self.person.writing("")
+                    self.person.writing(self.said)
+                    self.again = None
                     words_shown = false
                 }
                 if off.len == 0 && !self.plan_only && time.now_ms() >= writing_next {
                     const say = reader.saying()
                     const words = if say == None && steps_read == 0 { plan.answer_so_far(written) } else { None }
-                    const grown = say ?? words ?? ""
+                    const grown = self.fresh_so_far(say ?? words ?? "")
                     if grown.len > 0 {
                         writing_next = time.now_ms() + WRITING_MS + grown.len / 100
                         words_shown = say == None
-                        self.person.writing(whole_answer(self.answer_head, grown))
+                        self.person.writing(self.said_with(whole_answer(self.answer_head, grown)))
                     }
                 }
                 // A reply still being written: its whole sentences are spoken now.
-                const so_far_said = if off.len == 0 { reader.saying() } else { None }
+                const so_far_said = if off.len == 0 && self.fresh_so_far(reader.saying() ?? "").len > 0 { reader.saying() } else { None }
                 if const so_far = so_far_said {
                     const end = plan.sentence_end(so_far)
                     if end > self.spoken_early.len && so_far.starts_with(self.spoken_early) {
@@ -1561,7 +1574,8 @@ pub struct Agent {
                 return o.copy()
             }
             if words_shown && (steps_read > 0 || off.len > 0) && !was_cut {
-                self.person.writing("")
+                self.person.writing(self.said)
+                self.again = None
             }
             // Nothing in it to do or to say. It was told "The actions ran, but you didn't write
             // done", which wasn't so, and answered with nothing again.
@@ -1583,13 +1597,16 @@ pub struct Agent {
             // is done again.
             if steps_read == 0 && words_written.len > 0 && off.len == 0 && !again && !dropped && !was_cut && !self.plan_only {
                 const answer = whole_answer(self.answer_head, plan.answer_text(written))
-                self.person.say(answer)
-                self.said = answer.copy()
+                // After the check of its parts, "All of it is done." is for Pilot.
+                const told = if self.part_checks > 0 && self.said.len > 0 && says_done(answer) { String.new() } else { self.take_in(answer) }
+                if told.len > 0 {
+                    self.person.say(told)
+                }
                 if !news {
-                    return Finished(answer)
+                    return Finished(self.said.copy())
                 }
                 // Something came as it ended: the answer is given, and the task goes on.
-                self.note_said(answer)
+                self.note_said(told)
             }
             if self.plan_only && news {
                 // The plan is written again, with what they sent.
@@ -1642,7 +1659,10 @@ pub struct Agent {
             // Checked as long as the model does more work between its dones (it may write done at
             // the end of each round), a few more times than the request has parts at most.
             const most_checks = if self.taken.len > 0 { 1 } else { request_parts(command).len + 2 }
-            if finished && self.part_checks < most_checks && more && self.scheduling.len == 0 && self.watching.len == 0 && needs_part_check(command) {
+            // Nor a question whose parts are all words ("explain tides, with a list of three"),
+            // answered with nothing done: asked to check it, the model wrote its answer again.
+            const answered = self.taken.len == 0 && work_done(self.done_steps) == 0 && self.said.len >= 120 && only_words(command)
+            if finished && !answered && self.part_checks < most_checks && more && self.scheduling.len == 0 && self.watching.len == 0 && needs_part_check(command) {
                 finished = false
                 self.part_checks += 1
                 self.checked_at = (self.said_all.len, work_done(self.done_steps))
@@ -2545,9 +2565,61 @@ pub struct Agent {
         return (words, pictures)
     }
 
+    /// Whether what is said now goes under what was said, rather than in its place: the answers to
+    /// a request in parts, and things said one after another with no work between them. Anything
+    /// else said earlier was of the work as it went ("Let me look.").
+    fn adds(self): bool {
+        return self.said.len > 0 && (self.in_parts || work_done(self.done_steps) == self.said_at)
+    }
+
+    /// Whether the model was asked to check the request's parts and has done nothing since: what it
+    /// says then comes from nothing new.
+    fn rechecked(self): bool {
+        return self.part_checks > 0 && work_done(self.done_steps) == self.said_at
+    }
+
+    /// The reply with `text` said: what the chat shows. What was said stays as it was read.
+    fn said_with(self, text: str): String {
+        return if self.adds() { "{self.said}\n\n{text}" } else { text.copy() }
+    }
+
+    /// What is being said, as far as it is written, when it is new; "" while it is too short to
+    /// tell, or when it says again what was said.
+    fn fresh_so_far(mut self, grown: str): String {
+        if grown.len == 0 || !self.adds() {
+            return grown.copy()
+        }
+        if self.again == None && (subject_words(grown).len >= TELLING_WORDS || grown.len >= 200) {
+            self.again = Some(says_again(self.said, grown, self.rechecked()))
+        }
+        return if self.again == Some(false) { grown.copy() } else { String.new() }
+    }
+
+    /// Something said whole: it joins the reply (`said`), which is shown so, and what of it is
+    /// new is given back, to be said. Checking a request's parts, a model wrote its whole answer
+    /// again in other words, and it took the place of the one that had been read.
+    @blocking
+    fn take_in(mut self, text: str): String {
+        const adds = self.adds()
+        const rechecked = self.rechecked()
+        const again = adds && (self.again ?? says_again(self.said, text, rechecked))
+        const told = if again { what_is_new(self.said, text, rechecked) } else { text.trim().copy() }
+        if told.len > 0 {
+            self.said = self.said_with(told)
+            if adds {
+                self.person.writing(self.said)
+            }
+        }
+        self.said_at = work_done(self.done_steps)
+        self.again = None
+        return told
+    }
+
     /// Something was said to the user: what the chat shows before the next message of theirs.
     fn note_said(mut self, text: String) {
-        self.says = join_lines(self.says, text)
+        if text.len > 0 {
+            self.says = join_lines(self.says, text)
+        }
         self.owed.clear()
     }
 
@@ -2862,15 +2934,15 @@ pub struct Agent {
                 return Went
             }
             Say(text) => {
-                if self.spoken_early.len > 0 && text.starts_with(self.spoken_early) {
-                    self.person.say_rest(text, text[self.spoken_early.len..text.len].trim())
-                } else {
-                    self.person.say(text)
+                const told = self.take_in(text)
+                if self.spoken_early.len > 0 && told.starts_with(self.spoken_early) {
+                    self.person.say_rest(told, told[self.spoken_early.len..told.len].trim())
+                } else if told.len > 0 {
+                    self.person.say(told)
                 }
                 self.spoken_early.clear()
-                self.said = text.copy()
                 self.said_all = if self.said_all.len > 0 { "{self.said_all}\n{text}" } else { text.copy() }
-                self.note_said(text.copy())
+                self.note_said(told.copy())
                 self.ran_unread = false
                 self.done_steps.push(plan.write(act))
                 return Went
@@ -4603,6 +4675,119 @@ pub fn needs_part_check(command: str): bool {
     return false
 }
 
+/// Words that ask for something to be written or told, first in a part of a request.
+const TELLING_FIRST = ["explain", "compare", "describe", "summarize", "summarise", "tell", "write", "draft", "translate", "define", "suggest", "recommend", "brainstorm", "give", "say", "why", "how", "what", "whats", "who", "whos", "when", "where", "which", "is", "are", "does", "do", "did", "can", "could", "should", "would"]
+/// Words that start more of the same: how long, in what form, about what.
+const MORE_OF_IT = ["a", "an", "the", "one", "two", "three", "four", "five", "with", "without", "in", "as", "using", "like", "for", "but", "including", "under", "about", "no", "not", "each", "both", "or", "at", "of", "from", "because", "if", "i", "im", "its", "it", "my", "they", "that", "this", "than", "so", "keep", "add", "include", "use", "make"]
+
+/// Whether every part of a request asks for words alone: the first asks for something told or
+/// written, and the others do too or say how. Anything else in it ("then open Notes") may be
+/// something to do.
+pub fn only_words(command: str): bool {
+    const parts = request_parts(command)
+    for i, p in parts {
+        const words = bare(p).split(" ").to_list()
+        const first = words[0].copy()
+        if TELLING_FIRST.contains(first) || (i > 0 && MORE_OF_IT.contains(first)) || (i > 0 && (i64.parse(first) ?? 0) > 0) {
+            continue
+        }
+        return false
+    }
+    return parts.len > 0
+}
+
+/// The words it takes to tell whether something says again what was said.
+const TELLING_WORDS: i64 = 12
+
+/// Whether `text` starts by saying what `said` says, in much the same words: most of its first
+/// dozen are there. One with a number that wasn't said is new ("Room 5 is free." after room 4),
+/// unless it is a whole answer written once more from nothing new (`rechecked`).
+pub fn says_again(said: str, text: str, rechecked: bool): bool {
+    const whole = rechecked && subject_words(text).len >= TELLING_WORDS
+    return mostly_said(said, text, TELLING_WORDS, 7, !whole)
+}
+
+/// The lines of `text` that say something `said` doesn't.
+pub fn what_is_new(said: str, text: str, rechecked: bool): String {
+    var out = String.new()
+    for line in text.trim().split("\n") {
+        if line.trim().len > 0 && !mostly_said(said, line, line.len, 6, !rechecked) {
+            out = join_lines(out, line)
+        }
+    }
+    return out.trim().copy()
+}
+
+/// Whether `tenths` tenths of the first `most` words of `text` that carry its meaning are in
+/// `said`, and with `numbers` all of its numbers.
+fn mostly_said(said: str, text: str, most: i64, tenths: i64, numbers: bool): bool {
+    const plain = unlisted(text)
+    if numbers {
+        const there = numbers_in(said)
+        for n in numbers_in(plain) {
+            if !there.contains(n) {
+                return false
+            }
+        }
+    }
+    const words = subject_words(plain)
+    if words.len == 0 {
+        return said.contains(text.trim())
+    }
+    const there = subject_words(said)
+    const n = if words.len < most { words.len } else { most }
+    var known = 0
+    for w in words[0..n] {
+        if there.contains(w.copy()) {
+            known += 1
+        }
+    }
+    return known * 10 >= n * tenths
+}
+
+fn numbers_in(text: str): List<String> {
+    var out: List<String> = []
+    var number = String.new()
+    for ch in "{text} ".chars() {
+        if ch >= '0' && ch <= '9' {
+            number.push_char(ch)
+        } else if number.len > 0 {
+            out.push(number.copy())
+            number.clear()
+        }
+    }
+    return out
+}
+
+/// `text` without the numbers and marks its lines start with: a list may be written "1)" in a
+/// line first, and "1." on lines of its own the next time.
+fn unlisted(text: str): String {
+    var out: List<String> = []
+    for line in text.split("\n") {
+        const l = line.trim()
+        var i = 0
+        while i < l.len && ((l[i] >= 48 && l[i] <= 57) || l[i] == 46 || l[i] == 41 || l[i] == 45 || l[i] == 42 || l[i] == 35 || l[i] == 32) {
+            i += 1
+        }
+        out.push(l[i..l.len].copy())
+    }
+    return out.join("\n")
+}
+
+/// Whether an answer only says that it is all done: "Every part is done and answered."
+fn says_done(text: str): bool {
+    const t = bare(text)
+    if t.len > 90 || text.trim().contains("\n") {
+        return false
+    }
+    for w in ["done", "answered", "complete", "completed", "covered", "finished"] {
+        if " {t} ".contains(" {w} ") {
+            return true
+        }
+    }
+    return false
+}
+
 /// How many steps were done that aren't `say`: work, not words.
 fn work_done(steps: [String]): i64 {
     var n = 0
@@ -4620,7 +4805,7 @@ pub fn part_check(command: str, said: str): String {
     for i, p in request_parts(command) {
         out.push("\n{i + 1}. {p}")
     }
-    out.push("\nSo far you have said: {if said.trim().len > 0 { "“{cut(said.trim(), 1500)}”" } else { "nothing" }}. Each part has to be done, and each part that asks for something to be told (a summary, a list, an answer) has to be answered in what you say. If a part isn't done or answered, do it now, in the order asked, and say its answer as soon as you have it, without saying again what you said already; if every part is, write done alone and say nothing more")
+    out.push("\nSo far you have said: {if said.trim().len > 0 { "“{cut(said.trim(), 1500)}”" } else { "nothing" }}. Each part has to be done, and each part that asks for something to be told (a summary, a list, an answer) has to be answered in what you say. If a part isn't done or answered, do it now, in the order asked, and say its answer as soon as you have it. What you said stays in front of the user, and what you say now is added under it: say only what is missing, never the same again, not in better words or another form either. If every part is done and answered, write done alone and say nothing more")
     return out
 }
 
@@ -5383,6 +5568,26 @@ test "a window whose outline has only its controls is thin, and the model may se
     }
     assert !thin(receipt)
     assert about_seeing("What's on my screen?") && about_seeing("which colour is the circle") && !about_seeing("open my downloads")
+}
+
+test "an answer said again in other words is known, and what is missing from it is new" {
+    const said = "Tides are the rise and fall of the sea. The moon's gravity pulls the ocean into two bulges, and the Earth turns under them. Three points: 1) the moon pulls hardest, 2) the sun adds to it at new and full moon, 3) the shape of the coast sets how high they get. **Spring tides** are the highest."
+    const again = "Tides are the regular rise and fall of the sea, caused by the moon's gravity pulling the ocean into two bulges as the Earth turns, about 12 hours apart.\n\n1. The moon pulls hardest.\n2. The sun adds to it at full moon.\n3. The coast's shape sets how high they get.\n\n**Spring tides** are the highest."
+    assert says_again(said, again, true) && what_is_new(said, again, true) == ""
+    // A part it had left out is kept.
+    const more = "{again}\n\nTo watch one, find a harbour with a tide table and go an hour before low water."
+    assert says_again(said, more, true) && what_is_new(said, more, true) == "To watch one, find a harbour with a tide table and go an hour before low water."
+    // The next part's answer, and a number that wasn't said, are new.
+    assert !says_again(said, "The transcript has six chapters: training, the plane, the exit, the fall, the canopy and the landing.", true)
+    assert !says_again("Room 4 is free.", "Room 5 is free.", false) && says_again("Room 4 is free.", "Room 4 is free.", false)
+    assert says_done("Every part is done and answered.") && !says_done("Done: 4 files are left.\n\n- a.txt")
+}
+
+test "a question whose parts are all words is told from one with something to do in it" {
+    assert only_words("Explain how tides work in about 200 words, with a numbered list of three points and one bold word.")
+    assert only_words("Compare a kettle, a pan and a microwave for boiling water, in a table with four columns, then one paragraph.")
+    assert !only_words("explain tides, then open Notes") && !only_words("open youtube, then summarize it")
+    assert !only_words("tell me what's in my notes, then archive the last one")
 }
 
 test "a command that asks for an answer is told from one that asks for something done" {
