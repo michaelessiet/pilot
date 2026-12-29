@@ -8,11 +8,14 @@
 //
 // There is one screen, one mouse and one model server, so subagents share them:
 //
-// - **The screen is taken in turns** (`Turns`). A subagent that clicks or types takes the
-//   screen when it looks, keeps it while it works and gives it back when its command is done.
+// - **The screen is taken in turns** (`Turns`). A subagent takes the screen at its first click
+//   or key, keeps it while it works and gives it back when its command is done.
 //   Pilot itself comes first: a command of yours takes the screen at once, waiting only for the
 //   one step a subagent has in hand, and the subagent waits until your command is done. A
 //   subagent whose screen was changed under it looks again before its next step.
+// - **A command line waits for nobody** unless it uses the screen (`guard.uses_screen`: `open`,
+//   AppleScript, the clipboard). A build, tests or a search run while you and Pilot use the
+//   screen, for up to `LINE_MS`.
 // - **Subagents that only read** never click, type or press keys, so they run beside Pilot
 //   and each other without waiting.
 // - **The model serves Pilot first** (`Lane`): a subagent doesn't start a request while one of
@@ -24,6 +27,7 @@ import time
 import pilot.agent
 import pilot.agent.{Agent, Brain, Desktop, Message, Outcome, Person, Shell}
 import pilot.demo.{Desk, Script}
+import pilot.guard
 import pilot.history
 import pilot.plan
 import pilot.plan.{Act}
@@ -31,8 +35,26 @@ import pilot.screen.{Node, Screen}
 import pilot.steer
 import pilot.steer.{Update}
 
+/// Waits, in one of Pilot's threads. Unlike `time.sleep_blocking`, the wait counts as one, so
+/// that uni starts another thread for work that is queued (`spawn` runs at most as many at once
+/// as the Mac has cores, or as many as don't wait): on a Mac with few cores, the threads that
+/// mostly sleep would else keep the later ones, the phone's among them, from ever starting.
+@blocking
+pub fn rest(ms: i64) {
+    _ = Channel<bool>.new().receive_timeout_blocking(ms)
+}
+
 /// The screen's owner when it is Pilot itself rather than a subagent.
 pub const PILOT: i64 = -1
+
+/// The longest a subagent's command line that doesn't use the screen may run, in milliseconds:
+/// a build or a test run. It doesn't count toward the 20 minutes its whole task has
+/// (`agent.Settings.task_ms`, `beside_most_ms`).
+pub const LINE_MS: i64 = 900000
+
+/// How long such a line runs before a subagent that has the screen gives it back: an `ls`
+/// between two clicks doesn't let another subagent in, a build does.
+const KEEPS_MS = 2000
 
 /// How many of a subagent's commands the window is sent, and the most subagents kept.
 const SHOWN_ENTRIES = 50
@@ -332,6 +354,8 @@ pub fn context(s: Sub): String {
     var out = "You are a subagent of the chat “{s.chat}”, working on: {s.task}\n"
     if s.reads {
         out.push("You only read: look at the screen and say what you found. Never click, type, press keys or open anything.\n")
+    } else {
+        out.push("A command line you run that opens nothing and leaves the screen and the clipboard alone (a build, tests, a search, git) may take up to {LINE_MS / 60000} minutes, not 30 seconds, and others use the screen meanwhile. Run it in front, not in the background, and still nothing that waits for input or never ends. What opens or uses something on the screen (open, osascript, the clipboard) goes in a run of its own, after the work: make in one run, open the app in the next. A line you are given as one is split that way too.\n")
     }
     out.push("Pilot and other subagents may use the screen between your steps; look again when it changed.\n")
     if s.entries.len > 0 {
@@ -386,6 +410,11 @@ pub struct Turns {
     pub moves: Atomic<i64> = Atomic.new(0)
     /// Whether one of Pilot's own requests to the model is being written.
     pub thinking: Atomic<bool> = Atomic.new(false)
+    /// The subagents in the middle of work on the screen, whether or not they have it now:
+    /// each has clicked or typed since it last gave it back.
+    pub using: Mutex<List<i64>> = Mutex.new([])
+    /// How many command lines run beside the screen now (`Steady.run_start`).
+    pub lines: Atomic<i64> = Atomic.new(0)
 }
 
 /// Pilot takes the screen for a command, waiting only for the step a subagent has in hand.
@@ -418,14 +447,39 @@ pub fn try_take(t: Turns, id: i64): bool {
     return t.owner.load() == id || t.owner.compare_exchange(0, id)
 }
 
+/// Whether subagent `id` is in the middle of work on the screen.
+pub fn is_using(t: Turns, id: i64): bool {
+    return t.using.lock().contains(id)
+}
+
+/// Waits for the command lines that run beside the screen to be stopped, for `ms` at most: they
+/// go with Pilot when it quits, rather than on without it.
+@blocking
+pub fn lines_end(t: Turns, ms: i64) {
+    const until = time.now_ms() + ms
+    while t.lines.load() > 0 && time.now_ms() < until {
+        time.sleep_blocking(20)
+    }
+}
+
 /// Subagent `id` gives the screen back.
 pub fn give_back(t: Turns, id: i64) {
+    t.using.lock().retain((x) => x != id)
     _ = t.owner.compare_exchange(id, 0)
 }
 
-/// The desktop as Pilot or a subagent uses it: a subagent's looks and steps wait for its turn
-/// on the screen, one that only reads does no steps, and a subagent draws nothing over the
-/// screen (the marks are Pilot's).
+/// What a command line is to the screen's turns, while one runs.
+enum Line {
+    Idle
+    /// It holds the screen, as a step does.
+    OnScreen
+    /// It runs beside whoever has the screen, since this time.
+    Beside(from: i64)
+}
+
+/// The desktop as Pilot or a subagent uses it: a subagent's steps wait for its turn on the
+/// screen, one that only reads does no steps, and a subagent draws nothing over the screen (the
+/// marks are Pilot's).
 pub struct Steady implements Desktop {
     pub inner: Box<any Desktop>
     pub turns: Turns
@@ -435,6 +489,7 @@ pub struct Steady implements Desktop {
     pub events: Channel<SubEvent>? = None
     pub stop: Atomic<bool> = Atomic.new(false)
     seen_moves: i64 = 0
+    line: Line = Idle
 
     /// Waits for this subagent's turn on the screen; false when it was stopped meanwhile.
     @blocking
@@ -453,19 +508,24 @@ pub struct Steady implements Desktop {
                     ev.send(SubEvent { id: self.id, kind: "waiting" })
                 }
             }
-            time.sleep_blocking(40)
+            rest(40)
         }
         if told {
             if const ev = self.events {
                 ev.send(SubEvent { id: self.id, kind: "resumed" })
             }
         }
+        if !is_using(self.turns, self.id) {
+            self.turns.using.lock().push(self.id)
+        }
         return true
     }
 
+    /// A look changes nothing, so it waits for nobody, but in the middle of work on the screen:
+    /// what Pilot has there meanwhile is nothing to plan from.
     @blocking
     pub fn look(mut self): Result<Screen> {
-        if !self.wait_turn() {
+        if is_using(self.turns, self.id) && !self.wait_turn() {
             return error("stopped")
         }
         self.seen_moves = self.turns.moves.load()
@@ -510,14 +570,20 @@ pub struct Steady implements Desktop {
         return self.inner.installed()
     }
 
-    /// A command line: not from a subagent that only reads, and from one that acts, on its
-    /// turn, since a command can open apps and change the screen as a step does. The turn is
-    /// held until the command ends or is stopped.
+    /// A command line: not from a subagent that only reads. One that uses the screen (it opens
+    /// an app, say) takes its turn, as a step does, until it ends or is stopped. Any other from a
+    /// subagent runs beside whoever has the screen.
     @blocking
     pub fn run_start(mut self, command: str): Result<void> {
         if self.id != PILOT {
             if self.reads {
                 return error("I only read the screen, so I didn't run {command}")
+            }
+            if !guard.uses_screen(command) {
+                self.inner.run_start(command)?
+                self.line = Beside(time.now_ms())
+                _ = self.turns.lines.fetch_add(1)
+                return
             }
             if !self.wait_turn() {
                 return error("stopped")
@@ -525,7 +591,10 @@ pub struct Steady implements Desktop {
         }
         self.turns.acting.store(self.id)
         match self.inner.run_start(command) {
-            Ok(_) => return
+            Ok(_) => {
+                self.line = OnScreen
+                return
+            }
             Err(e) => {
                 self.turns.acting.store(0)
                 return error(e.message.copy())
@@ -542,6 +611,13 @@ pub struct Steady implements Desktop {
         }
         if ended {
             self.ran_done()
+        } else {
+            match self.line {
+                Beside(from) => if time.now_ms() - from >= KEEPS_MS {
+                    give_back(self.turns, self.id)
+                }
+                _ => {}
+            }
         }
         return r
     }
@@ -557,11 +633,21 @@ pub struct Steady implements Desktop {
         return self.inner.recordings()
     }
 
-    /// The command line is over: the screen may have moved, and the turn is given back.
+    /// The command line is over. One that used the screen may have moved it, and is no step in
+    /// hand any more; one beside it changed nothing there.
     fn ran_done(mut self) {
-        _ = self.turns.moves.fetch_add(1)
-        self.seen_moves = self.turns.moves.load()
-        self.turns.acting.store(0)
+        match self.line {
+            OnScreen => {
+                _ = self.turns.moves.fetch_add(1)
+                self.seen_moves = self.turns.moves.load()
+                self.turns.acting.store(0)
+            }
+            Beside(_) => {
+                _ = self.turns.lines.fetch_add(-1)
+            }
+            Idle => {}
+        }
+        self.line = Idle
     }
 }
 
@@ -581,7 +667,7 @@ pub struct Lane implements Brain {
         } else {
             var waited = 0
             while self.turns.thinking.load() && waited < self.most_wait_ms {
-                time.sleep_blocking(25)
+                rest(25)
                 waited += 25
             }
         }
@@ -725,7 +811,7 @@ pub struct Asker implements Person {
                 self.events.send(SubEvent { id: self.id, kind: "answered", ok: yes })
                 return yes
             }
-            time.sleep_blocking(50)
+            rest(50)
             waited += 50
         }
         self.events.send(SubEvent { id: self.id, kind: "answered", ok: false })
@@ -860,6 +946,157 @@ test "a subagent looks again when the screen changed while it waited" {
     assert t.owner.load() == 2
 }
 
+/// A subagent's desktop on the made-up Mac, with a command line that runs until it is stopped.
+fn slow_steady(t: Turns, id: i64, events: Channel<SubEvent>?): Steady {
+    return Steady { inner: Box.new(Desk { slow: true, prints: "compiling" }), turns: t.copy(), id: id, events: events.copy() }
+}
+
+test "a subagent's build runs while Pilot has the screen, and changes nothing under it" {
+    const t = Turns {}
+    take_for_pilot(t)
+    const events = Channel<SubEvent>.new()
+    var d = slow_steady(t, 2, Some(events))
+    // It looks and starts the build at once, though the screen is Pilot's.
+    assert d.look().is_ok()
+    assert d.run_start("make -j8").is_ok()
+    assert t.lines.load() == 1 && t.acting.load() == 0 && t.owner.load() == PILOT
+    const r = d.run_poll(10).ok() ?? Shell {}
+    assert !r.ended && r.out == "compiling"
+    // Pilot's own step meanwhile, and a command of yours, wait for nothing.
+    var mine = Steady { inner: Box.new(Desk {}), turns: t.copy() }
+    assert mine.act(Act.Key("cmd+n"), None).is_ok()
+    const before = time.now_ms()
+    take_for_pilot(t)
+    assert time.now_ms() - before < 1000
+    const moves = t.moves.load()
+    d.run_stop()
+    assert t.lines.load() == 0 && t.moves.load() == moves && t.owner.load() == PILOT
+    // It never said it waited.
+    assert events.try_receive() == None
+}
+
+test "a subagent's command line that opens something still takes its turn on the screen" {
+    const t = Turns {}
+    const stop = Atomic.new(false)
+    take_for_pilot(t)
+    // Stopped while it waits: nothing was opened.
+    const ran: Mutex<List<String>> = Mutex.new([])
+    stop.store(true)
+    var d = Steady { inner: Box.new(Desk { slow: true, ran: ran }), turns: t.copy(), id: 2, stop: stop }
+    assert d.run_start("make && open out.app").is_error()
+    assert ran.lock().len == 0
+    give_back_pilot(t)
+    stop.store(false)
+    assert d.run_start("make && open out.app").is_ok()
+    assert t.owner.load() == 2 && t.acting.load() == 2 && t.lines.load() == 0
+    const moves = t.moves.load()
+    d.run_stop()
+    assert t.moves.load() == moves + 1 && t.acting.load() == 0
+    // One that only reads runs no command line at all.
+    var r = Steady { inner: Box.new(Desk { ran: ran }), turns: t.copy(), id: 3, reads: true }
+    assert r.run_start("ls").is_error() && ran.lock().len == 1
+}
+
+test "a subagent keeps the screen over a short command line, and gives it back over a long one" {
+    const t = Turns {}
+    var d = slow_steady(t, 2, None)
+    assert d.look().is_ok() && t.owner.load() == 0
+    assert d.act(Act.Key("cmd+n"), None).is_ok() && t.owner.load() == 2
+    assert d.run_start("ls").is_ok()
+    _ = d.run_poll(10)
+    assert t.owner.load() == 2
+    d.line = Line.Beside(time.now_ms() - KEEPS_MS)
+    _ = d.run_poll(10)
+    assert t.owner.load() == 0 && try_take(t, 3)
+    give_back(t, 3)
+    d.run_stop()
+    // Someone else's step while the line ran: it looks again before its next one.
+    _ = t.moves.fetch_add(1)
+    assert d.act(Act.Key("cmd+s"), None).is_error()
+    assert d.act(Act.Key("cmd+s"), None).is_ok()
+}
+
+test "a subagent in the middle of work on the screen waits for its turn to look" {
+    const t = Turns {}
+    var d = slow_steady(t, 2, None)
+    assert d.act(Act.Key("cmd+n"), None).is_ok()
+    take_for_pilot(t)
+    const stop = d.stop
+    const its = spawn(() => {
+        time.sleep_blocking(150)
+        stop.store(true)
+    })
+    const before = time.now_ms()
+    assert d.look().is_error() && time.now_ms() - before >= 100
+    its.wait()
+}
+
+test "Pilot waits, for a moment at most, for command lines to be stopped as it quits" {
+    const t = Turns {}
+    var before = time.now_ms()
+    lines_end(t, 300)
+    assert time.now_ms() - before < 200
+    _ = t.lines.fetch_add(1)
+    before = time.now_ms()
+    lines_end(t, 100)
+    assert time.now_ms() - before >= 100 && time.now_ms() - before < 1000
+}
+
+test "a subagent's build runs past the 30 seconds of a command line, and one that opens something doesn't" {
+    const (o, told) = build_on_desk("make")
+    assert told.contains("was stopped after 1 seconds")
+    const (o2, told2) = build_on_desk("open out.app")
+    assert told2.contains("was stopped after 0 seconds")
+}
+
+test "a long command line doesn't use up the time a subagent has for its task" {
+    // Its ten-minute line counted, so a subagent that typed two words stopped at its limit.
+    const (o, _) = build_on_desk("make", task_ms: 600)
+    assert match o {
+        Finished(said) => said == "It didn't finish."
+        _ => false
+    }
+    // Up to a point: what is over `beside_most_ms` counts.
+    const (o2, _) = build_on_desk("make", task_ms: 600, most_ms: 100)
+    assert match o2 {
+        Failed(why) => why.contains("I'd been at it")
+        _ => false
+    }
+}
+
+test "a subagent's build and what it opens are lines of their own" {
+    const ran: Mutex<List<String>> = Mutex.new([])
+    const heard: Mutex<List<String>> = Mutex.new([])
+    const t = Turns {}
+    var a = Agent { desktop: Box.new(Steady { inner: Box.new(Desk { ran: ran }), turns: t.copy(), id: 7 }), brain: Box.new(Script { plans: ["run \"make && open out.app\"\ndone\n", "run \"make\"\nrun \"open out.app\"\nsay \"It is open.\"\ndone\n"], heard: heard }), person: Box.new(Asker { id: 7, events: Channel<SubEvent>.new(), answers: Channel<Answer>.new(), stop: Atomic.new(false) }) }
+    a.settings.use_macros = false
+    a.settings.settle_ms = 0
+    a.settings.beside_run_ms = LINE_MS
+    _ = a.run("build it and open it")
+    assert ran.lock().copy() == ["make", "open out.app"]
+    assert heard.lock()[1].contains("Write the work as a run of its own")
+    assert t.owner.load() == 7
+}
+
+/// What a subagent's model is told of `line`, which never ends by itself: a line that uses the
+/// screen may take 100 ms here, and any other 1200.
+@blocking
+fn build_on_desk(line: str, task_ms: i64 = 1200000, most_ms: i64 = 14400000): (Outcome, String) {
+    const heard: Mutex<List<String>> = Mutex.new([])
+    const t = Turns {}
+    const said = Mutex.new(String.new())
+    var a = Agent { desktop: Box.new(slow_steady(t, 7, None)), brain: Box.new(Script { plans: ["run \"{line}\"\n", "say \"It didn't finish.\"\ndone\n"], heard: heard }), person: Box.new(Asker { id: 7, events: Channel<SubEvent>.new(), answers: Channel<Answer>.new(), stop: Atomic.new(false), said: said }) }
+    a.settings.use_macros = false
+    a.settings.settle_ms = 0
+    a.settings.run_ms = 100
+    a.settings.beside_run_ms = 1200
+    a.settings.task_ms = task_ms
+    a.settings.beside_most_ms = most_ms
+    const o = a.run("build it")
+    const told = heard.lock().copy()
+    return (o, told[told.len - 1].copy())
+}
+
 test "a subagent's request waits while Pilot's own is written" {
     const t = Turns {}
     var mine = Lane { inner: Box.new(Script { plans: ["done\n"] }), turns: t.copy() }
@@ -877,7 +1114,8 @@ test "a subagent is told whose it is, its task and its conversation" {
     const s = Sub { chat: "Trip to Lisbon", task: "Compare hotels near the river", reads: true, entries: [history.Entry { said: "Compare hotels near the river", did: ["Open Safari"], answer: "Two fit." }] }
     const c = context(s)
     assert c.contains("subagent of the chat “Trip to Lisbon”")
-    assert c.contains("You only read")
+    assert c.contains("You only read") && !c.contains("up to 15 minutes")
+    assert context(Sub { task: "Build it" }).contains("up to 15 minutes")
     assert c.contains("“Compare hotels near the river” → Open Safari → said: Two fit.")
 }
 

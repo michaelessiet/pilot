@@ -120,6 +120,9 @@ beside it. Nor does it while Pilot [shows you a task step by step](features.md#d
 yours. A command line that hangs is stopped at its time limit: 30 seconds, or longer for one that only
 reads.
 
+A subagent's command line that doesn't use the screen may take 15 minutes, beside your own work. It asks first just as
+Pilot's own does, and Stop, or quitting Pilot, stops it.
+
 ## What gets past the rules
 
 Checked against `pilot/guard.uni` as it is in this commit:
