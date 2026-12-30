@@ -2978,6 +2978,12 @@ async fn breathe(out: ui.Outlet<i64>) {
     }
 }
 
+/// Waits until the time `at`.
+async fn until(at: i64): bool {
+    await time.sleep(math.max(0, at - time.now_ms()))
+    return true
+}
+
 /// Where Pilot is with a command.
 pub enum Phase { Ready, Listening, Thinking, Working, Asking, Finished, Failed }
 
@@ -5039,10 +5045,15 @@ pub struct Pilot implements ui.Component {
     @state pub pick_n: i64 = 0
     @state pub paste_open: bool = false
     @state pub paste_n: i64 = 0
-    /// What is being copied, counted for the same reason, and the word shown for a moment
-    /// after ("Copied").
+    /// What is being copied, counted for the same reason; how many times the clipboard had
+    /// changed before, and how often this copy was made again (`copy_checked`); and the word
+    /// shown for a moment after ("Copied").
     @state pub clip_text: String = ""
     @state pub clip_n: i64 = 0
+    @state pub clip_was: i64 = -1
+    @state pub clip_tries: i64 = 0
+    /// How many times the clipboard has changed, -1 where nothing says so.
+    pub clip_count: fn(): i64 = look.clipboard_count
     @state pub toast: String = ""
     @state pub toast_ms: i64 = 0
     /// The reply just copied with its own button (its time), and until when the button says so.
@@ -5283,7 +5294,11 @@ pub struct Pilot implements ui.Component {
                 Divider()
                 MenuItem(if self.panel { "Hide Task Panel" } else { "Show Task Panel" }, on_click: (mut me) => me.menu_do("tasks"), shortcut: "cmd-.")
                 MenuItem("Workspace", on_click: (mut me) => me.menu_do("workspace"), shortcut: "cmd-shift-g")
-                MenuItem("Float This Chat", on_click: (mut me) => me.window_to_float(), shortcut: "cmd-shift-f")
+                if self.floats_in_front() {
+                    MenuItem("Open in Chat Window", on_click: (mut me) => me.float_to_window(), shortcut: "cmd-shift-f")
+                } else {
+                    MenuItem("Float This Chat", on_click: (mut me) => me.window_to_float(), shortcut: "cmd-shift-f")
+                }
                 Divider()
                 MenuItem("Bigger Text", on_click: (mut me) => me.bigger(), shortcut: "cmd-=", disabled: self.text_size == "large")
                 MenuItem("Smaller Text", on_click: (mut me) => me.smaller(), shortcut: "cmd--", disabled: self.text_size == "small")
@@ -5301,11 +5316,19 @@ pub struct Pilot implements ui.Component {
         ]
     }
 
+    /// Whether the floating chat is up and the chat window isn't in front of it.
+    fn floats_in_front(self): bool {
+        return self.float_open && !(self.chat_open && self.chat_active)
+    }
+
     /// Something chosen from the menu bar that is done in the chat window: the window is
     /// opened or brought forward if it isn't in front (on the page it was on), then it is done
-    /// as its key does it.
+    /// as its key does it. What the floating chat does too is done there when it is in front:
+    /// macOS gives a key in the menu bar to the menu, never to the window's own.
     fn menu_do(mut self, what: str) {
-        if !self.chat_open {
+        if self.floats_in_front() && ["attach", "paste", "export", "plan", "edit"].contains(what) {
+            // Done where it is.
+        } else if !self.chat_open {
             self.open_chat()
         } else if !self.chat_active {
             self.chat_raise = true
@@ -11894,22 +11917,49 @@ pub struct Pilot implements ui.Component {
         self.toast_trouble = true
     }
 
+    fn toast_lasts(self): i64 {
+        return if self.toast_trouble { 8000 } else { 4000 }
+    }
+
     pub fn copy_text(mut self, own text: String) {
-        self.clip_text = text
-        self.clip_n += 1
+        self.put_on_clipboard(text)
         self.say_toast("Copied")
     }
 
-    /// Copies reply `i`, and says so where it was asked: the reply's Copy button is a tick,
-    /// named "Copied", for a moment. The chat's clock runs that long (nothing is lit), so the
-    /// tick goes by itself.
-    pub fn copy_reply(mut self, i: i64) {
-        self.clip_text = self.messages[i].answer.copy()
+    /// `effects` writes it as the view is next built.
+    fn put_on_clipboard(mut self, own text: String) {
+        self.clip_text = text
         self.clip_n += 1
+        self.clip_tries = 0
+        self.clip_was = (self.clip_count)()
+    }
+
+    /// A moment after a copy: if the clipboard hasn't changed since, the text isn't on it. It
+    /// is written again, twice at most, and then the word and the tick that say it was copied
+    /// are taken back. The log has each copy (its length, not its words), so that a click that
+    /// never came can be told from a copy that wasn't kept.
+    fn copy_checked(mut self) {
+        const now = (self.clip_count)()
+        const kept = now < 0 || now != self.clip_was
+        self.side.send(Job { action: "log", value: "copied", text: "{self.clip_text.len} bytes, the clipboard {self.clip_was} to {now}{if kept { "" } else { ": not kept" }}" })
+        if kept {
+            return
+        }
+        if self.clip_tries < 2 {
+            self.clip_tries += 1
+            self.clip_n += 1
+            return
+        }
+        self.copied_at = 0
+        self.say_trouble("That couldn't be copied. Try again.")
+    }
+
+    /// Copies reply `i`, and says so where it was asked: the reply's Copy button is a tick,
+    /// named "Copied", for a moment (`effects` ends it).
+    pub fn copy_reply(mut self, i: i64) {
+        self.put_on_clipboard(self.messages[i].answer.copy())
         self.copied_at = self.messages[i].at_ms
         self.copied_until_ms = time.now_ms() + 1600
-        self.flash_at = -1
-        self.flash_until_ms = self.copied_until_ms + 100
     }
 
     // ---- Files, pictures and mentions.
@@ -13091,6 +13141,18 @@ pub struct Pilot implements ui.Component {
             }
             if self.clip_n > 0 {
                 CopyToClipboard("copy-{self.clip_n}", ui.ClipContent { text: Some(self.clip_text.copy()) })
+                Effect("copied-{self.clip_n}", run: () => until(time.now_ms() + 50), then: (mut me, _: bool) => me.copy_checked())
+            }
+            // The tick and the word go by themselves, whether or not anything else is built
+            // then. Left until something was, a tick stood over a click that copied nothing, and
+            // the word went as a click began: the chat moved, and the click missed its button.
+            if self.copied_at != 0 {
+                const ends = self.copied_until_ms
+                Effect("tick-{ends}", run: () => until(ends), then: (mut me, _: bool) => me.copied_at = 0)
+            }
+            if self.toast.len > 0 {
+                const ends = self.toast_ms + self.toast_lasts()
+                Effect("toast-{ends}", run: () => until(ends), then: (mut me, _: bool) => me.toast = String.new())
             }
         }
     }
@@ -13679,7 +13741,7 @@ pub struct Pilot implements ui.Component {
     /// A line over the box: the word just said ("Copied"), what could not be done, a channel
     /// just deleted or archived with its Undo, a newer Pilot, or the command a restart cut short.
     fn banner(self): ui.View<Pilot> {
-        const fresh = self.toast.len > 0 && time.now_ms() - self.toast_ms < if self.toast_trouble { 8000 } else { 4000 }
+        const fresh = self.toast.len > 0 && time.now_ms() - self.toast_ms < self.toast_lasts()
         const back = self.archived_name.copy()
         return Row(justify: Center, padding_x: 24, key: 89) {
             Row(max_width: COLUMN, width: 0, grow: 1, gap: 8, padding_x: 10, align: Center) {
@@ -14579,6 +14641,7 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
                 }
             }
             "session" => _ = fs.write_text("{home}/session.json", job.text)
+            "log" => log.line(log.path(), job.value, job.text)
             // A channel's messages, while the worker that has them is at a command.
             "peek" => if s.history {
                 if const lines = history.peek(conversations_dir(), job.value) {
@@ -20679,4 +20742,97 @@ test "the floating chat attaches files and what is on the clipboard, and saves t
     t.root.float_to_window()
     t.refresh()
     assert t.root.chat_open && t.file_dialog() == None && !t.root.pick_open
+}
+
+test "the menu bar's keys work in the floating chat when it is in front, and open no chat window" {
+    // On a Mac the menu takes ⌘O and the rest before the window does.
+    var t = copy_tester(true)
+    assert t.choose_menu("File > Attach Files…") && t.file_dialog() != None && !t.root.chat_open
+    t.choose_files(["/tmp/pilot-test/receipt.png".copy()])
+    assert t.root.files.len == 1
+    assert t.choose_menu("File > Attach from Clipboard")
+    t.step_effects()
+    assert t.root.draft == "copied elsewhere" && !t.root.chat_open
+    assert t.choose_menu("File > Export as Markdown…") && t.file_dialog() != None && !t.root.chat_open
+    t.cancel_file_dialog()
+    assert t.choose_menu("Message > Plan First") && t.root.plan_next && !t.root.chat_open
+    assert t.choose_menu("Message > Edit Last Message") && t.root.edit_at == 2000 && !t.root.chat_open
+    // ⇧⌘F goes to the other of the two.
+    assert t.choose_menu("View > Open in Chat Window") && t.root.chat_open && !t.root.float_open
+    assert t.choose_menu("View > Float This Chat") && !t.root.chat_open && t.root.float_open
+    // What only the chat window has opens it.
+    assert t.choose_menu("View > Commands…") && t.root.palette && t.root.chat_open
+    // With the chat window in front of the floating chat, the menu is for the chat window.
+    t.root.palette = false
+    t.root.chat_active = true
+    t.refresh()
+    assert t.menu_bar().contains("Float This Chat")
+}
+
+/// Lets what is waited for come, for `ms`.
+@blocking
+fn wait_effects(mut t: ui.Tester<Pilot>, ms: i64) {
+    const from = time.now_ms()
+    while time.now_ms() - from < ms {
+        t.step_effects()
+    }
+}
+
+test "the tick and the word that say Copied go by themselves, in a floating chat that never heard it is in front" {
+    var t = copy_tester(false)
+    t.root.window_to_float()
+    t.refresh()
+    t.use_window("float")
+    t.settle()
+    assert !t.root.float_active
+    const f = t.frame_of(label: "Copy the reply")
+    t.click(label: "Copy the reply")
+    t.root.copied_until_ms = time.now_ms() + 100
+    t.refresh()
+    assert t.exists(label: "Copied")
+    wait_effects(mut t, 250)
+    assert !t.exists(label: "Copied")
+    t.root.copy_text("Porto".copy())
+    t.root.toast_ms = time.now_ms() - 3900
+    t.refresh()
+    assert t.exists(text: "Copied")
+    wait_effects(mut t, 250)
+    assert !t.exists(text: "Copied")
+    // The reply is where it was before the word came.
+    t.settle()
+    assert t.frame_of(label: "Copy the reply") == f
+}
+
+test "a copy the clipboard didn't take is made again, and is never said to be made when it isn't" {
+    var t = copy_tester(true)
+    const changes = shared Atomic.new(41)
+    t.root.clip_count = () => changes.load()
+    // It changed: one copy, and the log has its length and no words of it.
+    t.click(label: "Copy the reply")
+    changes.store(42)
+    t.root.copy_checked()
+    const line = side_job(mut t, "log")
+    assert line.value == "copied" && line.text == "{t.root.messages[0].answer.len} bytes, the clipboard 41 to 42"
+    const n = t.root.clip_n
+    // It didn't: written twice more, then the tick goes and it says so.
+    t.click(label: "Copied")
+    for k in 0..2 {
+        t.set_clipboard("copied elsewhere")
+        t.root.copy_checked()
+        assert newly_copied(mut t).starts_with("Run this:") && t.root.clip_n == n + 2 + k && t.exists(label: "Copied")
+    }
+    t.root.copy_checked()
+    t.refresh()
+    assert newly_copied(mut t) == "" && !t.exists(label: "Copied")
+    t.expect_text("That couldn't be copied. Try again.")
+}
+
+test "a table's copy buttons stay where they are as one of them says Copied" {
+    for floating in [true, false] {
+        var t = copy_tester(floating)
+        const f = t.frame_of(text: "Copy CSV")
+        t.click(text: "Copy Markdown")
+        t.settle()
+        assert t.exists(text: "Copied") && t.frame_of(text: "Copy CSV") == f
+    }
 }
