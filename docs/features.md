@@ -347,6 +347,39 @@ Labels and the sheet are Liquid Glass on macOS 26 and later, and the system's ol
 and a diagram or a picture can't be resized. Run four times on a real Mac, with one display; what the fourth run found
 (Esc twice, and a word that is in a heading too) is fixed and not yet tried there.
 
+## Pilot's own cursor
+
+While Pilot works in your apps, a cursor of its own shows where it clicks, types, drags and scrolls: Pilot's orb, drawn out to a
+point. A ring marks a click. When Pilot asks before a step ("I'm about to press Send"), the cursor waits on that button and is
+amber. It goes when the command is done. It is on unless you turn it off in *Settings › General › Pilot's cursor*
+(`own_cursor = false`).
+
+![Pilot's cursor on a light and a dark page, and amber while it asks. Drawn, not a screenshot.](images/cursor.png)
+
+It is a picture: clicks go through it, it takes no keys or focus, and the pictures the model gets leave it out. It never holds a
+click up. Pilot clicks as soon as it knows where, and the cursor glides there meanwhile, so you see where Pilot clicks rather than a
+warning before it. With Reduce Motion on it doesn't glide.
+
+**Your mouse stays yours**, as far as macOS allows. There is one pointer on a Mac, and some clicks need it:
+
+| Pilot's step | Your pointer |
+|---|---|
+| Presses a button, link, menu item, tab or checkbox that the app names for macOS (Accessibility) | Not touched |
+| Types, or presses keys | Not touched, unless a field takes no focus without a click |
+| Clicks a place it saw in a picture, or something the app doesn't name: many dashboard tiles, canvases, rows | Borrowed: it is there for about an eighth of a second and then back where you had it |
+| Double clicks, drags and scrolls; a right click where the app offers no menu to macOS | Borrowed in the same way, for as long as the drag or the scroll takes |
+
+If you move the mouse just then, the pointer comes back at once, moved as far as you moved it. If you are holding a button down, to
+drag something, Pilot waits up to four seconds for you to let go, and tells the model if you don't. A click of yours in that eighth
+of a second lands where Pilot clicked. The keyboard is another matter: Pilot types in the app in front, so type elsewhere only when
+it is done. In the overlay look, moving the mouse still [stops Pilot](safety.md#how-to-stop-it).
+
+With several displays the cursor is on the one Pilot clicks on. Pilot and its subagents share the one cursor, as they share the
+screen: whoever has it moves it. A research has none, since it reads in a browser of its own.
+
+Tested without a Mac so far. `scripts/uni run tests/cursor_check.uni` counts, on a real one, which clicks land and whether the pointer
+comes back.
+
 ## Pilot in the background
 
 Pilot keeps an eye on what you connected and tells you what is new, without being asked

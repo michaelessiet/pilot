@@ -1404,6 +1404,8 @@ static double since_ms(CGEventType t) {
 
 int32_t pd_watch_escape(void);
 void pd_stop_pen(void);
+/* Gives the user's pointer back after a click of Pilot's (pilot_pointer.c). */
+void pp_look(void);
 
 /* Esc was pressed `ago_ms` ago, seen in `where`. The same press may be told of more than once, by
    the windows it goes through (`pd_watch_escape`) and by the look at the keyboard below, and later
@@ -1444,6 +1446,7 @@ static void *watch_user(void *unused) {
         if (down && !esc_was_down) pv_escape_pressed(0, "the keyboard");
         esc_was_down = down;
         if (!esc_watched && looks++ % 32 == 0) esc_watched = pd_watch_escape();
+        pp_look();
         usleep(30000);
     }
     return NULL;
@@ -1964,6 +1967,12 @@ int32_t pd_closed(void) {
 double pd_moved_ms(void) {
     return 1e12;
 }
+void pc_go(int32_t does, double x, double y) {
+    (void)does;
+    (void)x;
+    (void)y;
+}
+void pc_away(void) {}
 void pd_say(const char *line) {
     (void)line;
 }

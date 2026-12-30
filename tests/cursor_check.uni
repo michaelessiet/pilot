@@ -1,0 +1,348 @@
+// Counts where Pilot's clicks land and whether the user's pointer comes back, on a real Mac, with
+// made-up things only: a page of its own (tests/pages/clicks.html) and a folder of its own.
+//
+//   scripts/uni run tests/cursor_check.uni [rounds]     10 when it isn't said
+//
+// Open the address it prints in a browser copy with an empty profile, in front, and leave the
+// mouse alone until the table is there. The terminal needs Accessibility. It asks no model.
+//
+// A click counts as landed when the page got it once. "posted" is a click sent to the browser alone,
+// which leaves the pointer where it is and which Pilot doesn't use: the count says whether it could.
+@experimental import input
+@experimental import screen
+import file
+import fs
+import http
+import io
+import os
+import process
+import signal
+import time
+import pilot.cursor.{Pointer}
+import pilot.mac.{Mac}
+import pilot.native
+import pilot.overlay
+import pilot.overlay.{Mark}
+import pilot.plan
+import pilot.plan.{Act}
+import pilot.screen.{Node, Rect}
+
+const PORT = 8791
+/// How long a click has to show in the page, in ms.
+const SOON = 1200
+
+/// What the page said: how often each thing happened, and where each is in it.
+struct Heard {
+    times: Map<String, i64> = Map<String, i64>.new()
+    places: Map<String, Rect> = Map<String, Rect>.new()
+
+    fn count(self, what: str): i64 {
+        return self.times.get(what.copy()) ?? 0
+    }
+}
+
+fn numbers(line: str): (String, Rect)? {
+    const f = line.split(" ").to_list()
+    if f.len != 5 {
+        return None
+    }
+    return Some((f[0].copy(), Rect { x: f64.parse(f[1]).ok() ?? 0, y: f64.parse(f[2]).ok() ?? 0, w: f64.parse(f[3]).ok() ?? 0, h: f64.parse(f[4]).ok() ?? 0 }))
+}
+
+fn answer(req: http.Request, page: str, heard: Mutex<Heard>): http.Response {
+    if req.path() == "/did" {
+        heard.lock().times.get_or_insert(req.text(), 0) += 1
+        return http.empty(204)
+    }
+    if req.path() == "/places" {
+        for line in req.text().split("\n") {
+            if const p = numbers(line) {
+                heard.lock().places[p.0.copy()] = p.1.copy()
+            }
+        }
+        return http.empty(204)
+    }
+    return http.html(200, page)
+}
+
+/// One line of the table.
+struct Row {
+    what: String
+    tries: i64 = 0
+    landed: i64 = 0
+    twice: i64 = 0
+    /// How often the pointer wasn't back where it was, and the longest Pilot's step took.
+    away: i64 = 0
+    most_ms: i64 = 0
+
+    fn line(self): String {
+        return "| {self.what} | {self.landed}/{self.tries} | {self.twice} | {self.away} | {self.most_ms} ms |"
+    }
+}
+
+/// Where the mouse rests between the tries: on nothing, in the page.
+struct Rest {
+    x: f64
+    y: f64
+}
+
+fn apart(ax: f64, ay: f64, bx: f64, by: f64): f64 {
+    const (dx, dy) = (ax - bx, ay - by)
+    return (if dx < 0 { -dx } else { dx }) + (if dy < 0 { -dy } else { dy })
+}
+
+/// Does `step` once with the pointer at rest, and counts what came of it: `what` in the page, once.
+@blocking
+fn try_it(mut row: Row, rest: Rest, heard: Mutex<Heard>, what: str, step: fn(): void) {
+    input.move_mouse(rest.x, rest.y)
+    time.sleep_blocking(250)
+    const before = heard.lock().count(what)
+    const began = time.now_ms()
+    step()
+    const took = time.now_ms() - began
+    while heard.lock().count(what) == before && time.now_ms() - began < SOON {
+        time.sleep_blocking(10)
+    }
+    // Long enough for a second one to show, and for the pointer to be back.
+    time.sleep_blocking(300)
+    const got = heard.lock().count(what) - before
+    const (x, y) = input.mouse_position()
+    row.tries += 1
+    row.landed += if got == 1 { 1 } else { 0 }
+    row.twice += if got > 1 { 1 } else { 0 }
+    row.away += if apart(x, y, rest.x, rest.y) > 3 { 1 } else { 0 }
+    row.most_ms = if took > row.most_ms { took } else { row.most_ms }
+}
+
+/// The page in the browser in front: where it starts on the screen, and its named button.
+@blocking
+fn find_page(m: shared mut Mac): Result<(Rect, Node?)> {
+    const s = m.look()?
+    var page: Rect? = None
+    var button: Node? = None
+    for n in s.nodes {
+        if n.role == "web page" && page == None {
+            page = Some(n.frame.copy())
+        }
+        if n.role == "button" && n.title == "Named button" {
+            button = Some(n.copy())
+        }
+    }
+    if button == None {
+        return error("the page isn't in front ({s.app} / {s.window})")
+    }
+    return (page ?? return error("no page in {s.app}"), button)
+}
+
+/// A folder in a folder, double-clicked in Finder: an app of macOS's own, where a row is no button.
+@blocking
+fn finder(mut m: Mac, cursor: Pointer, rounds: i64, window: Rect): Result<Row> {
+    const dir = "/tmp/Pilot click check {time.now_ms()}"
+    fs.create_dir(dir)?
+    fs.create_dir("{dir}/Inside")?
+    var row = Row { what: "a folder in Finder, double-clicked" }
+    _ = process.command("open", ["-a", "Finder", dir]).output_blocking()?
+    time.sleep_blocking(1500)
+    for _ in 0..rounds {
+        const s = m.look()?
+        var folder: Node? = None
+        for n in s.nodes {
+            if (n.title.starts_with("Inside") || n.value.starts_with("Inside")) && n.frame.w > 0 {
+                folder = Some(n.copy())
+            }
+        }
+        if folder == None {
+            print("  Finder shows no folder to double-click ({s.window})")
+            break
+        }
+        const it = folder ?? Node { role: "row" }
+        const (hx, hy) = (it.frame.center_x(), it.frame.y + it.frame.h + 160)
+        input.move_mouse(hx, hy)
+        time.sleep_blocking(250)
+        const began = time.now_ms()
+        cursor.does(DoubleClick("folder"), it.copy(), window)
+        m.act(DoubleClick("folder"), it.copy())?
+        const took = time.now_ms() - began
+        time.sleep_blocking(900)
+        const now = m.look()?
+        const (x, y) = input.mouse_position()
+        row.tries += 1
+        row.most_ms = if took > row.most_ms { took } else { row.most_ms }
+        row.away += if apart(x, y, hx, hy) > 3 { 1 } else { 0 }
+        if now.window == "Inside" {
+            row.landed += 1
+            // Back to the folder it is in.
+            m.act(Key("cmd+up"), None)?
+            time.sleep_blocking(700)
+        }
+    }
+    m.act(Key("cmd+w"), None)?
+    _ = file.remove_all(dir)
+    return row
+}
+
+@blocking
+fn main(): Result<void> {
+    const args = os.args()
+    // Pilot's cursor is drawn by a second copy of the program, as in Pilot.
+    if args.len == 2 && args[1] == "--overlay" {
+        return overlay.serve()
+    }
+    const rounds = if args.len > 1 { i64.parse(args[1]) ?? 10 } else { 10 }
+    if !Mac.allowed(ask: true) {
+        return error("allow this terminal in System Settings, Privacy & Security, Accessibility, then run it again")
+    }
+    const page = fs.read_text("tests/pages/clicks.html")?
+    const heard = Mutex.new(Heard {})
+    const server = http.listen(PORT, host: "127.0.0.1")?
+    const serving = server.copy()
+    spawn(() => {
+        _ = serving.run_blocking((req) => answer(req, page, heard))
+    }).detach()
+    native.watch_user()
+    native.mouse_takes_over(false)
+    const marks = Channel<Mark>.new()
+    const cursor = Pointer { to: Some(marks) }
+    cursor.turn(true)
+    spawn(() => {
+        var o = overlay.Overlay {}
+        while const m = marks.receive_blocking() {
+            _ = o.show(m)
+        }
+        o.close()
+    }).detach()
+
+    print("Open http://127.0.0.1:{PORT}/ in a browser copy with an empty profile, in front of everything.")
+    const until = time.now_ms() + 180000
+    // Shared by the steps, which press what the look found.
+    const m = shared mut Mac {}
+    var found: (Rect, Node?)? = None
+    while found == None && time.now_ms() < until {
+        time.sleep_blocking(1000)
+        if heard.lock().places.len > 0 {
+            found = find_page(m).ok()
+        }
+    }
+    const (at, named) = found ?? return error("the page didn't come to the front in three minutes")
+    print("Found it. Leave the mouse alone now.")
+    const window = Rect { x: at.x, y: at.y, w: at.w, h: at.h }
+    const places = heard.lock().places.copy()
+    const spot = (what: str) => {
+        const r = places.get(what.copy()) ?? Rect {}
+        return Node { role: "point", frame: Rect { x: at.x + r.x + r.w / 2, y: at.y + r.y + r.h / 2 } }
+    }
+    const rest = Rest { x: at.x + 8, y: at.y + 8 }
+    const shows = cursor.copy()
+    // As a step of Pilot's does it: the cursor is told, and then the step is done.
+    const does = (act: Act, n: Node?) => {
+        shows.does(act, n, window)
+        match m.act(act, n) {
+            Ok(_) => {}
+            Err(e) => print("  {plan.write(act)}: {e.message}")
+        }
+    }
+    var rows: List<Row> = []
+
+    var pressed = Row { what: "a named button" }
+    for _ in 0..rounds {
+        try_it(mut pressed, rest, heard, "button", () => does(Click("button"), named.copy()))
+    }
+    rows.push(pressed)
+    for (what, act, name) in [("plain", Act.Click("x"), "a tile with no name"), ("canvas", Act.Click("x"), "a circle on a canvas"), ("double", Act.DoubleClick("x"), "a double click"), ("right", Act.RightClick("x"), "a right click")] {
+        var row = Row { what: name.copy() }
+        for _ in 0..rounds {
+            try_it(mut row, rest, heard, what, () => does(act.copy(), spot(what)))
+        }
+        rows.push(row)
+    }
+    // A menu that closes when the pointer leaves it: opened, a moment as a model takes, its item.
+    var menu = Row { what: "a menu that closes when the pointer leaves, then its item" }
+    for _ in 0..rounds {
+        try_it(mut menu, rest, heard, "menu", () => {
+            const head = spot("menu")
+            does(Click("x"), head.copy())
+            time.sleep_blocking(1000)
+            does(Click("x"), Node { role: "point", frame: Rect { x: head.frame.x, y: head.frame.y + 55 } })
+        })
+    }
+    rows.push(menu)
+    var drag = Row { what: "a drag on a canvas" }
+    const bar = spot("drag").frame
+    for _ in 0..rounds {
+        try_it(mut drag, rest, heard, "drag", () => does(Drag("{(bar.x - 134) as i64},{bar.y as i64}", "{(bar.x + 134) as i64},{bar.y as i64}"), None))
+    }
+    rows.push(drag)
+    var roll = Row { what: "a list scrolled" }
+    for i in 0..rounds {
+        try_it(mut roll, rest, heard, "scroll", () => does(Scroll("x", i % 2 == 0, 5), spot("scroll")))
+    }
+    rows.push(roll)
+
+    // The mouse in use: a made-up hand moves it to the right all through the click, and has to end
+    // where its own way leads.
+    var busy = Row { what: "a tile, while the mouse is moving" }
+    for _ in 0..rounds {
+        const over = Atomic.new(false)
+        const steps = Atomic.new(0)
+        input.move_mouse(rest.x, rest.y)
+        time.sleep_blocking(200)
+        const hand = spawn(() => {
+            while !over.load() {
+                const (x, y) = input.mouse_position()
+                input.move_mouse(x + 2, y)
+                _ = steps.fetch_add(2)
+                time.sleep_blocking(12)
+            }
+        })
+        const before = heard.lock().count("plain")
+        time.sleep_blocking(100)
+        does(Click("x"), spot("plain"))
+        time.sleep_blocking(500)
+        over.store(true)
+        hand.wait()
+        time.sleep_blocking(200)
+        const (x, y) = input.mouse_position()
+        const got = heard.lock().count("plain") - before
+        busy.tries += 1
+        busy.landed += if got == 1 { 1 } else { 0 }
+        busy.twice += if got > 1 { 1 } else { 0 }
+        busy.away += if apart(x, y, rest.x + steps.load() as f64, rest.y) > 25 { 1 } else { 0 }
+    }
+    rows.push(busy)
+
+    // Not used by Pilot: would a click sent to the browser alone do?
+    var pid = 0
+    var id = 0
+    for w in screen.windows() {
+        if w.layer == 0 && w.pid != signal.pid() {
+            pid = w.pid
+            id = w.id
+            break
+        }
+    }
+    for (what, name) in [("plain", "posted: a tile with no name"), ("canvas", "posted: a circle on a canvas"), ("button", "posted: a named button")] {
+        var row = Row { what: name.copy() }
+        for _ in 0..rounds {
+            const n = spot(what)
+            try_it(mut row, rest, heard, what, () => native.post_click(pid, id, n.frame.x, n.frame.y))
+        }
+        rows.push(row)
+    }
+    var in_finder = Mac {}
+    match finder(mut in_finder, cursor, rounds, Rect {}) {
+        Ok(row) => rows.push(row)
+        Err(e) => print("Finder: {e.message}")
+    }
+    _ = cursor.away()
+    print("")
+    print("| What | Landed | Twice | Pointer not back | Longest step |")
+    print("|---|---|---|---|---|")
+    for r in rows {
+        print(r.line())
+    }
+    io.flush()
+    time.sleep_blocking(600)
+    marks.close()
+    server.stop()
+    os.exit(0)
+}
