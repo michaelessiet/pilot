@@ -2979,6 +2979,12 @@ async fn breathe(out: ui.Outlet<i64>) {
     }
 }
 
+/// Waits until the time `at`.
+async fn until(at: i64): bool {
+    await time.sleep(math.max(0, at - time.now_ms()))
+    return true
+}
+
 /// Where Pilot is with a command.
 pub enum Phase { Ready, Listening, Thinking, Working, Asking, Finished, Failed }
 
@@ -5040,10 +5046,15 @@ pub struct Pilot implements ui.Component {
     @state pub pick_n: i64 = 0
     @state pub paste_open: bool = false
     @state pub paste_n: i64 = 0
-    /// What is being copied, counted for the same reason, and the word shown for a moment
-    /// after ("Copied").
+    /// What is being copied, counted for the same reason; how many times the clipboard had
+    /// changed before, and how often this copy was made again (`copy_checked`); and the word
+    /// shown for a moment after ("Copied").
     @state pub clip_text: String = ""
     @state pub clip_n: i64 = 0
+    @state pub clip_was: i64 = -1
+    @state pub clip_tries: i64 = 0
+    /// How many times the clipboard has changed, -1 where nothing says so.
+    pub clip_count: fn(): i64 = look.clipboard_count
     @state pub toast: String = ""
     @state pub toast_ms: i64 = 0
     /// The reply just copied with its own button (its time), and until when the button says so.
@@ -5249,6 +5260,7 @@ pub struct Pilot implements ui.Component {
                         if self.beating() {
                             Stream(key: "chat-beat", run: (out) => breathe(out), each: (mut me, n: i64) => me.chat_beat = n)
                         }
+                        self.effects()
                     }
                 }
             }
@@ -5283,7 +5295,11 @@ pub struct Pilot implements ui.Component {
                 Divider()
                 MenuItem(if self.panel { "Hide Task Panel" } else { "Show Task Panel" }, on_click: (mut me) => me.menu_do("tasks"), shortcut: "cmd-.")
                 MenuItem("Workspace", on_click: (mut me) => me.menu_do("workspace"), shortcut: "cmd-shift-g")
-                MenuItem("Float This Chat", on_click: (mut me) => me.window_to_float(), shortcut: "cmd-shift-f")
+                if self.floats_in_front() {
+                    MenuItem("Open in Chat Window", on_click: (mut me) => me.float_to_window(), shortcut: "cmd-shift-f")
+                } else {
+                    MenuItem("Float This Chat", on_click: (mut me) => me.window_to_float(), shortcut: "cmd-shift-f")
+                }
                 Divider()
                 MenuItem("Bigger Text", on_click: (mut me) => me.bigger(), shortcut: "cmd-=", disabled: self.text_size == "large")
                 MenuItem("Smaller Text", on_click: (mut me) => me.smaller(), shortcut: "cmd--", disabled: self.text_size == "small")
@@ -5301,11 +5317,19 @@ pub struct Pilot implements ui.Component {
         ]
     }
 
+    /// Whether the floating chat is up and the chat window isn't in front of it.
+    fn floats_in_front(self): bool {
+        return self.float_open && !(self.chat_open && self.chat_active)
+    }
+
     /// Something chosen from the menu bar that is done in the chat window: the window is
     /// opened or brought forward if it isn't in front (on the page it was on), then it is done
-    /// as its key does it.
+    /// as its key does it. What the floating chat does too is done there when it is in front:
+    /// macOS gives a key in the menu bar to the menu, never to the window's own.
     fn menu_do(mut self, what: str) {
-        if !self.chat_open {
+        if self.floats_in_front() && ["attach", "paste", "export", "plan", "edit"].contains(what) {
+            // Done where it is.
+        } else if !self.chat_open {
             self.open_chat()
         } else if !self.chat_active {
             self.chat_raise = true
@@ -5477,6 +5501,7 @@ pub struct Pilot implements ui.Component {
         self.float_open = false
         self.float_raise = false
         self.float_active = false
+        self.drop_dialogs()
         native.mouse_takes_over(self.look != "window")
     }
 
@@ -6221,6 +6246,7 @@ pub struct Pilot implements ui.Component {
     pub fn close_chat(mut self) {
         self.chat_open = false
         self.chat_raise = false
+        self.drop_dialogs()
     }
 
     /// What the system's settings are, when the chat opens and whenever one changes: Reduce
@@ -6608,7 +6634,6 @@ pub struct Pilot implements ui.Component {
             if self.big_at >= 0 {
                 self.big_screen()
             }
-            self.effects()
             if self.note_n > 0 {
                 Notification("pilot-{self.note_n}", self.note_title, body: self.note_body)
             }
@@ -11893,22 +11918,49 @@ pub struct Pilot implements ui.Component {
         self.toast_trouble = true
     }
 
+    fn toast_lasts(self): i64 {
+        return if self.toast_trouble { 8000 } else { 4000 }
+    }
+
     pub fn copy_text(mut self, own text: String) {
-        self.clip_text = text
-        self.clip_n += 1
+        self.put_on_clipboard(text)
         self.say_toast("Copied")
     }
 
-    /// Copies reply `i`, and says so where it was asked: the reply's Copy button is a tick,
-    /// named "Copied", for a moment. The chat's clock runs that long (nothing is lit), so the
-    /// tick goes by itself.
-    pub fn copy_reply(mut self, i: i64) {
-        self.clip_text = self.messages[i].answer.copy()
+    /// `effects` writes it as the view is next built.
+    fn put_on_clipboard(mut self, own text: String) {
+        self.clip_text = text
         self.clip_n += 1
+        self.clip_tries = 0
+        self.clip_was = (self.clip_count)()
+    }
+
+    /// A moment after a copy: if the clipboard hasn't changed since, the text isn't on it. It
+    /// is written again, twice at most, and then the word and the tick that say it was copied
+    /// are taken back. The log has each copy (its length, not its words), so that a click that
+    /// never came can be told from a copy that wasn't kept.
+    fn copy_checked(mut self) {
+        const now = (self.clip_count)()
+        const kept = now < 0 || now != self.clip_was
+        self.side.send(Job { action: "log", value: "copied", text: "{self.clip_text.len} bytes, the clipboard {self.clip_was} to {now}{if kept { "" } else { ": not kept" }}" })
+        if kept {
+            return
+        }
+        if self.clip_tries < 2 {
+            self.clip_tries += 1
+            self.clip_n += 1
+            return
+        }
+        self.copied_at = 0
+        self.say_trouble("That couldn't be copied. Try again.")
+    }
+
+    /// Copies reply `i`, and says so where it was asked: the reply's Copy button is a tick,
+    /// named "Copied", for a moment (`effects` ends it).
+    pub fn copy_reply(mut self, i: i64) {
+        self.put_on_clipboard(self.messages[i].answer.copy())
         self.copied_at = self.messages[i].at_ms
         self.copied_until_ms = time.now_ms() + 1600
-        self.flash_at = -1
-        self.flash_until_ms = self.copied_until_ms + 100
     }
 
     // ---- Files, pictures and mentions.
@@ -11916,6 +11968,13 @@ pub struct Pilot implements ui.Component {
     pub fn attach(mut self) {
         self.pick_open = true
         self.pick_n += 1
+    }
+
+    /// Cancels the file dialog that is up: the window it is on closes.
+    fn drop_dialogs(mut self) {
+        self.pick_open = false
+        self.folder_open = false
+        self.export_open = false
     }
 
     pub fn picked(mut self, own paths: List<String>) {
@@ -13061,8 +13120,11 @@ pub struct Pilot implements ui.Component {
 
     // ---- The views of what was added.
 
-    /// What the chat window does once for each time it is asked: the file dialogs, the
-    /// clipboard, in a row of their own that shows nothing.
+    /// What is done once for each time it is asked: the file dialogs, the clipboard, in a row
+    /// of their own that shows nothing. It is in Pilot's own window, which is there as long as
+    /// Pilot is: in the chat window, Copy in the floating chat or in Settings copied nothing
+    /// while the chat window was shut, and when that opened, the last copy was made then, over
+    /// whatever had been copied since. A dialog shows on the window in front, wherever this is.
     fn effects(self): ui.View<Pilot> {
         const name = if self.conversation == MAIN { "Pilot chat".copy() } else { self.conversation.copy() }
         return Row(key: 54) {
@@ -13080,6 +13142,18 @@ pub struct Pilot implements ui.Component {
             }
             if self.clip_n > 0 {
                 CopyToClipboard("copy-{self.clip_n}", ui.ClipContent { text: Some(self.clip_text.copy()) })
+                Effect("copied-{self.clip_n}", run: () => until(time.now_ms() + 50), then: (mut me, _: bool) => me.copy_checked())
+            }
+            // The tick and the word go by themselves, whether or not anything else is built
+            // then. Left until something was, a tick stood over a click that copied nothing, and
+            // the word went as a click began: the chat moved, and the click missed its button.
+            if self.copied_at != 0 {
+                const ends = self.copied_until_ms
+                Effect("tick-{ends}", run: () => until(ends), then: (mut me, _: bool) => me.copied_at = 0)
+            }
+            if self.toast.len > 0 {
+                const ends = self.toast_ms + self.toast_lasts()
+                Effect("toast-{ends}", run: () => until(ends), then: (mut me, _: bool) => me.toast = String.new())
             }
         }
     }
@@ -13668,7 +13742,7 @@ pub struct Pilot implements ui.Component {
     /// A line over the box: the word just said ("Copied"), what could not be done, a channel
     /// just deleted or archived with its Undo, a newer Pilot, or the command a restart cut short.
     fn banner(self): ui.View<Pilot> {
-        const fresh = self.toast.len > 0 && time.now_ms() - self.toast_ms < if self.toast_trouble { 8000 } else { 4000 }
+        const fresh = self.toast.len > 0 && time.now_ms() - self.toast_ms < self.toast_lasts()
         const back = self.archived_name.copy()
         return Row(justify: Center, padding_x: 24, key: 89) {
             Row(max_width: COLUMN, width: 0, grow: 1, gap: 8, padding_x: 10, align: Center) {
@@ -14568,6 +14642,7 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
                 }
             }
             "session" => _ = fs.write_text("{home}/session.json", job.text)
+            "log" => log.line(log.path(), job.value, job.text)
             // A channel's messages, while the worker that has them is at a command.
             "peek" => if s.history {
                 if const lines = history.peek(conversations_dir(), job.value) {
@@ -16095,7 +16170,7 @@ fn main_lines(): List<String> {
 }
 
 test "a reply that didn't work is in Markdown, its icon beside its first line" {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     const e = history.Entry { at_ms: history.now() - 60000, said: "list my tabs", did: ["Run a command"], answer: "**What went wrong:** the list was cut off.\n\n- **Window 1:** 4 tabs\n- **Window 2:** 3 tabs\n\nI stopped before finishing: the last 3 tries got nowhere.", ok: false }
     t.root.got(Note { kind: "history", text: "Main", items: [e.to_json().to_json()] })
     t.root.open_chat()
@@ -16112,7 +16187,7 @@ test "a reply that didn't work is in Markdown, its icon beside its first line" {
 }
 
 test "the chat window shows the chats at its side, the chat in use, and its tasks in the panel" {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     for n in sample_chat() {
         t.root.got(n.copy())
     }
@@ -16151,7 +16226,7 @@ test "the chat window shows the chats at its side, the chat in use, and its task
 }
 
 test "a drag in a reply selects from its bullets, its numbers and its margin too" {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     const e = history.Entry { at_ms: history.now() - 60000, said: "list my tabs", did: ["Run a command"], answer: "**What I found:** 9 tabs:\n\n- **Window 1 (Work):** 4 tabs\n- **Window 2 (Home):** 3 tabs\n\n1. First thing\n2. Second thing" }
     t.root.got(Note { kind: "history", text: "Main", items: [e.to_json().to_json()] })
     t.root.open_chat()
@@ -16215,7 +16290,7 @@ fn long_lines(): List<String> {
 // could not be scrolled: its list was kept on its last row at every build, which while Pilot
 // works or listens is every frame.
 test "a reply that didn't work wraps across its bubble, and the chat scrolls" {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -16258,7 +16333,7 @@ test "a reply that didn't work wraps across its bubble, and the chat scrolls" {
 }
 
 test "what is typed in the chat window is sent, and the panel opens on what Pilot picks up" {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -16281,7 +16356,7 @@ test "what is typed in the chat window is sent, and the panel opens on what Pilo
 }
 
 test "a picture of the screen in the panel is shown large, one at a time" {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -16323,7 +16398,7 @@ test "a picture of the screen in the panel is shown large, one at a time" {
 }
 
 test "what a command line printed is shown under its step in the chat" {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -16344,7 +16419,7 @@ test "what a command line printed is shown under its step in the chat" {
 // panel open on a task of 46 steps and their output: the panel was all built, laid out and drawn
 // at every frame of the chat's scrolling, though only its top showed.
 test "the panel builds only the steps of a long task that show, and scrolls to the rest" {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -16379,7 +16454,7 @@ test "the panel builds only the steps of a long task that show, and scrolls to t
 }
 
 test "a subagent is started from the chat, shown in the panel, written to, and opened in a window" {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     for n in sample_chat() {
         t.root.got(n.copy())
     }
@@ -16427,7 +16502,7 @@ test "a subagent is started from the chat, shown in the panel, written to, and o
 }
 
 test "a research is asked for from the box, waits while you have its page, and says where it read" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     for n in sample_chat() {
         t.root.got(n.copy())
     }
@@ -16533,7 +16608,7 @@ test "a research from start to end: its own browser, its own rules, and its answ
 }
 
 test "overlay mode is switched from the chat window" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -16918,7 +16993,7 @@ test "the chat window's pictures and a walkthrough, when asked for" {
 }
 
 test "in the chat, Pilot's question is answered by its buttons, and by Return and Escape" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -16945,7 +17020,7 @@ test "in the chat, Pilot's question is answered by its buttons, and by Return an
 }
 
 test "the window look is the chat alone, and a command typed from the menu opens it" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.refresh()
     assert !t.windows().contains("chat")
     t.root.type_command()
@@ -16962,7 +17037,7 @@ test "the window look is the chat alone, and a command typed from the menu opens
 }
 
 test "Settings shows the connectors and the library, and installing asks first" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_settings("connectors")
     t.refresh()
     t.use_window("settings")
@@ -17016,7 +17091,7 @@ test "Settings shows the connectors and the library, and installing asks first" 
 }
 
 test "an answer from the web shows its sources, each opening its page" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -17041,7 +17116,7 @@ test "an answer from the web shows its sources, each opening its page" {
 }
 
 test "the web is switched off, and where it searches chosen, in Settings, Web" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_settings("web")
     t.refresh()
     t.use_window("settings")
@@ -17064,7 +17139,7 @@ test "the web is switched off, and where it searches chosen, in Settings, Web" {
 }
 
 test "the context window is chosen in Settings, Model, up to what the model takes" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_settings("model")
     t.refresh()
     t.use_window("settings")
@@ -17107,7 +17182,7 @@ test "the context window is chosen in Settings, Model, up to what the model take
 }
 
 test "Settings opens from the chat, and each section shows its settings" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -17219,8 +17294,18 @@ fn side_job(mut t: ui.Tester<Pilot>, action: str): Job {
     return Job {}
 }
 
+/// A tester of `p` whose clipboard is the tester's own: Pilot is told it can't count the
+/// clipboard's changes (`clip_count`), as on Linux, so that on a Mac a copy isn't checked
+/// against the real clipboard, which the tester never writes to. A test of that check sets
+/// a count of its own.
+fn start_pilot(own p: Pilot, width: f64, height: f64): ui.Tester<Pilot> {
+    var t = ui.testing.start(p, width: width, height: height)
+    t.root.clip_count = () => -1
+    return t
+}
+
 fn chat_tester(): ui.Tester<Pilot> {
-    var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     for n in sample_chat() {
         t.root.got(n.copy())
     }
@@ -17842,7 +17927,7 @@ test "what sits beside the message box lines up with its words" {
 
 /// A Pilot in the overlay look with the sample chat, its floating panel open and in front.
 fn float_tester(): ui.Tester<Pilot> {
-    var t = ui.testing.start(Pilot { look: "overlay" }, width: FLOAT_WIDTH, height: FLOAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "overlay" }, width: FLOAT_WIDTH, height: FLOAT_HEIGHT)
     for n in sample_chat() {
         t.root.got(n.copy())
     }
@@ -17853,7 +17938,7 @@ fn float_tester(): ui.Tester<Pilot> {
 }
 
 test "the hotkey floats the chat over the app in front, and hides it again" {
-    var t = ui.testing.start(Pilot { look: "overlay" }, width: FLOAT_WIDTH, height: FLOAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "overlay" }, width: FLOAT_WIDTH, height: FLOAT_HEIGHT)
     _ = t.press_global_key("alt-space")
     t.refresh()
     assert t.root.float_open && t.floating_windows() == ["float".copy()]
@@ -17886,7 +17971,7 @@ test "the hotkey floats the chat over the app in front, and hides it again" {
     t.refresh()
     assert !t.root.float_open && !t.root.in_call
     // The window look keeps its chat window.
-    var w = ui.testing.start(Pilot { look: "window" }, width: FLOAT_WIDTH, height: FLOAT_HEIGHT)
+    var w = start_pilot(Pilot { look: "window" }, width: FLOAT_WIDTH, height: FLOAT_HEIGHT)
     _ = w.press_global_key("alt-space")
     w.refresh()
     assert w.root.chat_open && !w.root.float_open
@@ -18094,7 +18179,7 @@ test "the floating chat's buttons are Liquid Glass over the elements that take t
 }
 
 test "the text chat overlay never shows the voice bar, and asks in the floating chat" {
-    var t = ui.testing.start(Pilot { look: "overlay" }, width: FLOAT_WIDTH, height: FLOAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "overlay" }, width: FLOAT_WIDTH, height: FLOAT_HEIGHT)
     assert t.root.text_overlay()
     t.root.start(Job { text: "Email Dana the invoice" })
     t.root.got(Note { kind: "heard", text: "Email Dana the invoice" })
@@ -18326,7 +18411,7 @@ test "Escape stops a command, a command's end is notified when Pilot isn't in fr
 }
 
 test "the first run walks through what Pilot is and needs, once" {
-    var t = ui.testing.start(Pilot { onboarded: false }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { onboarded: false }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -18436,7 +18521,7 @@ test "what Pilot learned is listed in Settings, Memory, forgotten there, and tur
     assert l.learn_way("export the notes\nas a PDF", ["key cmd+p", "click @sheet/button:PDF", "key return"], 300)
     const note = learned_note(l)
     assert note.items == ["rule\tWhen opening work links, use Brave\tno, use Brave", "way\texport the notes as a PDF\t3\t1", "way\tsend the report to Sam on Slack\t2\t1"]
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_settings("memory")
     t.refresh()
     t.use_window("settings")
@@ -18588,7 +18673,7 @@ test "what the chat gained, as a walkthrough, when asked for" {
     const dir = os.env("PILOT_SHOTS") ?? testing.skip("PILOT_SHOTS names no folder for the pictures")
     const reel_dir = "{dir}/reel-new"
     _ = fs.create_dir(reel_dir)
-    var t = ui.testing.start(Pilot { offset_min: 60, look: "window", onboarded: false }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { offset_min: 60, look: "window", onboarded: false }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     for n in sample_chat() {
         t.root.got(n.copy())
     }
@@ -18794,7 +18879,7 @@ test "what the chat gained, as a walkthrough, when asked for" {
 }
 
 test "Settings, App skills lists each app's skills, map and rules, forgets them, and turns them off" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_settings("apps")
     t.refresh()
     t.use_window("settings")
@@ -18828,7 +18913,7 @@ test "Settings, App skills lists each app's skills, map and rules, forgets them,
 }
 
 test "Settings, Providers shows each one's sign-in, and a frontier model is picked and put back" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_settings("providers")
     t.refresh()
     t.use_window("settings")
@@ -18888,7 +18973,7 @@ fn hosted_note(picked: [String], refused: bool = false): Note {
 }
 
 test "a hosted provider's key is kept and removed, and its models found, used and taken out" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_settings("providers")
     t.refresh()
     t.use_window("settings")
@@ -19030,7 +19115,7 @@ test "voice off in the chat window: replies aren't spoken there, the mic listens
 }
 
 test "the chat's voice switch is in the window's top bar, and Settings, Voice has the three choices" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.refresh()
     t.use_window("chat")
@@ -19048,7 +19133,7 @@ test "the chat's voice switch is in the window's top bar, and Settings, Voice ha
 }
 
 test "Settings, Voice lists each voice model with its state and memory, and loads or unloads it" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_settings("voice")
     t.refresh()
     t.use_window("settings")
@@ -19176,7 +19261,7 @@ test "the top bar says a call is on while the last answer stays, and Talk keeps 
 }
 
 test "a message is replied to from its menu or its Reply button, the quote shows and is sent, and Esc cancels it" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.root.messages = [
         history.Entry { at_ms: 1000, said: "open the Lisbon ferry page", answer: "Opened Lisbon Ferry Times in Safari." },
@@ -19223,7 +19308,7 @@ fn over_text(t: ui.Tester<Pilot>, words: str): (f64, f64) {
 }
 
 test "two fingers right on a message reply to it; a shorter swipe, or a scroll, doesn't" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.root.messages = [
         history.Entry { at_ms: 1000, said: "open the Lisbon ferry page", answer: "Opened Lisbon Ferry Times in Safari." },
@@ -19867,7 +19952,7 @@ test "a link, grey text and the colours of code read on a reply's bubble in ever
 }
 
 test "a switch in Settings says whether it is on, a chosen segment that it is selected, and a switch that can't be changed takes no click" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.root.open_settings("general")
     t.refresh()
@@ -19895,7 +19980,7 @@ test "a switch in Settings says whether it is on, a chosen segment that it is se
 }
 
 test "Settings, Model waits for the server's models, names no server it doesn't know, marks trouble, and says when what you say leaves the Mac" {
-    var t = ui.testing.start(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    var t = start_pilot(Pilot { look: "window" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
     t.root.open_settings("model")
     t.refresh()
@@ -20536,4 +20621,231 @@ test "Settings names the model the app uses, not the open channel's own" {
     t.expect_text("Pilot uses Open One through Together AI now.")
     t.expect_text("Open One · Together AI")
     assert !t.exists(text: "Pilot uses sonnet through Together AI now.") && !t.exists(text: "sonnet · Together AI")
+}
+
+/// A chat with code and a table to copy, in the floating chat or in the chat window, and
+/// something copied elsewhere on the clipboard.
+fn copy_tester(floating: bool): ui.Tester<Pilot> {
+    var t = if floating { float_tester() } else { chat_tester() }
+    t.root.panel = false
+    t.root.messages = [
+        history.Entry { at_ms: 1000, said: "how do I print the ferry times", answer: "Run this:\n\n```sh\nmake ferry\n```\n\n| Port | Time |\n|---|---|\n| Lisbon | 9:40 |" },
+        history.Entry { at_ms: 2000, said: "what's the weather in Porto", answer: "Sunny, 18°C." },
+    ]
+    t.refresh()
+    t.use_window(if floating { "float" } else { "chat" })
+    t.settle()
+    t.set_clipboard("copied elsewhere")
+    return t
+}
+
+/// What the clipboard was given since the last look: "" for nothing.
+fn newly_copied(mut t: ui.Tester<Pilot>): String {
+    t.refresh()
+    const got = t.clipboard()
+    t.set_clipboard("copied elsewhere")
+    return if got == "copied elsewhere" { String.new() } else { got }
+}
+
+test "each way to copy puts its text on the clipboard, in the floating chat as in the chat window" {
+    for floating in [true, false] {
+        var t = copy_tester(floating)
+        const answer = t.root.messages[0].answer.copy()
+        // Under a reply: its tick shows with the text on the clipboard, and it copies again.
+        for _ in 0..2 {
+            t.click(label: "Copy the reply")
+            assert t.exists(label: "Copied")
+            assert newly_copied(mut t) == answer
+            t.root.copied_until_ms = 0
+            t.refresh()
+        }
+        // A code block's own, and a table's.
+        t.click(text: "Copy")
+        assert newly_copied(mut t) == "make ferry"
+        t.click(text: "Copy Markdown")
+        assert newly_copied(mut t).contains("Lisbon")
+        t.click(text: "Copy CSV")
+        assert newly_copied(mut t) == "Port,Time\nLisbon,9:40"
+        // With the secondary button, on a reply and on what you said.
+        for words in ["Sunny, 18°C.", "what's the weather in Porto"] {
+            t.right_click(text: words)
+            t.click(role: MenuItem, label: "Copy")
+            assert newly_copied(mut t) == words
+        }
+        // Pilot's own commands, and what is selected.
+        _ = t.root.run_slash("copy", "")
+        assert newly_copied(mut t) == "Sunny, 18°C."
+        _ = t.root.run_slash("share", "")
+        assert newly_copied(mut t).contains("make ferry")
+        const f = t.frame_of(text: "Sunny, 18°C.")
+        t.drag(f.x + 1, f.y + f.height / 2, f.x + 200, f.y + f.height / 2)
+        t.press("cmd-c")
+        assert newly_copied(mut t) == "Sunny, 18°C."
+    }
+}
+
+test "a copy is made once: opening the chat's windows again leaves what was copied since" {
+    for floating in [true, false] {
+        var t = copy_tester(floating)
+        t.click(label: "Copy the reply")
+        assert newly_copied(mut t).len > 0
+        for _ in 0..2 {
+            if t.root.float_open { t.root.float_to_window() } else { t.root.window_to_float() }
+            t.refresh()
+            t.settle()
+            assert newly_copied(mut t) == ""
+        }
+        // Nor does something else asked of the same place: a file dialog, up and cancelled.
+        t.root.attach()
+        t.refresh()
+        t.cancel_file_dialog()
+        assert newly_copied(mut t) == "" && !t.root.pick_open
+    }
+}
+
+test "copying works in Settings with no chat open, in a subagent's window and in the workspace" {
+    var t = copy_tester(false)
+    t.root.page = "workspace".copy()
+    t.root.workspace = "/tmp/pilot-test".copy()
+    t.root.ws_ran = "git status".copy()
+    t.root.ws_out = "nothing to commit".copy()
+    t.refresh()
+    t.settle()
+    t.click(text: "Copy")
+    assert newly_copied(mut t) == "$ git status\nnothing to commit"
+    t.root.got(subs_note([sample_sub(1, "done")]))
+    t.root.expand_sub(1)
+    t.refresh()
+    t.use_window("sub-1")
+    t.settle()
+    const (x, y) = over_text(t, "Casa do Rio is the best value: €142 a night, 4 minutes from the river.")
+    t.click_at(x, y, count: 2)
+    t.press("cmd-c")
+    assert t.root.sub_windows == [1] && newly_copied(mut t).len > 0
+    t.root.remote_on = true
+    t.root.remote_way = "relay".copy()
+    t.root.remote_relay = "https://pilot.example.workers.dev".copy()
+    t.root.relay_name = "a1b2c3".copy()
+    t.root.open_settings("remote")
+    t.root.close_chat()
+    t.refresh()
+    t.use_window("settings")
+    t.settle()
+    t.click(key: 8832)
+    assert newly_copied(mut t) == "a1b2c3"
+}
+
+test "the floating chat attaches files and what is on the clipboard, and saves the channel, with the chat window shut" {
+    var t = copy_tester(true)
+    t.press("cmd-o")
+    assert t.file_dialog() != None
+    t.choose_files(["/tmp/pilot-test/receipt.png".copy()])
+    assert t.root.files == ["/tmp/pilot-test/receipt.png".copy()] && !t.root.pick_open
+    t.press("cmd-shift-v")
+    t.step_effects()
+    assert t.root.draft == "copied elsewhere" && !t.root.paste_open
+    _ = t.root.run_slash("export", "")
+    t.refresh()
+    assert (t.file_dialog() ?? "").contains(".md")
+    t.choose_files(["/tmp/pilot-test/ferry.md".copy()])
+    assert side_job(mut t, "write").text.contains("make ferry")
+    // The dialog goes with the window it is on, and doesn't come back with the next one.
+    t.press("cmd-o")
+    assert t.file_dialog() != None
+    t.root.float_to_window()
+    t.refresh()
+    assert t.root.chat_open && t.file_dialog() == None && !t.root.pick_open
+}
+
+test "the menu bar's keys work in the floating chat when it is in front, and open no chat window" {
+    // On a Mac the menu takes ⌘O and the rest before the window does.
+    var t = copy_tester(true)
+    assert t.choose_menu("File > Attach Files…") && t.file_dialog() != None && !t.root.chat_open
+    t.choose_files(["/tmp/pilot-test/receipt.png".copy()])
+    assert t.root.files.len == 1
+    assert t.choose_menu("File > Attach from Clipboard")
+    t.step_effects()
+    assert t.root.draft == "copied elsewhere" && !t.root.chat_open
+    assert t.choose_menu("File > Export as Markdown…") && t.file_dialog() != None && !t.root.chat_open
+    t.cancel_file_dialog()
+    assert t.choose_menu("Message > Plan First") && t.root.plan_next && !t.root.chat_open
+    assert t.choose_menu("Message > Edit Last Message") && t.root.edit_at == 2000 && !t.root.chat_open
+    // ⇧⌘F goes to the other of the two.
+    assert t.choose_menu("View > Open in Chat Window") && t.root.chat_open && !t.root.float_open
+    assert t.choose_menu("View > Float This Chat") && !t.root.chat_open && t.root.float_open
+    // What only the chat window has opens it.
+    assert t.choose_menu("View > Commands…") && t.root.palette && t.root.chat_open
+    // With the chat window in front of the floating chat, the menu is for the chat window.
+    t.root.palette = false
+    t.root.chat_active = true
+    t.refresh()
+    assert t.menu_bar().contains("Float This Chat")
+}
+
+/// Lets what is waited for come, for `ms`.
+@blocking
+fn wait_effects(mut t: ui.Tester<Pilot>, ms: i64) {
+    const from = time.now_ms()
+    while time.now_ms() - from < ms {
+        t.step_effects()
+    }
+}
+
+test "the tick and the word that say Copied go by themselves, in a floating chat that never heard it is in front" {
+    var t = copy_tester(false)
+    t.root.window_to_float()
+    t.refresh()
+    t.use_window("float")
+    t.settle()
+    assert !t.root.float_active
+    const f = t.frame_of(label: "Copy the reply")
+    t.click(label: "Copy the reply")
+    t.root.copied_until_ms = time.now_ms() + 100
+    t.refresh()
+    assert t.exists(label: "Copied")
+    wait_effects(mut t, 250)
+    assert !t.exists(label: "Copied")
+    t.root.copy_text("Porto".copy())
+    t.root.toast_ms = time.now_ms() - 3900
+    t.refresh()
+    assert t.exists(text: "Copied")
+    wait_effects(mut t, 250)
+    assert !t.exists(text: "Copied")
+    // The reply is where it was before the word came.
+    t.settle()
+    assert t.frame_of(label: "Copy the reply") == f
+}
+
+test "a copy the clipboard didn't take is made again, and is never said to be made when it isn't" {
+    var t = copy_tester(true)
+    const changes = shared Atomic.new(41)
+    t.root.clip_count = () => changes.load()
+    // It changed: one copy, and the log has its length and no words of it.
+    t.click(label: "Copy the reply")
+    changes.store(42)
+    t.root.copy_checked()
+    const line = side_job(mut t, "log")
+    assert line.value == "copied" && line.text == "{t.root.messages[0].answer.len} bytes, the clipboard 41 to 42"
+    const n = t.root.clip_n
+    // It didn't: written twice more, then the tick goes and it says so.
+    t.click(label: "Copied")
+    for k in 0..2 {
+        t.set_clipboard("copied elsewhere")
+        t.root.copy_checked()
+        assert newly_copied(mut t).starts_with("Run this:") && t.root.clip_n == n + 2 + k && t.exists(label: "Copied")
+    }
+    t.root.copy_checked()
+    t.refresh()
+    assert newly_copied(mut t) == "" && !t.exists(label: "Copied")
+    t.expect_text("That couldn't be copied. Try again.")
+}
+
+test "a table's copy buttons stay where they are as one of them says Copied" {
+    for floating in [true, false] {
+        var t = copy_tester(floating)
+        const f = t.frame_of(text: "Copy CSV")
+        t.click(text: "Copy Markdown")
+        t.settle()
+        assert t.exists(text: "Copied") && t.frame_of(text: "Copy CSV") == f
+    }
 }
