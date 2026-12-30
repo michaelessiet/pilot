@@ -17,12 +17,16 @@ uni-lang, rather than a dependency:
 
 ## Where it is now
 
-`uni.rev` is `6d3d8ccd` (December 29, 2026), uni-lang's `main` with its pull request 192, which joins
-150 and 153 to 191. Pilot needs 150: a job waiting for a pipe no longer keeps queued jobs from running,
-without which no research starts after the first one that opened the browser. The rest came with it:
-locks given back, long texts and Markdown laid out faster, one layout a frame. It holds what Pilot
-needed before: 148, the views that are swiped, 151, a chat made narrower that doesn't jump as it is
-scrolled up, and 152, a reply's words fading in while the list glides (`.arriving()`, `glides:`).
+`uni.rev` is `a330112c` (December 30, 2026), uni-lang's `main` with its pull requests 195 to 198. Pilot's
+tests need 195: a test that can't check anything where it runs says so with `testing.skip`. With 196 and
+197, the system's error texts and the paths of temporary folders are the same on a Mac as on Linux.
+
+It holds what Pilot needed before: 192, which joins 150 and 153 to 191. Pilot needs 150: a job waiting
+for a pipe no longer keeps queued jobs from running, without which no research starts after the first
+one that opened the browser. The rest came with it: locks given back, long texts and Markdown laid out
+faster, one layout a frame. Before that came 148, the views that are swiped, 151, a chat made narrower
+that doesn't jump as it is scrolled up, and 152, a reply's words fading in while the list glides
+(`.arriving()`, `glides:`).
 
 ## Moving the pin
 
