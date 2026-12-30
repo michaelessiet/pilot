@@ -230,8 +230,12 @@ static void screens_changed(void) {
     }
 }
 
+/* The agent's process: the overlay's parent, or this one. A test has both in one process. */
+static pid_t agent_pid;
+
 /* Called once, on the main thread, when the overlay starts. */
 void pd_open(void) {
+    agent_pid = getppid();
     drawings = [[NSMutableDictionary alloc] init];
     panels = [[NSMutableArray alloc] init];
     NSNotificationCenter *spaces = NSWorkspace.sharedWorkspace.notificationCenter;
@@ -867,9 +871,9 @@ double pd_moved_ms(void) {
 /* Two numbers that macOS keeps by name (notify(3)), so that either side is told at once, whatever
    its other threads are busy with. Named by the agent's process, so that two Pilots don't stop each
    other's. */
-static int noted(const char *what, pid_t agent) {
+static int noted(const char *what) {
     char name[80];
-    snprintf(name, sizeof name, "dev.uni.examples.pilot.%s.%d", what, (int)agent);
+    snprintf(name, sizeof name, "dev.uni.examples.pilot.%s.%d", what, (int)(agent_pid ? agent_pid : getpid()));
     int token = -1;
     return notify_register_check(name, &token) == NOTIFY_STATUS_OK ? token : -1;
 }
@@ -885,7 +889,7 @@ static const double PEN_WORD_MS = 400;
 /* In the overlay: the pen draws a picture now, or doesn't. */
 void pd_pen(int32_t draws) {
     static int token = -2;
-    if (token == -2) token = noted("pen", getppid());
+    if (token == -2) token = noted("pen");
     if (token >= 0) notify_set_state(token, draws ? (uint64_t)(now_ms() + PEN_WORD_MS) : 0);
 }
 
@@ -893,7 +897,7 @@ void pd_pen(int32_t draws) {
 int32_t pd_escaped(void) {
     static int token = -2;
     static double seen;
-    if (token == -2) token = noted("stop", getppid());
+    if (token == -2) token = noted("stop");
     double at = noted_ms(token);
     if (at <= seen) return 0;
     seen = at;
@@ -904,14 +908,14 @@ int32_t pd_escaped(void) {
 /* In the agent: whether the pen draws. */
 int32_t pd_pen_draws(void) {
     static int token = -2;
-    if (token == -2) token = noted("pen", getpid());
+    if (token == -2) token = noted("pen");
     return noted_ms(token) > now_ms();
 }
 
 /* In the agent: the pen stops, if it draws. */
 void pd_stop_pen(void) {
     static int token = -2;
-    if (token == -2) token = noted("stop", getpid());
+    if (token == -2) token = noted("stop");
     if (token >= 0) notify_set_state(token, (uint64_t)now_ms());
 }
 
