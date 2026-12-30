@@ -1,0 +1,315 @@
+// `--leak-check`: does Pilot's memory come back? What a person does over and over is done many
+// times: a command with pictures of the screen at its steps, the task panel and one of its
+// pictures shown large, and going from chat to chat. Then everything is put away, and the memory
+// Pilot takes has to be back near where it began. The voice's models have a check of their own
+// (`--memory-check`).
+//
+// Nothing of the user's is touched: the Mac, the model and the person are the made-up ones of
+// `pilot/demo.uni`, the chat window is built and drawn without a screen, and the chats and
+// pictures are in a folder of the check's own, removed after it.
+import file
+import fs
+import io
+@experimental import image
+import math
+import os
+import time
+@experimental import ui
+@experimental import ui.testing
+import pilot.agent.{Agent}
+import pilot.demo.{Desk, Listener, Script}
+import pilot.history
+import pilot.history.{History}
+import pilot.menubar
+import pilot.menubar.{Job, Note, Pilot}
+import pilot.native
+
+/// Rounds before the first measure: the fonts, the room the window draws its pictures from and
+/// malloc's own are made once, and aren't a leak.
+const WARM_UP: i64 = 8
+
+/// Pictures of the screen a command of the check takes.
+const SHOTS: i64 = 4
+
+/// How much more than at the first measure Pilot may take at the end, in bytes. Not less: with
+/// nothing kept, what malloc holds for reuse still goes up and down by some megabytes (7 over 20
+/// rounds on Linux). One picture of the screen as it is kept, left behind by each round, is
+/// 20 MB over 20; for a slower leak, ask for more rounds.
+const ALLOWED: i64 = 15000000
+
+/// The first chat and the other one.
+const CHATS = ["Main", "Other"]
+
+/// What the check found: the memory Pilot took after the warm-up and at the end, with everything
+/// put away, and the most it took between.
+pub struct Found {
+    pub start: i64 = 0
+    pub end: i64 = 0
+    pub most: i64 = 0
+
+    /// Whether the memory came back.
+    pub fn is_ok(self): bool {
+        return self.end - self.start <= ALLOWED
+    }
+
+    pub fn line(self): String {
+        const grew = self.end - self.start
+        const change = if grew >= 0 { "{mb(grew)} MB more" } else { "{mb(-grew)} MB less" }
+        return "{mb(self.start)} MB before, {mb(self.end)} MB after: {change} (up to {mb(ALLOWED)} MB is fine), {mb(self.most)} MB at most between"
+    }
+}
+
+/// Runs the check with `rounds` rounds and prints what it finds; an error when the memory didn't
+/// come back.
+@blocking
+pub fn check(rounds: i64): Result<void> {
+    if os.TARGET == "macos" && (os.env("MallocLargeCache") ?? "") != "0" {
+        print("Start it with MallocLargeCache=0 before the command, as Pilot.app starts: without it macOS keeps\nwhat is freed, and this fails with nothing kept by Pilot.\n")
+    }
+    const dir = file.temp_dir("pilot-leaks")?
+    defer file.remove_all(dir)
+    const found = run(dir, rounds, (r, now) => {
+        print("round {r}: {mb(now)} MB")
+        io.flush()
+    })
+    print(found.line())
+    if !found.is_ok() {
+        print(native.footprint_report())
+        return error("Pilot's memory didn't come back after {rounds} rounds")
+    }
+    print("ok: Pilot's memory comes back")
+    return
+}
+
+/// The rounds, with their chats and pictures in `dir`; `each` is told the memory every fifth.
+@blocking
+pub fn run(dir: str, rounds: i64, each: fn(i64, i64)): Found {
+    var s = Session.start(dir, rounds + WARM_UP)
+    for _ in 0..WARM_UP {
+        s.round()
+    }
+    s.start_over()
+    var f = Found { start: s.put_away() }
+    f.most = f.start
+    for r in 1..rounds + 1 {
+        s.round()
+        const now = native.footprint()
+        f.most = math.max(f.most, now)
+        if r % 5 == 0 {
+            each(r, now)
+        }
+    }
+    f.end = s.put_away()
+    return f
+}
+
+/// Pilot as the check uses it: its window, its agent on the made-up Mac, and its chats.
+struct Session {
+    screens: String
+    window: ui.Tester<Pilot>
+    agent: Agent
+    past: History
+    at: i64 = 0
+
+    @blocking
+    fn start(dir: str, rounds: i64): Session {
+        const screens = "{dir}/screens"
+        _ = fs.create_dir(screens)
+        // The model's plans for a round: Safari, a search, a wait for the page and a reply.
+        var plans: List<String> = []
+        for _ in 0..rounds {
+            plans.push("open \"Safari\"\nkey cmd+l\ntype \"Address\" \"uni lang\"\nkey return\nexpect \"uni lang - Search\"\nsay \"Here are the results.\"\ndone\n")
+        }
+        var a = Agent { desktop: Box.new(Desk { quiet: true }), brain: Box.new(Script { plans: plans, quiet: true }), person: Box.new(Listener { quiet: true, notes: false }) }
+        // Each round asks the model, rather than playing the first one's steps again.
+        a.settings.use_macros = false
+        var past = History.open("{dir}/chats")
+        past.start(CHATS[1], history.now())
+        _ = past.go_to(CHATS[0])
+        var s = Session { screens: screens.copy(), window: ui.testing.start(Pilot { screens: screens, look: "window" }), agent: a, past: past }
+        s.open()
+        return s
+    }
+
+    fn open(mut self) {
+        self.window.root.open_chat()
+        self.window.refresh()
+        self.window.use_window("chat")
+    }
+
+    /// Pilot as when it has just been opened, with nothing done yet, in the window it has: what
+    /// the rounds after it leave is then all theirs.
+    @blocking
+    fn start_over(mut self) {
+        for name in CHATS {
+            _ = self.past.go_to(name)
+            self.past.clear()
+        }
+        _ = self.past.go_to(CHATS[0])
+        _ = file.remove_all(self.screens)
+        _ = fs.create_dir(self.screens)
+        self.window.root.* = Pilot { screens: self.screens.copy(), look: "window" }
+        self.open()
+        self.tell()
+    }
+
+    /// What Pilot tells its window of the chats.
+    @blocking
+    fn tell(mut self) {
+        self.window.root.got(menubar.conversation_note(self.past))
+        self.window.root.got(menubar.history_note(self.past))
+        self.window.root.got(menubar.tasks_kept(self.past, self.screens))
+        self.window.refresh()
+    }
+
+    /// One round of what a person does.
+    @blocking
+    fn round(mut self) {
+        self.command("Search the web for uni lang")
+        self.look_at_it()
+        self.go_round()
+    }
+
+    /// A command, as Pilot runs one: its steps and their pictures come to the window, and it is
+    /// kept in the chat with them.
+    @blocking
+    fn command(mut self, said: str) {
+        self.window.root.got(Note { kind: "heard", text: said.copy(), items: [self.past.name.copy()] })
+        self.window.root.got(Note { kind: "screens" })
+        const o = self.agent.run(said)
+        const did = self.agent.did.copy()
+        for k, step in did {
+            self.window.root.got(Note { kind: "note", text: "step: {step}" })
+            if k < SHOTS {
+                self.window.root.got(menubar.keep_shot(self.screens, k, screen_of(self.at * SHOTS + k)))
+            }
+            self.draw()
+        }
+        self.at += 1
+        const at = history.now()
+        _ = fs.rename("{self.screens}/live", "{self.screens}/{at}")
+        if const e = menubar.entry(said, o, did, at) {
+            self.window.root.got(Note { kind: "said", text: e.answer.copy() })
+            self.window.root.got(Note { kind: "done", text: e.answer.copy(), ok: e.ok })
+            self.past.add(e)
+        }
+        self.tell()
+    }
+
+    /// The panel's list, the task in it with its pictures, one of them large, and all of it
+    /// closed again.
+    @blocking
+    fn look_at_it(mut self) {
+        self.window.root.panel = true
+        self.window.root.panel_view = "list".copy()
+        self.pictures()
+        const e = if self.past.entries.len > 0 { self.past.entries[self.past.entries.len - 1].copy() } else { history.Entry {} }
+        self.window.root.panel_entry = e.copy()
+        self.window.root.panel_live = false
+        self.window.root.panel_view = "task".copy()
+        self.pictures()
+        self.window.root.show_screen(e.at_ms, 1)
+        const large = Channel<Note>.new()
+        menubar.read_full(self.screens, "{e.at_ms}/2", large)
+        while const n = large.try_receive() {
+            self.window.root.got(n)
+            self.draw()
+        }
+        self.window.root.big_at = -1
+        self.window.root.panel = false
+        self.draw()
+    }
+
+    /// To the other chat and back.
+    @blocking
+    fn go_round(mut self) {
+        for name in [CHATS[1], CHATS[0]] {
+            _ = self.past.go_to(name)
+            self.tell()
+            self.draw()
+        }
+        // What the window asks of Pilot's threads, which aren't here.
+        while self.window.root.jobs.try_receive() != None {}
+        while self.window.root.model_jobs.try_receive() != None {}
+        while self.window.root.side.try_receive() != None {}
+    }
+
+    /// Lets the window read the pictures that show, and draws them.
+    @blocking
+    fn pictures(mut self) {
+        self.window.refresh()
+        const until = time.now_ms() + 5000
+        while self.window.root.unread_pics(self.window.root.wanted_pics()).len > 0 && time.now_ms() < until {
+            self.window.step_effects()
+            time.sleep_blocking(1)
+        }
+        self.draw()
+    }
+
+    @blocking
+    fn draw(mut self) {
+        self.window.refresh()
+        self.window.settle()
+        _ = self.window.render()
+    }
+
+    /// With the panel closed and nothing running: waits until the window has let go of what it
+    /// no longer shows, and gives the memory Pilot takes then, in bytes.
+    @blocking
+    fn put_away(mut self): i64 {
+        self.window.root.got(Note { kind: "screens" })
+        const until = time.now_ms() + menubar.PICS_KEPT_MS + 1000
+        var frames = 0
+        // Enough frames, too, for what the window drew its pictures from to be made smaller: by
+        // half every 300 frames.
+        while time.now_ms() < until || frames < 700 {
+            self.window.step_effects()
+            self.window.advance(16)
+            _ = self.window.render()
+            frames += 1
+            time.sleep_blocking(1)
+        }
+        return native.footprint()
+    }
+}
+
+/// A made-up picture of a window of a Mac's screen, another one for each `n`.
+fn screen_of(n: i64): image.Image {
+    var img = image.new(1440, 900, color: image.Color { r: 246, g: 246, b: 248 })
+    for row in 0..12 {
+        const wide = 300 + (n * 137 + row * 211) % 900
+        for y in 80 + row * 64..100 + row * 64 {
+            for x in 60..60 + wide {
+                img.set_pixel(x, y, image.Color { r: (n * 53 % 200) as u8, g: 90, b: (row * 18) as u8 })
+            }
+        }
+    }
+    return img
+}
+
+fn mb(bytes: i64): i64 {
+    return (bytes + 500000) / 1000000
+}
+
+test "memory that comes back is within what is allowed, and a picture kept each round isn't" {
+    const back = Found { start: 200000000, end: 207000000, most: 260000000 }
+    assert back.is_ok() && back.line().starts_with("200 MB before, 207 MB after: 7 MB more")
+    assert (Found { start: 200000000, end: 190000000 }).is_ok()
+    assert !(Found { start: 200000000, end: 220000000 }).is_ok()
+}
+
+test "a round of the check takes pictures, shows them, and leaves the chat as it found it" {
+    const dir = file.temp_dir("pilot-leaks-test") ?? return
+    defer file.remove_all(dir)
+    var s = Session.start(dir, 2)
+    s.command("Search the web for uni lang")
+    const e = s.past.entries[0].copy()
+    assert e.ok && e.did.len >= SHOTS
+    assert s.window.root.pic_keys.len == SHOTS && s.window.root.live_pics.len == SHOTS && s.window.root.thumbs.len == 0
+    s.look_at_it()
+    assert s.window.root.thumbs.len == SHOTS && s.window.root.big_full != None && !s.window.root.panel
+    s.go_round()
+    assert s.window.root.conversation == CHATS[0] && s.window.root.messages.len == 1
+    s.start_over()
+    assert s.window.root.tasks.len == 0 && s.window.root.messages.len == 0 && s.window.root.pic_keys.len == 0
+}

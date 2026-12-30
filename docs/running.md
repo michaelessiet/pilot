@@ -63,6 +63,7 @@ them on from its Settings › Permissions.
 | `scripts/uni run . --bench` | Times each model server with Pilot's prompts (`--bench pilot,omlx` for only those) |
 | `scripts/uni run . --look-check 5` | Reads the screen five times and times each read |
 | `scripts/uni run . --picture-check 25` | Takes 25 pictures of the screen, five a second, times each, and leaves the last in `picture.png`: what a command that needs one waits, and whether an animation elsewhere keeps its frame rate meanwhile |
+| `MallocLargeCache=0 scripts/uni run . --leak-check` | Runs a command with pictures of the screen, opens the task panel and changes chats, 20 times (or as many as you say), and fails when Pilot's memory doesn't come back near where it began. The Mac, the model and the chats are made up, so nothing of yours is read or changed. About a minute; runs on Linux too |
 | `scripts/uni run . --voice-check command.wav` | Plays a recording to the voice and says what it heard |
 
 Start with `--dry-run`. It is the safest way to see what a model makes of your screen.
