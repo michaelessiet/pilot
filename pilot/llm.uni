@@ -19,6 +19,8 @@ import pilot.agent.{Brain, Message}
 import pilot.plan
 import pilot.servers
 import pilot.steer
+import pilot.thinking
+import pilot.thinking.{Takes}
 
 /// A plan asked for ahead (`Lm.prefetch`): the request it was, and the answer as it has come.
 /// Each method is one step under the lock (`ahead.lock().add(...)`), so none sees another
@@ -70,30 +72,6 @@ pub struct Ahead {
     }
 }
 
-/// How much the model may think before it plans, as Settings offers it: off, then three
-/// efforts, each slower by seconds and sometimes better on hard commands.
-pub const REASONING: [str; 4] = ["off", "low", "medium", "high"]
-
-/// `REASONING`, as a list.
-pub fn reasoning_levels(): List<String> {
-    var out: List<String> = []
-    for r in REASONING {
-        out.push(r.copy())
-    }
-    return out
-}
-
-/// A level as Pilot keeps it: one of `REASONING`, whatever its case; anything else is off.
-pub fn reasoning_level(s: str): String {
-    const l = s.trim().to_lower()
-    for r in REASONING {
-        if l == r {
-            return l.copy()
-        }
-    }
-    return "off".copy()
-}
-
 /// Tokens a second for `pieces` that came over `ms`, the first of which starts the clock;
 /// 0 for fewer than eight pieces or no time at all, which say nothing.
 pub fn rate_of(pieces: i64, ms: i64): f64 {
@@ -122,6 +100,9 @@ pub fn speed_in(stats: str): String {
     }
     return if from < at { "{stats[from..at]} tok/s" } else { String.new() }
 }
+
+/// How long a reply may take, start to end, at the levels of thinking above high.
+const LONG_THOUGHT_MS: i64 = 240000
 
 /// The most times `max_tokens` a reply may be given (`Lm.room`).
 const MOST_ROOM = 16
@@ -177,9 +158,10 @@ pub struct Lm implements Brain {
     wrote_ms: i64 = 0
     ended_ms: i64 = 0
     rate: f64 = 0.0
-    /// How much the model thinks before it writes the plan (`REASONING`): "off", or "low",
-    /// "medium" or "high", each slower by seconds.
+    /// How much the model is to think before it writes the plan (`thinking.LEVELS`), each level
+    /// slower by seconds, and which levels it has: it is asked for the nearest (`level`).
     pub reasoning: String = "off"
+    pub takes: Takes = Takes {}
     /// Sent with every request: `Authorization: Bearer ...` when the server asks for a key.
     pub api_key: String = ""
     client: http.Client = http.Client { timeout_ms: 120000, total_timeout_ms: 120000, max_body: 0 }
@@ -319,7 +301,10 @@ pub struct Lm implements Brain {
             var k = json.object()
             k.set("enable_thinking", json.boolean(self.thinks()))
             b.set("chat_template_kwargs", k)
-            b.set("reasoning_effort", json.text(if self.thinks() { self.reasoning } else { "none" }))
+            const at = self.level()
+            if at != "on" {
+                b.set("reasoning_effort", json.text(if at == "off" { "none" } else { at }))
+            }
         }
         return b.to_json()
     }
@@ -330,9 +315,14 @@ pub struct Lm implements Brain {
         return if self.most_tokens > 0 && n > self.most_tokens { self.most_tokens } else { n }
     }
 
+    /// The level the model is asked for: `reasoning`, or the nearest it has.
+    pub fn level(self): String {
+        return self.takes.at(self.reasoning)
+    }
+
     /// Whether the model is asked to think at all.
     pub fn thinks(self): bool {
-        return self.reasoning != "off"
+        return self.level() != "off"
     }
 
     /// The request's body for LM Studio's own chat API: the system prompt, and the new user
@@ -369,8 +359,9 @@ pub struct Lm implements Brain {
         b.set("stream", json.boolean(true))
         b.set("temperature", json.number(self.temperature))
         b.set("max_output_tokens", json.int(self.max_tokens))
-        if !self.no_thinking_fields {
-            b.set("reasoning", json.text(if self.thinks() { self.reasoning } else { "off" }))
+        if !self.no_thinking_fields && !(self.takes.known && self.takes.never()) {
+            // LM Studio refuses it for a model that has nothing to set.
+            b.set("reasoning", json.text(self.level()))
         }
         if self.max_tokens == 1 {
             // A warm-up, not kept.
@@ -744,6 +735,7 @@ pub struct Lm implements Brain {
         if self.tries > 1 {
             out.push(", asked {self.tries} times")
         }
+        out.push(if self.no_thinking_fields { ", no level of thinking: it refused {self.level()}" } else { ", thinking {self.level()}" })
         // A server can answer with another model than the one asked for (the one it has loaded).
         if self.runs.len > 0 && self.runs != self.model_for(self.asked_quick) {
             out.push(", from {self.runs}")
@@ -795,6 +787,15 @@ pub struct Lm implements Brain {
             return self.rate
         }
         return rate_of(self.pieces, self.ended_ms - self.wrote_ms)
+    }
+
+    /// Gives a reply the time its level of thinking takes: at the two above high, four minutes, as
+    /// Claude and Codex have, where two cut a long thought off.
+    pub fn give_time(mut self) {
+        const at = self.level()
+        if at == "xhigh" || at == "max" {
+            self.client = http.Client { timeout_ms: 120000, total_timeout_ms: LONG_THOUGHT_MS, max_body: 0 }
+        }
     }
 
     /// For a request that only helps (the suggestions over the box): it gives up at once when
@@ -896,7 +897,19 @@ test "a reasoning level turns thinking on, at that effort" {
         assert b.contains("\"reasoning_effort\":\"{level}\"")
         assert (Lm { model: "qwen", reasoning: level.copy() }).native_body(msgs, false).contains("\"reasoning\":\"{level}\"")
     }
-    assert reasoning_level("High") == "high" && reasoning_level("none") == "off" && reasoning_level("") == "off"
+    // One that has other levels is asked for the nearest, and one that is only switched for none.
+    const qwen = Lm { model: "qwen", reasoning: "medium", takes: thinking.of(["low", "high", "xhigh"], off: true) }
+    assert qwen.body(msgs, false).contains("\"reasoning_effort\":\"high\"")
+    const plain = Lm { model: "oak", reasoning: "high", takes: thinking.switch() }
+    assert plain.body(msgs, false).contains("\"enable_thinking\":true") && !plain.body(msgs, false).contains("reasoning_effort") && plain.native_body(msgs, false).contains("\"reasoning\":\"on\"")
+    // The levels above high get longer.
+    for (level, ms) in [("high", 120000), ("xhigh", LONG_THOUGHT_MS)] {
+        var slow = Lm { reasoning: level.copy(), takes: thinking.of(["low", "high", "xhigh"], off: true) }
+        slow.give_time()
+        assert slow.client.total_timeout_ms == ms
+    }
+    // A model known not to think isn't told not to: LM Studio refuses that.
+    assert !(Lm { model: "oak", takes: thinking.nothing() }).native_body(msgs, false).contains("reasoning")
 }
 
 test "LM Studio's own chat is asked with thinking off" {

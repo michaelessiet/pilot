@@ -31,6 +31,7 @@ import pilot.providers
 import pilot.providers.{Model, Setup, Status}
 import pilot.secrets
 import pilot.steer
+import pilot.thinking
 
 /// The least a model must read, in tokens: Pilot's instructions, a screen, the conversation and
 /// the reply don't fit in less. A model the service says reads less isn't listed.
@@ -229,7 +230,7 @@ pub fn openrouter_models(v: json.Value): List<Model> {
         if (context > 0 && context < LEAST_CONTEXT) || (arch.get("output_modalities").len() > 0 && !has_text(arch, "output_modalities", "text")) {
             continue
         }
-        const thinking = m.get("reasoning")
+        const reasons = m.get("reasoning")
         const prices = m.get("pricing")
         var model = Model {
             provider: providers.OPENROUTER.copy(),
@@ -237,13 +238,24 @@ pub fn openrouter_models(v: json.Value): List<Model> {
             label: m.get("name").as_text() ?? id.copy(),
             images: has_text(arch, "input_modalities", "image"),
             context: context,
-            thinks: has_text(m, "supported_parameters", "reasoning") || thinking.len() > 0,
-            always_thinks: thinking.get("mandatory").as_bool() ?? false,
+            thinks: has_text(m, "supported_parameters", "reasoning") || reasons.len() > 0,
+            always_thinks: reasons.get("mandatory").as_bool() ?? false,
             // In dollars a token, as text.
             price: if prices.has("prompt") { price_words(amount(prices.get("prompt")) * 1000000.0, amount(prices.get("completion")) * 1000000.0) } else { "" },
         }
-        for e in thinking.items_of("supported_efforts") {
+        for e in reasons.items_of("supported_efforts") {
             model.efforts.push(e.as_text() ?? continue)
+        }
+        // As its documentation has it: no such field is a model with no levels, which is only
+        // switched; an empty one (null), any level.
+        if reasons.len() > 0 && model.efforts.len == 0 {
+            if reasons.has("supported_efforts") {
+                for l in thinking.LEVELS {
+                    model.efforts.push(l.copy())
+                }
+            } else {
+                model.efforts.push("on")
+            }
         }
         out.push(model)
     }
@@ -459,41 +471,43 @@ pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
 // ---- Asking.
 
 /// The fields that set how much a model thinks, as its service takes them. `level` is one of
-/// `llm.REASONING`. What a model is known not to take isn't sent; should one refuse them all
-/// the same, `Lm` asks again without.
+/// `thinking.LEVELS`; the model is asked for the nearest it has. What a model is known not to
+/// take isn't sent; should one refuse them all the same, `Lm` asks again without.
 pub fn thinking_fields(m: Model, level: str): json.Value {
     var b = json.object()
+    const takes = providers.takes(m)
+    if takes.never() {
+        return b
+    }
+    const at = takes.at(level)
+    var r = json.object()
     if m.provider == providers.OPENROUTER {
-        if !m.thinks {
-            return b
+        if at == "on" {
+            r.set("enabled", json.boolean(true))
+        } else {
+            // "none" is refused by a model that always thinks, which is never at "off".
+            r.set("effort", json.text(if at == "off" { "none" } else { at }))
         }
-        var levels = m.efforts.copy()
-        if levels.len == 0 {
-            levels = ["low", "medium", "high"]
-        }
-        var r = json.object()
-        // "none" is refused by a model that always thinks: its least is asked for instead.
-        r.set("effort", json.text(if level == "off" && !m.always_thinks { "none".copy() } else { providers.effort_for(level, levels) }))
         b.set("reasoning", r)
         return b
     }
-    if m.id.to_lower().contains("gpt-oss") {
-        // These always think, at one of three levels.
-        b.set("reasoning_effort", json.text(providers.effort_for(level, ["low", "medium", "high"])))
+    if takes.off {
+        // The switch, and the same for the models that read it from their template.
+        r.set("enabled", json.boolean(at != "off"))
+        b.set("reasoning", r)
+        var k = json.object()
+        k.set("enable_thinking", json.boolean(at != "off"))
+        b.set("chat_template_kwargs", k)
+    }
+    if at == "off" || at == "on" {
         return b
     }
-    if !m.thinks {
-        return b
-    }
-    // The switch, and the same for the models that read it from their template.
-    var r = json.object()
-    r.set("enabled", json.boolean(level != "off"))
-    b.set("reasoning", r)
-    var k = json.object()
-    k.set("enable_thinking", json.boolean(level != "off"))
-    b.set("chat_template_kwargs", k)
-    if level != "off" {
-        b.set("reasoning_effort", json.text(level))
+    if thinking.is_deepseek_flash(m.id) {
+        // A number from 1 to 100, the one form Together AI gives for all its versions; these are
+        // what the model's own encoder makes of the names.
+        b.set("reasoning_effort", json.int(if at == "low" { 50 } else if at == "high" { 75 } else { 100 }))
+    } else {
+        b.set("reasoning_effort", json.text(at))
     }
     return b
 }
@@ -526,6 +540,7 @@ pub struct Hosted implements Brain {
             Ok(b) => h.lm.base = b.copy()
             Err(e) => h.wrong = e.message.copy()
         }
+        h.lm.give_time()
         h.lm.temperature = temperature
         h.lm.top_p = top_p
         h.lm.max_tokens = if h.lm.max_tokens > max_tokens { h.lm.max_tokens } else { max_tokens }
@@ -534,20 +549,22 @@ pub struct Hosted implements Brain {
 
     /// The planner for a model at an address, with a key.
     pub fn with(m: Model, base: str, key: str, reasoning: str): Hosted {
-        const thinks = m.thinks && (m.always_thinks || reasoning != "off")
+        const takes = providers.takes(m)
+        const thinks = takes.at(reasoning) != "off"
         const most = if m.context > 0 && m.context / 2 < MOST_ROOM { m.context / 2 } else { MOST_ROOM }
         return Hosted {
             id: m.provider.copy(),
             label: m.label.copy(),
             key: key.copy(),
             pictures: m.images,
-            thinks: m.thinks,
+            thinks: !takes.never(),
             lm: Lm {
                 kind: "hosted",
                 base: base.copy(),
                 model: m.id.copy(),
                 api_key: key.copy(),
                 reasoning: reasoning.copy(),
+                takes: takes.copy(),
                 max_tokens: if thinks { THINKING_ROOM } else { 0 },
                 most_tokens: most,
                 thinking_fields: Some(thinking_fields(m, reasoning)),
@@ -699,7 +716,17 @@ test "how much a hosted model thinks is asked in its service's own fields" {
     assert thinking_fields(Model { provider: "openrouter", id: "m/x" }, "high").to_json() == "\{\}"
     const tg = Model { provider: "together", id: "zai-org/GLM-5.2", thinks: true }
     assert thinking_fields(tg, "off").to_json() == "\{\"reasoning\":\{\"enabled\":false\},\"chat_template_kwargs\":\{\"enable_thinking\":false\}\}"
-    assert thinking_fields(tg, "medium").to_json().ends_with("\"reasoning_effort\":\"medium\"\}")
+    // GLM-5.2 is only switched; a model that nothing is known of is asked for the level.
+    assert thinking_fields(tg, "medium").to_json() == "\{\"reasoning\":\{\"enabled\":true\},\"chat_template_kwargs\":\{\"enable_thinking\":true\}\}"
+    assert thinking_fields(Model { provider: "together", id: "m/x", thinks: true }, "medium").to_json().ends_with("\"reasoning_effort\":\"medium\"\}")
+    assert thinking_fields(Model { provider: "together", id: "zai-org/GLM-5.3", thinks: true }, "off").to_json() == "\{\"reasoning_effort\":\"low\"\}"
+    // DeepSeek's takes a number, and has no medium.
+    const deep = Model { provider: "together", id: "deepseek-ai/DeepSeek-V4.1-Flash", thinks: true }
+    for (level, n) in [("low", 50), ("medium", 75), ("high", 75), ("max", 100)] {
+        assert thinking_fields(deep, level).to_json() == "\{\"reasoning\":\{\"enabled\":true\},\"chat_template_kwargs\":\{\"enable_thinking\":true\},\"reasoning_effort\":{n}\}"
+    }
+    assert thinking_fields(deep, "off").to_json() == thinking_fields(tg, "off").to_json()
+    assert thinking_fields(Model { provider: "openrouter", id: "m/x", thinks: true, efforts: ["on"] }, "high").to_json() == "\{\"reasoning\":\{\"enabled\":true\}\}"
     assert thinking_fields(Model { provider: "together", id: "openai/gpt-oss-120b", thinks: true }, "off").to_json() == "\{\"reasoning_effort\":\"low\"\}"
 }
 
@@ -806,6 +833,7 @@ test "a plan streams from a hosted model, thinking and keep-alives left out of i
     const third = asked.try_receive() ?? ""
     assert first.starts_with("POST /api/v1/chat/completions\nBearer test-key-1\n") && first.contains("\"reasoning\":\{\"effort\":\"none\"\}") && first.contains("image_url")
     assert !second.contains("\"reasoning\"") && second.contains("image_url")
+    assert h.how_ended().contains(", no level of thinking: it refused off")
     assert !third.contains("\"reasoning\"") && !third.contains("image_url") && third.contains("can't see pictures")
     assert h.start(msgs, false).is_ok()
     const broken = all_of(mut h).err()
@@ -825,7 +853,7 @@ test "a model that only thinks is asked once more with more room, and the log sa
     const msgs = [Message { role: "user", content: "Command: open Mail" }]
     assert h.start(msgs, false).is_ok()
     assert all_of(mut h).ok() == Some("") && h.stats().contains(agent.ONLY_THOUGHT)
-    assert h.how_ended() == "ended: length, 24 characters of thinking, 0 pieces written, at most {MOST_ROOM} tokens, asked 2 times"
+    assert h.how_ended() == "ended: length, 24 characters of thinking, 0 pieces written, at most {MOST_ROOM} tokens, asked 2 times, thinking low"
     assert h.start(msgs, false).is_ok() && all_of(mut h).ok() == Some("done\n")
     assert h.how_ended().starts_with("ended: stop, 0 characters of thinking, 1 pieces written")
     t.wait()

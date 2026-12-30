@@ -232,6 +232,11 @@ beside them (`61 tok/s`). Maths written as LaTeX reads as text. A page or pictur
   isn't heard.
 - `@` names more to read: `@chat:"Trip to Lisbon"`, `@clipboard`, `@screen`, `@memory`, or a
   path (`@~/Documents/plan.md`), completed as you type.
+- **How much the model thinks** is picked beside the words, in the floating chat too: the levels
+  the model in use has, or a word that it never thinks or always does. It is one level for all
+  models, and each is asked for the nearest it has: medium is high for a model with low and high.
+  `/think`, the model's menu, Settings › Model and the phone page set the same. Picked while Pilot
+  works, it counts from your next message.
 - `/` lists Pilot's own commands, done at once without the model: `/plan`, `/attach`,
   `/model`, `/think`, `/copy`, `/edit`, `/retry`, `/fork`, `/pin`, `/folder`, `/export`,
   `/share`, `/undo`, `/workspace`, `/schedule`, `/bigger`… and one for each skill. **⌘K**
@@ -425,7 +430,8 @@ when you open Settings › Model. App skills and saved commands need no model of
   › Providers says which command to run.
 - **One model picker**: the chat's model menu lists the models on this Mac, Claude's (Opus,
   Sonnet, Haiku: Claude Code's names for the newest of each) and Codex's (from `model/list`),
-  each with what it takes. Pilot's reasoning level becomes the model's effort.
+  each with what it takes. Pilot's reasoning level becomes the model's effort, by the levels Codex
+  lists for each of its models, and Claude Code's five, none of which is off.
 - The programs run with the account's own home folder (`dscl`), whatever `HOME` Pilot has: their
   sign-in is in the login keychain, which macOS finds through it.
 - `--providers` prints what Settings shows, from Terminal.
@@ -460,7 +466,11 @@ for what you use. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
   it answers sooner. Here you would pay for that, so it isn't done, and answers start later.
 - **The planner only writes the plan**, as with Claude and Codex: it is given no tools.
 - **Thinking** follows Pilot's own setting, at the nearest level the model has. A model that always
-  thinks gets its least when it is off.
+  thinks gets its least when it is off. OpenRouter lists each model's levels. Together AI's list
+  only says whether a model thinks, so the levels of those its documentation names are in
+  [`pilot/thinking.uni`](../pilot/thinking.uni): DeepSeek V4.1 Flash has low, high and max. Another
+  model is offered off, low, medium and high, and the menu says it may not have them all. The log
+  has the level each reply was asked at, and says when the service refused it.
 - A model that thinks has room for about 16,000 tokens a reply, thoughts included, and is asked
   once more with twice that when it used all of it thinking. You are charged for both.
 - Some models turn to their own way of calling tools in a long task (`<invoke name="run">`, with

@@ -28,6 +28,8 @@ import pilot.hosted.{Hosted}
 import pilot.providers
 import pilot.secrets
 import pilot.talk.{DryRun}
+import pilot.thinking
+import pilot.thinking.{Takes}
 import pilot.voice
 import pilot.voice.{Voice}
 import pilot.web
@@ -49,8 +51,8 @@ pub const EXAMPLE = """
     # A small model tried first for each command, the large one only when it fails. Empty for
     # none.
     quick_model = ""
-    # How much the model thinks before it plans: "off", "low", "medium" or "high", each
-    # slower by seconds, so off.
+    # How much the model thinks before it plans: "off", "minimal", "low", "medium", "high",
+    # "xhigh" or "max", each slower by seconds, so off. A model is asked for the nearest it has.
     reasoning = "off"
     # Pilot's own server: the Python with mlx-lm and mlx-vlm that runs it (empty:
     # ~/.pilot/mlx-venv, else the one inside oMLX.app), and whether it drafts with MTP.
@@ -193,8 +195,11 @@ pub const TUNNEL = ""
 pub struct Settings {
     pub server_kind: String = ""
     pub server: String = "http://127.0.0.1:1234/v1"
-    /// How much the model thinks before it plans: one of `llm.REASONING`.
+    /// How much the model thinks before it plans: one of `thinking.LEVELS`.
     pub reasoning: String = "off"
+    /// What the servers and Codex said each model takes of that (`thinking.Takes.line`), by
+    /// "provider\tmodel". Not in the file; copies share it.
+    pub told: Mutex<Map<String, String>> = Mutex.new(Map<String, String> {})
     pub mlx_python: String = ""
     pub pilot_mtp: bool = false
     /// Where the model that plans comes from (`providers`): `local` or one of
@@ -427,19 +432,30 @@ pub struct Settings {
         return Box.new(lm)
     }
 
+    /// What the model of these settings can be asked to think, but for a hosted one, whose kept
+    /// list says it (`Hosted.from`): what its server or Codex said, else what its name does.
+    fn takes(self): Takes {
+        const local = !self.frontier()
+        const key = "{if local { providers.LOCAL } else { self.provider }}\t{if local { self.model.copy() } else { self.provider_model.copy() }}"
+        const said = (self.told.lock().get(key) ?? "").copy()
+        if said.len > 0 {
+            return thinking.from_line(said)
+        }
+        return if local { thinking.here(self.host().kind, self.model) } else { providers.takes(providers.Model { provider: self.provider.copy(), id: self.provider_model.copy() }) }
+    }
+
     @blocking
     fn claude(self, reasoning: str): frontier.ClaudeCode {
         const path = providers.find("claude", self.claude_path) ?? "claude"
         const model = if self.provider_model.len > 0 { self.provider_model.copy() } else { "sonnet".copy() }
-        const efforts: List<String> = ["low", "medium", "high", "xhigh", "max"]
-        return frontier.ClaudeCode { path: path, config_dir: self.claude_config_dir.copy(), model: model, effort: providers.effort_for(reasoning, efforts) }
+        return frontier.ClaudeCode { path: path, config_dir: self.claude_config_dir.copy(), model: model, effort: providers.takes(providers.claude_models()[0]).at(reasoning) }
     }
 
     @blocking
     fn codex(self, reasoning: str): frontier.CodexAgent {
         const path = providers.find("codex", self.codex_path) ?? "codex"
-        const efforts: List<String> = ["low", "medium", "high"]
-        return frontier.CodexAgent { path: path, home: self.codex_home.copy(), model: self.provider_model.copy(), effort: providers.effort_for(reasoning, efforts) }
+        const at = self.takes().at(reasoning)
+        return frontier.CodexAgent { path: path, home: self.codex_home.copy(), model: self.provider_model.copy(), effort: if at == "off" { "none".copy() } else { at } }
     }
 
     /// The model on this Mac, or at the server the settings name.
@@ -448,7 +464,9 @@ pub struct Settings {
         const h = self.host()
         // oMLX's key, when none is set, is its own.
         const key = if self.api_key.len == 0 && h.kind == "omlx" { servers.omlx_key() } else { self.api_key.copy() }
-        return Lm { base: h.url(), kind: h.kind.copy(), model: self.model.copy(), quick_model: self.quick_model.copy(), api_key: key, reasoning: self.reasoning.copy(), temperature: self.temperature, top_p: self.top_p, max_tokens: self.max_tokens }
+        var lm = Lm { base: h.url(), kind: h.kind.copy(), model: self.model.copy(), quick_model: self.quick_model.copy(), api_key: key, reasoning: self.reasoning.copy(), takes: self.takes(), temperature: self.temperature, top_p: self.top_p, max_tokens: self.max_tokens }
+        lm.give_time()
+        return lm
     }
 
     @blocking
@@ -538,11 +556,11 @@ pub fn expand(path: str): String {
 
 /// The reasoning level a settings file asks for: its `reasoning`, or else the switch that came
 /// before it, where `thinking = true` let the model think as much as it would: the most.
-fn reasoning_of(reasoning: String?, thinking: bool?): String {
+fn reasoning_of(reasoning: String?, was_on: bool?): String {
     if const r = reasoning {
-        return llm.reasoning_level(r)
+        return thinking.level(r)
     }
-    return if thinking ?? false { "high".copy() } else { "off".copy() }
+    return if was_on ?? false { "high".copy() } else { "off".copy() }
 }
 
 /// The settings in Pilot's folder; the defaults, and an example file written, when there is
@@ -1079,6 +1097,24 @@ test "a channel's own model takes the app's place in the settings, whichever the
     assert !here.frontier() && here.model == "oak" && here.provider_model == ""
     const there = Settings { model: "acorn" }.with_model("claude\tsonnet")
     assert there.frontier() && there.provider_model == "sonnet" && there.model == "acorn"
+}
+
+test "each model is asked to think at the nearest level it has, by what its server or Codex said, or its name" {
+    var s = Settings { reasoning: "xhigh", provider: "codex", provider_model: "gpt-x", server_kind: "omlx", model: "Qwen4-35B-A3B" }
+    // Before Codex has said which it has, one that all of its models have.
+    assert s.codex(s.reasoning).effort == "high" && s.codex("off").effort == "low"
+    s.told.lock()["codex\tgpt-x"] = "low,medium,high,xhigh".copy()
+    s.told.lock()["codex\tgpt-y"] = "off,low".copy()
+    // A copy knows it too, as the command worker's is one.
+    const there = s.with_model("codex\tgpt-y")
+    assert s.codex(s.reasoning).effort == "xhigh" && there.codex("off").effort == "none"
+    assert s.claude("max").effort == "max" && s.claude("off").effort == "low"
+    const here = s.with_model("local\tQwen4-35B-A3B").lm()
+    assert here.level() == "xhigh" && here.takes.known
+    s.reasoning = "medium".copy()
+    assert s.with_model("local\tQwen4-35B-A3B").lm().level() == "high"
+    s.told.lock()["local\toak"] = "off,on".copy()
+    assert s.with_model("local\toak").lm().level() == "on"
 }
 
 test "the small work beside a command is asked of the provider picked, in plain words, and Codex's program ends with it" {
