@@ -17,7 +17,8 @@ scripts/test pilot/plan.uni       # one file, and every file that imports it
 scripts/test --changed            # what you changed since main, and what it could break
 ```
 
-All of these run on a Mac and on Linux. On Linux the tests that need the Mac's keychain or its zsh step aside. Tests never
+All of these run on a Mac and on Linux. A test that can't check anything where it runs, for want of the Mac's keychain, zsh or a
+tool, calls `testing.skip("why")` and shows as skipped, not passed; it never just returns. Tests never
 drive real apps, listen, or use the network beyond your own machine.
 
 **There is no CI**, on purpose. Run the tests for what you changed, and say in the pull request which ones and where.
