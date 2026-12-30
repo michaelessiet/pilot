@@ -117,7 +117,8 @@ pub struct Note {
     pub items: List<String> = []
     /// For `loading`, how far along, from 0 to 1.
     pub part: f64 = 0.0
-    /// For `screen` and `tasks`, pictures of the screen, and for `tasks` the key of each.
+    /// For `screen`, `full_screen` and `pics`, pictures of the screen; for `pics` the key of each
+    /// (`at/n`), and for `tasks` the keys of those kept.
     pub images: List<image.Image> = []
     pub keys: List<String> = []
     /// For `ask`, which question it is (`subagents.Answer`).
@@ -2268,7 +2269,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
             }
             "full_screen" => {
                 const key = job.value.copy()
-                spawn(() => read_full(key.copy(), events)).detach()
+                spawn(() => read_full("{pilot_home()}/screens", key.copy(), events)).detach()
                 continue
             }
             "look" => {
@@ -2656,13 +2657,13 @@ fn memory_text(past: History, common: Mutex<Shared>): String {
 
 /// The conversation in use and the others, for the menu and the chat window: `text` is its
 /// name, `items` each as a JSON line (`history.Listed`), the one used last first.
-fn conversation_note(h: History): Note {
+pub fn conversation_note(h: History): Note {
     return Note { kind: "conversations", text: h.name.copy(), items: h.listed_lines() }
 }
 
 /// The conversation's commands, oldest first, as JSON lines (`history.Entry`), for the chat
 /// window.
-fn history_note(h: History): Note {
+pub fn history_note(h: History): Note {
     return Note { kind: "history", text: h.name.copy(), items: h.entry_lines() }
 }
 
@@ -4835,11 +4836,15 @@ pub struct Pilot implements ui.Component {
     @state pub add_text: String = ""
     @state pub add_reads: bool = false
     /// The commands that did something, in every chat; the subagents; the pictures of the
-    /// screen, of the command Pilot is on and of the tasks done.
+    /// screen of the command Pilot is on; and of the tasks done, which pictures are kept
+    /// (`at/n`), those of them read from their files (the ones that show, `wanted_pics`), and
+    /// the folder they are in (none in a test).
     @state pub tasks: List<TaskCard> = []
     @state pub subs: List<subagents.Sub> = []
     @state pub live_pics: List<ui.Picture> = []
+    @state pub pic_keys: List<String> = []
     @state pub thumbs: List<Thumb> = []
+    pub screens: String = ""
     /// The picture of the screen shown large over the chat: its task's time (0 for the one that
     /// runs; -1 for none), which of the task's pictures it is, and its larger copy once read.
     @state pub big_at: i64 = -1
@@ -5195,6 +5200,9 @@ pub struct Pilot implements ui.Component {
         const calls = self.calls
         const tunnel_keys = self.tunnel_keys
         const relay_end = self.relay_end()
+        const screens = self.screens.copy()
+        const wanted = self.wanted_pics()
+        const unread = self.unread_pics(wanted)
         return App(stays_open: !self.quitting, menus: self.app_menus()) {
             if !self.quitting && self.chat_open {
                 self.chat_window()
@@ -5247,6 +5255,11 @@ pub struct Pilot implements ui.Component {
                         // subagent's window too.
                         if self.beating() {
                             Stream(key: "chat-beat", run: (out) => breathe(out), each: (mut me, n: i64) => me.chat_beat = n)
+                        }
+                        // The pictures that show, read as they come to show, and let go a
+                        // moment after they don't: another set of them is another stream.
+                        if screens.len > 0 {
+                            Stream(key: "pics {if self.big_at >= 0 { "large " } else { "" }}{wanted.join(" ")}", run: (out) => read_pics(screens.copy(), unread.copy(), out), each: (mut me, n: Note) => me.got_pics(n))
                         }
                     }
                 }
@@ -8185,7 +8198,7 @@ pub struct Pilot implements ui.Component {
                     if const p = pic {
                         Row(gap: 8, padding_y: 4) {
                             Row(width: 1, background: Border)
-                            Image(p, "What the screen showed", fit: Cover, width: 132, height: 80, radius: 6, border: Border)
+                            Image(p, "What the screen showed", fit: Cover, width: 132, height: 80, radius: 6, border: Border, background: behind(p))
                         }
                     }
                 }
@@ -10780,19 +10793,126 @@ pub struct Pilot implements ui.Component {
         return n
     }
 
-    /// The first picture of the screen kept for the task done at `at_ms`, for its row.
+    /// The last picture of the screen kept for the task done at `at_ms`, for its row; an empty
+    /// one until it is read.
     fn thumb_of(self, at_ms: i64): ui.Picture? {
+        return self.read_pic_of(self.last_key(at_ms)?)
+    }
+
+    fn last_key(self, at_ms: i64): String? {
+        const keys = self.keys_of(at_ms)
+        return if keys.len > 0 { Some(keys[keys.len - 1].copy()) } else { None }
+    }
+
+    /// The keys of the pictures kept for the task done at `at_ms`, in order.
+    fn keys_of(self, at_ms: i64): List<String> {
+        var out: List<String> = []
         if at_ms <= 0 {
-            return None
+            return out
         }
         const want = "{at_ms}/"
-        var last: ui.Picture? = None
-        for t in self.thumbs {
-            if t.key.starts_with(want) {
-                last = t.picture.copy()
+        for k in self.pic_keys {
+            if k.starts_with(want) {
+                out.push(k.copy())
             }
         }
-        return last
+        return out
+    }
+
+    /// The picture kept under `key`; an empty one, which keeps its place, until it is read.
+    fn read_pic_of(self, key: str): ui.Picture {
+        for t in self.thumbs {
+            if t.key == key {
+                return t.picture.copy()
+            }
+        }
+        return ui.Picture {}
+    }
+
+    /// The keys of the tasks' pictures that the chat window shows now: the last one of each task
+    /// in the panel's list, every one of the task open in it, and the one shown large. The
+    /// others stay in their files.
+    pub fn wanted_pics(self): List<String> {
+        var out: List<String> = []
+        if !self.chat_open || self.pic_keys.len == 0 {
+            return out
+        }
+        if self.panel && self.panel_view == "list" && self.panel_tab == 0 {
+            for t in self.tasks {
+                if const k = self.last_key(t.entry.at_ms) {
+                    out.push(k)
+                }
+            }
+        } else if self.panel && self.panel_view == "task" && !self.panel_live {
+            out = self.keys_of(self.panel_entry.at_ms)
+        }
+        const large = self.keys_of(self.big_at)
+        if self.big_k < large.len && !out.contains(large[self.big_k].copy()) {
+            out.push(large[self.big_k].copy())
+        }
+        return out
+    }
+
+    /// Those of `keys` still to be read.
+    pub fn unread_pics(self, keys: [String]): List<String> {
+        var out: List<String> = []
+        for k in keys {
+            var have = false
+            for t in self.thumbs {
+                have = have || t.key == k
+            }
+            if !have {
+                out.push(k.copy())
+            }
+        }
+        return out
+    }
+
+    /// Pictures read (`read_pics`): shown in their places. One whose file is gone or can't be
+    /// read isn't among the task's any more. When the reader says it has waited (`rest`), those
+    /// that no longer show are let go, and so is the large one once it is closed.
+    pub fn got_pics(mut self, own n: Note) {
+        for k, img in n.images {
+            if k < n.keys.len && self.read_pic_of(n.keys[k]).width == 0 {
+                self.thumbs.push(Thumb { key: n.keys[k].copy(), picture: ui.picture(img.copy()) })
+            }
+        }
+        if n.items.len > 0 {
+            var left: List<String> = []
+            for k in self.pic_keys {
+                if !n.items.contains(k.copy()) {
+                    left.push(k.copy())
+                }
+            }
+            self.pic_keys = left
+        }
+        if n.kind == "pics_rest" && self.big_at < 0 {
+            self.big_full = None
+        }
+        self.let_pics_go(if n.kind == "pics_rest" { 0 } else { SPARE_PICS })
+    }
+
+    /// Keeps the pictures that show and the `spare` read last of the others.
+    fn let_pics_go(mut self, spare: i64) {
+        const wanted = self.wanted_pics()
+        var over = -spare
+        for t in self.thumbs {
+            if !wanted.contains(t.key.copy()) {
+                over += 1
+            }
+        }
+        if over <= 0 {
+            return
+        }
+        var kept: List<Thumb> = []
+        for t in self.thumbs {
+            if over > 0 && !wanted.contains(t.key.copy()) {
+                over -= 1
+            } else {
+                kept.push(t.copy())
+            }
+        }
+        self.thumbs = kept
     }
 
     /// Shows picture `k` of the task at `at_ms` (0 for the one that runs) large, and asks for
@@ -10835,13 +10955,11 @@ pub struct Pilot implements ui.Component {
         }
     }
 
+    /// The pictures of the task done at `at_ms`; an empty one for each not read yet.
     fn pics_of(self, at_ms: i64): List<ui.Picture> {
         var out: List<ui.Picture> = []
-        const want = "{at_ms}/"
-        for t in self.thumbs {
-            if t.key.starts_with(want) {
-                out.push(t.picture.copy())
-            }
+        for k in self.keys_of(at_ms) {
+            out.push(self.read_pic_of(k))
         }
         return out
     }
@@ -11420,15 +11538,7 @@ pub struct Pilot implements ui.Component {
                     }
                 }
                 self.tasks = list
-                if n.images.len > 0 {
-                    var kept: List<Thumb> = []
-                    for k, img in n.images {
-                        if k < n.keys.len {
-                            kept.push(Thumb { key: n.keys[k].copy(), picture: ui.picture(img.copy()) })
-                        }
-                    }
-                    self.thumbs = kept
-                }
+                self.pic_keys = n.keys
             }
             "sites_forgotten" => {
                 if n.ok {
@@ -15297,17 +15407,27 @@ pub fn rule_words(rule: str): String {
     return "{doing} in {if f.len > 1 { f[1].copy() } else { "an app".copy() }}"
 }
 
-/// The commands that did something, in every chat, for the chat window's panel.
+/// How many of the newest tasks have their pictures in the panel.
+const PICTURED: i64 = 12
+
+/// The commands that did something, in every chat, for the chat window's panel, and which
+/// pictures of the screen are kept for the newest: their keys, not the pictures. Every picture
+/// of those tasks was read here after each command, about 1 MB each, for a panel that shows one
+/// task at a time; the window reads those that show (`read_pics`).
 @blocking
 fn tasks_note(h: History): Note {
+    return tasks_kept(h, "{pilot_home()}/screens")
+}
+
+/// `tasks_note`, with the pictures in `dir`.
+@blocking
+pub fn tasks_kept(h: History, dir: str): Note {
     var n = Note { kind: "tasks", items: h.task_lines() }
-    // The pictures of the screen kept for the newest tasks.
-    const dir = "{pilot_home()}/screens"
     if !fs.exists(dir) {
         return n
     }
     for k, line in n.items {
-        if k >= 12 {
+        if k >= PICTURED {
             break
         }
         const e = history.entry_from(line) ?? continue
@@ -15320,15 +15440,70 @@ fn tasks_note(h: History): Note {
         }
         nums.sort()
         for i in nums {
-            if const bytes = fs.read_bytes("{dir}/{e.at_ms}/{i}.png").ok() {
-                if const img = image.decode_png(bytes).ok() {
-                    n.images.push(img)
-                    n.keys.push("{e.at_ms}/{i}")
-                }
-            }
+            n.keys.push("{e.at_ms}/{i}")
         }
     }
     return n
+}
+
+/// The size a picture of the screen has in the panel, in points.
+const SCREEN_W: f64 = 144
+const SCREEN_H: f64 = 90
+
+/// How often pictures being read are given to the window, at most: each time builds it again,
+/// and a dozen read one after another would build it at every frame of the panel sliding in.
+const PICS_EVERY_MS: i64 = 60
+
+/// How long pictures stay after they last showed, so that going back to them, and the panel
+/// sliding away, find them there; and how many of them stay while others are looked at.
+pub const PICS_KEPT_MS: i64 = 5000
+const SPARE_PICS: i64 = 24
+
+/// Reads the pictures `keys` in `dir` for the window (`Pilot.got_pics`), on a thread of its own,
+/// one at a time, some at a time as they come; then waits, and says so. Cancelled when others
+/// come to show.
+async fn read_pics(dir: String, keys: List<String>, out: ui.Outlet<Note>) {
+    var n = Note { kind: "pics" }
+    // The first at once.
+    var given = 0
+    for key in keys {
+        const k = key.copy()
+        const d = dir.copy()
+        if const img = await spawn(() => read_small(d, k)) {
+            n.keys.push(key.copy())
+            n.images.push(img)
+        } else {
+            n.items.push(key.copy())
+        }
+        if time.now_ms() - given >= PICS_EVERY_MS {
+            out.send(n)
+            n = Note { kind: "pics" }
+            given = time.now_ms()
+        }
+    }
+    if n.keys.len > 0 || n.items.len > 0 {
+        out.send(n)
+    }
+    await time.sleep(PICS_KEPT_MS)
+    out.send(Note { kind: "pics_rest" })
+}
+
+/// The picture kept under `key` in `dir`, as small as the panel shows it on a Retina display:
+/// about 0.2 MB, where the whole of it is 1 MB. None when it can't be read.
+@blocking
+fn read_small(dir: str, key: str): image.Image? {
+    const img = image.decode_png(fs.read_bytes("{dir}/{key}.png").ok()?).ok()?
+    if img.width == 0 || img.height == 0 {
+        return None
+    }
+    // As wide as fills the box both ways.
+    const scale = math.max(SCREEN_W * 2 / img.width as f64, SCREEN_H * 2 / img.height as f64)
+    return shrink(img, math.ceil(img.width as f64 * scale) as i64)
+}
+
+/// What is behind a picture: nothing, or for one not read yet the box it will fill.
+fn behind(p: ui.Picture): ui.Color? {
+    return if p.width == 0 { Some(Subtle) } else { None }
 }
 
 /// The subagents, for the chat window.
@@ -15625,13 +15800,7 @@ fn shoot(dir: str, n: i64, events: Channel<Note>): i64 {
         }
         match screen.window(w.id, timeout_ms: 1500) {
             Ok(img) => {
-                _ = fs.create_dir("{dir}/live")
-                const path = "{dir}/live/{n + 1}.png"
-                const small = shrink(img, 640)
-                _ = fs.write_bytes(path, image.encode_png(small))
-                // A larger copy beside it, for the picture shown large (`read_full`).
-                _ = fs.write_bytes("{dir}/live/{n + 1}.full.png", image.encode_png(shrink(img, FULL)))
-                events.send(Note { kind: "screen", text: path, images: [small] })
+                events.send(keep_shot(dir, n, img))
                 return n + 1
             }
             Err(_) => return n
@@ -15640,12 +15809,24 @@ fn shoot(dir: str, n: i64, events: Channel<Note>): i64 {
     return n
 }
 
+/// Keeps `img` as the `n + 1`th picture of the command being run, and gives it for the window.
+@blocking
+pub fn keep_shot(dir: str, n: i64, img: image.Image): Note {
+    _ = fs.create_dir("{dir}/live")
+    const path = "{dir}/live/{n + 1}.png"
+    const small = shrink(img, 640)
+    _ = fs.write_bytes(path, image.encode_png(small))
+    // A larger copy beside it, for the picture shown large (`read_full`).
+    _ = fs.write_bytes("{dir}/live/{n + 1}.full.png", image.encode_png(shrink(img, FULL)))
+    return Note { kind: "screen", text: path, images: [small] }
+}
+
 /// A picture of the screen in the task panel, and its number among them: a click shows it
 /// large.
 fn screen_thumb(p: ui.Picture, at_ms: i64, k: i64): ui.View<Pilot> {
     return Pressable(on_click: (mut me) => me.show_screen(at_ms, k), radius: 6) {
         Column(gap: 3) {
-            Image(p, "Screen {k + 1}", fit: Cover, width: 144, height: 90, radius: 6, border: Border)
+            Image(p, "Screen {k + 1}", fit: Cover, width: SCREEN_W, height: SCREEN_H, radius: 6, border: Border, background: behind(p))
             Text("Screen {k + 1}", style: Caption, color: Muted)
         }
     }
@@ -15655,13 +15836,17 @@ fn screen_thumb(p: ui.Picture, at_ms: i64, k: i64): ui.View<Pilot> {
 /// How wide the larger copy of each picture of the screen is, at most.
 const FULL: i64 = 1600
 
-/// The larger copy of a picture of the screen, `{time}/{n}` (`live/{n}` while it runs), for the
-/// picture shown large; none when there is no larger copy (one kept before they were made).
+/// The larger copy of a picture of the screen in `dir`, `{time}/{n}` (`live/{n}` while it runs),
+/// for the picture shown large; the picture as it was kept when there is no larger copy (one
+/// from before they were made), since the window has it no larger than the panel shows it.
 @blocking
-fn read_full(key: str, events: Channel<Note>) {
-    const bytes = fs.read_bytes("{pilot_home()}/screens/{key}.full.png").ok() ?? return
-    const img = image.decode_png(bytes).ok() ?? return
-    events.send(Note { kind: "full_screen", text: key.copy(), images: [img] })
+pub fn read_full(dir: str, key: str, events: Channel<Note>) {
+    for name in ["{key}.full.png", "{key}.png"] {
+        const bytes = fs.read_bytes("{dir}/{name}").ok() ?? continue
+        const img = image.decode_png(bytes).ok() ?? continue
+        events.send(Note { kind: "full_screen", text: key.copy(), images: [img] })
+        return
+    }
 }
 
 /// Runs Pilot in the menu bar until it is quit.
@@ -15688,6 +15873,7 @@ pub fn run(s: setup.Settings): Result<void> {
     p.relay_draft = s.remote_relay.copy()
     p.remote_port = s.remote_port
     p.remote_awake = s.remote_awake
+    p.screens = "{pilot_home()}/screens"
     p.remote_screen = s.remote_screen
     p.calls.send(remote.Call.Screen(s.remote_screen))
     p.workspace = s.workspace.copy()
@@ -16321,6 +16507,114 @@ test "a picture of the screen in the panel is shown large, one at a time" {
     assert !t.exists(text: "Screen 1 of 1")
 }
 
+// Every picture of the 12 newest tasks was read after each command, and kept: 100 steps were
+// about 100 MB, with the panel closed too.
+test "only the pictures that show are read, and those that don't are let go" {
+    const dir = file.temp_dir("pilot-pics") ?? return
+    defer file.remove_all(dir)
+    const now = history.now()
+    var past = History.open("{dir}/chats")
+    var ats: List<i64> = []
+    for k in 0..3 {
+        const at = now - (3 - k) * 60000
+        ats.push(at)
+        for i in 0..3 {
+            const live = "{dir}/screens/live"
+            _ = fs.create_dir("{dir}/screens")
+            _ = keep_shot("{dir}/screens", i, fake_screen(if i == 2 { "mail" } else { "finder" }, k % 2 == 0))
+            assert fs.exists("{live}/{i + 1}.png") && fs.exists("{live}/{i + 1}.full.png")
+        }
+        assert fs.rename("{dir}/screens/live", "{dir}/screens/{at}").is_ok()
+        past.add(history.Entry { at_ms: at, said: "Task {k}", did: ["Open Finder", "Open Mail", "Read it"], answer: "Did task {k}." })
+    }
+    const note = tasks_kept(past, "{dir}/screens")
+    // Which pictures there are, and none of them.
+    assert note.images.len == 0 && note.keys.len == 9 && note.keys[0] == "{ats[2]}/1" && note.keys[2] == "{ats[2]}/3"
+    var t = ui.testing.start(Pilot { screens: "{dir}/screens" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    t.root.got(note.copy())
+    t.root.open_chat()
+    t.refresh()
+    t.use_window("chat")
+    assert t.root.wanted_pics().len == 0 && t.root.thumbs.len == 0
+    // The list shows the last picture of each task: its place is kept while it is read.
+    t.root.show_panel("list", 0)
+    t.refresh()
+    t.settle()
+    assert t.root.wanted_pics() == ["{ats[2]}/3", "{ats[1]}/3", "{ats[0]}/3"]
+    assert t.count(label: "What the screen showed") == 3 && t.root.thumbs.len == 0
+    const before = t.frame_of(label: "What the screen showed")
+    wait_pics(mut t, 3)
+    assert t.root.thumbs.len == 3
+    assert t.frame_of(label: "What the screen showed") == before
+    for th in t.root.thumbs {
+        // As the panel draws it on a Retina display, not as it was kept (640 by 400).
+        assert th.picture.width == 288 && th.picture.height == 180
+    }
+    // A task opened reads its own, not the others'; the one it had is not read again.
+    t.click(text: "Task 1")
+    t.settle()
+    assert t.root.wanted_pics() == ["{ats[1]}/1", "{ats[1]}/2", "{ats[1]}/3"]
+    assert t.root.unread_pics(t.root.wanted_pics()).len == 2
+    assert t.exists(label: "Screen 1") && t.exists(label: "Screen 3")
+    wait_pics(mut t, 5)
+    assert t.root.thumbs.len == 5 && t.root.unread_pics(t.root.wanted_pics()).len == 0
+    // Shown large: its larger copy is read, or without one the picture as it was kept.
+    while t.root.model_jobs.try_receive() != None {}
+    t.click(label: "Screen 2")
+    t.expect_text("Screen 2 of 3")
+    const key = (t.root.model_jobs.try_receive() ?? Job {}).value.copy()
+    assert key == "{ats[1]}/2"
+    const events = Channel<Note>.new()
+    read_full("{dir}/screens", key, events)
+    t.root.got(events.try_receive() ?? Note { kind: "" })
+    assert (t.root.big_full ?? ui.Picture {}).width == 640
+    assert fs.remove("{dir}/screens/{key}.full.png").is_ok()
+    t.root.big_full = None
+    read_full("{dir}/screens", key, events)
+    t.root.got(events.try_receive() ?? Note { kind: "" })
+    assert (t.root.big_full ?? ui.Picture {}).width == 640
+    t.press("escape")
+    // A picture whose file is gone isn't among its task's, and takes no place.
+    t.click(text: "Tasks")
+    assert fs.remove("{dir}/screens/{ats[0]}/1.png").is_ok()
+    t.click(text: "Task 0")
+    wait_pics(mut t, 6)
+    t.refresh()
+    assert t.root.wanted_pics() == ["{ats[0]}/2", "{ats[0]}/3"] && !t.exists(label: "Screen 3")
+    // The panel closed, they stay a moment, and then none is left, nor the large one.
+    t.root.panel = false
+    t.refresh()
+    assert t.root.thumbs.len == 6 && t.root.big_full != None
+    t.root.got_pics(Note { kind: "pics_rest" })
+    assert t.root.thumbs.len == 0 && t.root.big_full == None
+}
+
+test "of the pictures that no longer show, only the last few read stay" {
+    var p = Pilot { chat_open: true, panel: true, panel_view: "task", panel_entry: history.Entry { at_ms: 7 } }
+    for i in 0..3 {
+        p.pic_keys.push("7/{i + 1}")
+    }
+    for i in 0..40 {
+        p.got_pics(Note { kind: "pics", keys: ["{100 + i}/1"], images: [image.new(4, 4)] })
+    }
+    assert p.thumbs.len == SPARE_PICS && p.thumbs[0].key == "{140 - SPARE_PICS}/1"
+    // Those of the task that shows are beside them.
+    p.got_pics(Note { kind: "pics", keys: ["7/1", "7/2", "7/3"], images: [image.new(4, 4), image.new(4, 4), image.new(4, 4)] })
+    assert p.thumbs.len == SPARE_PICS + 3
+    p.got_pics(Note { kind: "pics_rest" })
+    assert p.thumbs.len == 3 && p.thumbs[0].key == "7/1"
+}
+
+/// Lets the window read its pictures (`read_pics`) until it holds `n`, 5 seconds at most.
+@blocking
+fn wait_pics(mut t: ui.Tester<Pilot>, n: i64) {
+    const until = time.now_ms() + 5000
+    while t.root.thumbs.len < n && time.now_ms() < until {
+        t.step_effects()
+        time.sleep_blocking(2)
+    }
+}
+
 test "what a command line printed is shown under its step in the chat" {
     var t = ui.testing.start(Pilot {}, width: CHAT_WIDTH, height: CHAT_HEIGHT)
     t.root.open_chat()
@@ -16749,6 +17043,8 @@ test "the chat window's pictures and a walkthrough, when asked for" {
     var thumbs: List<Thumb> = []
     for k, c in t.root.tasks {
         if k < 3 {
+            t.root.pic_keys.push("{c.entry.at_ms}/1")
+            t.root.pic_keys.push("{c.entry.at_ms}/2")
             thumbs.push(Thumb { key: "{c.entry.at_ms}/1", picture: ui.picture(fake_screen(if k == 0 { "mail" } else if k == 1 { "page" } else { "finder" }, true)) })
             thumbs.push(Thumb { key: "{c.entry.at_ms}/2", picture: ui.picture(fake_screen(if k == 0 { "page" } else { "mail" }, true)) })
         }
