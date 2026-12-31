@@ -48,6 +48,11 @@ with its recording still running, Pilot stops it, keeps the video and says so; w
 running, the answer says the screen is still being recorded and where (tests: *a task that starts its
 recording again keeps one…*, *no recording outlives its task unnoticed…*).
 
+A click by a picture is judged by what the outline has at that place, by the words read there, and by what the model says it
+is clicking, so Send asks however it was found (test: *a click by the picture asks first where a click on the same button
+would*). A picture of a bin or a paper plane counts as delete or send when the model or the page's code calls it that. The
+hole: an icon that nothing names, and that the model takes for something harmless, is clicked without a question.
+
 A connector's tool is judged by what its server says of it (read-only, destructive) and by its name
 (`send_message` asks, `search` doesn't).
 
@@ -194,7 +199,9 @@ schedule, with things you wouldn't want a stranger's web page to reach.
 - **It mishears.** On 60 recordings in six synthetic accents, 49 came back word for word; heavy accents over
   noise are much worse. Read the command as Pilot heard it.
 - **It clicks the wrong thing.** The model picks from an outline of the window. When two things have one name it
-  can pick the other one. An app that gives macOS little Accessibility information is hard for it.
+  can pick the other one. An app that gives macOS little Accessibility information is hard for it: it then clicks by
+  a picture, where a model's points are some pixels off. A near miss goes to the nearest thing only if that is what the
+  model said it meant; otherwise nothing is clicked (test: *a point beside a button is a click on it, and one between small icons is looked at closely*).
 - **It says it did what it didn't.** Pilot checks a step with `expect` where the model wrote one. Otherwise look at
   the steps in the task panel, not only at the answer.
 - **It misreads numbers** in long output. Check any figure that matters.

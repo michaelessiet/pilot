@@ -347,6 +347,31 @@ Labels and the sheet are Liquid Glass on macOS 26 and later, and the system's ol
 and a diagram or a picture can't be resized. Run four times on a real Mac, with one display; what the fourth run found
 (Esc twice, and a word that is in a heading too) is fixed and not yet tried there.
 
+## Clicking what only a picture shows
+
+Pilot reads a window as an outline of numbered elements, and a click on one of those goes to its exact middle. That is
+always used first: it is quick, and it works with a model that can't see. Dashboards, charts, canvases and games say
+little there, so for those the model gets a picture. A model places a point by eye, some pixels off, which on a small icon is
+the one beside it. So Pilot finds the places, and the model only says which:
+
+- **Buttons and tiles without a name are listed.** A page's icon button that has no name gets one from its own code or from what is
+  beside it (`e31 button "more icon by Revenue"`), and a tile that can be clicked is listed with the words in it.
+- **What is in a picture is numbered.** macOS (Vision) reads the words with their places, and Pilot finds the buttons,
+  icons, bars and slices itself. The model picks a number (`click p4 "Export"`), and the click goes to the middle of it. Small
+  icons are shown to it large as well, each in a frame with its number, and listed by the row they are on. Asked to click something
+  the outline doesn't have, it gets this at once.
+- **A chart's points and bars have names.** Pilot names them by the label under them ("point at Aug, the highest point"), and a click
+  on the label "Aug", when a point was asked for, goes to the point.
+- **A closer look.** For a chart or a row of small icons, the model gets that part large and sharp. Pilot also takes one by itself when
+  a point could be two things, or when what is there is small and has no number.
+- **A near miss is put right, a guess isn't.** The model says what it means to click. A point just beside that thing goes to it. When
+  something else is there, nothing is clicked, and the model looks again.
+- **A click that changed nothing is noticed.** The model is told once, and looks closer before it says it is done.
+
+A numbered place that has changed since the picture was taken isn't clicked. Points are asked for in the measure each model writes in. `--click-check` ([docs/running.md](running.md#ways-to-run-it)) counts how
+often your own model hits, on made-up windows. What it can't do: a control that shows only while the pointer is over
+something isn't found until it shows, and pictures are of the main display only.
+
 ## Pilot in the background
 
 Pilot keeps an eye on what you connected and tells you what is new, without being asked

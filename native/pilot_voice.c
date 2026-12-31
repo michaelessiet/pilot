@@ -1891,7 +1891,8 @@ int32_t ps_stream_changed(double *box) {
     return 0;
 }
 void ps_stream_mark(void) {}
-int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, uint8_t *out, int64_t cap, int32_t *size) {
+int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, uint8_t *out, int64_t cap, int32_t *size, double *box) {
+    (void)box;
     (void)x;
     (void)y;
     (void)w;
@@ -1902,6 +1903,14 @@ int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, 
     (void)size;
     return 0;
 }
+int32_t ps_sharp_take(double x, double y, double w, double h, int64_t wait, int32_t *size, double *box) {
+    (void)x, (void)y, (void)w, (void)h, (void)wait, (void)size, (void)box;
+    return 0;
+}
+int64_t ps_sharp_copy(uint8_t *out, int64_t cap) {
+    (void)out, (void)cap;
+    return 0;
+}
 int64_t ps_stream_stats(int32_t *size) {
     size[0] = size[1] = size[2] = 0;
     return 0;
@@ -1909,6 +1918,10 @@ int64_t ps_stream_stats(int32_t *size) {
 
 /* Drawing on the screen (native/pilot_draw.m) and finding words in a picture
    (native/pilot_words.m): macOS only. */
+int64_t pw_all(const uint8_t *rgba, int32_t w, int32_t h, char *out, int64_t cap) {
+    (void)rgba, (void)w, (void)h, (void)out, (void)cap;
+    return 0;
+}
 void pd_open(void) {}
 int32_t pd_displays(double *out, int32_t cap) {
     (void)out, (void)cap;

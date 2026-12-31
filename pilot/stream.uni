@@ -10,6 +10,8 @@
 // Screen & System Audio Recording): it never asks. Pilot's own windows are left out.
 @experimental import image
 import encoding
+import pilot.screen.{Rect}
+import pilot.spots.{Word}
 
 extern fn ps_stream_start(width: i32): i32
 extern fn ps_stream_stop()
@@ -18,7 +20,10 @@ extern fn ps_stream_ready()
 extern fn ps_stream_take(age: i64, wait: i64): i32
 extern fn ps_stream_changed(box: *f64): i32
 extern fn ps_stream_mark()
-extern fn ps_stream_picture(x: f64, y: f64, w: f64, h: f64, most: i32, out: *u8, cap: i64, size: *i32): i64
+extern fn ps_stream_picture(x: f64, y: f64, w: f64, h: f64, most: i32, out: *u8, cap: i64, size: *i32, box: *f64): i64
+extern fn ps_sharp_take(x: f64, y: f64, w: f64, h: f64, wait: i64, size: *i32, box: *f64): i32
+extern fn ps_sharp_copy(out: *u8, cap: i64): i64
+extern fn pw_all(rgba: *u8, w: i32, h: i32, out: *u8, cap: i64): i64
 extern fn ps_stream_stats(out: *i32): i64
 
 /// How wide the pictures are, in pixels: the system scales the display down to it.
@@ -122,18 +127,26 @@ pub fn mark(age: i64 = AGE_MS) {
     }
 }
 
+/// A picture of a part of the screen, and the part it really shows, in points: a window may go on
+/// past the display's edge.
+pub struct Seen {
+    pub img: image.Image
+    pub area: Area
+}
+
 /// `area` of the screen as it is now, or was at most `age` ms ago, at most `most` pixels wide;
 /// `None` when no picture could be taken.
 @blocking
-pub fn picture(area: Area, most: i64, age: i64 = AGE_MS): image.Image? {
+pub fn picture(area: Area, most: i64, age: i64 = AGE_MS): Seen? {
     if !take(age) {
         return None
     }
     // Asked once with no room, for its size, then with just the room it needs.
     var none = List<u8>.filled(0, 4)
     var got = List<i32>.filled(0, 2)
+    var box = List<f64>.filled(0, 4)
     unsafe {
-        _ = ps_stream_picture(area.x, area.y, area.w, area.h, most as i32, &none[0], 0, &got[0])
+        _ = ps_stream_picture(area.x, area.y, area.w, area.h, most as i32, &none[0], 0, &got[0], &box[0])
     }
     const w = got[0] as i64
     const h = got[1] as i64
@@ -142,11 +155,74 @@ pub fn picture(area: Area, most: i64, age: i64 = AGE_MS): image.Image? {
     }
     var buf = List<u8>.filled(0, w * h * 4)
     unsafe {
-        if ps_stream_picture(area.x, area.y, area.w, area.h, most as i32, &buf[0], w * h * 4, &got[0]) <= 0 {
+        if ps_stream_picture(area.x, area.y, area.w, area.h, most as i32, &buf[0], w * h * 4, &got[0], &box[0]) <= 0 {
             return None
         }
     }
-    return Some(image.Image { width: w, height: h, pixels: buf })
+    return Some(Seen { img: image.Image { width: w, height: h, pixels: buf }, area: Area { x: box[0], y: box[1], w: box[2], h: box[3] } })
+}
+
+/// `area` of the screen as it is now, as sharp as the display draws it (two pixels a point on a
+/// Retina display); `None` when it couldn't be taken. Nothing of it is kept.
+@blocking
+pub fn sharp(area: Area): Seen? {
+    // The first picture says what to leave out of this one.
+    if !take(WARM_MS) {
+        return None
+    }
+    var got = List<i32>.filled(0, 2)
+    var box = List<f64>.filled(0, 4)
+    unsafe {
+        if ps_sharp_take(area.x, area.y, area.w, area.h, WAIT_MS, &got[0], &box[0]) == 0 {
+            return None
+        }
+    }
+    const w = got[0] as i64
+    const h = got[1] as i64
+    var buf = List<u8>.filled(0, w * h * 4)
+    unsafe {
+        if w <= 0 || h <= 0 || ps_sharp_copy(&buf[0], w * h * 4) <= 0 {
+            return None
+        }
+    }
+    return Some(Seen { img: image.Image { width: w, height: h, pixels: buf }, area: Area { x: box[0], y: box[1], w: box[2], h: box[3] } })
+}
+
+/// How old the last picture may be for `sharp`, in milliseconds, which only takes from it which
+/// windows are Pilot's own.
+const WARM_MS: i64 = 2000
+
+/// The words in a picture, read by the Mac itself (some tenths of a second); none on other
+/// systems.
+@blocking
+pub fn words(img: image.Image): List<Word> {
+    var out: List<Word> = []
+    if img.width <= 0 || img.height <= 0 {
+        return out
+    }
+    var buf = List<u8>.filled(0, 200000)
+    var n = 0
+    unsafe {
+        n = pw_all(&img.pixels[0], img.width as i32, img.height as i32, &buf[0], buf.len)
+    }
+    return if n > 0 && n <= buf.len { words_of(String.from_utf8_lossy(buf[0..n])) } else { out }
+}
+
+/// The words as native/pilot_words.m tells them, a line each.
+fn words_of(text: str): List<Word> {
+    var out: List<Word> = []
+    for l in text.split("\n") {
+        const p = l.split("\t").to_list()
+        if p.len < 6 {
+            continue
+        }
+        const x = f64.parse(p[1]) ?? continue
+        const y = f64.parse(p[2]) ?? continue
+        const w = f64.parse(p[3]) ?? continue
+        const h = f64.parse(p[4]) ?? continue
+        out.push(Word { text: p[5].copy(), line: i64.parse(p[0]) ?? 0, frame: Rect { x: x, y: y, w: w, h: h } })
+    }
+    return out
 }
 
 /// A picture as the model's server takes it in a message: a PNG, as a data URL.
@@ -171,4 +247,10 @@ test "areas meet where they overlap" {
     assert c.x == 50 && c.y == 60 && c.w == 50 && c.h == 40
     assert a.within(Area { x: 200, y: 0, w: 10, h: 10 }).empty()
     assert a.grown(10).w == 120
+}
+
+test "the words of a picture are read a line each" {
+    const w = words_of("1\t10.0\t20.5\t30.0\t12.0\tSave\n1\t44.0\t20.5\t20.0\t12.0\tas\nbroken\n2\t10.0\t60.0\t40.0\t12.0\tCancel\n")
+    assert w.len == 3 && w[0].text == "Save" && w[0].frame.y == 20.5 && w[1].line == 1 && w[2].text == "Cancel" && w[2].line == 2
+    assert words_of("").len == 0
 }

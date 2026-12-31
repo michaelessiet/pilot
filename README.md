@@ -122,7 +122,7 @@ and what to do when something fails.
 |---|---|---|
 | **Accessibility** | To read the front window's elements, and to click and type. You turn it on, from Pilot's Settings › Permissions | Pilot can't work |
 | **Microphone** | To hear you, only during a call or one spoken command. macOS asks the first time | Type instead |
-| **Screen & System Audio Recording** | To show the model a picture where the outline says little (a canvas, a game), and for the pictures in the task panel. Pilot never asks for it; you turn it on | Everything else works |
+| **Screen & System Audio Recording** | To show the model a picture where the outline says little (a chart, a canvas, a game) and find what to click in it, and for the pictures in the task panel. Pilot never asks for it; you turn it on | Everything else works |
 
 You change these in System Settings › Privacy & Security. Pilot never answers a macOS prompt itself.
 
@@ -231,8 +231,9 @@ off screen. They can't show how well a real model does on real apps. There is no
 
 - Apple silicon only for the voice. Developed and tried on one Mac.
 - Only as good as its model. Small models misread screens and long output.
-- Games and canvases work from the picture alone, which is slower and less sure. The
-  model gets pictures of the main display only.
+- Charts, canvases and games work from a picture, which is slower and less sure than the outline
+  ([how it finds what to click](docs/features.md#clicking-what-only-a-picture-shows)). The model gets pictures of the main
+  display only.
 - The voice is set for English.
 - `Pilot.app` isn't notarized, so macOS stops its first opening on another Mac until its owner allows it. An update comes
   as a new disk image that you install yourself.
