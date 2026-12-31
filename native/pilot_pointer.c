@@ -104,14 +104,8 @@ static void put(double x, double y) {
     seen_y = fake_y = y;
 #ifdef __APPLE__
     if (fake) return;
-    /* A warp too may hold the user's mouse back for a quarter of a second, on some versions of macOS
-       whatever is said of it after. The interval is an old call, and there is no other for a warp. */
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    CGSetLocalEventsSuppressionInterval(0);
     CGWarpMouseCursorPosition(CGPointMake(x, y));
-    CGSetLocalEventsSuppressionInterval(0.25);
-#pragma clang diagnostic pop
+    /* Without this the mouse moves nothing for a quarter of a second after a warp. */
     CGAssociateMouseAndMouseCursorPosition(true);
 #endif
 }
@@ -346,29 +340,18 @@ int32_t pp_where(double *out) {
 }
 
 #ifdef __APPLE__
-/* What Pilot's mouse events come from. By Apple's documentation macOS may hold the user's own mouse
-   and keyboard back for a quarter of a second after each event a program posts, and all through a
-   drag, unless their source says otherwise: this one lets theirs through. macOS 27 was seen not to
-   after a single event either way; drags and older versions weren't tried. */
-static CGEventSourceRef source(void) {
-    static CGEventSourceRef it;
-    if (!it && (it = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState))) {
-        CGEventFilterMask theirs = kCGEventFilterMaskPermitLocalMouseEvents | kCGEventFilterMaskPermitLocalKeyboardEvents | kCGEventFilterMaskPermitSystemDefinedEvents;
-        CGEventSourceSetLocalEventsSuppressionInterval(it, 0);
-        CGEventSourceSetLocalEventsFilterDuringSuppressionState(it, theirs, kCGEventSuppressionStateSuppressionInterval);
-        CGEventSourceSetLocalEventsFilterDuringSuppressionState(it, theirs, kCGEventSuppressionStateRemoteMouseDrag);
-    }
-    return it;
-}
-
 static void post(CGEventRef e) {
     if (!e) return;
     CGEventPost(kCGHIDEventTap, e);
     CFRelease(e);
 }
 
+/* Posted without a source, as programs do. The version that had one, to ask macOS never to hold the
+   user's mouse back after an event, changed nothing for them (macOS 27), and a menu that closes when
+   the pointer leaves it closed at 4 or 5 of 10 clicks, which it didn't before; it also kept the
+   pointer longer, so which of the two did it isn't known. */
 static void mouse(CGEventType kind, double x, double y, int32_t right, int64_t count) {
-    CGEventRef e = CGEventCreateMouseEvent(source(), kind, CGPointMake(x, y), right ? kCGMouseButtonRight : kCGMouseButtonLeft);
+    CGEventRef e = CGEventCreateMouseEvent(NULL, kind, CGPointMake(x, y), right ? kCGMouseButtonRight : kCGMouseButtonLeft);
     if (e && count > 1) CGEventSetIntegerValueField(e, kCGMouseEventClickState, count);
     post(e);
 }
@@ -422,7 +405,7 @@ void pp_scroll(double x, double y, int32_t lines) {
             usleep(10000);
             place(&hx, &hy);
         }
-        CGEventRef e = CGEventCreateScrollWheelEvent2(source(), kCGScrollEventUnitLine, 1, lines, 0, 0);
+        CGEventRef e = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitLine, 1, lines, 0, 0);
         if (e) CGEventSetLocation(e, CGPointMake(x, y));
         post(e);
     }
