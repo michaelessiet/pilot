@@ -12,8 +12,12 @@
 // every few seconds while you move it: it says where you had it, where you got it back, and for how
 // long it didn't move for you.
 //
+// It presses no keys, and clicks only where its own page or its own folder is on top: anything over
+// them, such as a chat that floats, is left alone. The Finder windows it opens it closes again.
+//
 // A click counts as landed when the page got it once. "posted" is a click sent to the browser alone,
 // which leaves the pointer where it is and which Pilot doesn't use: the count says whether it could.
+@experimental import accessibility
 @experimental import input
 @experimental import screen
 import file
@@ -206,7 +210,9 @@ fn held_back(default_way: bool): i64 {
 
 /// Pilot clicks the tile at `at` while the user moves their mouse, `rounds` times.
 @blocking
-fn by_hand(m: shared mut Mac, cursor: Pointer, heard: Mutex<Heard>, at: Node, window: Rect, rounds: i64) {
+fn by_hand(cursor: Pointer, heard: Mutex<Heard>, at: Node, pid: i64, window: Rect, rounds: i64): Result<void> {
+    // Where the tile says it is, to know when its window was moved.
+    const tile = accessibility.element_at(at.frame.x, at.frame.y)?.frame()?
     print("Keep moving the mouse now, in circles over the page, without clicking. The page has to stay in front.")
     time.sleep_blocking(3000)
     const (usual, pilots) = (held_back(true), held_back(false))
@@ -221,8 +227,8 @@ fn by_hand(m: shared mut Mac, cursor: Pointer, heard: Mutex<Heard>, at: Node, wi
     var longest = 0
     for i in 0..rounds {
         time.sleep_blocking(1500)
-        const page = find_page(m).ok()
-        if page == None || (page ?? (window.copy(), None)).0 != window {
+        const here = if const e = accessibility.element_at(at.frame.x, at.frame.y).ok() { e.frame().ok() ?? None } else { None }
+        if !on_top(pid, at.frame.x, at.frame.y) || here != tile {
             // Never a click on something else.
             print("{i + 1}. not clicked: the page isn't in front, or its window was moved")
             continue
@@ -271,50 +277,127 @@ fn by_hand(m: shared mut Mac, cursor: Pointer, heard: Mutex<Heard>, at: Node, wi
     print("{landed} of {clicks} clicks landed once. The mouse didn't come back {stuck} times, and was away for {longest} ms at most.")
 }
 
-/// A folder in a folder, double-clicked in Finder: an app of macOS's own, where a row is no button.
+/// Whether process `pid` is this check, or the copy of it that draws the cursor.
 @blocking
-fn finder(mut m: Mac, cursor: Pointer, rounds: i64, window: Rect): Result<Row> {
-    const dir = "/tmp/Pilot click check {time.now_ms()}"
-    fs.create_dir(dir)?
-    fs.create_dir("{dir}/Inside")?
-    var row = Row { what: "a folder in Finder, double-clicked" }
-    _ = process.command("open", ["-a", "Finder", dir]).output_blocking()?
-    time.sleep_blocking(1500)
-    for _ in 0..rounds {
-        const s = m.look()?
-        var folder: Node? = None
-        for n in s.nodes {
-            if (n.title.starts_with("Inside") || n.value.starts_with("Inside")) && n.frame.w > 0 {
-                folder = Some(n.copy())
+fn is_mine(pid: i64): bool {
+    if pid == signal.pid() {
+        return true
+    }
+    const o = process.command("ps", ["-o", "ppid=", "-p", "{pid}"]).output_blocking().ok() ?? return false
+    return (i64.parse(o.text().trim()) ?? 0) == signal.pid()
+}
+
+/// Whether what a click at (x, y) reaches is app `pid`'s. The cursor is drawn over everything, but
+/// clicks go through it: where only it is seen there, the window right under it counts.
+@blocking
+fn on_top(pid: i64, x: f64, y: f64): bool {
+    const e = accessibility.element_at(x, y).ok() ?? return false
+    const over = e.pid() ?? return false
+    if over == pid || !is_mine(over) {
+        return over == pid
+    }
+    for w in screen.windows() {
+        const f = w.frame.copy()
+        if x >= f.x && x < f.x + f.width && y >= f.y && y < f.y + f.height && !is_mine(w.pid) {
+            return w.pid == pid
+        }
+    }
+    return false
+}
+
+/// The Finder windows on the check's own folders, whose names hold `stamp`.
+@blocking
+fn own_windows(app: accessibility.Element, stamp: str): List<accessibility.Element> {
+    var its: List<accessibility.Element> = []
+    for w in app.elements("AXWindows") ?? [] {
+        if (w.title() ?? "").contains(stamp) {
+            its.push(w.copy())
+        }
+    }
+    return its
+}
+
+/// Closes them, each with its own close button; says how many are left. One with the user's tabs in
+/// it, as Finder may be set to open folders, stays.
+@blocking
+fn close_own(app: accessibility.Element, stamp: str): i64 {
+    for w in own_windows(app, stamp) {
+        var tabs = 0
+        for c in w.children() ?? [] {
+            if (c.role() ?? "") == "AXTabGroup" {
+                tabs = (c.children() ?? []).len
             }
         }
-        if folder == None {
-            print("  Finder shows no folder to double-click ({s.window})")
-            break
+        if tabs <= 1 {
+            if const button = w.element("AXCloseButton").ok() {
+                _ = button.press()
+            }
+        }
+    }
+    time.sleep_blocking(400)
+    return own_windows(app, stamp).len
+}
+
+@blocking
+fn clear_away(dir: str) {
+    _ = file.remove_all(dir)
+}
+
+/// A folder in a folder, double-clicked in Finder: an app of macOS's own, where a row is no button.
+@blocking
+fn finder(mut m: Mac, cursor: Pointer, rounds: i64): Result<Row> {
+    const stamp = "{time.now_ms()}"
+    const inside = "Inside {stamp}"
+    const dir = "/tmp/Pilot click check {stamp}"
+    fs.create_dir(dir)?
+    fs.create_dir("{dir}/{inside}")?
+    defer clear_away(dir)
+    const pid = i64.parse(process.command("pgrep", ["-x", "Finder"]).output_blocking()?.text().trim()) ?? return error("it isn't running")
+    const app = accessibility.application(pid)
+    var row = Row { what: "a folder in Finder, double-clicked" }
+    for i in 0..rounds {
+        _ = process.command("open", ["-a", "Finder", dir]).output_blocking()?
+        time.sleep_blocking(1500)
+        var folder: Node? = None
+        if const w = app.element("AXFocusedWindow").ok() {
+            if (w.title() ?? "").contains("Pilot click check {stamp}") {
+                if const seen = w.snapshot(max_depth: 16).ok() {
+                    for n in seen.all() {
+                        const f = n.frame ?? continue
+                        if folder == None && f.width > 0 && (n.title.starts_with(inside) || n.value.starts_with(inside)) {
+                            folder = Some(Node { role: "row", title: inside.copy(), frame: Rect { x: f.x, y: f.y, w: f.width, h: f.height } })
+                        }
+                    }
+                }
+            }
         }
         const it = folder ?? Node { role: "row" }
-        const (hx, hy) = (it.frame.center_x(), it.frame.y + it.frame.h + 160)
+        const (fx, fy) = (it.frame.center_x(), it.frame.center_y())
+        if folder == None || !on_top(pid, fx, fy) {
+            print("  Finder, {i + 1}: not clicked, its folder isn't in front")
+            if close_own(app, stamp) > 0 {
+                break
+            }
+            continue
+        }
+        const (hx, hy) = (fx, fy + 160)
         input.move_mouse(hx, hy)
         time.sleep_blocking(250)
         const began = time.now_ms()
-        cursor.does(DoubleClick("folder"), it.copy(), window)
+        cursor.does(DoubleClick("folder"), it.copy(), Rect {})
         m.act(DoubleClick("folder"), it.copy())?
         const took = time.now_ms() - began
         time.sleep_blocking(900)
-        const now = m.look()?
         const (x, y) = input.mouse_position()
         row.tries += 1
         row.most_ms = if took > row.most_ms { took } else { row.most_ms }
         row.away += if apart(x, y, hx, hy) > 3 { 1 } else { 0 }
-        if now.window == "Inside" {
-            row.landed += 1
-            // Back to the folder it is in.
-            m.act(Key("cmd+up"), None)?
-            time.sleep_blocking(700)
+        row.landed += if own_windows(app, inside).len > 0 { 1 } else { 0 }
+        if close_own(app, stamp) > 0 {
+            print("  Finder has a window of the check's still open, among your tabs: close it yourself")
+            break
         }
     }
-    m.act(Key("cmd+w"), None)?
-    _ = file.remove_all(dir)
     return row
 }
 
@@ -359,10 +442,19 @@ fn main(): Result<void> {
     // Shared by the steps, which press what the look found.
     const m = shared mut Mac {}
     var found: (Rect, Node?)? = None
+    var told = false
     while found == None && time.now_ms() < until {
         time.sleep_blocking(1000)
         if heard.lock().places.len > 0 {
-            found = find_page(m).ok()
+            match find_page(m) {
+                Ok(it) => found = Some(it)
+                Err(e) => {
+                    if !told {
+                        print("Click on the page once: {e.message}")
+                    }
+                    told = true
+                }
+            }
         }
     }
     const (at, named) = found ?? return error("the page didn't come to the front in three minutes")
@@ -373,8 +465,15 @@ fn main(): Result<void> {
         const r = places.get(what.copy()) ?? Rect {}
         return Node { role: "point", frame: Rect { x: at.x + r.x + r.w / 2, y: at.y + r.y + r.h / 2 } }
     }
+    // The page's own process, which every click is checked against.
+    const middle_of = named ?? Node { role: "button" }
+    const there = accessibility.element_at(middle_of.frame.center_x(), middle_of.frame.center_y())?
+    if ![there.title() ?? "", there.description() ?? "", there.value_text() ?? ""].contains("Named button") {
+        return error("something is over the page: take it away and run this again")
+    }
+    const pid = there.pid()?
     if hand {
-        by_hand(m, cursor, heard, spot("plain"), window, rounds)
+        by_hand(cursor, heard, spot("plain"), pid, window, rounds)?
         _ = cursor.away()
         io.flush()
         time.sleep_blocking(600)
@@ -385,7 +484,13 @@ fn main(): Result<void> {
     const rest = Rest { x: at.x + 8, y: at.y + 8 }
     const shows = cursor.copy()
     // As a step of Pilot's does it: the cursor is told, and then the step is done.
+    const bar = spot("drag").frame
     const does = (act: Act, n: Node?) => {
+        const f = if const it = n { it.frame.copy() } else { bar.copy() }
+        if !on_top(pid, f.center_x(), f.center_y()) {
+            print("  {plan.write(act)}: not done, something is over the page")
+            return
+        }
         shows.does(act, n, window)
         match m.act(act, n) {
             Ok(_) => {}
@@ -418,7 +523,6 @@ fn main(): Result<void> {
     }
     rows.push(menu)
     var drag = Row { what: "a drag on a canvas" }
-    const bar = spot("drag").frame
     for _ in 0..rounds {
         try_it(mut drag, rest, heard, "drag", () => does(Drag("{(bar.x - 134) as i64},{bar.y as i64}", "{(bar.x + 134) as i64},{bar.y as i64}"), None))
     }
@@ -462,13 +566,10 @@ fn main(): Result<void> {
     rows.push(busy)
 
     // Not used by Pilot: would a click sent to the browser alone do?
-    var pid = 0
     var id = 0
-    for w in screen.windows() {
-        if w.layer == 0 && w.pid != signal.pid() {
-            pid = w.pid
+    for w in screen.windows(pid: pid) {
+        if id == 0 && w.layer == 0 {
             id = w.id
-            break
         }
     }
     for (what, name) in [("plain", "posted: a tile with no name"), ("canvas", "posted: a circle on a canvas"), ("button", "posted: a named button")] {
@@ -480,7 +581,7 @@ fn main(): Result<void> {
         rows.push(row)
     }
     var in_finder = Mac {}
-    match finder(mut in_finder, cursor, rounds, Rect {}) {
+    match finder(mut in_finder, cursor, rounds) {
         Ok(row) => rows.push(row)
         Err(e) => print("Finder: {e.message}")
     }
