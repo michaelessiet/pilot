@@ -5,13 +5,12 @@
 //
 // Open the address it prints in a browser copy with an empty profile (or in a Safari window), and
 // leave the mouse and the keys alone until the tables are there. The terminal needs Accessibility.
-// For the second table a TextEdit window of its own covers the page. It presses no keys and moves no
+// For the second table a window of its own covers the page. It presses no keys and moves no
 // mouse, clicks only in the page it opened, and stops when macOS asks for something.
 @experimental import accessibility
 @experimental import input
 @experimental import screen
 @experimental import signal
-import file
 import fs
 import http
 import io
@@ -19,10 +18,18 @@ import os
 import process
 import time
 import pilot.agent
+import pilot.overlay
 import pilot.screen.{Rect}
 
 extern fn ph_there(): i32
+extern fn ph_cover(x: f64, y: f64, w: f64, h: f64)
 extern fn ph_do(way: i32, kind: i32, pid: i32, window: i64, at: *f64, x0: f64, y0: f64, x1: f64, y1: f64, count: i32, front: i32, front_window: i64): i32
+
+fn cover(x: f64, y: f64, w: f64, h: f64) {
+    unsafe {
+        ph_cover(x, y, w, h)
+    }
+}
 
 fn have(): i32 {
     unsafe {
@@ -64,6 +71,8 @@ const THINGS = [
 struct Heard {
     times: Map<String, i64> = Map<String, i64>.new()
     places: Map<String, Rect> = Map<String, Rect>.new()
+    /// The mouse events that reached the page, wherever in it.
+    seen: List<String> = []
 
     fn count(self, what: str): i64 {
         return self.times.get(what.copy()) ?? 0
@@ -89,6 +98,10 @@ fn numbers(line: str): (String, Rect)? {
 fn answer(req: http.Request, page: str, heard: Mutex<Heard>): http.Response {
     if req.path() == "/did" {
         heard.lock().times.get_or_insert(req.text(), 0) += 1
+        return http.empty(204)
+    }
+    if req.path() == "/seen" {
+        heard.lock().seen.push(req.text())
         return http.empty(204)
     }
     if req.path() == "/places" {
@@ -140,18 +153,13 @@ fn window_called(title: str): Place? {
     return None
 }
 
-/// The place of the page in its window.
-@blocking
-fn page_in(p: Place): Rect? {
-    _ = accessibility.application(p.pid).enable_full_tree()
-    const all = p.element.snapshot(max_depth: 40, actions: false).ok() ?? return None
-    for n in all.all() {
-        if n.role == "AXWebArea" {
-            const f = n.frame ?? continue
-            return Some(Rect { x: f.x, y: f.y, w: f.width, h: f.height })
-        }
-    }
-    return None
+/// Where a thing of the page is on the screen, as the page says it: Accessibility's place for a page
+/// in Safari starts under the window's bars.
+fn on_screen(heard: Mutex<Heard>, name: str): Rect? {
+    const all = heard.lock().places.copy()
+    const page = all.get("origin") ?? return None
+    const r = all.get(name.copy()) ?? return None
+    return Some(Rect { x: page.x + r.x, y: page.y + r.y, w: r.w, h: r.h })
 }
 
 /// The ordinary windows, front to back.
@@ -228,11 +236,12 @@ struct Cell {
 }
 
 @blocking
-fn one(way: i64, thing: (str, str, i64, i64), page: Place, at: Rect, heard: Mutex<Heard>, tries: i64): Cell {
+fn one(way: i64, thing: (str, str, i64, i64), page: Place, heard: Mutex<Heard>, tries: i64, mut notes: List<String>): Cell {
     var cell = Cell {}
     const (name, says, kind, count) = thing
-    const r = heard.lock().places.get(name.copy()) ?? Rect {}
-    const (cx, cy) = (at.x + r.x + r.w / 2, at.y + r.y + r.h / 2)
+    const r = on_screen(heard, name) ?? return cell
+    const (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2)
+    const from = heard.lock().seen.len
     const (x0, x1) = if kind == 2 { (cx - 134, cx + 134) } else { (cx, cx) }
     for i in 0..tries {
         // Two misses say enough.
@@ -283,11 +292,22 @@ fn one(way: i64, thing: (str, str, i64, i64), page: Place, at: Rect, heard: Mute
         cell.order += if order() != windows { 1 } else { 0 }
         cell.keys += if focused() != keys { 1 } else { 0 }
     }
+    if cell.landed == 0 && !cell.not_there {
+        const seen = heard.lock().seen.copy()
+        var some: List<String> = []
+        for i in from..seen.len {
+            if some.len < 6 {
+                some.push(seen[i].copy())
+            }
+        }
+        notes.push("{WAYS[way]}, {says}: the page saw {if some.len > 0 { some.join("; ") } else { "nothing" }}")
+    }
     return cell
 }
 
 @blocking
-fn table(page: Place, at: Rect, heard: Mutex<Heard>, tries: i64): Result<void> {
+fn table(page: Place, heard: Mutex<Heard>, tries: i64): Result<void> {
+    var notes: List<String> = []
     print("")
     print("| Way | Button | Tile | Tile macOS knows | Canvas | Double click | Right click | Right, tile macOS knows | Drag | Scroll | ms |")
     print("|---|---|---|---|---|---|---|---|---|---|---|")
@@ -298,7 +318,7 @@ fn table(page: Place, at: Rect, heard: Mutex<Heard>, tries: i64): Result<void> {
             if asked_by_macos() {
                 return error("macOS asks for something: answer it, then run this again")
             }
-            const c = one(way, thing, page, at, heard, tries)
+            const c = one(way, thing, page, heard, tries, mut notes)
             line.push(" {c.text()} |")
             if thing.2 != 2 {
                 took.extend(c.took.copy())
@@ -309,12 +329,21 @@ fn table(page: Place, at: Rect, heard: Mutex<Heard>, tries: i64): Result<void> {
         print(line)
         io.flush()
     }
+    print("")
+    for n in notes {
+        print("- {n}")
+    }
+    io.flush()
     return
 }
 
 @blocking
 fn main(): Result<void> {
     const args = os.args()
+    if args.len == 6 && args[1] == "--cover" {
+        cover(f64.parse(args[2])?, f64.parse(args[3])?, f64.parse(args[4])?, f64.parse(args[5])?)
+        return
+    }
     var tries = 5
     for a in args {
         tries = i64.parse(a) ?? tries
@@ -334,55 +363,40 @@ fn main(): Result<void> {
     print("Open http://127.0.0.1:{PORT}/ in a browser copy with an empty profile.")
     const until = time.now_ms() + 180000
     var found: Place? = None
-    var at: Rect? = None
-    while at == None && time.now_ms() < until {
+    while found == None && time.now_ms() < until {
         time.sleep_blocking(1000)
-        if heard.lock().places.len == 0 {
-            continue
-        }
-        if const w = window_called(PAGE) {
-            at = page_in(w)
-            found = Some(w)
+        if heard.lock().places.len > 0 {
+            found = window_called(PAGE)
         }
     }
-    const page = found ?? return error("the page didn't open in three minutes")
-    const where_at = at ?? return error("the page's window doesn't say where the page is")
+    const first = found ?? return error("the page didn't open in three minutes")
     print("Found it. Leave the mouse and the keys alone now.")
-    bring(page)
+    bring(first)
+    // Its window's place, which a window manager may have changed by now.
+    const page = window_called(PAGE) ?? return error("the page's window is gone")
+    const button = on_screen(heard, "button") ?? return error("the page doesn't say where it is")
+    const there_now = accessibility.application(page.pid).element_at(button.x + button.w / 2, button.y + button.h / 2).ok()
+    print("The window is at {page.at.x as i64},{page.at.y as i64} {page.at.w as i64}x{page.at.h as i64}, the button at {button.x as i64},{button.y as i64}, where macOS has: {if const e = there_now { "{e.role() ?? ""} {e.title() ?? ""}{e.description() ?? ""}" } else { "nothing" }}")
     print("")
     print("The browser in front:")
-    table(page, where_at, heard, tries)?
+    table(page, heard, tries)?
 
-    // Behind a window of another program, on a file of this check's own.
-    const stamp = "Pilot cover {time.now_ms()}"
-    const path = "/tmp/{stamp}.txt"
-    fs.write_text(path, "This window is the check's own. It closes it again.\n")?
-    const had = process.command("pgrep", ["-x", "TextEdit"]).output_blocking()?.text().trim().len > 0
-    _ = process.command("open", ["-a", "TextEdit", path]).output_blocking()?
+    // Behind a window of another program: this one, started again to show nothing else.
+    const cover = process.command(overlay.own_path(), ["--cover", "{page.at.x}", "{page.at.y}", "{page.at.w}", "{page.at.h}"]).spawn()?
     time.sleep_blocking(1500)
-    match window_called(stamp) {
-        Some(cover) => {
-            _ = cover.element.move_to(page.at.x, page.at.y)
-            _ = cover.element.resize(page.at.w, page.at.h)
-            bring(cover)
-            print("")
-            print("The browser behind a TextEdit window:")
-            const done = table(page, where_at, heard, tries)
-            if const button = cover.element.element("AXCloseButton").ok() {
-                _ = button.press()
-            }
-            time.sleep_blocking(400)
-            if !had {
-                // Started for this, and with nothing open in it.
-                if (accessibility.application(cover.pid).elements("AXWindows") ?? []).len == 0 {
-                    _ = process.command("kill", ["{cover.pid}"]).output_blocking()
-                }
-            }
-            done?
-        }
-        None => print("TextEdit didn't open a window, so nothing was tried behind one")
+    const top = order().first() ?? (0, 0)
+    const now = window_called(PAGE) ?? return error("the page's window is gone")
+    if top.0 == page.pid || now.at != page.at {
+        print("")
+        print("The window over the page didn't come up, or moved it, so nothing was tried behind one.")
+    } else {
+        print("")
+        print("The browser behind another window:")
+        const done = table(page, heard, tries)
+        _ = cover.kill()
+        done?
     }
-    _ = file.remove_all(path)
+    _ = cover.kill()
     print("")
     print("Two misses end a try. ms is what a click took, drags left out.")
     io.flush()

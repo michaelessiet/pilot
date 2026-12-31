@@ -9,6 +9,7 @@
 #import <AppKit/AppKit.h>
 #include <dlfcn.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -183,4 +184,33 @@ int32_t ph_do(int32_t way, int32_t kind, int32_t pid, int64_t window, const doub
         }
     }
     return came;
+}
+
+/* A plain window over (x, y, w, h), with the keys, until the program that started this one ends it or
+   is gone: what the browser is behind in the second table. Without a title bar, so that a window
+   manager leaves it and the browser where they are. */
+@interface PilotCover : NSWindow
+@end
+@implementation PilotCover
+- (BOOL)canBecomeKeyWindow {
+    return YES;
+}
+@end
+
+void ph_cover(double x, double y, double w, double h) {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        double top = NSScreen.screens[0].frame.size.height;
+        PilotCover *window = [[PilotCover alloc] initWithContentRect:NSMakeRect(x, top - y - h, w, h) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        window.title = @"Pilot cover";
+        window.backgroundColor = [NSColor colorWithSRGBRed:0.96 green:0.95 blue:0.94 alpha:1];
+        [window makeKeyAndOrderFront:nil];
+        [app activateIgnoringOtherApps:YES];
+        [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            if (getppid() == 1) exit(0);
+        }];
+        [app run];
+    }
 }
