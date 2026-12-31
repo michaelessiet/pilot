@@ -27,7 +27,101 @@ import pilot.plan
 import pilot.plan.{Act}
 import pilot.screen.{Node, Rect, Screen, said, steady}
 import pilot.inview
+import pilot.unnamed
+import pilot.unnamed.{Part}
 import pilot.inview.{Placed}
+
+/// The parts of a window's web page that have no name and may be of use, with their place in the
+/// tree counted as `Mac.add` goes through it.
+fn gather(n: accessibility.Node, win: Rect, in_page: bool, in_control: bool, mut count: i64, mut parts: List<Part>, mut els: List<accessibility.Node>) {
+    const at = count
+    count += 1
+    const presses = PRESSED.contains(n.role.copy())
+    if in_page && !in_control {
+        if const f = n.frame {
+            const kind = if presses { "control" } else if n.role == "AXImage" { "image" } else if is_quiet(n) { "group" } else { "" }
+            const place = Rect { x: f.x, y: f.y, w: f.width, h: f.height }
+            if kind.len > 0 && n.title.trim().len == 0 && n.description.trim().len == 0 && n.value.trim().len == 0 && unnamed.of_use(place, win) {
+                var text: List<String> = []
+                words_in(n, mut text)
+                parts.push(Part { at: at, kind: kind.copy(), text: text, frame: place })
+                els.push(first_of(n, 2))
+            }
+        }
+    }
+    for c in n.children {
+        gather(c, win, in_page || n.role == "AXWebArea", in_control || presses, mut count, mut parts, mut els)
+    }
+}
+
+/// An element with only the first of what is in it, `down` levels: what is asked about one
+/// (`about_unnamed`), without copying all of a page for each group round it.
+fn first_of(n: accessibility.Node, down: i64): accessibility.Node {
+    return accessibility.Node { element: n.element.copy(), role: n.role.copy(), children: if down > 0 && n.children.len > 0 { [first_of(n.children[0], down - 1)] } else { [] } }
+}
+
+/// The first few texts in an element.
+fn words_in(n: accessibility.Node, mut out: List<String>) {
+    for c in n.children {
+        if out.len >= 3 {
+            return
+        }
+        const t = if c.title.trim().len > 0 { c.title.trim() } else if c.description.trim().len > 0 { c.description.trim() } else { c.value.trim() }
+        if t.len > 0 && t.len <= 80 {
+            out.push(t.copy())
+        } else {
+            words_in(c, mut out)
+        }
+    }
+}
+
+/// What the page says of a part without a name, as `unnamed.as_what` reads it: whether it can be
+/// pressed, and what the page's own code calls it. "" for one that is of no use.
+@blocking
+fn about_unnamed(p: Part, n: accessibility.Node): String {
+    if p.kind != "control" {
+        const can = (n.element.action_names() ?? []).contains("AXPress")
+        if !can {
+            return if p.kind == "image" && unnamed.is_large(p.frame) { "image".copy() } else { String.new() }
+        }
+        if p.text.len > 0 {
+            return "press {p.text[0]}"
+        }
+    } else if p.text.len > 0 {
+        return "press {p.text[0]}"
+    }
+    // A hint first, which is written for people; then what its code calls it, or the drawing in it.
+    const help = n.element.text("AXHelp") ?? ""
+    if help.trim().len > 0 {
+        return "press {screen_words(help)}"
+    }
+    var names: List<String> = []
+    var one = n.copy()
+    for _ in 0..3 {
+        names.push((one.element.text("AXDOMIdentifier") ?? "").copy())
+        match one.element.attribute("AXDOMClassList") {
+            Ok(List(all)) => {
+                for v in all {
+                    match v {
+                        Text(t) => names.push(t.copy())
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if one.children.len == 0 {
+            break
+        }
+        one = one.children[0].copy()
+    }
+    const what = unnamed.icon(names)
+    return if what.len > 0 { "press {what} icon" } else { "press ".copy() }
+}
+
+fn screen_words(t: str): String {
+    return t.trim().replace("\n", " ").copy()
+}
 
 /// Containers that say nothing themselves: left out of the outline, with what they hold
 /// lifted a level.
@@ -42,8 +136,12 @@ pub struct Mac implements Desktop {
     /// How deep and how many elements a look reads. Web pages and Electron apps (Slack,
     /// Discord, VS Code) nest their elements deeply: a row of Slack's sidebar is some thirty
     /// levels down, most of them groups that the outline leaves out.
-    pub max_depth: i64 = 40
+    pub max_depth: i64 = 60
     pub max_nodes: i64 = 3000
+    /// How long a look may spend asking a page which of its groups and pictures can be pressed, and
+    /// what its icons are for (`ask_unnamed`), in milliseconds: some tenths of a millisecond each,
+    /// and what was asked is remembered.
+    pub ask_unnamed_ms: i64 = 40
     /// How long to wait for an app's answer before giving up on it, in milliseconds: for the
     /// first questions (which app, which window), and then for reading the window.
     pub ask_ms: i64 = 700
@@ -63,6 +161,14 @@ pub struct Mac implements Desktop {
     stand_in_name: String = ""
     /// The elements of the latest look, by path, to act on.
     elements: Map<String, accessibility.Element> = Map<String, accessibility.Element>.new()
+    /// What was found out of the page's parts that have no name (`ask_unnamed`): of those read now,
+    /// by their place in the tree, and of all asked lately, by how they look (`Part.looks`). How
+    /// many parts `add` has gone past, and where in the outline each quiet group begins and ends.
+    answers: Map<i64, String> = Map<i64, String>.new()
+    known: Map<String, String> = Map<String, String>.new()
+    known_app: i64 = 0
+    passed: i64 = 0
+    spans: List<(i64, i64)> = []
     /// The windows of the app read, as the outline numbers them (`w1`, `w2`...): in an order
     /// kept from look to look (`front.window_order`), by their titles in `window_titles`, for
     /// the app `read_pid`.
@@ -313,7 +419,11 @@ pub struct Mac implements Desktop {
             s.nodes.clear()
             self.elements.clear()
             var taken = Map<String, i64>.new()
+            self.passed = 0
+            self.spans.clear()
+            s.cut = self.ask_unnamed(root)
             self.add(root, "", 0, mut s, mut taken, true)
+            unnamed.place(mut s, self.spans)
             tries -= 1
             // A window of an app's own controls is whole at once, however few (TextEdit's
             // document, a short Finder folder): only a tree of empty groups, or a web page with
@@ -328,13 +438,17 @@ pub struct Mac implements Desktop {
 
     /// Adds an element and those inside it to the screen, with paths from the window down.
     fn add(mut self, n: accessibility.Node, parent: str, depth: i64, mut s: Screen, mut taken: Map<String, i64>, is_root: bool) {
-        const quiet = !is_root && is_quiet(n)
+        const told = self.answers.get(self.passed)?.copy()
+        self.passed += 1
+        const quiet = !is_root && is_quiet(n) && told == None
+        const from = s.nodes.len
+        var within = String.new()
         var path = String.new()
         var d = depth
         if quiet {
             path = parent.copy()
         } else {
-            const role = short_role(n)
+            const (role, given) = if const t = told { unnamed.as_what(short_role(n), t) } else { (short_role(n), String.new()) }
             var name = if n.identifier.len > 0 { steady(n.identifier) } else if n.title.len > 0 { n.title.copy() } else if n.description.len > 0 { n.description.copy() } else { String.new() }
             if name.len > 40 {
                 name = name[0..byte_floor(name, 40)].copy()
@@ -348,12 +462,12 @@ pub struct Mac implements Desktop {
             }
             var node = Node { role: role.copy(), path: path.copy(), depth: depth, enabled: n.is_enabled, focused: n.is_focused }
             const (called, holds) = said(role, n.title, n.description, n.value)
-            node.title = called
+            node.title = if called.trim().len > 0 { called } else { given.copy() }
             node.value = holds
             if const f = n.frame {
                 node.frame = Rect { x: f.x, y: f.y, w: f.width, h: f.height }
             }
-            node.pressable = PRESSED.contains(n.role.copy())
+            node.pressable = PRESSED.contains(n.role.copy()) || role == "tile" || (told != None && role == "button")
             node.url = n.url.copy()
             node.busy = n.is_busy
             // Text with nothing in it, and images with no name, tell the model nothing.
@@ -363,10 +477,64 @@ pub struct Mac implements Desktop {
                 s.nodes.push(node)
             }
             d = depth + 1
+            // What is in a tile keeps the path it has where the tile isn't known to be one.
+            within = if told != None && is_quiet(n) { parent.copy() } else { path.copy() }
         }
+        const under = if quiet { path.copy() } else { within }
         for c in n.children {
-            self.add(c, path, d, mut s, mut taken, false)
+            self.add(c, under, d, mut s, mut taken, false)
         }
+        if quiet && s.nodes.len > from + 1 {
+            self.spans.push((from, s.nodes.len))
+        }
+    }
+
+    /// Asks a web page about the parts of it in view that have no name: a dashboard's tiles are
+    /// groups that a click opens, and its icons are buttons that don't say what they do. A group is
+    /// left out of the outline and a button without a name says nothing, so the model saw neither,
+    /// and guessed at a picture. Only so long (`ask_unnamed_ms`), what is likeliest to matter first
+    /// (`unnamed.order`), and each only once while it looks the same. Whether the window has more
+    /// in it than was read.
+    @blocking
+    fn ask_unnamed(mut self, root: accessibility.Node): bool {
+        self.answers.clear()
+        if self.known_app != self.read_pid || self.known.len > 3000 {
+            self.known.clear()
+            self.known_app = self.read_pid
+        }
+        var parts: List<Part> = []
+        var els: List<accessibility.Node> = []
+        var count = 0
+        const f = root.frame ?? return false
+        const win = Rect { x: f.x, y: f.y, w: f.width, h: f.height }
+        gather(root, win, false, false, mut count, mut parts, mut els)
+        const until = time.now_ms() + self.ask_unnamed_ms
+        var tiles = 0
+        for i in unnamed.order(parts, win) {
+            const tile = parts[i].kind != "control" && parts[i].text.len > 0
+            if tile && tiles >= unnamed.MOST_TILES {
+                continue
+            }
+            const looks = parts[i].looks()
+            if const k = self.known.get(looks) {
+                if k.len > 0 {
+                    tiles += if tile { 1 } else { 0 }
+                    self.answers[parts[i].at] = k.copy()
+                }
+                continue
+            }
+            if time.now_ms() >= until {
+                // What is known costs nothing: the rest is gone through for that.
+                continue
+            }
+            const said = about_unnamed(parts[i], els[i])
+            self.known[looks] = said.copy()
+            if said.len > 0 {
+                tiles += if tile { 1 } else { 0 }
+                self.answers[parts[i].at] = said
+            }
+        }
+        return count >= self.max_nodes
     }
 
     /// Where Pilot's keys go: with the floating chat up, to the app read alone, so that the

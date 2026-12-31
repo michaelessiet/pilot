@@ -19,6 +19,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #include <libproc.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -361,9 +362,15 @@ void ps_stream_mark(void) {
 
 /* The part (x, y, width, height, in points) of the latest picture, at most `most` pixels wide,
    into `out` as RGBA (`cap` bytes); its size into `size` (also when it doesn't fit, so that
-   asking with `cap` 0 tells how much room it needs). The bytes written, or 0 when there is no
-   picture, the part is off the screen, or it doesn't fit. */
-int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, uint8_t *out, int64_t cap, int32_t *size) {
+   asking with `cap` 0 tells how much room it needs), and the part that it really shows into
+   `box`, in points: a window may go on past the display's edge, and a point in the picture is
+   taken to be a place in that part. The bytes written, or 0 when there is no picture, the part is
+   off the screen, or it doesn't fit.
+
+   It is made as wide as asked, each pixel the mean of all it covers, by parts of pixels too. By
+   whole numbers alone, a window 1,280 pixels wide came out 640 for the 768 asked for, and one 800
+   wide 400: small icons were a few pixels, and one pixel off was three points off. */
+int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, uint8_t *out, int64_t cap, int32_t *size, double *box) {
     pthread_mutex_lock(&lock);
     int64_t written = 0;
     if (latest && fw > 0 && dw > 0) {
@@ -375,28 +382,42 @@ int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, 
         if (y1 > fh) y1 = fh;
         int pw = x1 - x0, ph = y1 - y0;
         if (pw > 0 && ph > 0) {
-            /* Every `f` pixels by `f` become one, their mean. */
-            int f = most > 0 ? (pw + most - 1) / most : 1;
-            if (f < 1) f = 1;
-            int ow = pw / f, oh = ph / f;
+            int ow = most > 0 && pw > most ? most : pw;
+            double f = (double)pw / ow;
+            int oh = (int)(ph / f + 0.5);
+            if (oh < 1) oh = 1;
+            double g = (double)ph / oh;
             size[0] = ow;
             size[1] = oh;
-            if (ow > 0 && oh > 0 && (int64_t)ow * oh * 4 <= cap) {
+            box[0] = x0 / kx;
+            box[1] = y0 / ky;
+            box[2] = pw / kx;
+            box[3] = ph / ky;
+            if ((int64_t)ow * oh * 4 <= cap) {
                 for (int oy = 0; oy < oh; oy++) {
+                    double top = oy * g, end = top + g;
+                    int sy0 = (int)top, sy1 = (int)ceil(end);
+                    if (sy1 > ph) sy1 = ph;
                     for (int ox = 0; ox < ow; ox++) {
-                        int r = 0, g = 0, b = 0;
-                        for (int dy = 0; dy < f; dy++) {
-                            const uint8_t *p = latest + ((size_t)(y0 + oy * f + dy) * fw + x0 + ox * f) * 4;
-                            for (int dx = 0; dx < f; dx++, p += 4) {
-                                b += p[0];
-                                g += p[1];
-                                r += p[2];
+                        double left = ox * f, right = left + f, r = 0, gr = 0, b = 0, all = 0;
+                        int sx0 = (int)left, sx1 = (int)ceil(right);
+                        if (sx1 > pw) sx1 = pw;
+                        for (int sy = sy0; sy < sy1; sy++) {
+                            double down = fmin(sy + 1, end) - fmax(sy, top);
+                            const uint8_t *p = latest + ((size_t)(y0 + sy) * fw + x0 + sx0) * 4;
+                            for (int sx = sx0; sx < sx1; sx++, p += 4) {
+                                double part = down * (fmin(sx + 1, right) - fmax(sx, left));
+                                b += p[0] * part;
+                                gr += p[1] * part;
+                                r += p[2] * part;
+                                all += part;
                             }
                         }
                         uint8_t *o = out + ((size_t)oy * ow + ox) * 4;
-                        o[0] = (uint8_t)(r / (f * f));
-                        o[1] = (uint8_t)(g / (f * f));
-                        o[2] = (uint8_t)(b / (f * f));
+                        if (all <= 0) all = 1;
+                        o[0] = (uint8_t)(r / all + 0.5);
+                        o[1] = (uint8_t)(gr / all + 0.5);
+                        o[2] = (uint8_t)(b / all + 0.5);
                         o[3] = 255;
                     }
                 }
@@ -406,6 +427,125 @@ int64_t ps_stream_picture(double x, double y, double w, double h, int32_t most, 
     }
     pthread_mutex_unlock(&lock);
     return written;
+}
+
+/* One part of the screen as sharp as the display draws it, for finding what is in it and for a
+   close look; taken when it is asked for, given out once (`ps_sharp_copy`), and not kept. */
+static uint8_t *sharp;
+static int sharp_w, sharp_h;
+
+/* How many pixels the main display has for a point. */
+static double pixels_a_point(void) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+    double k = 2;
+    if (mode) {
+        if (CGDisplayModeGetWidth(mode) > 0) k = (double)CGDisplayModeGetPixelWidth(mode) / CGDisplayModeGetWidth(mode);
+        CGDisplayModeRelease(mode);
+    }
+    return k < 1 ? 1 : k > 3 ? 3 : k;
+}
+
+/* Takes it: the part (x, y, w, h) in points, Pilot's own windows left out, waiting at most `wait`
+   ms. Its size in pixels into `size` and the part it shows into `box`, in points: 1, or 0 when it
+   didn't come. It uses the filter the last picture was taken with, so there has to have been one
+   (`ps_stream_take`). */
+int32_t ps_sharp_take(double x, double y, double w, double h, int64_t wait, int32_t *size, double *box) {
+    if (!on || !work) return 0;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block uint8_t *got = NULL;
+    __block int gw = 0, gh = 0;
+    __block double gx = 0, gy = 0, gpw = 0, gph = 0;
+    /* Whether whoever asked has given up: what comes after that is let go. */
+    __block int left = 0;
+    dispatch_async(work, ^{
+        if (!filter) {
+            dispatch_semaphore_signal(done);
+            return;
+        }
+        CGRect part = CGRectIntersection(CGRectMake(x, y, w, h), CGRectMake(0, 0, filter_bounds.size.width, filter_bounds.size.height));
+        if (CGRectIsNull(part) || part.size.width < 1 || part.size.height < 1) {
+            dispatch_semaphore_signal(done);
+            return;
+        }
+        part = CGRectIntegral(part);
+        double k = pixels_a_point();
+        SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+        config.sourceRect = part;
+        config.width = (size_t)(part.size.width * k);
+        config.height = (size_t)(part.size.height * k);
+        config.showsCursor = NO;
+        config.pixelFormat = kCVPixelFormatType_32BGRA;
+        [SCScreenshotManager captureSampleBufferWithFilter:filter configuration:config completionHandler:^(CMSampleBufferRef buffer, NSError *error) {
+            CVPixelBufferRef px = !error && buffer ? CMSampleBufferGetImageBuffer(buffer) : NULL;
+            uint8_t *rgba = NULL;
+            int pw = 0, ph = 0;
+            if (px) {
+                CVPixelBufferLockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
+                const uint8_t *base = CVPixelBufferGetBaseAddress(px);
+                size_t row = CVPixelBufferGetBytesPerRow(px);
+                pw = (int)CVPixelBufferGetWidth(px);
+                ph = (int)CVPixelBufferGetHeight(px);
+                if (base && pw > 0 && ph > 0) rgba = malloc((size_t)pw * ph * 4);
+                for (int j = 0; rgba && j < ph; j++) {
+                    const uint8_t *p = base + (size_t)j * row;
+                    uint8_t *o = rgba + (size_t)j * pw * 4;
+                    for (int i = 0; i < pw; i++, p += 4, o += 4) {
+                        o[0] = p[2];
+                        o[1] = p[1];
+                        o[2] = p[0];
+                        o[3] = 255;
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
+            }
+            pthread_mutex_lock(&lock);
+            if (left) {
+                free(rgba);
+            } else {
+                got = rgba;
+                gw = pw;
+                gh = ph;
+                gx = part.origin.x;
+                gy = part.origin.y;
+                gpw = part.size.width;
+                gph = part.size.height;
+            }
+            pthread_mutex_unlock(&lock);
+            dispatch_semaphore_signal(done);
+        }];
+        [config release];
+    });
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, wait * NSEC_PER_MSEC));
+    pthread_mutex_lock(&lock);
+    left = 1;
+    free(sharp);
+    sharp = got;
+    got = NULL;
+    sharp_w = sharp ? gw : 0;
+    sharp_h = sharp ? gh : 0;
+    size[0] = sharp_w;
+    size[1] = sharp_h;
+    box[0] = gx;
+    box[1] = gy;
+    box[2] = gpw;
+    box[3] = gph;
+    int32_t ok = sharp != NULL;
+    pthread_mutex_unlock(&lock);
+    dispatch_release(done);
+    return ok;
+}
+
+/* The bytes of the part taken last, into `out`, and lets it go: how many, or 0. */
+int64_t ps_sharp_copy(uint8_t *out, int64_t cap) {
+    pthread_mutex_lock(&lock);
+    int64_t n = (int64_t)sharp_w * sharp_h * 4;
+    if (!sharp || n > cap) n = 0;
+    if (n > 0) memcpy(out, sharp, (size_t)n);
+    free(sharp);
+    sharp = NULL;
+    sharp_w = sharp_h = 0;
+    pthread_mutex_unlock(&lock);
+    return n;
 }
 
 /* The latest picture's size in pixels and how many were taken, into `out`; how long one takes

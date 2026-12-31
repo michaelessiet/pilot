@@ -15,6 +15,7 @@
 import date
 import json
 import time
+@experimental import image
 import pilot.auto
 import pilot.apps
 import pilot.appskills
@@ -29,8 +30,11 @@ import pilot.plan
 import pilot.plan.{Act, Read, Reader}
 import pilot.screen
 import pilot.sketch
+import pilot.spots
+import pilot.spots.{Spot, Word}
 import pilot.steer
 import pilot.steer.{Update}
+import pilot.unnamed
 import pilot.stream
 import pilot.web
 import pilot.screen.{Node, Screen}
@@ -168,6 +172,23 @@ pub interface Canvas {
     fn guiding(mut self, on: bool)
     /// What the user's hand did last.
     fn hand(mut self): Hand
+}
+
+/// How Pilot sees a window sharply (`eyes.Live`: the Mac's own pictures and text recognition), to
+/// tell the model exactly where things are in it. An agent without them has only the small pictures.
+pub interface Eyes {
+    /// A part of the screen as it is now, as sharp as it is drawn; none when it can't be had.
+    @blocking
+    fn see(mut self, area: stream.Area): stream.Seen?
+    /// The words in a picture, with their places in its pixels.
+    @blocking
+    fn read(mut self, img: image.Image): List<Word>
+    /// Keeps the screen as it is, for `changed` to count from.
+    @blocking
+    fn mark(mut self)
+    /// Whether anything on the screen has changed since `mark`, waiting for it a moment.
+    @blocking
+    fn changed(mut self): bool
 }
 
 /// Which of the places that say some words is meant: the first, the first in the text itself, or the
@@ -492,15 +513,21 @@ pub const SYSTEM = """
     note e12 "text"      write a short note beside an element (note "text" for the top)
     clear                take away what was drawn
     draw                 alone: be told how to draw pictures, diagrams, marks and guides
-    click 412,300        click a point of the picture you were given, for what the outline
-                         doesn't list: x,y in the picture's own pixels, from its top left.
-                         double, right, type, scroll, show, point and note take a point too
+    click p4 "the bin"   click what is numbered in the picture you were given, and say what you
+                         take it for: its place is exact. double and right the same way;
+                         type, scroll, show, point, note and drag take a p number too
+    click 412,300 "the red dot"
+                         click a point of that picture, for what has no number in it, and say
+                         what is there: x,y from its top left, in the measure told with the
+                         picture. The same actions take a point too
     drag 100,200 300,400 press at one point of the picture, move to the other and let go (a
                          slider, a clip on a timeline, a card, a selection)
     hold w 400           hold a key down for some milliseconds, as a game reads keys (hold
                          shift+w 800, hold space)
     look                 stop here and see the screen as it is now, as a picture: you are
                          asked again at once with it. look 500 waits that long first
+    look e12             the same, close up: that part alone, large and sharp (or look p4,
+                         look 412,300): for a chart, a picture, a row of small icons
     caption "words"      show words as a caption at the foot of the screen, in place of the
                          last, without saying them
     done                 the command is finished
@@ -619,7 +646,11 @@ pub const SYSTEM = """
       "that" and "it" mean what you last said or showed.
     - When what matters is in the picture and not in the outline (a game, a canvas, a
       timeline, a map, a camera view), act on the picture: points, drag, key and hold. Use an
-      element number whenever the outline lists what you need; it is surer than a point.
+      element number whenever the outline lists what you need, then a number of the picture; a
+      point only for what has neither.
+    - An outline can miss things: a button or a tile without a name, a chart. When none of its
+      elements is what you need, don't click the nearest one: write look, and the picture
+      numbers what the outline misses.
     - To follow something that moves or to keep at something until the user says stop (play
       this game, caption what the camera shows, tell me when the download ends), write the
       few actions for what you see now and end with look rather than done; you get the new
@@ -967,6 +998,25 @@ pub struct Agent {
     pic: stream.Area = stream.Area {}
     pic_w: i64 = 0
     pic_h: i64 = 0
+    /// Whether points in it are written in thousandths of its width and height, rather than its
+    /// pixels (`in_thousandths`); and the model that was found to write them the other way.
+    thousandths: bool = false
+    other_way: String = ""
+    /// What was found in that picture (`spots`), each with its number and its place on the screen,
+    /// and the highest number given in this command; the picture itself, a pixel for a point; and
+    /// whether it is a close look at a part of the window.
+    pub eyes: List<Box<any Eyes>> = []
+    spots: List<Spot> = []
+    spot_top: i64 = 0
+    sight: image.Image? = None
+    close: bool = false
+    /// The part of the window to look at closely next: asked for (`look e12`), or a point that
+    /// could be two things.
+    closer: stream.Area? = None
+    /// The last click that went by the picture, until it was seen to change something; and whether
+    /// this command was told once of one that didn't.
+    eye_click: String = ""
+    eye_told: bool = false
     /// How many times this command has looked again (`look`), which don't count as tries; when
     /// it started; and whether it did anything since it last looked.
     pub looks: i64 = 0
@@ -1090,6 +1140,9 @@ pub struct Agent {
         self.scheduling.clear()
         self.checked = false
         self.looks = 0
+        self.closer = None
+        self.eye_click.clear()
+        self.eye_told = false
         self.tried.clear()
         self.stalls = 0
         self.misses = 0
@@ -1229,6 +1282,8 @@ pub struct Agent {
         }
         self.went_to_model = true
         const outcome = self.plan_and_act(heard)
+        // Some megabytes, of no use once the command is over.
+        self.sight = None
         match outcome {
             // One the user wrote to went by more than the command's words: said again, those
             // alone don't mean these steps.
@@ -1482,10 +1537,11 @@ pub struct Agent {
         self.speculated_picture = (String.new(), String.new())
         if picture.len > 0 {
             self.pictured = true
-        } else if stream.running() {
+        } else if stream.running() || self.eyes.len > 0 {
             // No picture with this command: a point can't be taken from an earlier one's.
             self.pic_w = 0
             self.pic_h = 0
+            self.forget_spots()
         }
         var note = self.heard_note.copy()
         self.heard_note.clear()
@@ -1944,6 +2000,16 @@ pub struct Agent {
                     check = "your answer stops at “{cut(last, 100)}”, with nothing after it. Write only what comes after that line, in one say, then done; or done alone if that was all"
                 }
             }
+            // A click by the picture, then done, and nothing on the screen moved: it may have missed,
+            // and nobody would know. Told once; a click that does nothing to be seen is over then.
+            if (finished || !again) && self.eye_click.len > 0 && !self.eye_told && !news && off.len == 0 {
+                if !self.eyes[0].changed() {
+                    self.eye_told = true
+                    check = "the click on {self.eye_click} changed nothing on the screen: it may have missed, or had nothing to show. {if check.len > 0 { "{check} " } else { "" }}Look closer there before you click again (look {self.eye_click}), or write done if it was right"
+                    finished = false
+                }
+            }
+            self.eye_click.clear()
             // The model said it remembered something but wrote no `remember`: nothing would be
             // kept ("Remember this: …" was answered "I've remembered that", and lost). Told
             // once, it writes the line.
@@ -2066,8 +2132,11 @@ pub struct Agent {
                 // the same underline nine times over and gave up.
                 if self.drew_now && off.len == 0 {
                     told.push("Your marks are drawn on the screen: they show in neither the outline nor the picture. If they are what the user asked for, write done.\n")
-                } else if !again || stepped.len > 0 {
+                } else if (!again || stepped.len > 0) && !thin(after) {
                     told.push("The screen did not change.\n")
+                } else if !again || stepped.len > 0 {
+                    // An outline that says little says little of a change either.
+                    told.push("Nothing changed in the outline, which shows little of this window.\n")
                 }
             } else {
                 told.push("Changes on the screen (+ new, ~ changed, - gone; all else is as it was, with the same numbers):\n{d.text}")
@@ -2214,14 +2283,34 @@ pub struct Agent {
         if self.place.len > 0 {
             return self.picture_of_place(s, always)
         }
-        if !self.settings.see_screen || !stream.running() {
+        if !self.settings.see_screen || (!stream.running() && self.eyes.len == 0) {
             return none
         }
         const win = window_area(s) ?? return none
+        if first {
+            self.spot_top = 0
+        }
+        const closer = self.closer.copy()
+        self.closer = None
+        if const part = closer {
+            const (shot, told) = self.look_well(s, part, close: true)
+            if shot.len > 0 {
+                return (shot, told)
+            }
+        }
         if !always && !thin(s) && !(first && about_seeing(command)) {
             return none
         }
         const start = time.now_ms()
+        // What there is to click is found in the first picture of a window that tells little of
+        // itself, and in the first that the model asks for; not in each look of a game it plays or a
+        // video it follows, several a second.
+        if (first && thin(s)) || (always && self.looks <= 1) || (!first && !self.pictured) {
+            const (shot, told) = self.look_well(s, win, close: false)
+            if shot.len > 0 {
+                return (shot, told)
+            }
+        }
         // With the command itself, the picture asked for as it began will do (`run`).
         const age = if first { 700 } else { stream.AGE_MS }
         var area = win
@@ -2240,18 +2329,94 @@ pub struct Agent {
             }
         }
         stream.mark(age: age)
-        const img = stream.picture(area, PICTURE_MOST, age: age) ?? return none
-        const url = stream.data_url(img)
-        self.pictured = true
-        // Where the picture is on the screen, for the points the model writes in it.
-        self.pic = area
-        self.pic_w = img.width
-        self.pic_h = img.height
-        words.push(" It is {img.width}x{img.height} pixels: a point in it is x,y from its top left.")
+        const shot = stream.picture(area, PICTURE_MOST, age: age) ?? return none
+        const url = stream.data_url(shot.img)
+        const img = shot.img
+        words.push(" {self.shown(shot.area, img.width, img.height)}")
         if !always {
             self.person.note("picture: {if area.w == win.w && area.h == win.h { "the window" } else { "what changed" }}, {img.width}x{img.height}, {url.len / 1024} KB, {time.now_ms() - start} ms")
         }
         return (url, words)
+    }
+
+    /// Notes where the picture given to the model is on the screen, for the points that it writes in
+    /// it, and tells it how to write them. What was found in the picture before is no longer of use.
+    fn shown(mut self, area: stream.Area, w: i64, h: i64): String {
+        self.pictured = true
+        self.pic = area
+        self.pic_w = w
+        self.pic_h = h
+        self.close = false
+        self.forget_spots()
+        const model = self.brain.who(false)
+        self.thousandths = spots.in_thousandths(model) != (self.other_way.len > 0 && self.other_way == model)
+        return if self.thousandths { "A point in it is x,y, each from 0 to 1000: 0,0 is its top left, 1000,1000 its bottom right.".copy() } else { "It is {w}x{h} pixels: a point in it is x,y from its top left." }
+    }
+
+    fn forget_spots(mut self) {
+        self.spots.clear()
+        self.sight = None
+    }
+
+    /// A picture of `area` of the window as sharp as the screen, with what there is to click in it
+    /// found and numbered, for the model to pick from: a point that it writes itself is easily some
+    /// pixels off, which on a small icon is the one beside it. Both empty when there is none.
+    @blocking
+    fn look_well(mut self, s: Screen, area: stream.Area, close: bool): (String, String) {
+        const none = (String.new(), String.new())
+        if self.eyes.len == 0 || area.w < 8 || area.h < 8 {
+            return none
+        }
+        const start = time.now_ms()
+        if stream.running() {
+            // What changes from here on is what the model hasn't seen.
+            stream.mark(age: 700)
+        }
+        const seen = self.eyes[0].see(area) ?? return none
+        const took = time.now_ms() - start
+        const k = seen.img.width as f64 / seen.area.w
+        const flat = spots.shrunk(seen.img, seen.area.w as i64)
+        const kx = flat.width as f64 / seen.area.w
+        const ky = flat.height as f64 / seen.area.h
+        // The outline has the words of a window that tells of itself, but for a part looked at
+        // closely, which may be a drawing.
+        var words: List<Word> = []
+        if close || thin(s) {
+            for w in self.eyes[0].read(seen.img) {
+                words.push(Word { text: w.text.copy(), line: w.line, frame: screen.Rect { x: w.frame.x / k * kx, y: w.frame.y / k * ky, w: w.frame.w / k * kx, h: w.frame.h / k * ky } })
+            }
+        }
+        const read = time.now_ms() - start - took
+        const wide = if close { CLOSE_MOST } else { SHARP_MOST }
+        var img = spots.shrunk(seen.img, wide)
+        const how = self.shown(seen.area, img.width, img.height)
+        self.close = close
+        const listed = in_outline(s)
+        for one in spots.find(flat, words) {
+            var p = one.copy()
+            p.frame = screen.Rect { x: seen.area.x + one.frame.x / kx, y: seen.area.y + one.frame.y / ky, w: one.frame.w / kx, h: one.frame.h / ky }
+            // What the outline lists has a number there, which is surer.
+            if listed.iter().any((n) => spots.covers(n.frame, p.frame)) {
+                continue
+            }
+            self.spot_top += 1
+            p.number = self.spot_top
+            self.spots.push(p)
+        }
+        self.sight = Some(flat)
+        const back = img.width as f64 / seen.area.w
+        spots.number_shapes(mut img, self.spots, seen.area.x, seen.area.y, back)
+        const url = stream.data_url(img)
+        var told = if close { "A close look at a part of the window is attached ({area.w as i64}x{area.h as i64} points of it)." } else { "A picture of the window is attached: what the outline can't show.".copy() }
+        if self.spots.len > 0 {
+            const list = spots.told(self.spots)
+            told.push(" Found in it{if listed.len > 0 { ", besides the outline's elements" } else { "" }}, to click by number, as in click p{self.spots[0].number}: that is exact, a point is not.\n{list}\n")
+        } else {
+            told.push(" ")
+        }
+        told.push("For what isn't numbered, a point with what is there: click x,y \"the red dot\". {how}")
+        self.person.note("picture: {if close { "a close look" } else { "the window" }}, {img.width}x{img.height}, {url.len / 1024} KB, {self.spots.len} things found in it, {time.now_ms() - start} ms (taken {took}, words {read})")
+        return (url, told)
     }
 
     /// Whether anything in the window moves: what changes in it in half a second, where that is in
@@ -2270,8 +2435,9 @@ pub struct Agent {
             return "Two pictures of the window, half a second apart, are the same: nothing in it moves.\n"
         }
         const where_to = if self.pic_w > 0 && self.pic.w > 0 {
-            const k = self.pic_w as f64 / self.pic.w
-            ", from {((part.x - self.pic.x) * k) as i64},{((part.y - self.pic.y) * k) as i64} to {((part.x + part.w - self.pic.x) * k) as i64},{((part.y + part.h - self.pic.y) * k) as i64} in the picture"
+            const k = (if self.thousandths { 1000.0 } else { self.pic_w as f64 }) / self.pic.w
+            const ky = (if self.thousandths { 1000.0 } else { self.pic_h as f64 }) / self.pic.h
+            ", from {((part.x - self.pic.x) * k) as i64},{((part.y - self.pic.y) * ky) as i64} to {((part.x + part.w - self.pic.x) * k) as i64},{((part.y + part.h - self.pic.y) * ky) as i64} in the picture"
         } else {
             String.new()
         }
@@ -2288,11 +2454,8 @@ pub struct Agent {
         }
         const shot = self.place[0].shot() ?? return none
         // A point in it is a place on the page, in the page's own points.
-        self.pic = stream.Area { x: 0, y: 0, w: shot.width as f64, h: shot.height as f64 }
-        self.pic_w = shot.width
-        self.pic_h = shot.height
-        self.pictured = true
-        return (shot.url.copy(), "A picture of the page is attached: what the outline can't show. It is {shot.width}x{shot.height} pixels: a point in it is x,y from its top left.")
+        const how = self.shown(stream.Area { x: 0, y: 0, w: shot.width as f64, h: shot.height as f64 }, shot.width, shot.height)
+        return (shot.url.copy(), "A picture of the page is attached: what the outline can't show. {how}")
     }
 
     /// Keeps the page an agent in Pilot's own browser is on as a source of its answer.
@@ -2840,26 +3003,168 @@ pub struct Agent {
     /// on: where it is, and, for the words shown and for what needs a yes, the name and role
     /// of what the outline has there (a point on a Send button is a press of Send).
     @blocking
-    fn at_point(mut self, target: str): Result<Node?, String> {
+    fn at_point(mut self, target: str, exactly: bool = false): Result<Node?, String> {
         const (px, py) = plan.point(target) ?? return Err("{target} is not a point")
         if self.pic_w <= 0 || self.pic_h <= 0 {
             return Err("you have no picture to take the point {target} from: write look to get one, or use an element number")
         }
-        if px > self.pic_w || py > self.pic_h {
-            return Err("{target} is outside the picture, which is {self.pic_w}x{self.pic_h} pixels")
+        const name = plan.name_in(target)
+        const w = self.pic_w
+        const h = self.pic_h
+        var by = self.thousandths
+        const fits = if by { px <= 1000 && py <= 1000 } else { px <= w && py <= h }
+        if !fits {
+            // Written the other way than it was asked to: every point of this model is.
+            const fits_other = if by { px <= w && py <= h } else { px <= 1000 && py <= 1000 }
+            if !fits_other {
+                return Err("{px},{py} is outside the picture, {if by { "whose points go from 0 to 1000 across and down" } else { "which is {w}x{h} pixels" }}")
+            }
+            by = !by
+            self.writes_other_way()
         }
-        const (x, y) = on_screen(self.pic, self.pic_w, self.pic_h, px, py)
         // Where the outline says something, it is read as it is now, so that the yes rule sees
         // what is really under the point; a window that is all picture isn't read again.
         if self.stale && !thin(self.seen) && !self.settings.dry {
             _ = self.look()
         }
-        var hit = Node { role: "point".copy() }
-        if const under = self.seen.at(x, y) {
-            hit = under
-        }
         self.by_eye = true
-        return Some(Node { role: hit.role.copy(), title: hit.title.copy(), value: hit.value.copy(), frame: screen.Rect { x: x, y: y, w: 0, h: 0 }, url: hit.url.copy() })
+        var (x, y) = place_of(self.pic, w, h, by, px, py)
+        // What it can be on: what was found in the picture, and the outline's own.
+        var on = self.spots.copy()
+        for n in in_outline(self.seen) {
+            on.push(Spot { text: if n.title.len > 0 { n.title.copy() } else { n.value.copy() }, frame: n.frame.copy() })
+        }
+        // While a game is played or a video followed, only the point counts.
+        const reach = if exactly || (self.looks > 1 && self.spots.len == 0) { 0.0 } else { spots.reach_in(self.pic.w) }
+        var meant = spots.meant(on, x, y, name, reach)
+        if name.len > 0 {
+            // The words it names aren't there, and are where the point is in the other measure: so
+            // that is what the model writes in.
+            const (ox, oy) = place_of(self.pic, w, h, !by, px, py)
+            const named_here = match meant { This(i) => spots.is_called(on[i].text, name), _ => false }
+            if !named_here && (if by { px <= w && py <= h } else { px <= 1000 && py <= 1000 }) {
+                match spots.meant(on, ox, oy, name, reach) {
+                    This(i) => {
+                        if spots.is_called(on[i].text, name) && spots.within(on[i].frame, ox, oy, reach) {
+                            meant = This(i)
+                            x = ox
+                            y = oy
+                            self.writes_other_way()
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        var called = in_words(name)
+        // An end of a drag, or a mark, is where it was put.
+        if exactly {
+            return Some(self.there(x, y, called))
+        }
+        match meant {
+            This(i) => {
+                const f = on[i].frame.copy()
+                called = if on[i].text.len > 0 { on[i].text.copy() } else { called }
+                // Its middle, when the point is beside it, or it is small.
+                if !spots.within(f, x, y, 0) || (f.w <= 80 && f.h <= 48) {
+                    x = f.center_x()
+                    y = f.center_y()
+                }
+            }
+            Unsure(why) => {
+                if self.eyes.len > 0 && !self.close && self.place.len == 0 {
+                    self.closer = Some(self.round(x, y))
+                    return Err("{why}. Nothing was clicked: here is a closer look")
+                }
+                if name.len > 0 {
+                    return Err("{why}. Nothing was clicked: use a number, or look e1 for the whole window again")
+                }
+            }
+            Nothing => {
+                // Something small that wasn't found by itself, in a large picture: seen closely first.
+                if self.eyes.len > 0 && !self.close && self.place.len == 0 && reach > 0 {
+                    const small = if const was = self.sight { spots.is_busy(was, (x - self.pic.x) * was.width as f64 / self.pic.w, (y - self.pic.y) * was.height as f64 / self.pic.h, reach) } else { false }
+                    if small {
+                        self.closer = Some(self.round(x, y))
+                        return Err("what is at that point is small, and has no number. Nothing was clicked: here is a closer look")
+                    }
+                }
+            }
+        }
+        return Some(self.there(x, y, called))
+    }
+
+    /// The model writes points in the other measure than it is asked to, so it is asked for that one
+    /// from now on.
+    @blocking
+    fn writes_other_way(mut self) {
+        const model = self.brain.who(false)
+        self.other_way = if self.other_way == model { String.new() } else { model }
+        self.thousandths = !self.thousandths
+        self.person.note("the model writes points {if self.thousandths { "from 0 to 1000" } else { "in the picture's pixels" }}: read so from now on")
+    }
+
+    /// The part of the window round a point, to look at closely: wide enough to have what was meant
+    /// in it, as far off as models are (some hundredths of the picture), and no wider, since a point
+    /// in it will be as many hundredths of that off.
+    fn round(self, x: f64, y: f64): stream.Area {
+        const w = if self.pic.w * 0.16 > 200 { self.pic.w * 0.16 } else { 200.0 }
+        const h = if self.pic.w * 0.12 > 140 { self.pic.w * 0.12 } else { 140.0 }
+        return moved_into(stream.Area { x: x - w / 2, y: y - h / 2, w: w, h: h }, window_area(self.seen) ?? self.pic)
+    }
+
+    /// A place on the screen as an element to act on, with the name and role of what is there: what
+    /// the outline has, and what is written there (`called`, or what the model says it is), so that
+    /// a click on Delete asks first however it was found.
+    fn there(self, x: f64, y: f64, called: str): Node {
+        const under = self.seen.at(x, y)
+        if const n = under {
+            // A page or a canvas is what it is on, not what it is.
+            if (n.title.len > 0 || n.value.len > 0) && !(called.len > 0 && WIDE_ROLES.contains(n.role.copy())) {
+                const same = called.len == 0 || spots.is_called(n.title, called)
+                return Node { role: n.role.copy(), title: n.title.copy(), value: if same { n.value.copy() } else { called.copy() }, frame: screen.Rect { x: x, y: y, w: 0, h: 0 }, url: n.url.copy() }
+            }
+        }
+        // Few words are taken for a button's: "Clear" on one may delete, in a sentence it doesn't.
+        const role = if called.len > 0 && called.split(" ").to_list().len <= 5 { "button" } else if const n = under { n.role } else { "point" }
+        return Node { role: role.copy(), title: called.copy(), frame: screen.Rect { x: x, y: y, w: 0, h: 0 } }
+    }
+
+    /// The place on the screen of what is numbered in the picture (`p7`), if it is still there.
+    @blocking
+    fn at_spot(mut self, target: str): Result<Node?, String> {
+        const n = i64.parse(plan.place_in(target)[1..plan.place_in(target).len]) ?? 0
+        for one in self.spots {
+            if one.number != n {
+                continue
+            }
+            const s = one.copy()
+            // Its number may be one the model misread: what it calls it must fit the words there.
+            const name = plan.name_in(target)
+            if name.len > 0 && s.text.len > 0 && !spots.is_called(s.text, name) {
+                return Err("p{n} is “{s.text}”, not “{name}”. Nothing was clicked: use the number of what you mean")
+            }
+            const x = s.frame.center_x()
+            const y = s.frame.center_y()
+            // Pilot acted, or time went by, since the picture: another thing may be there now.
+            if self.eyes.len > 0 && !self.settings.dry {
+                const part = stream.Area { x: s.frame.x, y: s.frame.y, w: s.frame.w, h: s.frame.h }
+                if const now = self.eyes[0].see(part) {
+                    if const was = self.sight {
+                        if !spots.same_there(was, self.pic.x, self.pic.y, self.pic.w, now.img, now.area.x, now.area.y, now.area.w) {
+                            self.closer = Some(self.round(x, y))
+                            return Err("what was p{n} has changed or moved since the picture. Nothing was clicked: here is a closer look at that place as it is now")
+                        }
+                    }
+                }
+            }
+            if self.stale && !thin(self.seen) && !self.settings.dry {
+                _ = self.look()
+            }
+            self.by_eye = true
+            return Some(self.there(x, y, if s.text.len > 0 { s.text } else { in_words(name) }))
+        }
+        return Err("{plan.place_in(target)} isn't in the picture you have now: write look to get one")
     }
 
     /// Whether the person has spoken over Pilot since it last asked; what they said is kept
@@ -3215,6 +3520,9 @@ pub struct Agent {
         if plan.is_point(target) {
             return self.at_point(target)
         }
+        if plan.is_spot(target) {
+            return self.at_spot(target)
+        }
         // What had that number went before the model wrote this: not waited for.
         if plan.is_id(target) && self.planned.find(target) == None {
             return find(self.planned, self.planned, target)
@@ -3288,7 +3596,7 @@ pub struct Agent {
         var on: Node? = if plan.is_id(target) { self.planned.find(target) } else { None }
         const s = self.look().ok() ?? return None
         if target.len > 0 && !plan.is_id(target) {
-            const found = if plan.is_point(target) { self.at_point(target) } else { find(s, self.planned, target) }
+            const found = if plan.is_point(target) || plan.is_spot(target) { self.resolve(target) } else { find(s, self.planned, target) }
             on = found.ok() ?? None
         }
         self.see_tabs(s)
@@ -3617,6 +3925,14 @@ pub struct Agent {
                 self.pause(ms)
                 return Again
             }
+            LookAt(target) => {
+                if self.eyes.len > 0 && self.place.len == 0 && self.settings.see_screen {
+                    if const area = self.part_named(target) {
+                        self.closer = Some(area)
+                    }
+                }
+                return Again
+            }
             Hold(k, ms) => {
                 self.person.note("step: {words(act, None)}")
                 if const why = guard.why(Key(k.copy()), None, self.seen) {
@@ -3636,11 +3952,12 @@ pub struct Agent {
                 return Went
             }
             Drag(from, to) => {
-                const a = match self.resolve(from) {
+                // An end written as a point is just there: a slider's end, a place on a canvas.
+                const a = match if plan.is_point(from) { self.at_point(from, exactly: true) } else { self.resolve(from) } {
                     Ok(n) => n.copy() ?? return Off("drag needs a place to start")
                     Err(why) => return Off(why)
                 }
-                const b = match self.resolve(to) {
+                const b = match if plan.is_point(to) { self.at_point(to, exactly: true) } else { self.resolve(to) } {
                     Ok(n) => n.copy() ?? return Off("drag needs a place to end")
                     Err(why) => return Off(why)
                 }
@@ -3704,10 +4021,16 @@ pub struct Agent {
                 return self.wont(plan.write(act))
             }
         }
+        const by_picture = plan.is_point(target) || plan.is_spot(target)
+        const watched = by_picture && self.looks <= 1 && self.eyes.len > 0 && match act { Click(_) | DoubleClick(_) | RightClick(_) => true, _ => false }
+        if watched {
+            self.eyes[0].mark()
+        }
         match self.desktop.act(act, node) {
             Ok(_) => {}
             Err(e) => return Off("{plan.write(act)} failed: {e.message}")
         }
+        self.eye_click = if watched { plan.place_in(target).copy() } else { String.new() }
         match act {
             Type(_, text) => self.typed.push(text.trim().to_lower())
             _ => {}
@@ -3903,6 +4226,41 @@ pub struct Agent {
         }
     }
 
+    /// The part of the window that a `look` names, with some room round it, as large as a close look
+    /// is of use for; none for what isn't there, which is looked at whole.
+    @blocking
+    fn part_named(mut self, target: str): stream.Area? {
+        var f = screen.Rect {}
+        if plan.is_point(target) {
+            const (px, py) = plan.point(target) ?? return None
+            if self.pic_w <= 0 {
+                return None
+            }
+            const (x, y) = place_of(self.pic, self.pic_w, self.pic_h, self.thousandths, px, py)
+            return self.round(x, y)
+        }
+        if plan.is_spot(target) {
+            const n = i64.parse(plan.place_in(target)[1..plan.place_in(target).len]) ?? 0
+            for s in self.spots {
+                if s.number == n {
+                    f = s.frame.copy()
+                }
+            }
+        } else if const n = find(self.seen, self.planned, target).ok() ?? None {
+            if n.role != "window" {
+                f = n.frame.copy()
+            }
+        }
+        const win = window_area(self.seen) ?? return None
+        if f.is_empty() {
+            return None
+        }
+        const w = if f.w + 24 > 260 { f.w + 24 } else { 260.0 }
+        const h = if f.h + 24 > 180 { f.h + 24 } else { 180.0 }
+        const part = moved_into(stream.Area { x: f.center_x() - w / 2, y: f.center_y() - h / 2, w: w, h: h }, win)
+        return if part.empty() { None } else { Some(part) }
+    }
+
     /// Where a mark goes: the element a target names, the words where only the picture has them,
     /// or a point with what is there. A mark a little off is a mark on the wrong thing, so a
     /// point is taken to the element, or the line of text, it is in.
@@ -3911,8 +4269,16 @@ pub struct Agent {
         if target.len == 0 {
             return None
         }
+        if plan.is_spot(target) {
+            const n = i64.parse(plan.place_in(target)[1..plan.place_in(target).len]) ?? 0
+            for s in self.spots {
+                if s.number == n {
+                    return Some(Node { role: "text", title: s.text.copy(), frame: s.frame.copy() })
+                }
+            }
+        }
         if plan.is_point(target) {
-            const n = match self.at_point(target) {
+            const n = match self.at_point(target, exactly: true) {
                 Ok(n) => n.copy() ?? return None
                 Err(why) => return Err(why.copy())
             }
@@ -5012,7 +5378,7 @@ fn place_words(path: str): String? {
 /// than talk, wait or check.
 fn does_something(act: Act): bool {
     return match act {
-        Say(_) | Done | Wait(_) | Expect(_) | Look(_) | Ask(_) | Confirm(_) | Remember(_) | Recall(_) | Ignore | Caption(_) | Show(_, _) | Point(_, _) | Note(_, _) | Draw(_, _, _) | Link(_, _, _, _) | Diagram(_, _) | Sketch(_, _) | Stroke(_) | Move(_) | Keep | Guide(_, _) | Clear => false
+        Say(_) | Done | Wait(_) | Expect(_) | Look(_) | LookAt(_) | Ask(_) | Confirm(_) | Remember(_) | Recall(_) | Ignore | Caption(_) | Show(_, _) | Point(_, _) | Note(_, _) | Draw(_, _, _) | Link(_, _, _, _) | Diagram(_, _) | Sketch(_, _) | Stroke(_) | Move(_) | Keep | Guide(_, _) | Clear => false
         _ => true
     }
 }
@@ -6231,6 +6597,28 @@ pub fn asks_for_answer(command: str): bool {
 /// How wide a picture of the screen given to the model is at most, in pixels: enough to read
 /// a window's text, and a fraction of what the whole screen would cost the model to read.
 const PICTURE_MOST: i64 = 768
+/// The same for one that the model is to click in (`look_well`), and for a close look at a part.
+const SHARP_MOST: i64 = 1000
+const CLOSE_MOST: i64 = 768
+
+/// The outline's elements that can be clicked and are in view, for what is found in a picture and
+/// for points in it: not what holds others, as wide as a page.
+fn in_outline(s: Screen): List<Node> {
+    var out: List<Node> = []
+    const win = window_rect(s)
+    for n in s.nodes {
+        const f = shared_rect(n.frame, win)
+        if f.w < 4 || f.h < 4 || !(n.pressable || PRESSED_ROLES.contains(n.role.copy())) || f.w * f.h > win.w * win.h * 0.1 {
+            continue
+        }
+        var one = n.copy()
+        one.frame = f
+        out.push(one)
+    }
+    return out
+}
+
+const PRESSED_ROLES = ["button", "link", "menu item", "menu", "checkbox", "radio", "popup", "menu button", "disclosure", "tab", "combo box", "field", "text area", "password field", "slider", "stepper", "tile", "row", "cell"]
 
 /// The window read, on the screen: its outline's window element's frame.
 fn window_area(s: Screen): stream.Area? {
@@ -6249,6 +6637,27 @@ pub fn on_screen(area: stream.Area, w: i64, h: i64, x: i64, y: i64): (f64, f64) 
         return (area.x, area.y)
     }
     return (area.x + (x as f64 + 0.5) * area.w / (w as f64), area.y + (y as f64 + 0.5) * area.h / (h as f64))
+}
+
+/// What the model calls a thing without words, with what it does where a picture's name hides it: a
+/// click on "the bin" deletes, and on "the paper plane" sends, and each asks first.
+fn in_words(name: str): String {
+    const what = unnamed.icon([name.copy()])
+    return if (what == "trash" || what == "send") && !name.to_lower().contains(what) { "{name} ({what})" } else { name.copy() }
+}
+
+/// An area moved so that it doesn't go past the edges of the window, as far as it fits: a close look
+/// at a corner shows as much as one at the middle.
+fn moved_into(a: stream.Area, win: stream.Area): stream.Area {
+    const x = if a.x + a.w > win.x + win.w { win.x + win.w - a.w } else { a.x }
+    const y = if a.y + a.h > win.y + win.h { win.y + win.h - a.h } else { a.y }
+    return stream.Area { x: if x < win.x { win.x } else { x }, y: if y < win.y { win.y } else { y }, w: a.w, h: a.h }.within(win)
+}
+
+/// The same for a point as the model writes it: in the picture's pixels, or `by_thousandths` of its
+/// width and height.
+fn place_of(area: stream.Area, w: i64, h: i64, by_thousandths: bool, x: i64, y: i64): (f64, f64) {
+    return if by_thousandths { (area.x + x as f64 * area.w / 1000, area.y + y as f64 * area.h / 1000) } else { on_screen(area, w, h, x, y) }
 }
 
 /// The pictures a watching command keeps in its conversation before the old ones are dropped,
@@ -6967,6 +7376,7 @@ pub fn words(act: Act, node: Node?): String {
         Drag(_, _) => "Drag from {name}"
         Hold(k, ms) => "Hold {keys(k)} for {ms} ms"
         Look(_) => "Look at the screen"
+        LookAt(_) => "Look closer"
         Caption(text) => "Caption “{text}”"
         _ => plan.write(act)
     }

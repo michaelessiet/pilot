@@ -1,7 +1,8 @@
 /* Words in a picture of a window, found by the Mac itself (Vision), so that a mark goes round
    the very words it is about where the Accessibility API has no element for them: a canvas, a
    PDF's scan, a video, a remote desktop. Nothing leaves the Mac, and it is only asked when a
-   mark's place isn't known any other way. pilot/canvas.uni is the only caller. Written without
+   mark's place isn't known any other way, or for a list of all that can be clicked in a picture
+   (`pw_all`). pilot/canvas.uni and pilot/stream.uni call it. Written without
    ARC, as the rest of the native part has no flags. */
 
 #import <ApplicationServices/ApplicationServices.h>
@@ -10,6 +11,7 @@
 #import <Vision/Vision.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, int32_t letters, double *box);
@@ -231,6 +233,28 @@ void pw_warm(void) {
     pw_find(blank, 200, 60, "a", -1, -1, ANY_LETTERS, box);
 }
 
+/* The picture as Vision takes one. The caller lets it go. */
+static CGImageRef image_of(const uint8_t *rgba, int32_t w, int32_t h) {
+    NSData *pixels = [NSData dataWithBytes:rgba length:(size_t)w * h * 4];
+    CGDataProviderRef from = CGDataProviderCreateWithCFData((CFDataRef)pixels);
+    CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
+    CGImageRef image = CGImageCreate(w, h, 8, 32, (size_t)w * 4, colors, (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big, from, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(colors);
+    CGDataProviderRelease(from);
+    return image;
+}
+
+/* The lines of text in it; none when they couldn't be read. */
+static NSArray *read_lines(CGImageRef image) {
+    VNRecognizeTextRequest *ask = [[[VNRecognizeTextRequest alloc] init] autorelease];
+    ask.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    /* As written, not as a dictionary would have it: names, file names, buttons. */
+    ask.usesLanguageCorrection = NO;
+    VNImageRequestHandler *eye = [[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}] autorelease];
+    NSError *error = nil;
+    return [eye performRequests:@[ ask ] error:&error] ? ask.results : nil;
+}
+
 /* Finds `want` in the picture (`w` by `h` pixels of RGBA), or with no words the line of text at
    (px, py). With both, the `want` nearest to the point. Its box, in pixels from the top left,
    into `box`: 1, or 0 when it isn't there; `letters` as in `pw_text`. Takes some tenths of a
@@ -238,29 +262,17 @@ void pw_warm(void) {
 int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, double px, double py, int32_t letters, double *box) {
     if (!rgba || w <= 0 || h <= 0) return 0;
     @autoreleasepool {
-        NSData *pixels = [NSData dataWithBytes:rgba length:(size_t)w * h * 4];
-        CGDataProviderRef from = CGDataProviderCreateWithCFData((CFDataRef)pixels);
-        CGColorSpaceRef colors = CGColorSpaceCreateDeviceRGB();
-        CGImageRef image = CGImageCreate(w, h, 8, 32, (size_t)w * 4, colors, (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big, from, NULL, false, kCGRenderingIntentDefault);
-        CGColorSpaceRelease(colors);
-        CGDataProviderRelease(from);
+        CGImageRef image = image_of(rgba, w, h);
         if (!image) return 0;
-        VNRecognizeTextRequest *ask = [[[VNRecognizeTextRequest alloc] init] autorelease];
-        ask.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        /* As written, not as a dictionary would have it: names, file names, buttons. */
-        ask.usesLanguageCorrection = NO;
-        VNImageRequestHandler *eye = [[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}] autorelease];
-        NSError *error = nil;
-        BOOL ran = [eye performRequests:@[ ask ] error:&error];
+        NSArray *lines = read_lines(image);
         CGImageRelease(image);
-        if (!ran) return 0;
         NSString *said = want ? [NSString stringWithUTF8String:want] : nil;
         NSString *looked = said.length > 0 ? plain(said) : nil;
         BOOL at_point = px >= 0 && py >= 0;
         double best = 1e18, wide = 0;
         BOOL head = NO;
         int32_t found = 0;
-        for (VNRecognizedTextObservation *line in ask.results) {
+        for (VNRecognizedTextObservation *line in lines) {
             VNRecognizedText *text = [line topCandidates:1].firstObject;
             if (!text) continue;
             CGRect at = line.boundingBox;
@@ -316,4 +328,47 @@ int32_t pw_find(const uint8_t *rgba, int32_t w, int32_t h, const char *want, dou
         }
         return found;
     }
+}
+
+/* All the words in the picture (`w` by `h` pixels of RGBA), a line each: the number of the line of
+   text it is in, its x, y, width and height in pixels from the top left, and the word, with tabs
+   between. As much of it as fits in `cap` bytes, whole lines, with a zero at its end: how many
+   bytes, 0 for none. As long as `pw_find` takes; not on the main thread. */
+int64_t pw_all(const uint8_t *rgba, int32_t w, int32_t h, char *out, int64_t cap) {
+    int64_t at = 0;
+    if (!rgba || w <= 0 || h <= 0 || cap < 1) return 0;
+    out[0] = 0;
+    @autoreleasepool {
+        CGImageRef image = image_of(rgba, w, h);
+        if (!image) return 0;
+        NSArray *lines = read_lines(image);
+        CGImageRelease(image);
+        int number = 0;
+        for (VNRecognizedTextObservation *line in lines) {
+            VNRecognizedText *text = [line topCandidates:1].firstObject;
+            if (!text || text.confidence < 0.3) continue;
+            number++;
+            NSString *said = text.string;
+            NSUInteger from = 0;
+            while (from < said.length) {
+                NSRange gap = [said rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet options:0 range:NSMakeRange(from, said.length - from)];
+                NSUInteger to = gap.location == NSNotFound ? said.length : gap.location;
+                if (to > from) {
+                    NSRange r = NSMakeRange(from, to - from);
+                    VNRectangleObservation *part = [text boundingBoxForRange:r error:NULL];
+                    CGRect b = part && part.boundingBox.size.width > 0 ? part.boundingBox : line.boundingBox;
+                    const char *word = [said substringWithRange:r].UTF8String;
+                    /* Vision counts from the bottom left, in parts of the whole. */
+                    int n = snprintf(out + at, (size_t)(cap - at), "%d\t%.1f\t%.1f\t%.1f\t%.1f\t%s\n", number, b.origin.x * w, (1 - b.origin.y - b.size.height) * h, b.size.width * w, b.size.height * h, word ? word : "");
+                    if (n < 0 || n >= cap - at) {
+                        out[at] = 0;
+                        return at;
+                    }
+                    at += n;
+                }
+                from = to + 1;
+            }
+        }
+    }
+    return at;
 }

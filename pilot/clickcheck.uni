@@ -1,0 +1,615 @@
+// How surely Pilot clicks what it is asked to in a picture (`--click-check`): the real agent and
+// the model picked in Settings, on made-up windows (`boards`) that are only in memory. Nothing is
+// put on the screen, no app is looked at or touched, and every click is only a place, compared with
+// where the thing is. The same windows are asked about the way it was done before, for comparison.
+@experimental import image
+import random
+import time
+import pilot.agent
+import pilot.agent.{Agent, Brain, Desktop, Eyes, Message, Outcome, Person, Shell}
+import pilot.boards
+import pilot.boards.{Board, Target, dashboard, dialog, painter}
+import pilot.demo.{Listener, Script}
+import pilot.plan
+import pilot.plan.{Act}
+import pilot.screen
+import pilot.screen.{Node, Rect, Screen}
+import pilot.providers
+import pilot.setup.{Settings}
+import pilot.spots
+import pilot.spots.{Word}
+import pilot.steer
+import pilot.stream
+
+/// A board as the window in front: its places clicked are kept.
+pub struct Window implements Desktop {
+    pub board: Board
+    /// What the outline has of it besides the window: nothing for a drawing, for a web page its
+    /// words and its named buttons.
+    pub nodes: List<Node> = []
+    pub clicks: Mutex<List<Rect>> = Mutex.new([])
+
+    pub fn look(mut self): Result<Screen> {
+        var s = Screen { app: "Workbench", window: self.board.name.copy(), nodes: [Node { role: "window", title: self.board.name.copy(), path: "window", frame: Rect { x: LEFT, y: TOP, w: self.board.w as f64, h: self.board.h as f64 } }] }
+        for n in self.nodes {
+            s.nodes.push(n.copy())
+        }
+        return s
+    }
+
+    pub fn act(mut self, act: Act, node: Node?): Result<void> {
+        match act {
+            Click(_) | DoubleClick(_) | RightClick(_) => {
+                if const n = node {
+                    self.clicks.lock().push(n.frame.copy())
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+
+    pub fn about(mut self, command: str): String { return String.new() }
+    pub fn installed(mut self): List<String> { return [] }
+    pub fn run_start(mut self, command: str): Result<void> { return error("no command lines here") }
+    pub fn run_poll(mut self, ms: i64): Result<Shell> { return Shell {} }
+    pub fn run_stop(mut self) {}
+    pub fn recordings(mut self): List<i64> { return [] }
+}
+
+/// Where on the screen the window is, so that a place in it and one on the screen are not the same.
+const LEFT: f64 = 40
+const TOP: f64 = 30
+
+/// Sees a board in place of the screen. Its words are read by the Mac when it can (`reads`), else
+/// told as they were written.
+pub struct Glass implements Eyes {
+    pub board: Board
+    pub reads: bool = false
+    /// The part last looked at, for a made-up model that has to know what it sees.
+    pub last: Mutex<stream.Area> = Mutex.new(stream.Area {})
+    /// What the screen does after a click: nothing changes, for a test of that.
+    pub still: bool = false
+
+    pub fn see(mut self, area: stream.Area): stream.Seen? {
+        const b = self.board
+        const k = b.scale
+        const part = area.within(stream.Area { x: LEFT, y: TOP, w: b.w as f64, h: b.h as f64 })
+        const x0 = ((part.x - LEFT) * k as f64) as i64
+        const y0 = ((part.y - TOP) * k as f64) as i64
+        const w = (part.w * k as f64) as i64
+        const h = (part.h * k as f64) as i64
+        if w <= 0 || h <= 0 {
+            return None
+        }
+        var img = image.new(w, h, image.Color { r: 0, g: 0, b: 0, a: 255 })
+        for y in 0..h {
+            for x in 0..w {
+                const p = ((y0 + y) * b.img.width + x0 + x) * 4
+                const q = (y * w + x) * 4
+                for c in 0..3 {
+                    img.pixels[q + c] = b.img.pixels[p + c]
+                }
+            }
+        }
+        const seen = stream.Area { x: LEFT + x0 as f64 / k as f64, y: TOP + y0 as f64 / k as f64, w: w as f64 / k as f64, h: h as f64 / k as f64 }
+        if part.w > 120 || part.h > 120 {
+            self.last.lock() = seen.copy()
+        }
+        return Some(stream.Seen { img: img, area: seen })
+    }
+
+    @blocking
+    pub fn read(mut self, img: image.Image): List<Word> {
+        if self.reads {
+            return stream.words(img)
+        }
+        const at = self.last.lock().copy()
+        const k = self.board.scale as f64
+        var out: List<Word> = []
+        for w in self.board.words {
+            const f = Rect { x: (w.frame.x - (at.x - LEFT)) * k, y: (w.frame.y - (at.y - TOP)) * k, w: w.frame.w * k, h: w.frame.h * k }
+            if f.x >= 0 && f.y >= 0 && f.x + f.w <= at.w * k && f.y + f.h <= at.h * k {
+                out.push(Word { text: w.text.copy(), line: w.line, frame: f })
+            }
+        }
+        return out
+    }
+
+    pub fn mark(mut self) {}
+
+    pub fn changed(mut self): bool {
+        return !self.still
+    }
+}
+
+/// The words of a board and its buttons with words, as a page's outline has them; its icons are
+/// buttons without a name, which said nothing to go by.
+pub fn outline_of(b: Board): List<Node> {
+    var out: List<Node> = []
+    for s in spots.phrases(b.words, []) {
+        var f = s.frame.copy()
+        var role = "text"
+        for t in b.targets {
+            if t.text == s.text {
+                f = t.frame.copy()
+                role = "button"
+            }
+        }
+        out.push(Node { role: role.copy(), title: s.text.copy(), depth: 1, path: "window/{role}:{s.text}#{out.len}", pressable: role == "button", frame: Rect { x: f.x + LEFT, y: f.y + TOP, w: f.w, h: f.h } })
+    }
+    return out
+}
+
+/// How one try went.
+struct Try {
+    hit: bool = false
+    clicked: bool = false
+    ms: i64 = 0
+    asked: i64 = 0
+    how: String = ""
+}
+
+fn is_hit(b: Board, t: Target, at: Rect): bool {
+    const x = at.center_x() - LEFT
+    const y = at.center_y() - TOP
+    return x >= t.frame.x && y >= t.frame.y && x <= t.frame.x + t.frame.w && y <= t.frame.y + t.frame.h
+}
+
+/// Asks the agent itself to click the target.
+@blocking
+fn now(b: Board, t: Target, own brain: Box<any Brain>, last: Mutex<stream.Area>, reads: bool, page: bool): Try {
+    const clicks: Mutex<List<Rect>> = Mutex.new([])
+    var a = Agent { desktop: Box.new(Window { board: b.copy(), nodes: if page { outline_of(b) } else { [] }, clicks: clicks }), brain: brain, person: Box.new(Listener { notes: false, answers: List<bool>.filled(true, 20) }) }
+    a.settings.settle_ms = 0
+    a.settings.find_ms = 0
+    a.settings.follow_up_ms = -1
+    a.settings.use_macros = false
+    a.settings.learn = false
+    a.settings.max_rounds = 6
+    a.eyes.push(Box.new(Glass { board: b.copy(), reads: reads, last: last }))
+    const start = time.now_ms()
+    const end = a.run("click {t.ask}")
+    const at = clicks.lock().copy()
+    // The first click counts: a second after a miss is a miss that was seen.
+    return Try { clicked: at.len > 0, hit: at.len > 0 && is_hit(b, t, at[0]), ms: time.now_ms() - start, asked: a.rounds, how: if at.len > 0 { "at {(at[0].center_x() - LEFT) as i64},{(at[0].center_y() - TOP) as i64}" } else { match end { Failed(why) => why.copy(), _ => "no click" } } }
+}
+
+/// How wide the screen's pictures were taken, and how wide the display is taken to be.
+const DISPLAY: f64 = 1512
+
+/// Asks as it was done before: a picture made smaller by a whole number, points in its pixels, and
+/// a click just there.
+@blocking
+fn before(b: Board, t: Target, own brain: Box<any Brain>, last: Mutex<stream.Area>): Try {
+    const wide = spots.shrunk(b.img, (b.w as f64 * stream.WIDTH as f64 / DISPLAY) as i64)
+    const f = (wide.width + 767) / 768
+    const w = wide.width / f
+    const h = wide.height / f
+    var img = image.new(w, h, image.Color { r: 0, g: 0, b: 0, a: 255 })
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                var sum = 0
+                for j in 0..f {
+                    for i in 0..f {
+                        sum += wide.pixels[((y * f + j) * wide.width + x * f + i) * 4 + c] as i64
+                    }
+                }
+                img.pixels[(y * w + x) * 4 + c] = (sum / (f * f)) as u8
+            }
+        }
+    }
+    const area = stream.Area { x: LEFT, y: TOP, w: b.w as f64, h: b.h as f64 }
+    last.lock() = area.copy()
+    const s = Screen { app: "Workbench", window: b.name.copy(), nodes: [Node { role: "window", title: b.name.copy(), path: "window" }] }
+    const start = time.now_ms()
+    var said = String.new()
+    const asked = [Message { role: "system", content: agent.SYSTEM.replace("say\n                         what is there: x,y from its top left, in the measure told with the\n                         picture", "nothing\n                         more: x,y in the picture's own pixels, from its top left") }, Message { role: "user", content: "Screen:\n{s.outline()}\n(A picture of the window is attached: what the outline can't show. It is {w}x{h} pixels: a point in it is x,y from its top left.)\nCommand: click {t.ask}", images: [stream.data_url(img)] }]
+    match brain.start(asked, false) {
+        Err(e) => return Try { how: e.message.copy(), asked: 1 }
+        _ => {}
+    }
+    while true {
+        match brain.next() {
+            Ok(Some(part)) => said.push(part)
+            Ok(None) => break
+            Err(e) => return Try { how: e.message.copy(), asked: 1, ms: time.now_ms() - start }
+        }
+    }
+    for line in said.split("\n") {
+        match plan.read(line) {
+            Step(Click(target)) => {
+                if const p = plan.point(target) {
+                    const (x, y) = agent.on_screen(area, w, h, p.0, p.1)
+                    const at = Rect { x: x, y: y }
+                    return Try { clicked: true, hit: p.0 <= w && p.1 <= h && is_hit(b, t, at), ms: time.now_ms() - start, asked: 1, how: "at {(x - LEFT) as i64},{(y - TOP) as i64}" }
+                }
+            }
+            _ => {}
+        }
+    }
+    return Try { ms: time.now_ms() - start, asked: 1, how: "no point: {screen.clip(said.trim(), 80)}" }
+}
+
+/// A made-up model that knows what it is asked for, and writes points as unsteadily as real ones
+/// do: off by a hundredth of the picture's width or so, wherever it is asked. With `numbers` it
+/// picks what has a number by it; without, it only ever writes points.
+struct Unsteady implements Brain {
+    board: Board
+    target: Target
+    last: Mutex<stream.Area>
+    off: f64
+    numbers: bool
+    names: bool = true
+    dice: random.Rng
+    text: String = ""
+
+    /// How far off this time: near a bell's curve, the sum of twelve dice.
+    fn slip(mut self): f64 {
+        var s = -6.0
+        for _ in 0..12 {
+            s += self.dice.float()
+        }
+        return s * self.off
+    }
+
+    fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        const told = messages[messages.len - 1].content.copy()
+        const at = self.last.lock().copy()
+        const cx = self.target.frame.center_x() + LEFT
+        const cy = self.target.frame.center_y() + TOP
+        // The size it was told: "It is 1000x569 pixels".
+        const i = told.find("It is ") ?? return self.look()
+        const size = told[i + 6..told.len].split(" ").to_list()[0].split("x").to_list()
+        const w = f64.parse(size[0]) ?? return self.look()
+        const h = f64.parse(size[1]) ?? return self.look()
+        if cx < at.x || cy < at.y || cx > at.x + at.w || cy > at.y + at.h {
+            return self.look()
+        }
+        if self.numbers && self.target.text.len > 0 {
+            if const p = told.find("\"{self.target.text}\"") {
+                const from = told[0..p].rfind("p") ?? 0
+                self.text = "click {told[from..p].trim()}\ndone\n"
+                return
+            }
+        }
+        const x = (cx - at.x) / at.w * w + self.slip() * w
+        const y = (cy - at.y) / at.h * h + self.slip() * w
+        const name = if self.target.text.len > 0 { self.target.text.copy() } else { "the icon".copy() }
+        self.text = "click {kept(x, w)},{kept(y, h)}{if self.names { " \"{name}\"" } else { "" }}\ndone\n"
+        return
+    }
+
+    fn look(mut self): Result<void> {
+        self.text = "look\n"
+        return
+    }
+
+    fn next(mut self): Result<String?> {
+        if self.text.len == 0 {
+            return None
+        }
+        const t = self.text.copy()
+        self.text.clear()
+        return Some(t)
+    }
+
+    fn stop(mut self) {}
+    fn roomy(mut self) {}
+    fn listen(mut self, mail: steer.Mail) {}
+    fn warm(mut self, messages: [Message]) {}
+    fn prefetch(mut self, messages: [Message]) {}
+    fn who(self, quick: bool): String { return "a made-up model" }
+    fn stats(self): String { return "" }
+    fn how_ended(self): String { return "" }
+    fn thought_so_far(self): String { return "" }
+}
+
+fn kept(v: f64, most: f64): i64 {
+    return if v < 0 { 0 } else if v > most { most as i64 } else { v as i64 }
+}
+
+/// A count of hits, and the time and questions they took.
+struct Score {
+    tries: i64 = 0
+    hits: i64 = 0
+    wrong: i64 = 0
+    asked: i64 = 0
+    ms: List<i64> = []
+
+    fn add(mut self, t: Try) {
+        self.tries += 1
+        self.hits += if t.hit { 1 } else { 0 }
+        self.wrong += if t.clicked && !t.hit { 1 } else { 0 }
+        self.asked += t.asked
+        self.ms.push(t.ms)
+    }
+
+    fn line(self): String {
+        var all = self.ms.copy()
+        all.sort()
+        const mid = if all.len > 0 { all[all.len / 2] } else { 0 }
+        const n = if self.tries > 0 { self.tries } else { 1 }
+        return "{self.hits} of {self.tries} hit ({self.hits * 100 / n}%), {self.wrong} clicked something else, {self.asked as f64 / n as f64:.2} questions each, {mid} ms in the middle"
+    }
+}
+
+fn hand(b: Board, t: Target, off: f64, seed: u64, numbers: bool, names: bool): (Unsteady, Mutex<stream.Area>) {
+    const last: Mutex<stream.Area> = Mutex.new(stream.Area {})
+    return (Unsteady { board: b.copy(), target: t.copy(), last: last, off: off, numbers: numbers, names: names, dice: random.seeded(seed) }, last)
+}
+
+/// The check with a made-up model, off by `off` of the picture's width: what the geometry alone does.
+@blocking
+pub fn made_up(off: f64, times: i64): Result<(String, String, String, String)> {
+    var was = Score {}
+    var points = Score {}
+    var named = Score {}
+    var picks = Score {}
+    for (i, b) in boards.all(scale: 1)?.iter().enumerate() {
+        for (j, t) in b.targets.iter().enumerate() {
+            for n in 0..times {
+                const seed = (i * 100000 + j * 100 + n + 1) as u64
+                const (h0, l0) = hand(b, t, off, seed, false, false)
+                was.add(before(b, t, Box.new(h0), l0))
+                const (h1, l1) = hand(b, t, off, seed, false, false)
+                points.add(now(b, t, Box.new(h1), l1, false, false))
+                const (h2, l2) = hand(b, t, off, seed, false, true)
+                named.add(now(b, t, Box.new(h2), l2, false, false))
+                const (h3, l3) = hand(b, t, off, seed, true, true)
+                picks.add(now(b, t, Box.new(h3), l3, false, false))
+            }
+        }
+    }
+    return (was.line(), points.line(), named.line(), picks.line())
+}
+
+/// `--click-check`: asks the model in Settings for `n` things of each board, before and now, and
+/// prints each try and the sums. A model that is paid for by use is asked only with `paid`.
+@blocking
+pub fn run(s: Settings, n: i64, paid: bool): Result<void> {
+    if (providers.hosted(s.provider) || s.provider == providers.CLAUDE || s.provider == providers.CODEX) && !paid {
+        return error("the model in Settings is {providers.label(s.provider)}'s, and this asks it some {n * 30} questions with pictures: add --paid to go ahead")
+    }
+    const who = s.brain().who(false)
+    print("asking {who}, points {if spots.in_thousandths(who) { "from 0 to 1000" } else { "in pixels" }}")
+    const all = boards.all()?
+    if stream.words(all[0].img).len == 0 {
+        print("no words could be read from a picture here (it isn't a Mac): they are told as written")
+    }
+    var was = Score {}
+    var here = Score {}
+    var page = Score {}
+    for b in all {
+        const started = time.now_ms()
+        const flat = spots.shrunk(b.img, b.w)
+        const shrunk = time.now_ms()
+        const read = stream.words(b.img)
+        const words_ms = time.now_ms() - shrunk
+        var words: List<Word> = []
+        for w in read {
+            const k = b.scale as f64
+            words.push(Word { text: w.text.copy(), line: w.line, frame: Rect { x: w.frame.x / k, y: w.frame.y / k, w: w.frame.w / k, h: w.frame.h / k } })
+        }
+        const from = time.now_ms()
+        const found = spots.find(flat, if words.len > 0 { words } else { b.words })
+        var numbered = 0
+        for t in b.targets {
+            numbered += if found.iter().any((o) => spots.within(t.frame, o.frame.center_x(), o.frame.center_y(), 0)) { 1 } else { 0 }
+        }
+        print("\n{b.name}: {numbered} of {b.targets.len} things found by the Mac itself (shrinking {shrunk - started} ms, words {words_ms} ms, shapes {time.now_ms() - from} ms)")
+        // Some of its things, spread over it.
+        const step = if n > 0 && b.targets.len > n { b.targets.len as f64 / n as f64 } else { 1.0 }
+        var next = 0.0
+        for (j, t) in b.targets.iter().enumerate() {
+            if j as f64 + 0.0001 < next {
+                continue
+            }
+            next += step
+            const last: Mutex<stream.Area> = Mutex.new(stream.Area {})
+            const t0 = before(b, t, s.brain(), last)
+            const t1 = now(b, t, s.brain(), last, read.len > 0, false)
+            const t2 = now(b, t, s.brain(), last, read.len > 0, true)
+            was.add(t0)
+            here.add(t1)
+            page.add(t2)
+            print("  {t.ask}: before {mark(t0)}, now {mark(t1)}, as a page {mark(t2)}")
+        }
+    }
+    print("\nbefore:    {was.line()}\nnow:       {here.line()}\nas a page: {page.line()}")
+}
+
+fn mark(t: Try): String {
+    return "{if t.hit { "hit" } else if t.clicked { "MISS" } else { "none" }} {t.how} ({t.asked}x, {t.ms} ms)"
+}
+
+/// An agent on a board with a model that writes `plans`: where it clicked, what the model was told,
+/// and how it ended.
+struct Went {
+    clicks: List<Rect>
+    told: List<String>
+    end: Outcome
+    asked: i64
+}
+
+@blocking
+fn went(b: Board, plans: List<String>, page: bool = false, still: bool = false, yes: bool = true, model: str = "a made-up model", said: str = "click the thing"): Went {
+    const clicks: Mutex<List<Rect>> = Mutex.new([])
+    const heard: Mutex<List<String>> = Mutex.new([])
+    var a = Agent { desktop: Box.new(Window { board: b.copy(), nodes: if page { outline_of(b) } else { [] }, clicks: clicks }), brain: Box.new(Script { plans: plans.copy(), heard: heard, named: model.copy() }), person: Box.new(Listener { notes: false, answers: List<bool>.filled(yes, 5) }) }
+    a.settings.settle_ms = 0
+    a.settings.find_ms = 0
+    a.settings.follow_up_ms = -1
+    a.eyes.push(Box.new(Glass { board: b.copy(), still: still }))
+    const end = a.run(said)
+    return Went { clicks: clicks.lock().copy(), told: heard.lock().copy(), end: end, asked: a.rounds }
+}
+
+fn target(b: Board, ask: str): Target {
+    for t in b.targets {
+        if t.ask.contains(ask) {
+            return t.copy()
+        }
+    }
+    panic("no target like {ask}")
+}
+
+/// The number that a picture's list gives some words: `p7`.
+fn number_of(told: str, words: str): String {
+    const at = told.find(" \"{words}\"") ?? panic("“{words}” isn't told: {told}")
+    var from = at
+    while from > 0 && told[from - 1] != 32 && told[from - 1] != 10 {
+        from -= 1
+    }
+    return told[from..at].copy()
+}
+
+test "a dashboard's buttons, icons and words are found in its picture, light and dark" {
+    for dark in [false, true] {
+        const b = dashboard(1040, 700, dark)?
+        const found = spots.find(spots.shrunk(b.img, b.w), b.words)
+        var lost: List<String> = []
+        for t in b.targets {
+            const f = t.frame.copy()
+            if !found.iter().any((s) => spots.within(f, s.frame.center_x(), s.frame.center_y(), 0) && (t.text.len == 0 || s.text == t.text)) {
+                lost.push(t.ask.copy())
+            }
+        }
+        // The points on the chart's line are one drawing with it: those are what a close look is for.
+        assert lost.len <= 3 && lost.iter().all((l) => l.contains("the point for"))
+        assert found.len < 90
+    }
+}
+
+test "what is numbered in a picture is clicked in its middle, by its number" {
+    const b = dialog(900, 600, true)?
+    const first = went(b, ["done\n"])
+    const n = number_of(first.told[0], "Save")
+    const r = went(b, ["click {n} \"the Save button\"\ndone\n"])
+    const save = target(b, "Save button")
+    assert r.clicks.len == 1 && is_hit(b, save, r.clicks[0]) && size(r.clicks[0].center_x() - LEFT - save.frame.center_x()) < 2 && r.asked == 1
+    // Its number is another's: what the model says it is doesn't fit, so nothing is pressed.
+    const wrong = went(b, ["click {n} \"Cancel\"\ndone\n", "say \"I can't tell.\"\ndone\n"])
+    assert wrong.clicks.len == 0 && wrong.told[1].contains("is “Save”, not “Cancel”")
+    // Words are enough, for a model that sees no pictures.
+    const none = went(b, ["click p99\n", "say \"It isn't there.\"\ndone\n"])
+    assert none.clicks.len == 0 && none.told[1].contains("p99 isn't in the picture")
+}
+
+test "a point beside a button is a click on it, and one between small icons is looked at closely" {
+    const b = dialog(900, 600, false)?
+    // The picture is 1000 pixels wide for a window of 900 points.
+    const save = target(b, "Save button")
+    const at = (x: f64, y: f64) => "{(x / 0.9) as i64},{(y / 0.9) as i64}"
+    const x = save.frame.x
+    const y = save.frame.y
+    const r = went(b, ["click {at(x + 60, y - 5)}\ndone\n"])
+    assert r.clicks.len == 1 && is_hit(b, save, r.clicks[0])
+    // The words with it are another button's: that one is meant if it is near, never this one.
+    const cancel = target(b, "Cancel")
+    const c = went(b, ["click {at(x + 4, y + 10)} \"Cancel\"\ndone\n"])
+    assert c.clicks.len == 1 && is_hit(b, cancel, c.clicks[0])
+    const far = went(b, ["click {at(x + 40, y + 15)} \"Discard everything\"\ndone\n", "say \"There is none.\"\ndone\n"])
+    assert far.clicks.len == 0 && far.told[1].contains("“Save” is at that point, not “Discard everything”") && far.told[1].contains("A close look")
+    // Two icons 28 points apart: a point between them is no click on either.
+    const d = dashboard(1040, 700, false)?
+    const bin = target(d, "bin (delete) icon in the row of Mira Sol")
+    const px = (bin.frame.center_x() - 14.0) / 1040.0 * 1000.0
+    const py = bin.frame.center_y() / 1040.0 * 1000.0
+    const e = went(d, ["click {px as i64},{py as i64} \"the bin\"\ndone\n", "say \"I see two.\"\ndone\n"])
+    assert e.clicks.len == 0 && e.told[1].contains("more than one thing is close") && e.told[1].contains("A close look at a part of the window is attached (200x140")
+}
+
+test "a click by the picture asks first where a click on the same button would" {
+    const b = painter(1000, 640, true)?
+    const all = went(b, ["done\n"]).told[0].split("beside them in the picture: ").to_list()[1].split("\n").to_list()[0].split(" ").to_list()
+    // What the model says it is counts, as the picture has no word on it: also where that is only
+    // a drawing's name.
+    for name in ["delete this layer", "the bin", "paper plane"] {
+        const r = went(b, ["click {all[0]} \"{name}\"\ndone\n"], yes: false)
+        assert r.clicks.len == 0 && match r.end { Declined(_) => true, _ => false }
+    }
+    assert went(b, ["click {all[0]} \"the pencil\"\ndone\n"], yes: false).clicks.len == 1
+    // And the words that the Mac read there, whatever the model says or doesn't.
+    const d = dialog(900, 600, true)?
+    const n = number_of(went(d, ["done\n"]).told[0], "Don't save")
+    assert went(d, ["click {n}\ndone\n"], yes: false).clicks.len == 0
+}
+
+test "a drag goes from and to just where it was written" {
+    const b = painter(1000, 640, true)?
+    const r = went(b, ["drag 18,58 44,58\ndone\n"])
+    // Both ends are close to other tools: nothing is looked at again.
+    assert r.asked == 1 && match r.end { Finished(_) => true, _ => false }
+}
+
+test "a click that changes nothing on the screen is told, once" {
+    const b = dialog(900, 600, true)?
+    const n = number_of(went(b, ["done\n"]).told[0], "Cancel")
+    const r = went(b, ["click {n}\ndone\n", "done\n"], still: true)
+    assert r.told.len == 2 && r.told[1].contains("the click on {n} changed nothing on the screen") && r.clicks.len == 1
+    // One that shows something is over at once.
+    assert went(b, ["click {n}\ndone\n"]).told.len == 1
+}
+
+test "points are read in the measure the model writes them in, whichever it was asked for" {
+    const b = dialog(900, 600, false)?
+    const save = target(b, "Save button")
+    const w = 900.0
+    const x = (save.frame.center_x() / w * 1000) as i64
+    const y = (save.frame.center_y() / 600.0 * 1000) as i64
+    // Most models are asked for thousandths; Claude for pixels.
+    const q = went(b, ["click {x},{y}\ndone\n"], model: "Qwen4-35B-A3B, on this Mac")
+    assert q.told[0].contains("each from 0 to 1000") && q.clicks.len == 1 && is_hit(b, save, q.clicks[0])
+    const pixels = "{(save.frame.center_x() / 0.9) as i64},{(save.frame.center_y() / 0.9) as i64}"
+    const c = went(b, ["click {pixels}\ndone\n"], model: "Claude, through Claude Code")
+    assert c.told[0].contains("It is 1000x667 pixels") && c.clicks.len == 1 && is_hit(b, save, c.clicks[0])
+    // One that writes the other: known by the words it says are there.
+    const o = went(b, ["click {pixels} \"Save\"\ndone\n"], model: "Oak 2")
+    assert o.clicks.len == 1 && is_hit(b, save, o.clicks[0])
+    // Or by a point that can't be: 868 down isn't in a picture 667 high.
+    const low = went(b, ["click 990,868\ndone\n", "say \"Nothing there.\"\ndone\n"], model: "Claude, through Claude Code")
+    assert low.clicks.len == 1 && size(low.clicks[0].center_y() - TOP - 520.8) < 2
+}
+
+test "a page that lists its words is looked at for the icons it doesn't list" {
+    const b = dashboard(1040, 700, true)?
+    const r = went(b, ["look\n", "say \"I see them.\"\ndone\n"], page: true)
+    // No picture with the command: the outline tells enough of the page.
+    assert !r.told[0].contains("Found in it") && r.told[1].contains("besides the outline's elements")
+    // Its named buttons aren't told again, and its icons have numbers.
+    assert !r.told[1].contains("\"Add widget\"") || !r.told[1].contains(" \"Add widget\"  p")
+    assert r.told[1].contains("without words, their numbers drawn beside them")
+    // One part close up, by its name.
+    const c = went(b, ["look \"Social\"\n", "say \"A chart.\"\ndone\n"], page: true)
+    assert c.told[1].contains("A close look at a part of the window") && c.told[1].contains("\"Social\"")
+}
+
+test "a smaller picture keeps its places, and a changed one is told from a shaded one" {
+    const b = painter(1000, 640, false)?
+    const small = spots.shrunk(b.img, 731)
+    assert small.width == 731 && small.height == 468
+    // A swatch's middle is its colour in both.
+    const red = target(b, "red").frame
+    const p = small.pixel((red.center_x() * 0.731) as i64, (red.center_y() * 0.731) as i64)
+    assert p.r > 190 && p.g < 90 && p.b < 90
+    var g = Glass { board: b.copy() }
+    const was = spots.shrunk(b.img, 1000)
+    const at = target(b, "zoom tool").frame
+    const same = g.see(stream.Area { x: at.x + LEFT, y: at.y + TOP, w: at.w, h: at.h }) ?? panic("nothing seen")
+    assert spots.same_there(was, LEFT, TOP, 1000, same.img, same.area.x, same.area.y, same.area.w)
+    const other = target(b, "tool settings").frame
+    assert !spots.same_there(was, LEFT, TOP, 1000, same.img, other.x + LEFT, other.y + TOP, other.w)
+    // The pointer on it makes its ground lighter.
+    var lit = same.img.copy()
+    for i in 0..lit.pixels.len {
+        const v = lit.pixels[i] as i64 + 12
+        lit.pixels[i] = (if v > 255 { 255 } else { v }) as u8
+    }
+    assert spots.same_there(was, LEFT, TOP, 1000, lit, same.area.x, same.area.y, same.area.w)
+}
+
+fn size(v: f64): f64 {
+    return if v < 0 { -v } else { v }
+}
