@@ -10,11 +10,13 @@ import pilot.agent.{Agent, Brain, Desktop, Eyes, Message, Outcome, Person, Shell
 import pilot.boards
 import pilot.boards.{Board, Target, dashboard, dialog, painter}
 import pilot.demo.{Listener, Script}
+import pilot.mac.{Mac}
 import pilot.plan
-import pilot.plan.{Act}
+import pilot.plan.{Act, Reader}
 import pilot.screen
 import pilot.screen.{Node, Rect, Screen}
 import pilot.providers
+import pilot.setup
 import pilot.setup.{Settings}
 import pilot.spots
 import pilot.spots.{Word}
@@ -148,6 +150,7 @@ struct Try {
     ms: i64 = 0
     asked: i64 = 0
     how: String = ""
+    wrote: String = ""
 }
 
 fn is_hit(b: Board, t: Target, at: Rect): bool {
@@ -156,11 +159,60 @@ fn is_hit(b: Board, t: Target, at: Rect): bool {
     return x >= t.frame.x && y >= t.frame.y && x <= t.frame.x + t.frame.w && y <= t.frame.y + t.frame.h
 }
 
+/// The model asked, with what it wrote each time kept for the check to print: a miss says little
+/// without it.
+struct Taped implements Brain {
+    inner: Box<any Brain>
+    tape: Mutex<List<String>>
+
+    @blocking
+    fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        self.tape.lock().push(String.new())
+        return self.inner.start(messages, quick)
+    }
+
+    @blocking
+    fn next(mut self): Result<String?> {
+        const got = self.inner.next()?
+        if const part = got {
+            var all = self.tape.lock().copy()
+            if all.len > 0 {
+                all[all.len - 1].push(part)
+            }
+            self.tape.lock() = all
+            return Some(part.copy())
+        }
+        return None
+    }
+
+    @blocking
+    fn stop(mut self) { self.inner.stop() }
+    fn roomy(mut self) { self.inner.roomy() }
+    fn listen(mut self, mail: steer.Mail) { self.inner.listen(mail) }
+    @blocking
+    fn warm(mut self, messages: [Message]) { self.inner.warm(messages) }
+    fn prefetch(mut self, messages: [Message]) { self.inner.prefetch(messages) }
+    fn who(self, quick: bool): String { return self.inner.who(quick) }
+    fn stats(self): String { return self.inner.stats() }
+    fn how_ended(self): String { return self.inner.how_ended() }
+    fn thought_so_far(self): String { return self.inner.thought_so_far() }
+}
+
+/// What a model wrote, on one line.
+fn wrote(tape: Mutex<List<String>>): String {
+    var out: List<String> = []
+    for t in tape.lock().copy() {
+        out.push(screen.clip(t.trim().replace("\n", "; "), 90))
+    }
+    return out.join(" | ")
+}
+
 /// Asks the agent itself to click the target.
 @blocking
 fn now(b: Board, t: Target, own brain: Box<any Brain>, last: Mutex<stream.Area>, reads: bool, page: bool): Try {
     const clicks: Mutex<List<Rect>> = Mutex.new([])
-    var a = Agent { desktop: Box.new(Window { board: b.copy(), nodes: if page { outline_of(b) } else { [] }, clicks: clicks }), brain: brain, person: Box.new(Listener { notes: false, answers: List<bool>.filled(true, 20) }) }
+    const tape: Mutex<List<String>> = Mutex.new([])
+    var a = Agent { desktop: Box.new(Window { board: b.copy(), nodes: if page { outline_of(b) } else { [] }, clicks: clicks }), brain: Box.new(Taped { inner: brain, tape: tape }), person: Box.new(Listener { notes: false, answers: List<bool>.filled(true, 20) }) }
     a.settings.settle_ms = 0
     a.settings.find_ms = 0
     a.settings.follow_up_ms = -1
@@ -172,7 +224,7 @@ fn now(b: Board, t: Target, own brain: Box<any Brain>, last: Mutex<stream.Area>,
     const end = a.run("click {t.ask}")
     const at = clicks.lock().copy()
     // The first click counts: a second after a miss is a miss that was seen.
-    return Try { clicked: at.len > 0, hit: at.len > 0 && is_hit(b, t, at[0]), ms: time.now_ms() - start, asked: a.rounds, how: if at.len > 0 { "at {(at[0].center_x() - LEFT) as i64},{(at[0].center_y() - TOP) as i64}" } else { match end { Failed(why) => why.copy(), _ => "no click" } } }
+    return Try { clicked: at.len > 0, hit: at.len > 0 && is_hit(b, t, at[0]), ms: time.now_ms() - start, asked: a.rounds, how: if at.len > 0 { "at {(at[0].center_x() - LEFT) as i64},{(at[0].center_y() - TOP) as i64}" } else { match end { Failed(why) => why.copy(), _ => "no click" } }, wrote: wrote(tape) }
 }
 
 /// How wide the screen's pictures were taken, and how wide the display is taken to be.
@@ -217,8 +269,12 @@ fn before(b: Board, t: Target, own brain: Box<any Brain>, last: Mutex<stream.Are
             Err(e) => return Try { how: e.message.copy(), asked: 1, ms: time.now_ms() - start }
         }
     }
-    for line in said.split("\n") {
-        match plan.read(line) {
+    // Read as the agent reads it: also a step written as a call in the model's own tags.
+    var reader = Reader {}
+    var steps = reader.feed(said)
+    steps.extend(reader.finish())
+    for one in steps {
+        match one {
             Step(Click(target)) => {
                 if const p = plan.point(target) {
                     const (x, y) = agent.on_screen(area, w, h, p.0, p.1)
@@ -369,7 +425,7 @@ pub fn made_up(off: f64, times: i64): Result<(String, String, String, String)> {
 /// prints each try and the sums. A model that is paid for by use is asked only with `paid`.
 @blocking
 pub fn run(s: Settings, n: i64, paid: bool): Result<void> {
-    if (providers.hosted(s.provider) || s.provider == providers.CLAUDE || s.provider == providers.CODEX) && !paid {
+    if costs(s) && !paid {
         return error("the model in Settings is {providers.label(s.provider)}'s, and this asks it some {n * 30} questions with pictures: add --paid to go ahead")
     }
     const who = s.brain().who(false)
@@ -414,14 +470,94 @@ pub fn run(s: Settings, n: i64, paid: bool): Result<void> {
             was.add(t0)
             here.add(t1)
             page.add(t2)
-            print("  {t.ask}: before {mark(t0)}, now {mark(t1)}, as a page {mark(t2)}")
+            print("  {t.ask}\n    before     {mark(t0)}\n    now        {mark(t1)}\n    as a page  {mark(t2)}")
         }
     }
     print("\nbefore:    {was.line()}\nnow:       {here.line()}\nas a page: {page.line()}")
 }
 
 fn mark(t: Try): String {
-    return "{if t.hit { "hit" } else if t.clicked { "MISS" } else { "none" }} {t.how} ({t.asked}x, {t.ms} ms)"
+    return "{if t.hit { "hit" } else if t.clicked { "MISS" } else { "none" }} {t.how} ({t.asked}x, {t.ms} ms){if t.wrote.len > 0 { "\n      {t.wrote}" } else { "" }}"
+}
+
+/// What `on_page` asks for on tests/pages/dashboard.html, and what the page then says was clicked.
+const ASKED = [
+    ("click the filter icon", "filter"),
+    ("click the download icon", "download"),
+    ("click the magnifying glass", "search"),
+    ("click the gear in the side bar", "settings in the side bar"),
+    ("click the Orders tile", "the Orders tile"),
+    ("open the menu of the Revenue card", "the menu of Revenue"),
+    ("click Add widget", "Add widget"),
+    ("edit the second order", "edit for Jonas Birk"),
+    ("click the pencil in Theo Marsh's row", "edit for Theo Marsh"),
+    ("click the tallest bar in the Channels chart", "the bar for Search"),
+    ("click the highest point of the sales line", "the point for Aug"),
+]
+
+/// `--page-check`: the whole of Pilot, with the model in Settings, on a real browser: the made-up
+/// page tests/pages/dashboard.html has to be in front, and says itself what was clicked. Before each
+/// command the page is looked for again, and with anything else in front the check ends, so that no
+/// click goes anywhere else. Every question is answered no.
+@blocking
+pub fn on_page(s: Settings, paid: bool): Result<void> {
+    if costs(s) && !paid {
+        return error("the model in Settings is {providers.label(s.provider)}'s, and this asks it some thirty questions with pictures: add --paid to go ahead")
+    }
+    if !stream.start() {
+        print("Pilot may not record the screen here: no pictures, only the outline")
+    }
+    var m = Mac {}
+    var all = Score {}
+    // A browser builds its page's outline only once it is asked for it.
+    var was = page_says(mut m) ?? ""
+    const until = time.now_ms() + 20000
+    while was.len == 0 && time.now_ms() < until {
+        time.sleep_blocking(500)
+        was = page_says(mut m) ?? ""
+    }
+    for (ask, want) in ASKED {
+        was = page_says(mut m) ?? return error("tests/pages/dashboard.html isn't in front")
+        var a = setup.agent(s, false, Box.new(Listener { answers: List<bool>.filled(false, 20) }))
+        a.settings.use_macros = false
+        a.settings.learn = false
+        a.settings.app_skills = false
+        a.settings.follow_up_ms = -1
+        const tape: Mutex<List<String>> = Mutex.new([])
+        a.brain = Box.new(Taped { inner: s.brain(), tape: tape })
+        const start = time.now_ms()
+        const end = a.run(ask)
+        const ms = time.now_ms() - start
+        time.sleep_blocking(300)
+        const says = page_says(mut m) ?? return error("after “{ask}” the page isn't in front any more")
+        const t = Try { clicked: says != was, hit: says == "clicked: {want}" && says != was, ms: ms, asked: a.rounds, how: says.copy(), wrote: wrote(tape) }
+        all.add(t)
+        print("RESULT {ask}: {mark(t)}{match end { Failed(why) => " failed: {why}", _ => "" }}")
+    }
+    print("\n{all.line()}")
+}
+
+/// What the made-up page says was clicked last; none when another window is in front.
+@blocking
+fn page_says(mut m: Mac): String? {
+    const s = m.look().ok() ?? return None
+    if !s.window.contains("Made-up dashboard") {
+        return None
+    }
+    for n in s.nodes {
+        if n.title.starts_with("clicked: ") {
+            return Some(n.title.copy())
+        }
+        if n.value.starts_with("clicked: ") {
+            return Some(n.value.copy())
+        }
+    }
+    return None
+}
+
+/// Whether the model in Settings is paid for by use, or takes from a plan.
+fn costs(s: Settings): bool {
+    return providers.hosted(s.provider) || s.provider == providers.CLAUDE || s.provider == providers.CODEX
 }
 
 /// An agent on a board with a model that writes `plans`: where it clicked, what the model was told,
@@ -575,7 +711,7 @@ test "points are read in the measure the model writes them in, whichever it was 
 
 test "a page that lists its words is looked at for the icons it doesn't list" {
     const b = dashboard(1040, 700, true)?
-    const r = went(b, ["look\n", "say \"I see them.\"\ndone\n"], page: true)
+    const r = went(b, ["look\n", "say \"I see them.\"\ndone\n"], page: true, said: "tidy up this page")
     // No picture with the command: the outline tells enough of the page.
     assert !r.told[0].contains("Found in it") && r.told[1].contains("besides the outline's elements")
     // Its named buttons aren't told again, and its icons have numbers.
@@ -612,4 +748,29 @@ test "a smaller picture keeps its places, and a changed one is told from a shade
 
 fn size(v: f64): f64 {
     return if v < 0 { -v } else { v }
+}
+
+test "small icons are shown large as well, each with its number" {
+    const b = painter(1000, 640, true)?
+    const flat = spots.shrunk(b.img, 1000)
+    var found = spots.find(flat, b.words)
+    for i in 0..found.len {
+        found[i].number = i + 1
+    }
+    const k = b.scale as f64
+    const large = spots.sheet(b.img, found, 0, 0, k) ?? panic("no sheet")
+    // The colours are four, without the gaps between them.
+    assert found.iter().filter((s) => s.text.len == 0 && s.frame.x < 60 && s.frame.y > 180 && s.frame.y < 240).to_list().len == 4
+    assert large.width <= 820 && large.height >= 60 && large.height < 500
+    // Words have none of it.
+    assert spots.sheet(b.img, found.iter().filter((s) => s.text.len > 0).map((s) => s.copy()).to_list(), 0, 0, k) == None
+}
+
+test "a model that writes done with nothing done is told, and shown the window" {
+    const b = dashboard(1040, 700, true)?
+    const r = went(b, ["done\n", "say \"I can't.\"\ndone\n"], page: true, said: "click Social")
+    assert r.asked == 2 && r.told[1].contains("nothing was done") && r.told[1].contains("A picture of the window is attached")
+    // What the outline doesn't have is shown with the command itself.
+    const g = went(b, ["say \"I can't.\"\ndone\n"], page: true, said: "click the gear")
+    assert g.asked == 1 && g.told[0].contains("Found in it, besides the outline's elements")
 }

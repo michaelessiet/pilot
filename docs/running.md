@@ -64,6 +64,7 @@ them on from its Settings › Permissions.
 | `scripts/uni run . --look-check 5` | Reads the screen five times, times each read, and counts the tiles and icon buttons it found names for, and the buttons left without one |
 | `scripts/uni run . --picture-check 25` | Takes 25 pictures of the screen, five a second, times each, and leaves the last in `picture.png`: what a command that needs one waits, and whether an animation elsewhere keeps its frame rate meanwhile |
 | `scripts/uni run . --click-check 4` | Asks your model to click four things in each of eight made-up windows, and counts the hits and the time: the way it was, and the way it is. Nothing on your screen is looked at or clicked. A model paid for by use is asked only with `--paid` |
+| `scripts/uni run . --page-check` | With `tests/pages/dashboard.html` in front in a browser: asks for eleven clicks on it, and counts those that the page itself says were right |
 | `scripts/uni run . --voice-check command.wav` | Plays a recording to the voice and says what it heard |
 
 Start with `--dry-run`. It is the safest way to see what a model makes of your screen.
