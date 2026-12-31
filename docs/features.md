@@ -358,7 +358,10 @@ the one beside it. So Pilot finds the places, and the model only says which:
   beside it (`e31 button "more icon by Revenue"`), and a tile that can be clicked is listed with the words in it.
 - **What is in a picture is numbered.** macOS (Vision) reads the words with their places, and Pilot finds the buttons,
   icons, bars and slices itself. The model picks a number (`click p4 "Export"`), and the click goes to the middle of it. Small
-  icons are shown to it large as well, each beside its number. Asked to click something the outline doesn't have, it gets this at once.
+  icons are shown to it large as well, each in a frame with its number, and listed by the row they are on. Asked to click something
+  the outline doesn't have, it gets this at once.
+- **A chart's points and bars have names.** Pilot names them by the label under them ("point at Aug, the highest point"), and a click
+  on the label "Aug", when a point was asked for, goes to the point.
 - **A closer look.** For a chart or a row of small icons, the model gets that part large and sharp. Pilot also takes one by itself when
   a point could be two things, or when what is there is small and has no number.
 - **A near miss is put right, a guess isn't.** The model says what it means to click. A point just beside that thing goes to it. When

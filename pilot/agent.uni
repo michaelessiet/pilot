@@ -17,6 +17,7 @@ import json
 import time
 @experimental import image
 import pilot.auto
+import pilot.charts
 import pilot.apps
 import pilot.appskills
 import pilot.closing
@@ -1024,6 +1025,8 @@ pub struct Agent {
     /// and whether it was told once that it wrote done with nothing done.
     shown_next: bool = false
     idle_told: bool = false
+    /// Whether the model was told in this command that it picked words, and was asked for an icon.
+    text_told: bool = false
     /// How many times this command has looked again (`look`), which don't count as tries; when
     /// it started; and whether it did anything since it last looked.
     pub looks: i64 = 0
@@ -1152,6 +1155,7 @@ pub struct Agent {
         self.eye_told = false
         self.shown_next = false
         self.idle_told = false
+        self.text_told = false
         self.tried.clear()
         self.stalls = 0
         self.misses = 0
@@ -2436,6 +2440,7 @@ pub struct Agent {
         const how = self.shown(seen.area, img.width, img.height)
         self.close = close
         const listed = in_outline(s)
+        var found: List<Spot> = []
         for one in spots.find(flat, words) {
             var p = one.copy()
             p.frame = screen.Rect { x: seen.area.x + one.frame.x / kx, y: seen.area.y + one.frame.y / ky, w: one.frame.w / kx, h: one.frame.h / ky }
@@ -2443,6 +2448,18 @@ pub struct Agent {
             if listed.iter().any((n) => spots.covers(n.frame, p.frame)) {
                 continue
             }
+            found.push(p)
+        }
+        // Charts are named by the words under them, which the outline has when they weren't read here.
+        var labels = found.iter().filter((f) => f.text.len > 0).map((f) => f.copy()).to_list()
+        for n in s.nodes {
+            const t = if n.title.trim().len > 0 { n.title.trim() } else { n.value.trim() }
+            if n.role != "window" && t.len > 0 && t.len <= 60 && n.frame.w > 0 && n.frame.h < 60 && !(n.pressable && t.contains(" icon")) {
+                labels.push(Spot { text: t.copy(), frame: n.frame.copy() })
+            }
+        }
+        for one in charts.settle(found, labels, screen.Rect { x: seen.area.x, y: seen.area.y, w: seen.area.w, h: seen.area.h }) {
+            var p = one.copy()
             self.spot_top += 1
             p.number = self.spot_top
             self.spots.push(p)
@@ -2456,8 +2473,8 @@ pub struct Agent {
         }
         var told = if close { "A close look at a part of the window is attached ({area.w as i64}x{area.h as i64} points of it)." } else { "A picture of the window is attached: what the outline can't show.".copy() }
         if self.spots.len > 0 {
-            const list = spots.told(self.spots)
-            told.push(" Found in it{if listed.len > 0 { ", besides the outline's elements" } else { "" }}, to click by number, as in click p{self.spots[0].number}: that is exact, a point is not.\n{list}\n{if self.sheet.len > 0 { "The second picture has the small ones among them large, each at the right of its number: tell them apart there.\n" } else { "" }}")
+            const list = charts.told(self.spots, labels)
+            told.push(" Found in it{if listed.len > 0 { ", besides the outline's elements" } else { "" }}, to click by number, as in click p{self.spots[0].number}: that is exact, a point is not.\n{list}\n{if self.sheet.len > 0 { "The second picture has the small ones among them large, each in a frame with its number over it: tell them apart there.\n" } else { "" }}")
         } else {
             told.push(" ")
         }
@@ -3118,7 +3135,7 @@ pub struct Agent {
                 const f = on[i].frame.copy()
                 // On a card or a chart as a whole, with something said to be there that it isn't: a bar,
                 // a point, a control in it that the point is beside. All of the card is looked at.
-                if can_look && name.len > 0 && f.w > 80 && f.h > 72 && f.w * f.h < self.pic.w * self.pic.h * 0.4 && !spots.is_called(on[i].text, name) {
+                if can_look && name.len > 0 && f.w > 80 && f.h > 72 && f.w * f.h < self.pic.w * self.pic.h * 0.4 && !says_all(on[i].text, name) {
                     self.closer = Some(moved_into(stream.Area { x: f.x, y: f.y, w: f.w, h: f.h }, window_area(self.seen) ?? self.pic))
                     return Err("“{name}” isn't just there{if on[i].text.len > 0 { ", only “{screen.clip(on[i].text, 40)}” as a whole" } else { "" }}. Nothing was clicked: here is a closer look at it")
                 }
@@ -3200,7 +3217,7 @@ pub struct Agent {
             const s = one.copy()
             // Its number may be one the model misread: what it calls it must fit the words there.
             const name = plan.name_in(target)
-            if name.len > 0 && s.text.len > 0 && !spots.is_called(s.text, name) {
+            if name.len > 0 && s.text.len > 0 && !s.made && !spots.is_called(s.text, name) {
                 return Err("p{n} is “{s.text}”, not “{name}”. Nothing was clicked: use the number of what you mean")
             }
             const x = s.frame.center_x()
@@ -3221,7 +3238,7 @@ pub struct Agent {
                 _ = self.look()
             }
             self.by_eye = true
-            return Some(self.there(x, y, if s.text.len > 0 { s.text } else { in_words(name) }))
+            return Some(self.there(x, y, if s.text.len > 0 && !s.made { s.text } else { in_words(name) }))
         }
         return Err("{plan.place_in(target)} isn't in the picture you have now: write look to get one")
     }
@@ -3572,9 +3589,13 @@ pub struct Agent {
     /// saved path. One that isn't there yet is looked for again for a moment (`find_ms`),
     /// since a page or a list may still be filling in.
     @blocking
-    fn resolve(mut self, target: str): Result<Node?, String> {
-        if target.len == 0 {
+    fn resolve(mut self, written: str): Result<Node?, String> {
+        if written.len == 0 {
             return None
+        }
+        const target = match self.meant_by(written) {
+            Ok(t) => t.copy()
+            Err(why) => return Err(why.copy())
         }
         if plan.is_point(target) {
             return self.at_point(target)
@@ -3608,6 +3629,55 @@ pub struct Agent {
             self.stale = true
         }
         return None
+    }
+
+    /// The target a click goes to when the words that were picked are only beside what was asked for:
+    /// a chart's label, where the command is about its point or bar there; or the name in a row,
+    /// where it is about an icon there, which is told once.
+    @blocking
+    fn meant_by(mut self, target: str): Result<String, String> {
+        const asked = bare(to_press(self.request)).split(" ").map((w) => w.copy()).to_list()
+        if asked[0].len == 0 || plan.is_point(target) || self.spots.len == 0 {
+            return Ok(target.copy())
+        }
+        var text = target.trim().copy()
+        var at = 0.0
+        if plan.is_spot(target) {
+            const n = i64.parse(plan.place_in(target)[1..plan.place_in(target).len]) ?? 0
+            const s = self.spots.iter().filter((s) => s.number == n).map((s) => s.copy()).first() ?? return Ok(target.copy())
+            if s.made || s.text.len == 0 {
+                return Ok(target.copy())
+            }
+            text = s.text.copy()
+            at = s.frame.center_y()
+        } else if plan.is_id(target) {
+            const n = self.planned.find(target) ?? return Ok(target.copy())
+            if n.pressable {
+                return Ok(target.copy())
+            }
+            text = if n.title.trim().len > 0 { n.title.trim().copy() } else { n.value.trim().copy() }
+            at = n.frame.center_y()
+        }
+        for what in ["point", "bar"] {
+            if !asked.contains(what) && !(what == "point" && asked.contains("dot")) {
+                continue
+            }
+            const those = self.spots.iter().filter((s) => s.made && (s.text == "{what} at {text}" || s.text.starts_with("{what} at {text},"))).map((s) => s.copy()).to_list()
+            if those.len == 1 {
+                self.person.note("{target} is the label “{text}”: its {what} is p{those[0].number}")
+                return Ok("p{those[0].number}")
+            }
+            if those.len > 1 {
+                return Err("{target} is the label “{text}”, and there is more than one {what} at it: {those.iter().map((s) => "p{s.number} is the {s.text}").to_list().join("; ")}. Nothing was clicked: use one of those")
+            }
+        }
+        const there = self.spots.iter().filter((s) => at > 0 && s.text.len == 0 && spots.is_small(s) && s.frame.center_y() - at < 9 && at - s.frame.center_y() < 9).map((s) => "p{s.number}").to_list()
+        const has = bare(text)
+        if asked.contains("icon") && there.len > 0 && !self.text_told && !has.split(" ").any((w) => w == "icon") {
+            self.text_told = true
+            return Err("{target} is only the words “{screen.clip(text, 40)}”, not an icon. Nothing was clicked: the icons on its line are {there.join(" ")}, large in the second picture. Click the one that was asked for")
+        }
+        return Ok(target.copy())
     }
 
     /// Why a number may stand for another element by now, if it may. Elements called the same are
@@ -6956,6 +7026,13 @@ pub fn to_press(command: str): String {
         return String.new()
     }
     return words[i..words.len].join(" ")
+}
+
+/// Whether `text` has all that `name` says: "Channels" is what "the Channels card" means, and not
+/// "the tallest bar in the Channels chart".
+fn says_all(text: str, name: str): bool {
+    const has = bare(text)
+    return !bare(name).split(" ").any((w) => w.len > 0 && (w == "bar" || !KIND_WORDS.contains(w.copy())) && !has.contains(w))
 }
 
 /// Whether a command asks for one click and nothing more: "click the filter icon", and not "click
