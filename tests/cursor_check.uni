@@ -10,8 +10,8 @@
 //
 // The first moves the mouse itself: between the tries it takes it to the page's top left corner, so
 // leave it alone until the table is there. With `--hand` the mouse is yours, and Pilot clicks a tile
-// every few seconds while you move it: it says where you had it, where you got it back, and for how
-// long it didn't move for you.
+// every few seconds while you move it: it says which clicks took it, how long they waited for your hand
+// to pause, where you had it and where you got it back.
 //
 // It presses no keys, and clicks only where its own page or its own folder is on top: anything over
 // them, such as a chat that floats, is left alone. The Finder windows it opens it closes again.
@@ -153,31 +153,6 @@ struct Seen {
     away: bool = false
 }
 
-/// Watches the pointer for `ms`, without touching it.
-@blocking
-fn follow(mut seen: List<Seen>, ms: i64) {
-    const began = time.now_ms()
-    while time.now_ms() - began < ms {
-        const (x, y, away) = native.pointer()
-        seen.push(Seen { ms: time.now_ms(), x: x, y: y, away: away })
-        time.sleep_blocking(4)
-    }
-}
-
-/// How long the pointer stood still at the longest, in ms.
-fn stood(seen: List<Seen>): i64 {
-    var most = 0
-    var since = 0
-    for i in 1..seen.len {
-        if apart(seen[i].x, seen[i].y, seen[i - 1].x, seen[i - 1].y) > 0.5 {
-            since = i
-        }
-        const still = seen[i].ms - seen[since].ms
-        most = if still > most { still } else { most }
-    }
-    return most
-}
-
 /// The middle one, or -1 for none.
 fn middle(of: List<i64>): i64 {
     var sorted = of.copy()
@@ -185,100 +160,91 @@ fn middle(of: List<i64>): i64 {
     return if sorted.len == 0 { -1 } else { sorted[sorted.len / 2] }
 }
 
-/// The hand's own pauses are shorter than this while it moves the mouse, in ms.
-const MOVING = 100
-
-/// Whether macOS holds the user's mouse back after an event of a program's: how long it stands still
-/// after one that leaves the pointer where it is, `default_way` or as Pilot posts it.
+/// Pilot clicks things in the page while the user moves their mouse, `rounds` times, as it does its
+/// steps: one that macOS knows can be pressed, one that it doesn't know of, a drawing.
 @blocking
-fn held_back(default_way: bool): i64 {
-    var all: List<i64> = []
-    var tries = 0
-    while all.len < 8 && tries < 40 {
-        tries += 1
-        var before: List<Seen> = []
-        follow(mut before, 300)
-        if stood(before) > MOVING {
-            continue
-        }
-        native.nudge(default_way)
-        var after: List<Seen> = []
-        follow(mut after, 400)
-        all.push(stood(after))
+fn by_hand(m: shared mut Mac, cursor: Pointer, heard: Mutex<Heard>, spots: [(str, str, Node)], pid: i64, window: Rect, rounds: i64): Result<void> {
+    // Where each says it is, to know when its window was moved.
+    var places: List<accessibility.Frame?> = []
+    for s in spots {
+        places.push(accessibility.element_at(s.2.frame.x, s.2.frame.y)?.frame()?)
     }
-    return middle(all)
-}
-
-/// Pilot clicks the tile at `at` while the user moves their mouse, `rounds` times.
-@blocking
-fn by_hand(cursor: Pointer, heard: Mutex<Heard>, at: Node, pid: i64, window: Rect, rounds: i64): Result<void> {
-    // Where the tile says it is, to know when its window was moved.
-    const tile = accessibility.element_at(at.frame.x, at.frame.y)?.frame()?
-    print("Keep moving the mouse now, in circles over the page, without clicking. The page has to stay in front.")
+    print("Use the mouse now as you like, over the page, without clicking. The page has to stay in front.")
     time.sleep_blocking(3000)
-    const (usual, pilots) = (held_back(true), held_back(false))
-    if usual < 0 || pilots < 0 {
-        print("The mouse didn't move enough to say whether macOS holds it back.")
-    } else {
-        print("Your mouse stood still for {usual} ms after an event as programs post them, {pilots} ms after one as Pilot does.")
-    }
     var clicks = 0
     var landed = 0
     var stuck = 0
+    var took = 0
     var longest = 0
+    var waits: List<i64> = []
     for i in 0..rounds {
         time.sleep_blocking(1500)
+        const (what, name, at) = spots[i % spots.len]
         const here = if const e = accessibility.element_at(at.frame.x, at.frame.y).ok() { e.frame().ok() ?? None } else { None }
-        if !on_top(pid, at.frame.x, at.frame.y) || here != tile {
+        if !on_top(pid, at.frame.x, at.frame.y) || here != places[i % spots.len] {
             // Never a click on something else.
-            print("{i + 1}. not clicked: the page isn't in front, or its window was moved")
+            print("{i + 1}. {name}: not clicked, the page isn't in front or its window was moved")
             continue
         }
-        const before = heard.lock().count("plain")
-        var first: List<Seen> = []
-        follow(mut first, 300)
-        const was = first[first.len - 1].copy()
+        const before = heard.lock().count(what)
+        const taken = native.click_times()[5]
+        const seen = Mutex.new(List<Seen>.new())
+        const over = Atomic.new(false)
+        const watcher = spawn(() => {
+            while !over.load() {
+                const (x, y, away) = native.pointer()
+                seen.lock().push(Seen { ms: time.now_ms(), x: x, y: y, away: away })
+                time.sleep_blocking(4)
+            }
+        })
+        time.sleep_blocking(300)
         cursor.does(Click("x"), at.copy(), window)
-        match native.click(at.frame.x, at.frame.y) {
-            Ok(_) => {}
-            Err(e) => {
-                print("{i + 1}. {e.message}")
-                continue
-            }
-        }
-        const clicked = time.now_ms()
-        var then: List<Seen> = []
-        follow(mut then, 1500)
-        var back: Seen? = None
-        var after: List<Seen> = []
-        for s in then {
-            if back == None && !s.away {
-                back = Some(s.copy())
-            }
-            if back != None && after.len < 100 {
-                after.push(s.copy())
-            }
+        const done = m.act(Click("x"), at.copy())
+        time.sleep_blocking(900)
+        over.store(true)
+        watcher.wait()
+        if const e = done.err() {
+            print("{i + 1}. {name}: {e.message}")
+            continue
         }
         clicks += 1
-        const got = heard.lock().count("plain") - before
+        const got = heard.lock().count(what) - before
         landed += if got == 1 { 1 } else { 0 }
-        // When the pointer came to the tile, and when macOS had counted the button let go.
-        const at_times = native.click_times()
-        print("   (there after {at_times[0] as i64} ms, back after {at_times[1] as i64}, counted after {at_times[2] as i64}, put right {at_times[3] as i64} times)")
-        const says = if got == 1 { "the click landed" } else { "the click landed {got} times" }
+        const says = if got == 1 { "landed" } else { "landed {got} times" }
+        const t = native.click_times()
+        if t[5] == taken {
+            print("{i + 1}. {name}: {says}, without your mouse")
+            continue
+        }
+        took += 1
+        waits.push(t[4] as i64)
+        // Where they had it as it was taken, and where it was once they had it back.
+        var was: Seen? = None
+        var back: Seen? = None
+        var after: List<Seen> = []
+        for one in seen.lock().copy() {
+            if was == None || (back == None && !one.away && after.len == 0) {
+                was = if after.len == 0 { Some(one.copy()) } else { was }
+            }
+            if one.away {
+                after.push(one.copy())
+            } else if after.len > 0 && back == None {
+                back = Some(one.copy())
+            }
+        }
+        const had = was ?? Seen { ms: 0, x: 0, y: 0 }
         const end = back ?? Seen { ms: 0, x: 0, y: 0 }
         if back == None || apart(end.x, end.y, at.frame.x, at.frame.y) < 12 {
             stuck += 1
-            print("{i + 1}. {says}. You had the mouse at {was.x as i64},{was.y as i64} and DIDN'T get it back: it stayed at the tile.")
+            print("{i + 1}. {name}: {says}. You had the mouse at {had.x as i64},{had.y as i64} and DIDN'T get it back")
             continue
         }
-        const gone = end.ms - clicked
-        longest = if gone > longest { gone } else { longest }
-        const still = if stood(first) > MOVING { "your hand was still" } else { "then still for {stood(after)} ms at most" }
-        print("{i + 1}. {says}. You had the mouse at {was.x as i64},{was.y as i64} and got it back after {gone} ms at {end.x as i64},{end.y as i64}, {still}.")
+        longest = if t[1] as i64 > longest { t[1] as i64 } else { longest }
+        print("{i + 1}. {name}: {says}. Waited {t[4] as i64} ms for your hand, took the mouse at {had.x as i64},{had.y as i64}, and gave it back after {t[1] as i64} ms at {end.x as i64},{end.y as i64} (at the spot after {t[0] as i64}, counted after {t[2] as i64}, put right {t[3] as i64} times)")
     }
     print("")
-    print("{landed} of {clicks} clicks landed once. The mouse didn't come back {stuck} times, and was away for {longest} ms at most.")
+    print("{landed} of {clicks} clicks landed once. {took} took your mouse, for {longest} ms at most, after waiting {middle(waits)} ms (the middle one); {stuck} didn't give it back.")
+    return
 }
 
 /// Whether process `pid` is this check, or the copy of it that draws the cursor.
@@ -479,7 +445,7 @@ fn main(): Result<void> {
     }
     const pid = there.pid()?
     if hand {
-        by_hand(cursor, heard, spot("plain"), pid, window, rounds)?
+        by_hand(m, cursor, heard, [("bare", "a tile macOS knows", spot("bare")), ("plain", "a tile it doesn't know", spot("plain")), ("canvas", "a drawing", spot("canvas"))], pid, window, if rounds < 12 { 12 } else { rounds })?
         _ = cursor.away()
         io.flush()
         time.sleep_blocking(600)
@@ -537,7 +503,7 @@ fn main(): Result<void> {
         try_it(mut pressed, rest, heard, "button", () => does(Click("button"), named.copy()))
     }
     rows.push(pressed)
-    for (what, act, name) in [("plain", Act.Click("x"), "a tile with no name"), ("canvas", Act.Click("x"), "a circle on a canvas"), ("double", Act.DoubleClick("x"), "a double click"), ("right", Act.RightClick("x"), "a right click")] {
+    for (what, act, name) in [("bare", Act.Click("x"), "a tile with no name that macOS knows"), ("plain", Act.Click("x"), "a tile macOS doesn't know"), ("canvas", Act.Click("x"), "a circle on a canvas"), ("double", Act.DoubleClick("x"), "a double click"), ("right", Act.RightClick("x"), "a right click")] {
         var row = Row { what: name.copy() }
         for _ in 0..rounds {
             try_it(mut row, rest, heard, what, () => does(act.copy(), spot(what)))
@@ -553,6 +519,11 @@ fn main(): Result<void> {
             time.sleep_blocking(1000)
             does(Click("x"), Node { role: "point", frame: Rect { x: head.frame.x, y: head.frame.y + 55 } })
         })
+    }
+    // It closes too when the next try takes the mouse to its corner: only what was open then counts.
+    const left = heard.lock().count("left")
+    if menu.landed < menu.tries || left > 0 {
+        print("  the page saw the pointer leave the open menu {left} times")
     }
     rows.push(menu)
     var drag = Row { what: "a drag on a canvas" }
