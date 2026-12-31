@@ -61,8 +61,8 @@ Qwen4-35B-A3B on the Mac, 3.1 s with Claude Sonnet and 5.4 s with a Codex model.
 - Pilot can't restart itself after a crash. Started again, it brings back the chat and offers the command that was cut short.
 - Drawing on the screen ([features.md](features.md#drawing-on-the-screen)) has been tested without a Mac's screen: where
   things go, how long they stay and when a guide goes on. How it looks and how smoothly it moves there isn't known yet.
-- Pilot's own cursor, and your pointer coming back after a click ([features.md](features.md#pilots-own-cursor)), haven't been
-  tested with a hand on the mouse since the first run on a Mac, where it didn't come back after 4 of 10 clicks and stopped
-  working for a moment around each. Both should be mended.
+- Pilot's own cursor, and your pointer coming back after a click ([features.md](features.md#pilots-own-cursor)): with a hand on the
+  mouse every click landed and the pointer came back each time, but only after 0.12 to 0.48 seconds. That has been mended since,
+  and not tried by hand again.
 - Subagents don't stop when you move the mouse; Stop in the window stops them.
 - There is no cancelling of the Mac's own sound from other apps, so a loud video can still confuse it.

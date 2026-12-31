@@ -8,7 +8,10 @@
 
    macOS does what is posted when it gets to it, which may be much later on a busy Mac. So the time
    since the click says little. Until the pointer jumps to the spot it is still the user's, and what
-   they do with it is followed; then the system's count of buttons let go says when the click is done.
+   they do with it is followed; the button is pressed and let go right behind that jump. The system's
+   own count of buttons let go would say when the click is done, but it may be half a second behind
+   (measured on macOS 27): nothing waits for it. The click lands where it was posted wherever the
+   pointer is by then, and a part of it that comes after the pointer went back is put right.
 
    It is put back with a warp, which tells no app that the pointer moved: a menu in a web page that
    closes when the pointer leaves it stays open until the user moves the mouse again.
@@ -24,13 +27,13 @@
 #include <ApplicationServices/ApplicationServices.h>
 #endif
 
-/* How long the pointer stays where it clicked once the click is done, in ms: an app may ask where it
-   is as it handles the click, and not only the click itself. */
-static const double STAYS_MS = 120;
+/* How long the pointer stays where it clicked, in ms: an app may ask where it is as it handles the
+   click, and not only the click itself. `tests/cursor_check.uni --stays` counts what lands with less. */
+static double stays_ms = 120;
 /* The least of it once the user moves the mouse, who then has it back at once. */
-static const double LEAST_MS = 40;
-/* The pointer is at the spot for so long and the count doesn't say that the click is done: it is
-   given back all the same, and a part of the click may still come. */
+static double least_ms = 40;
+/* A drag, or a second click, whose first part moved the pointer and whose second doesn't within this
+   time: the pointer is given back all the same. */
 static const double UNSURE_MS = 400;
 /* A click that didn't move the pointer by then won't: there is nothing to give back. */
 static const double NEVER_MS = 5000;
@@ -43,17 +46,24 @@ static const double SAME = 1.5;
 static const double NEAR = 12, FAR = 60;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t borrowed = PTHREAD_COND_INITIALIZER;
 static int32_t on;
 /* Whether the pointer is away, or about to be; whether Pilot is still posting; whether the pointer
    has come to the spot; and whether it was just given back, with the click known to be done or not. */
 static int32_t away, using, there, given, sure;
 /* Where the user had it last, where Pilot's click or drag starts, and where it leaves the pointer. */
 static double home_x, home_y, from_x, from_y, spot_x, spot_y;
-/* When Pilot was done posting, when the pointer was seen there, when the click was found done (0 for
-   not yet), and when the pointer was given back. */
-static double since, there_at, done_at, given_at;
+/* Which of the two it was at when the click was found done: what it is off by is the user's doing. */
+static double was_x, was_y;
+/* When Pilot was done posting, when the pointer first came, when it was at the end of the click, when
+   the click was found done (0 for not yet), and when the pointer was given back. */
+static double since, there_at, at_end, done_at, given_at;
 /* How often buttons were let go before the click, and how often Pilot lets one go. */
 static uint32_t ups, ours;
+/* Of the last click, from when it was posted, in ms, -1 for not yet: when the pointer came to the
+   spot, when it was given back and when the count said so; and how often a late part of it had to be
+   put right. */
+static double times[4] = {-1, -1, -1, 0};
 
 static int32_t fake;
 static double fake_x, fake_y, fake_now;
@@ -85,7 +95,7 @@ static void put(double x, double y) {
     fake_y = y;
 #ifdef __APPLE__
     if (fake) return;
-    /* A warp too holds the user's mouse back for a quarter of a second, on some versions of macOS
+    /* A warp too may hold the user's mouse back for a quarter of a second, on some versions of macOS
        whatever is said of it after. The interval is an old call, and there is no other for a warp. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -129,10 +139,10 @@ static void settle_given(double now, double x, double y) {
     } else if (!pp_held()) {
         home_x += x - spot_x;
         home_y += y - spot_y;
+        times[3] += 1;
         put(home_x, home_y);
     }
-    int32_t done = sure || let_go() - ups >= ours;
-    if (now - given_at > (done ? AGAIN_MS : NEVER_MS)) given = 0;
+    if (now - given_at > (sure ? AGAIN_MS : NEVER_MS)) given = 0;
 }
 
 /* Looks where the pointer is, and gives it back when it is time to. With the lock held. */
@@ -140,13 +150,17 @@ static void settle(void) {
     if (!away && !given) return;
     double now = clock_ms(), x, y;
     place(&x, &y);
+    if (!using && !sure && let_go() - ups >= ours && (there || given)) {
+        sure = 1;
+        times[2] = now - since;
+    }
     if (given) {
         settle_given(now, x, y);
         return;
     }
+    double off = apart(x, y, spot_x, spot_y), off_from = apart(x, y, from_x, from_y);
     if (!there) {
-        double off = fmin(apart(x, y, spot_x, spot_y), apart(x, y, from_x, from_y));
-        if (off > SAME && off >= apart(x, y, home_x, home_y)) {
+        if (fmin(off, off_from) > SAME && fmin(off, off_from) >= apart(x, y, home_x, home_y)) {
             /* The click hasn't come yet: the pointer is the user's, wherever they take it. */
             home_x = x;
             home_y = y;
@@ -154,26 +168,33 @@ static void settle(void) {
             return;
         }
         there = 1;
-        there_at = now;
+        there_at = at_end = now;
+        times[0] = now - since;
     }
     if (using) return;
     if (!done_at) {
-        sure = let_go() - ups >= ours;
-        if (!sure && now - fmax(since, there_at) < UNSURE_MS) return;
-        done_at = now;
-        /* Not known to be done, a drag or a second click may not have left where it started. */
-        if (!sure && apart(x, y, from_x, from_y) < apart(x, y, spot_x, spot_y)) {
-            spot_x = from_x;
-            spot_y = from_y;
+        if (!sure && off_from < off) {
+            /* The drag, or the second click, is on its way. */
+            if (now - fmax(since, there_at) < UNSURE_MS) {
+                at_end = now;
+                return;
+            }
+            was_x = from_x;
+            was_y = from_y;
+        } else {
+            was_x = spot_x;
+            was_y = spot_y;
         }
+        done_at = fmax(since, at_end);
     }
-    double dx = x - spot_x, dy = y - spot_y;
+    double dx = x - was_x, dy = y - was_y;
     int32_t moved = hypot(dx, dy) > SAME;
     /* Nor while the user holds a button there: what they drag would go with it. */
-    if (now - done_at < (moved ? LEAST_MS : STAYS_MS) || pp_held()) return;
+    if (now - done_at < (moved ? least_ms : stays_ms) || pp_held()) return;
     away = 0;
     given = 1;
     given_at = now;
+    times[1] = now - since;
     home_x += moved ? dx : 0;
     home_y += moved ? dy : 0;
     put(home_x, home_y);
@@ -185,6 +206,21 @@ void pp_gives_back(int32_t yes) {
     pthread_mutex_lock(&lock);
     on = yes;
     if (!yes) away = given = 0;
+    pthread_mutex_unlock(&lock);
+}
+
+/* For `tests/cursor_check.uni --stays`: how long the pointer stays where it clicked. */
+void pp_stays(double ms) {
+    pthread_mutex_lock(&lock);
+    stays_ms = ms;
+    least_ms = fmin(ms, 40);
+    pthread_mutex_unlock(&lock);
+}
+
+/* `times`, for the check. */
+void pp_times(double *out) {
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 4; i++) out[i] = times[i];
     pthread_mutex_unlock(&lock);
 }
 
@@ -201,8 +237,8 @@ static void borrow(double x, double y, uint32_t count) {
             there = 0;
         } else if (done_at) {
             /* A second click before the pointer was back: the user may have moved it meanwhile. */
-            home_x += at_x - spot_x;
-            home_y += at_y - spot_y;
+            home_x += at_x - was_x;
+            home_y += at_y - was_y;
         }
         if (!away || done_at) {
             ups = let_go();
@@ -214,12 +250,15 @@ static void borrow(double x, double y, uint32_t count) {
             from_y = spot_y;
         }
         away = using = 1;
-        given = 0;
+        given = sure = 0;
+        times[0] = times[1] = times[2] = -1;
+        times[3] = 0;
         done_at = 0;
         ours += count;
         spot_x = x;
         spot_y = y;
         since = clock_ms();
+        pthread_cond_signal(&borrowed);
     }
     pthread_mutex_unlock(&lock);
 }
@@ -234,15 +273,30 @@ static void used(double x, double y) {
     pthread_mutex_unlock(&lock);
 }
 
-/* Time has passed. Says whether to look again soon. */
-int32_t pp_look(void) {
-    if (!away && !given) return 0;
+/* Time has passed. */
+void pp_look(void) {
     pthread_mutex_lock(&lock);
     settle();
-    int32_t soon = away || given;
     pthread_mutex_unlock(&lock);
-    return soon;
 }
+
+#ifdef __APPLE__
+/* Looks for `ms`: every 4 ms while Pilot has the pointer, from the moment it takes it, and otherwise
+   not at all. */
+void pp_watch(int32_t ms) {
+    uint64_t until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ms * 1000000;
+    pthread_mutex_lock(&lock);
+    for (;;) {
+        settle();
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= until) break;
+        long left = (long)(until - now);
+        struct timespec t = {0, (away || given) && left > 4000000 ? 4000000 : left};
+        pthread_cond_timedwait_relative_np(&borrowed, &lock, &t);
+    }
+    pthread_mutex_unlock(&lock);
+}
+#endif
 
 /* Where the pointer is, into `out`, and whether Pilot has it. */
 int32_t pp_where(double *out) {
@@ -256,7 +310,8 @@ int32_t pp_where(double *out) {
 #ifdef __APPLE__
 /* What Pilot's mouse events come from. By Apple's documentation macOS may hold the user's own mouse
    and keyboard back for a quarter of a second after each event a program posts, and all through a
-   drag, unless their source says otherwise: this one lets theirs through. */
+   drag, unless their source says otherwise: this one lets theirs through. macOS 27 was seen not to
+   after a single event either way; drags and older versions weren't tried. */
 static CGEventSourceRef source(void) {
     static CGEventSourceRef it;
     if (!it && (it = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState))) {
