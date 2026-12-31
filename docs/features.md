@@ -312,6 +312,46 @@ Connectors has them, and **the library** to add more:
 a `description` at its top, then the steps). The model is told each one's name and description,
 and reads a skill (`skill "name"`) when a command fits it. Settings › Skills lists them.
 
+## Pilot's own cursor
+
+While Pilot works in your apps, a cursor of its own shows where it clicks, types, drags and scrolls: Pilot's orb, drawn out to a
+point. A ring marks a click. When Pilot asks before a step ("I'm about to press Send"), the cursor waits on that button and is
+amber. It goes when the command is done. It is on unless you turn it off in *Settings › General › Pilot's cursor*
+(`own_cursor = false`).
+
+![Pilot's cursor on a light and a dark page, and amber while it asks. Drawn, not a screenshot.](images/cursor.png)
+
+It is a picture: clicks go through it, it takes no keys or focus, and the pictures the model gets leave it out. It never holds a
+click up. Pilot clicks as soon as it knows where, and the cursor glides there meanwhile, so you see where Pilot clicks rather than a
+warning before it. With Reduce Motion on it doesn't glide.
+
+**Your mouse stays yours**, as far as macOS allows. There is one pointer on a Mac, and some clicks need it:
+
+| Pilot's step | Your pointer |
+|---|---|
+| Presses a button, link, menu item, tab or checkbox that the app names for macOS (Accessibility) | Not touched |
+| Clicks a place it saw in a picture, or a tile or icon without a name, where the app tells macOS that it can be pressed; the same for its menu (a right click) | Not touched: it is pressed there without the mouse |
+| Types, or presses keys | Not touched, unless a field takes no focus without a click |
+| Scrolls where there is a scroll bar that macOS can set: most Mac apps and Safari | Not touched |
+| Clicks anything else: a drawing or a chart, a tile that the page doesn't tell macOS of, a row of a list, a file in Finder to open; something pressed without the mouse a moment ago that is clicked again, as a few pages take only a real click | Borrowed: it is there for about a twentieth of a second, and then back where you had it |
+| Drags; double clicks and scrolls in Chrome, Brave and the like | Borrowed in the same way, for as long as the drag or the scroll takes |
+
+A click that needs your mouse waits for a pause in your hand, a quarter of a second without a move, and a second and a half at most.
+With nobody at the mouse it doesn't wait. If you go to another app meanwhile, Pilot doesn't click and tells the model so.
+
+If you move the mouse while Pilot has it, it comes back sooner, moved as far as you moved it. If you are holding a button down, to
+drag something, Pilot waits up to four seconds for you to let go, and tells the model if you don't. A busy Mac may get to the click
+late: until then the mouse is yours, and it comes back after the click all the same. A click of yours in that moment lands where
+Pilot clicked. The keyboard is another matter: Pilot types in the app in front, so type elsewhere only when it is done. In the
+overlay look, moving the mouse still [stops Pilot](safety.md#how-to-stop-it).
+
+With several displays the cursor is on the one Pilot clicks on. Pilot and its subagents share the one cursor, as they share the
+screen: whoever has it moves it. A research has none, since it reads in a browser of its own.
+
+With a hand on the mouse this version hasn't been tried yet. `scripts/uni run tests/cursor_check.uni` counts on a Mac which clicks
+land and whether the pointer comes back. It moves the mouse itself: with `--hand` it leaves it to you, clicks while you use it,
+and says which clicks took it, for how long, and how long they waited.
+
 ## Drawing on the screen
 
 Pilot can show you things over any app instead of only telling you. Ask "where do I export this?", "draw how DNS works" or
@@ -346,46 +386,6 @@ Labels and the sheet are Liquid Glass on macOS 26 and later, and the system's ol
 `UNI_UI_GLASS=off`. With Reduce Motion on, nothing is drawn stroke by stroke. A mark doesn't follow a window that you move,
 and a diagram or a picture can't be resized. Run four times on a real Mac, with one display; what the fourth run found
 (Esc twice, and a word that is in a heading too) is fixed and not yet tried there.
-
-## Pilot's own cursor
-
-While Pilot works in your apps, a cursor of its own shows where it clicks, types, drags and scrolls: Pilot's orb, drawn out to a
-point. A ring marks a click. When Pilot asks before a step ("I'm about to press Send"), the cursor waits on that button and is
-amber. It goes when the command is done. It is on unless you turn it off in *Settings › General › Pilot's cursor*
-(`own_cursor = false`).
-
-![Pilot's cursor on a light and a dark page, and amber while it asks. Drawn, not a screenshot.](images/cursor.png)
-
-It is a picture: clicks go through it, it takes no keys or focus, and the pictures the model gets leave it out. It never holds a
-click up. Pilot clicks as soon as it knows where, and the cursor glides there meanwhile, so you see where Pilot clicks rather than a
-warning before it. With Reduce Motion on it doesn't glide.
-
-**Your mouse stays yours**, as far as macOS allows. There is one pointer on a Mac, and some clicks need it:
-
-| Pilot's step | Your pointer |
-|---|---|
-| Presses a button, link, menu item, tab or checkbox that the app names for macOS (Accessibility) | Not touched |
-| Clicks a place it saw in a picture, or a tile or icon without a name, where the app tells macOS that it can be pressed; the same for its menu (a right click), or a file to open | Not touched: it is pressed there without the mouse |
-| Types, or presses keys | Not touched, unless a field takes no focus without a click |
-| Scrolls where there is a scroll bar that macOS can set: most Mac apps and Safari | Not touched |
-| Clicks anything else: a drawing or a chart, a tile that the page doesn't tell macOS of, a row of a list; something pressed without the mouse a moment ago that is clicked again, as a few pages take only a real click | Borrowed: it is there for about a twentieth of a second, and then back where you had it |
-| Drags; double clicks and scrolls in Chrome, Brave and the like | Borrowed in the same way, for as long as the drag or the scroll takes |
-
-A click that needs your mouse waits for a pause in your hand, a quarter of a second without a move, and a second and a half at most.
-With nobody at the mouse it doesn't wait. If you go to another app meanwhile, Pilot doesn't click and tells the model so.
-
-If you move the mouse while Pilot has it, it comes back sooner, moved as far as you moved it. If you are holding a button down, to
-drag something, Pilot waits up to four seconds for you to let go, and tells the model if you don't. A busy Mac may get to the click
-late: until then the mouse is yours, and it comes back after the click all the same. A click of yours in that moment lands where
-Pilot clicked. The keyboard is another matter: Pilot types in the app in front, so type elsewhere only when it is done. In the
-overlay look, moving the mouse still [stops Pilot](safety.md#how-to-stop-it).
-
-With several displays the cursor is on the one Pilot clicks on. Pilot and its subagents share the one cursor, as they share the
-screen: whoever has it moves it. A research has none, since it reads in a browser of its own.
-
-With a hand on the mouse this version hasn't been tried yet. `scripts/uni run tests/cursor_check.uni` counts on a Mac which clicks
-land and whether the pointer comes back. It moves the mouse itself: with `--hand` it leaves it to you, clicks while you use it,
-and says which clicks took it, for how long, and how long they waited.
 
 ## Pilot in the background
 
