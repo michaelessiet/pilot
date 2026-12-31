@@ -5,7 +5,7 @@ voice, and what to look at when something goes wrong.
 
 ## The model's server
 
-This is for a model on your Mac. With Claude, Codex, OpenRouter or Together AI picked in Settings › Providers,
+This is for a model on your Mac. With Claude, Codex, OpenRouter, Together AI or Fireworks Nexus picked in Settings › Providers,
 Pilot starts none of these servers and sends them nothing, and `--check` doesn't ask for one.
 
 Pilot asks a model on your Mac over OpenAI's chat API. Pick the server and the model in
@@ -33,8 +33,8 @@ Pilot is developed with Qwen4-35B-A3B in 4 bits, on a Mac with 64 GB of memory. 
 Settings › Model library says whether a model fits your Mac's memory.
 
 Planning with Claude or Codex instead is described in
-[features.md](features.md#frontier-models-claude-and-codex), and with a model from OpenRouter or Together AI
-[after it](features.md#hosted-models-openrouter-and-together-ai).
+[features.md](features.md#frontier-models-claude-and-codex), and with a model from OpenRouter, Together AI or
+Fireworks Nexus [after it](features.md#hosted-models-openrouter-together-ai-and-fireworks-nexus).
 
 ## Settings and permissions
 
@@ -59,7 +59,7 @@ them on from its Settings › Permissions.
 | `scripts/uni run . --once "open the downloads folder"` | One typed command |
 | `scripts/uni run . --dry-run --once "open a new tab"` | Reads the screen and asks the model, but only prints what it would do |
 | `scripts/uni run . --listen` | Talk at the terminal |
-| `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in, and whether your OpenRouter and Together AI keys work |
+| `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in, and whether your keys for OpenRouter, Together AI and Fireworks Nexus work |
 | `scripts/uni run . --bench` | Times each model server with Pilot's prompts (`--bench pilot,omlx` for only those) |
 | `scripts/uni run . --look-check 5` | Reads the screen five times, times each read, and counts the tiles and icon buttons it found names for, and the buttons left without one |
 | `scripts/uni run . --picture-check 25` | Takes 25 pictures of the screen, five a second, times each, and leaves the last in `picture.png`: what a command that needs one waits, and whether an animation elsewhere keeps its frame rate meanwhile |

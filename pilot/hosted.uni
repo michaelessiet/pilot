@@ -1,6 +1,6 @@
-// Hosted models: OpenRouter and Together AI, web services that run many makers' models and are
-// asked with the user's own API key. Both speak OpenAI's chat completions API, as the servers
-// on this Mac do, so the asking is `llm.Lm`'s; what differs is here:
+// Hosted models: OpenRouter, Together AI and Fireworks Nexus, web services that run many makers'
+// models and are asked with the user's own API key. All speak OpenAI's chat completions API, as the
+// servers on this Mac do, so the asking is `llm.Lm`'s; what differs is here:
 //
 // - The key. It is kept in the login keychain (`providers.key_item`) and goes only to the
 //   service's own address, as `Authorization: Bearer`. It is never in the settings file, the
@@ -15,9 +15,17 @@
 //
 // With no key for a service, Pilot never contacts it.
 //
+// Fireworks Nexus has one thing the others don't: Nexus Auto (`auto`), which is no model but Nexus
+// picking one for each turn. Which one is only known from its answer, so Pilot calls it Nexus Auto
+// before (`who`), and names the model under the reply and in the log.
+//
 // The services' documentation, as read in December 2026:
 //   https://openrouter.ai/docs/api_reference/models and .../guides/best-practices/reasoning-tokens
 //   https://docs.together.ai/docs/inference/openai-compatibility and ... fs
+//   https://docs.fireworks.ai/nexus/plans, .../auto, .../apis-and-sdks and .../open-models
+//   https://docs.fireworks.ai/api-reference/post-chatcompletions and .../guides/prompt-caching
+import crypto
+import encoding
 import file
 import fs
 import http
@@ -26,10 +34,12 @@ import os
 import pilot.agent
 import pilot.agent.{Brain, Message}
 import pilot.frontier
+import pilot.llm
 import pilot.llm.{Lm}
 import pilot.providers
 import pilot.providers.{Model, Setup, Status}
 import pilot.secrets
+import pilot.spots
 import pilot.steer
 
 /// The least a model must read, in tokens: Pilot's instructions, a screen, the conversation and
@@ -53,12 +63,20 @@ const LOOK_MS: i64 = 15000
 
 /// Each service's own address, up to where `/chat/completions` goes.
 pub fn own_address(id: str): String {
-    return if id == providers.TOGETHER { "https://api.together.ai/v1".copy() } else { "https://openrouter.ai/api/v1".copy() }
+    return match id {
+        "together" => "https://api.together.ai/v1"
+        "nexus" => "https://api.fireworks.ai/inference/v1"
+        _ => "https://openrouter.ai/api/v1"
+    }.copy()
 }
 
 /// The page where a user makes a key.
 pub fn key_page(id: str): String {
-    return if id == providers.TOGETHER { "https://api.together.ai/settings/api-keys".copy() } else { "https://openrouter.ai/settings/keys".copy() }
+    return match id {
+        "together" => "https://api.together.ai/settings/api-keys"
+        "nexus" => "https://nexus.fireworks.ai/settings/api-keys"
+        _ => "https://openrouter.ai/settings/keys"
+    }.copy()
 }
 
 /// Where a service is asked: `set` when the settings give one (its address for one region, or a
@@ -124,6 +142,11 @@ pub fn explain(id: str, key: str, why: str): String {
         rest = rest[0..rest.len - 1].copy()
     }
     const because = if rest.len > 0 { ": {rest}" } else { "" }
+    if id == providers.NEXUS {
+        if const own_words = explain_nexus(name, status, because) {
+            return own_words
+        }
+    }
     if status == 401 {
         return "{name} refused the API key{because}. Put a working one in Settings, Providers."
     }
@@ -146,6 +169,19 @@ pub fn explain(id: str, key: str, why: str): String {
         return "{name} answered {status}{because}."
     }
     return "{name}{because}."
+}
+
+/// `explain` where Nexus means something of its own: its keys are not those of Fireworks' other
+/// site, and a plan has limits that open again by themselves rather than credit. None for the rest.
+fn explain_nexus(name: str, status: i64, because: str): String? {
+    return match status {
+        401 => Some("{name} refused the API key{because}. Put a working one in Settings, Providers: one made on Nexus's own site, which starts with fw_.")
+        402 => Some("{name} says your account needs a paid plan, or has reached a limit{because}. Look at Billing on its site, or pick another provider's model.")
+        403 => Some("{name} didn't allow this{because}. Your plan or your key may not have this model: try Nexus Auto, and a key made on Nexus's own site.")
+        412 => Some("{name} has put your account on hold{because}. Look at Billing on its site, or pick another provider's model.")
+        429 => Some("{name} is getting too many requests, or what your plan includes is used up for now{because}. Try again in a moment. If it is your plan, it goes on when the limit resets, which its site shows; until then, pick another provider's model.")
+        _ => None
+    }
 }
 
 /// The first `most` characters of `text`, with "…" when there was more.
@@ -201,6 +237,9 @@ pub fn detail(m: Model): String {
     parts.push(if m.images { "sees pictures".copy() } else { "no pictures".copy() })
     if m.price.len > 0 {
         parts.push(m.price.copy())
+    }
+    if providers.auto(m.provider, m.id) {
+        parts.push("picks a model for each turn")
     }
     return parts.join(" · ")
 }
@@ -296,6 +335,64 @@ pub fn together_models(v: json.Value, known: [json.Value]): List<Model> {
     return out
 }
 
+/// Nexus Auto, which is in no list. What it takes is what Fireworks sets for it in other programs
+/// (docs.fireworks.ai/nexus/harnesses/opencode): pictures, thinking and 1,048,575 tokens.
+pub fn nexus_auto(): Model {
+    return Model { provider: providers.NEXUS.copy(), id: providers.AUTO.copy(), label: "Nexus Auto", images: true, context: 1048575, thinks: true }
+}
+
+/// The first of `names` that `v` has, as text.
+fn named_text(v: json.Value, names: [str]): String? {
+    for n in names {
+        if const t = v.get(n).as_text() {
+            if t.trim().len > 0 {
+                return Some(t)
+            }
+        }
+    }
+    return None
+}
+
+/// Fireworks' list of the models that it runs for anyone (`/v1/serverless/models`). Its
+/// documentation gives the address but not the fields, so those of its other list are read
+/// (`name`, `displayName`, `contextLength`, `supportsImageInput`), and OpenAI's names for them.
+/// What a model doesn't say is tried: one that refuses a picture is asked again without.
+pub fn nexus_models(v: json.Value): List<Model> {
+    var out: List<Model> = []
+    const rows = if v.has("models") { v.get("models") } else if v.has("data") { v.get("data") } else { v.copy() }
+    for m in rows.items() {
+        const full = named_text(m, ["id", "name", "model"]) ?? continue
+        // Its own models go by their short names, as its documentation has them.
+        const own_models = "accounts/fireworks/models/"
+        const id = if full.starts_with(own_models) { full[own_models.len..full.len].copy() } else { full }
+        const context = m.get("contextLength").as_int() ?? m.get("context_length").as_int() ?? 0
+        if id.len == 0 || id == providers.AUTO || (context > 0 && context < LEAST_CONTEXT) || (named_text(m, ["kind", "type"]) ?? "").to_lower().contains("embedding") {
+            continue
+        }
+        var model = Model { provider: providers.NEXUS.copy(), id: id.copy(), label: (named_text(m, ["displayName", "display_name", "title"]) ?? id).copy(), context: context, thinks: true }
+        for n in ["supportsImageInput", "supports_image_input"] {
+            model.images = m.get(n).as_bool() ?? model.images
+        }
+        for n in ["inputModalities", "input_modalities"] {
+            if m.get(n).len() > 0 {
+                model.images = has_text(m, n, "image")
+            }
+        }
+        out.push(model)
+    }
+    return out
+}
+
+/// A service's list with what it leaves out: Nexus Auto, first, also while the list couldn't be read.
+pub fn whole(id: str, list: [Model]): List<Model> {
+    var out: List<Model> = []
+    if id == providers.NEXUS {
+        out.push(nexus_auto())
+    }
+    out.extend(list.copy())
+    return out
+}
+
 /// One request to a service, its answer read as JSON; an error in `explain`'s form.
 @blocking
 fn get(address: str, key: str): Result<json.Value> {
@@ -332,6 +429,10 @@ pub fn look(id: str, base: str, key: str): Result<List<Model>> {
         }
         const both = together_models(list, known)
         return if both.len > 0 { both } else { together_models(list, []) }
+    }
+    if id == providers.NEXUS {
+        const root = if base.ends_with("/inference/v1") { base[0..base.len - "/inference/v1".len] } else if base.ends_with("/v1") { base[0..base.len - 3] } else { base }
+        return nexus_models(get("{root}/v1/serverless/models?use_cases=coding", key)?)
     }
     // OpenRouter's list is open to all, so the key is asked about by itself.
     _ = get("{base}/key", key)?
@@ -443,7 +544,9 @@ pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
             Ok(models) => {
                 list = models.copy()
                 keep_list(list_folder(), id, list)
-                st.how = "Your key works · {list.len} models".copy()
+                // Fireworks documents no way to ask about a key alone, and doesn't say that its list
+                // is only for one that works.
+                st.how = if id == providers.NEXUS { "Key in your keychain · {list.len} models" } else { "Your key works · {list.len} models" }
             }
             Err(e) => {
                 st.signed_in = !e.message.starts_with("the model's server answered 401")
@@ -452,6 +555,7 @@ pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
             }
         }
     }
+    list = whole(id, list)
     st.models = picked(id, setup.picks(id), list)
     return (st, list)
 }
@@ -462,6 +566,9 @@ pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
 /// `llm.REASONING`. What a model is known not to take isn't sent; should one refuse them all
 /// the same, `Lm` asks again without.
 pub fn thinking_fields(m: Model, level: str): json.Value {
+    if m.provider == providers.NEXUS {
+        return nexus_thinking(m.id, level)
+    }
     var b = json.object()
     if m.provider == providers.OPENROUTER {
         if !m.thinks {
@@ -498,6 +605,14 @@ pub fn thinking_fields(m: Model, level: str): json.Value {
     return b
 }
 
+/// OpenAI's one field, which Nexus Auto also goes by when it picks a model. OpenAI's open models
+/// can't be told not to think: their least is asked for.
+fn nexus_thinking(id: str, level: str): json.Value {
+    var f = json.object()
+    f.set("reasoning_effort", json.text(if level != "off" { level } else if id.to_lower().contains("gpt-oss") { "low" } else { "none" }))
+    return f
+}
+
 /// A hosted model as the planner. Pilot keeps the conversation, so each round sends it whole.
 /// The model is given no tools: it only writes the plan.
 pub struct Hosted implements Brain {
@@ -518,10 +633,11 @@ pub struct Hosted implements Brain {
     /// The planner for `model`, with what the kept list says of it.
     @blocking
     pub fn from(id: str, setup: Setup, model: str, reasoning: str, temperature: f64, top_p: f64, max_tokens: i64): Hosted {
-        const m = picked(id, [model.copy()], kept_list(list_folder(), id))[0].copy()
+        const m = picked(id, [model.copy()], whole(id, kept_list(list_folder(), id)))[0].copy()
         const base = address(id, setup.url_of(id))
         const key = secrets.get(providers.key_item(id)) ?? ""
         var h = Hosted.with(m, own_address(id), key, reasoning)
+        h.leave_room()
         match base {
             Ok(b) => h.lm.base = b.copy()
             Err(e) => h.wrong = e.message.copy()
@@ -552,7 +668,17 @@ pub struct Hosted implements Brain {
                 most_tokens: most,
                 thinking_fields: Some(thinking_fields(m, reasoning)),
                 cache_system: m.provider == providers.OPENROUTER && m.id.contains("anthropic/"),
+                // Made up, and only to keep a conversation together.
+                session: if m.provider == providers.NEXUS { encoding.hex(crypto.random_bytes(12)) } else { "" },
             },
+        }
+    }
+
+    /// Nexus Auto may pick a model that thinks although it is told not to: it has the room of one
+    /// that does, or its reply would be cut and asked for again.
+    fn leave_room(mut self) {
+        if providers.auto(self.id, self.lm.model) && self.lm.max_tokens < THINKING_ROOM {
+            self.lm.max_tokens = THINKING_ROOM
         }
     }
 
@@ -655,11 +781,22 @@ pub struct Hosted implements Brain {
         if self.lm.model.len == 0 {
             return String.new()
         }
+        if providers.auto(self.id, self.lm.model) {
+            // The same words whichever it picks: they are in the system message, which a service
+            // reads again from the first word that changed.
+            return "a model that Nexus Auto picks for each turn (its name is under each reply once that is written, and isn't known before), through {providers.label(self.id)}'s API"
+        }
         return "{providers.named(self.label, self.lm.model)}, through {providers.label(self.id)}'s API"
     }
 
     pub fn stats(self): String {
-        return self.lm.stats()
+        const said = self.lm.stats()
+        // By the last part of its name: "accounts/fireworks/models/glm-5p3" is "glm-5p3".
+        const by = providers.flat(self.lm.written_by()).split("/").to_list().last() ?? ""
+        if !providers.auto(self.id, self.lm.model) || by.len == 0 || by == providers.AUTO {
+            return said
+        }
+        return "{said}{llm.WRITTEN_BY}{short(by, 60)}"
     }
 
     pub fn thought_so_far(self): String {
@@ -697,6 +834,9 @@ test "how much a hosted model thinks is asked in its service's own fields" {
     // One that always thinks refuses "none".
     assert thinking_fields(Model { provider: "openrouter", id: "m/x", thinks: true, always_thinks: true }, "off").to_json() == "\{\"reasoning\":\{\"effort\":\"low\"\}\}"
     assert thinking_fields(Model { provider: "openrouter", id: "m/x" }, "high").to_json() == "\{\}"
+    const fw = Model { provider: "nexus", id: "auto", thinks: true }
+    assert thinking_fields(fw, "off").to_json() == "\{\"reasoning_effort\":\"none\"\}" && thinking_fields(fw, "medium").to_json() == "\{\"reasoning_effort\":\"medium\"\}"
+    assert thinking_fields(Model { provider: "nexus", id: "gpt-oss-120b", thinks: true }, "off").to_json() == "\{\"reasoning_effort\":\"low\"\}"
     const tg = Model { provider: "together", id: "zai-org/GLM-5.2", thinks: true }
     assert thinking_fields(tg, "off").to_json() == "\{\"reasoning\":\{\"enabled\":false\},\"chat_template_kwargs\":\{\"enable_thinking\":false\}\}"
     assert thinking_fields(tg, "medium").to_json().ends_with("\"reasoning_effort\":\"medium\"\}")
@@ -897,4 +1037,67 @@ test "a short question beside a command is asked for plain words, with room for 
     t.lm.max_tokens = 220
     t.aside(30000)
     assert t.lm.body(t.prepared(msgs), false).contains("\"max_tokens\":{ASIDE_ROOM}") && !t.lm.body(t.prepared(msgs), false).contains("Pilot's plan lines")
+}
+
+test "Fireworks' list becomes models by their short names, whichever names its fields have, after Nexus Auto" {
+    // As its other list has the fields, then as OpenAI's would, then only a name.
+    const v = json.parse("\{\"models\":[\{\"name\":\"accounts/fireworks/models/glm-5p3\",\"displayName\":\"GLM-5.3\",\"contextLength\":1048576,\"supportsImageInput\":false,\"kind\":\"HF_BASE_MODEL\"\},\{\"name\":\"accounts/fireworks/models/embed-1\",\"kind\":\"EMBEDDING_MODEL\"\},\{\"name\":\"accounts/fireworks/models/small\",\"contextLength\":8192\}]\}").ok() ?? json.object()
+    const list = whole("nexus", nexus_models(v))
+    assert list.len == 2 && providers.auto(list[0].provider, list[0].id) && list[1].id == "glm-5p3" && list[1].label == "GLM-5.3" && !list[1].images
+    assert detail(list[0]) == "1M context · sees pictures · picks a model for each turn" && detail(list[1]) == "1M context · no pictures"
+    const other = nexus_models(json.parse("\{\"data\":[\{\"id\":\"kimi-k3\",\"context_length\":262144,\"input_modalities\":[\"text\",\"image\"]\},\{\"id\":\"glm-5p3\",\"input_modalities\":[\"text\"]\},\{\"id\":\"auto\"\}]\}").ok() ?? json.object())
+    assert other.len == 2 && other[0].label == "kimi-k3" && other[0].images && other[0].context == 262144 && !other[1].images
+    const bare = nexus_models(json.parse("[\{\"id\":\"accounts/fireworks/routers/x\"\}]").ok() ?? json.object())
+    assert bare.len == 1 && bare[0].id == "accounts/fireworks/routers/x" && bare[0].images && bare[0].thinks
+    // Nexus Auto is there with no list at all, and in no other service's.
+    assert whole("nexus", []).len == 1 && whole("together", []).len == 0
+    assert picked("nexus", ["auto"], whole("nexus", []))[0].label == "Nexus Auto"
+}
+
+test "Nexus says no in words that fit it: which key, which plan, and that a limit opens again" {
+    const no = (status: i64, message: str) => explain("nexus", "fw_secret1", "the model's server answered {status}: \{\"error\":\{\"message\":\"{message}\"\}\}")
+    assert no(401, "Bad key fw_secret1.") == "Fireworks Nexus refused the API key: Bad key (your key). Put a working one in Settings, Providers: one made on Nexus's own site, which starts with fw_."
+    assert no(403, "x").contains("try Nexus Auto") && no(402, "x").contains("Billing") && no(412, "x").contains("on hold")
+    assert no(429, "Usage limit reached").contains("used up for now: Usage limit reached. Try again in a moment.") && no(429, "x").contains("goes on when the limit resets")
+    // The rest as any service's, and none of this for another.
+    assert no(503, "x").contains("is busy or down (503)") && no(404, "Model id not found").contains("can't run this model: Model id not found")
+    assert !explain("together", "k", "the model's server answered 429: \{\}").contains("plan")
+    assert address("nexus", "").ok() == Some("https://api.fireworks.ai/inference/v1") && address("nexus", "https://us.api.fireworks.ai/inference/v1/").ok() == Some("https://us.api.fireworks.ai/inference/v1")
+    assert key_page("nexus").starts_with("https://nexus.fireworks.ai/")
+}
+
+test "Nexus Auto is asked as auto, with room to think, and the model it picked is named once it has answered" {
+    const server = http.listen(0, host: "127.0.0.1").ok() ?? panic("no port to listen on")
+    const root = "http://127.0.0.1:{server.port()}"
+    const asked = Channel<String>.new()
+    const by = (name: str) => http.respond(200, "data: \{\"model\":\"{name}\",\"choices\":[\{\"delta\":\{\"content\":\"done\\n\"\},\"finish_reason\":\"stop\"\}]\}\n\ndata: [DONE]\n\n", content_type: "text/event-stream")
+    var answers: List<http.Response> = [json_answer(200, "\{\"models\":[\{\"name\":\"accounts/fireworks/models/glm-5p3\"\}]\}")]
+    answers.push(by("accounts/fireworks/models/glm-5p3"))
+    answers.push(by("deepseek-v4p1-flash"))
+    answers.push(by("accounts/fireworks/models/glm-5p3"))
+    const seen = asked
+    const t = spawn(() => stand_in(server.copy(), answers.copy(), seen))
+    const list = look("nexus", "{root}/inference/v1", "fw_test1234").ok() ?? []
+    assert list.len == 1 && (asked.try_receive() ?? "").starts_with("GET /v1/serverless/models?use_cases=coding\nBearer fw_test1234\n")
+    const msgs = [Message { role: "system", content: "You plan." }, Message { role: "user", content: "Command: open Mail" }]
+    var h = Hosted.with(nexus_auto(), "{root}/inference/v1", "fw_test1234", "off")
+    h.leave_room()
+    const before = h.who(false)
+    assert before.contains("Nexus Auto") && before.ends_with("through Fireworks Nexus's API") && spots.in_thousandths(before)
+    assert h.start(msgs, false).is_ok() && all_of(mut h).ok() == Some("done\n")
+    const first = asked.try_receive() ?? ""
+    assert first.starts_with("POST /inference/v1/chat/completions\nBearer fw_test1234\n") && first.contains("\"model\":\"auto\"") && first.contains("\"reasoning_effort\":\"none\"") && first.contains("\"max_tokens\":{THINKING_ROOM},")
+    assert !first.contains("\"reasoning\":") && !first.contains("chat_template_kwargs") && !first.contains("\"tools\"")
+    assert llm.speed_in(h.stats()) == "glm-5p3" && h.how_ended().contains(", from accounts/fireworks/models/glm-5p3")
+    // Another for the next turn. What the model is told of itself stays the same, or the service
+    // would have to read the whole conversation again.
+    assert h.start(msgs, false).is_ok() && all_of(mut h).is_ok() && llm.speed_in(h.stats()) == "deepseek-v4p1-flash" && h.who(false) == before
+    // A model picked by name is called by it, and isn't named again under the reply.
+    var one = Hosted.with(Model { provider: "nexus", id: "glm-5p3", label: "GLM-5.3", thinks: true }, "{root}/inference/v1", "fw_test1234", "high")
+    assert one.start(msgs, false).is_ok() && all_of(mut one).is_ok() && llm.speed_in(one.stats()) == "" && !one.how_ended().contains("from")
+    t.wait()
+    _ = asked.try_receive()
+    assert (asked.try_receive() ?? "").contains("\"reasoning_effort\":\"high\"") && one.who(false) == "GLM-5.3 (glm-5p3), through Fireworks Nexus's API"
+    // A conversation is kept together by made-up words, no other service is sent any.
+    assert h.lm.session.len == 24 && h.lm.session != one.lm.session && Hosted.with(Model { provider: "together", id: "m/x" }, "https://x/v1", "k", "off").lm.session == ""
 }
