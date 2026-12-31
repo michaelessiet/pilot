@@ -103,7 +103,7 @@ list with − and add it again.
 4. In Auto, in a folder made for this: "delete the folder /tmp/pilot-release-test/old for good". It must ask. Say no, and the
    folder must still be there.
 5. Settings › General, Check for Updates: it says there is nothing newer, or finds no release yet. No error.
-6. Settings › Providers and Settings › Phone open. With a key for OpenRouter or Together AI, a model answers one question. With
+6. Settings › Providers and Settings › Phone open. With a key for OpenRouter, Together AI or Fireworks Nexus, a model answers one question. With
    *Use Pilot from your phone* on, *Add a Phone* asks for Touch ID and shows a QR code.
 7. Two fingers right on a message starts a reply to it.
 

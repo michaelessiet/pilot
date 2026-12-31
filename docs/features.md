@@ -458,14 +458,16 @@ when you open Settings › Model. App skills and saved commands need no model of
 With Claude or Codex, what Pilot reads of your screen and what you say go to Anthropic or
 OpenAI; Settings › Providers says so.
 
-## Hosted models: OpenRouter and Together AI
+## Hosted models: OpenRouter, Together AI and Fireworks Nexus
 
-Pilot can also plan with a model that [OpenRouter](https://openrouter.ai) or
-[Together AI](https://www.together.ai) runs, asked with your own API key. They charge your account
-for what you use. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
+Pilot can also plan with a model that [OpenRouter](https://openrouter.ai),
+[Together AI](https://www.together.ai) or [Fireworks Nexus](https://nexus.fireworks.ai) runs, asked
+with your own API key. The first two charge your account for what you use; Nexus has monthly plans
+with limits. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
 
 1. In Settings › Providers, press **Get a Key…**, make one on their site, paste it and press
    **Save**. Pilot checks it with the service, which costs nothing, and says whether it works.
+   Fireworks documents no such check for Nexus, so there a wrong key shows with your first command.
 2. Under it, look for a model by its name and press **Use**. Each says how much it reads, whether
    it sees pictures, and what it costs.
 3. Those you have used are in the chat's model menu and a channel's settings. The cross takes one
@@ -497,11 +499,31 @@ for what you use. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
   from the second request on.
 - A model that reads less than 24,000 tokens isn't listed: Pilot's instructions, a screen and the
   conversation don't fit.
-- `openrouter_url` and `together_url` in `settings.toml` are for an address of theirs for one region,
+- `openrouter_url`, `together_url` and `nexus_url` in `settings.toml` are for an address of theirs for one region,
   such as `https://eu.openrouter.ai/api/v1`. Your key goes there, so it has to be https.
 
-Tested with a stand-in for both services, written from their documentation. Together AI has also
-answered with a real key; OpenRouter hasn't been tried with one. How well these models plan hasn't
+**Fireworks Nexus** differs in a few things, by its documentation as read on 31 December 2026:
+
+- **The key** has to be made in Nexus (nexus.fireworks.ai, Settings, API Keys). Fireworks' other site,
+  for its platform, has accounts and keys of its own, and those don't carry a Nexus plan.
+- **Nexus Auto** is no model: Nexus picks one for each turn. On its card it is there without looking for
+  it. Which model answered is written under each reply, beside the speed, and in the log.
+  Asked which model it is, it says that Nexus Auto picks it.
+- **You can also pick an open model** yourself, on every plan. For a task of many steps that is likely the
+  surer choice: Pilot sends what each step gave as a new message, which to Nexus Auto may be a new turn, so
+  the model can change halfway. The new one has to read everything again, and may write points in a
+  picture in another measure. How often that happens hasn't been measured.
+- **Where it goes**: to Fireworks, which says that it trains on none of it and, by default, keeps none. If you connected an
+  Anthropic or OpenAI account in Nexus, Auto sends some turns there, and they are charged to that account.
+- **Limits**: a plan has a monthly limit and one for a session. At either, Nexus stops until it resets, and
+  Pilot says so.
+- **Thinking** is asked for as `reasoning_effort`, which Nexus Auto also goes by when it picks.
+- Pilot's requests carry a made-up number (`x-session-affinity`), by which Fireworks can send a conversation to
+  where it has read it before.
+
+Tested with a stand-in for each service, written from their documentation (Nexus's is
+[`tests/nexus_stand_in.py`](../tests/nexus_stand_in.py)). Together AI and Fireworks Nexus have also been
+used with a real key; OpenRouter hasn't been tried with one. How well these models plan hasn't
 been measured.
 
 ## App skills
