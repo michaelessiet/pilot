@@ -203,6 +203,8 @@ pub struct Mac implements Desktop {
     /// Whether Pilot's floating chat was on screen at the last look: its keys and text then go
     /// to the app read alone (`keys_to`), and the chat keeps the keys you type with.
     panel_up: bool = false
+    /// Something was opened since the last look: the next keys are meant for that.
+    opened: bool = false
     /// The apps installed, read once; the default browser, read once; the recent files, read
     /// again after a minute.
     apps_seen: List<String> = []
@@ -231,6 +233,7 @@ pub struct Mac implements Desktop {
     /// which in the screen's note.
     @blocking
     pub fn look(mut self): Result<Screen> {
+        self.opened = false
         if !accessibility.is_trusted() {
             return error(front.not_allowed(native.control_by_app()))
         }
@@ -590,12 +593,18 @@ pub struct Mac implements Desktop {
         // What Pilot does with the mouse and keys isn't the user taking over.
         if touches(act) {
             native.own_input()
+            if !is_window(act) {
+                self.make_way(act)?
+            }
         }
         // Opening an app, a page or a file brings what it opens forward, and the next keys are
         // for that: not for the app read from behind Pilot's window before (they went to
         // Finder after "open Brave", raised again for them).
         match act {
-            Open(_) | Url(_) | File(_) => self.stand_in = 0
+            Open(_) | Url(_) | File(_) => {
+                self.stand_in = 0
+                self.opened = true
+            }
             _ => {}
         }
         if self.stand_in > 0 && touches(act) {
@@ -603,7 +612,61 @@ pub struct Mac implements Desktop {
             // reach it.
             _ = accessibility.application(self.stand_in).set("AXFrontmost", accessibility.Value.Flag(true))
             _ = self.wait_for(self.stand_in_name, pid: self.stand_in)
+            const has = if is_keys(act) && self.keys_to() == 0 { self.holder(500) } else { 0 }
+            if has == 1 {
+                self.panel_up = true
+            } else if has == 2 {
+                return error("{PILOT_HAS_KEYS}, and {self.stand_in_name} didn't come forward, so nothing was pressed: look again")
+            }
         }
+        const alone = self.keys_to() > 0
+        const kept_out = native.kept_out()
+        self.send(act, node, el)?
+        if is_keys(act) && !alone && native.holds_keys() > 0 {
+            // The user came to Pilot's window while the keys were on their way.
+            native.own_input()
+            time.sleep_blocking(120)
+            if native.kept_out() > kept_out {
+                return error("the user went to Pilot's own window just then, and not all of it was typed: look at what is there, and do what is missing")
+            }
+        }
+        return
+    }
+
+    /// Which of Pilot's windows has the keys (`native.holds_keys`), giving an app that is coming
+    /// forward up to `ms` to take them from Pilot's.
+    @blocking
+    fn holder(self, ms: i64): i64 {
+        const until = time.now_ms() + ms
+        while native.holds_keys() == 2 && time.now_ms() < until {
+            time.sleep_blocking(15)
+        }
+        return native.holds_keys()
+    }
+
+    /// Before a click or a key: the user may have come back to one of Pilot's windows since the
+    /// look, and what Pilot types isn't to go there (`front.way`).
+    @blocking
+    fn make_way(mut self, act: Act): Result<void> {
+        match front.way(self.holder(if self.opened { 500 } else { 0 }), self.stand_in, self.read_pid, self.opened) {
+            Ahead => {}
+            Behind(_) => self.panel_up = true
+            Forward(pid) => {
+                if self.stand_in == 0 {
+                    self.stand_in = pid
+                    self.stand_in_name = (accessibility.application(pid).title() ?? "").copy()
+                }
+            }
+            Nowhere => if is_keys(act) {
+                return error("{PILOT_HAS_KEYS}, so nothing was pressed: look again")
+            }
+        }
+        return
+    }
+
+    /// The step itself; `el` is the element of `node`.
+    @blocking
+    fn send(mut self, act: Act, node: Node?, el: accessibility.Element?): Result<void> {
         match act {
             Click(_) => {
                 const n = node ?? return error("nothing to click")
@@ -821,6 +884,7 @@ pub struct Mac implements Desktop {
     pub fn run_start(mut self, command: str): Result<void> {
         // What it opens comes forward, and the next keys are for that (as with `open`).
         self.stand_in = 0
+        self.opened = true
         self.run_stop()
         // In the account's own home folder (`providers.account_home`), whatever HOME Pilot was
         // started with: "~/Downloads" is the user's Downloads.
@@ -828,6 +892,7 @@ pub struct Mac implements Desktop {
         // Its errors with its output (`run_line`), and a screen recording stopped so that its
         // video is kept.
         self.job = Some(process.command("/bin/zsh", ["-lc", run_line(command)]).cwd(home).env("HOME", home).stdin(process.Stdio.Null).stdout(process.Stdio.Piped).new_process_group().spawn()?)
+        native.line_runs(true)
         self.job_out.clear()
         self.job_ms = time.now_ms()
         return
@@ -850,6 +915,7 @@ pub struct Mac implements Desktop {
                         // Its output closed: it has ended, or is ending.
                         const status = c.wait_blocking()?
                         self.job = None
+                        native.line_runs(false)
                         return Shell { code: status.code, out: self.job_out.copy() }
                     }
                     self.job_out.push(String.from_utf8_lossy(bytes))
@@ -882,6 +948,7 @@ pub struct Mac implements Desktop {
     pub fn run_stop(mut self) {
         if const c = self.job {
             _ = c.terminate_blocking(grace_ms: 500)
+            native.line_runs(false)
         }
         self.job = None
     }
@@ -1213,6 +1280,23 @@ fn touches(a: Act): bool {
         Window(_) => true
         Drag(_, _) => true
         Hold(_, _) => true
+        _ => false
+    }
+}
+
+const PILOT_HAS_KEYS = "Pilot's own window has the keys"
+
+fn is_window(a: Act): bool {
+    return match a {
+        Window(_) => true
+        _ => false
+    }
+}
+
+/// Whether an action presses keys, which go to whichever window has them.
+fn is_keys(a: Act): bool {
+    return match a {
+        Type(_, _) | Key(_) | Hold(_, _) => true
         _ => false
     }
 }

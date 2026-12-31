@@ -70,6 +70,10 @@ stopping it. Write it in the chat window, the overlay or on [the phone's page](p
   done, and Pilot asks again if it still stands. With words in the box, Return sends them and is no yes. After any
   message, a yes given before it covers no step that is left ([safety.md](safety.md#when-pilot-asks-first)).
 
+While you type, Pilot's next step on the screen waits until you send it or pause for two seconds: the app it works in
+would come forward, and the rest of your words would go there. What Pilot types itself never lands in its box
+([safety.md](safety.md#when-pilot-asks-first)).
+
 Stop keeps its place in the box; Send comes beside it once there are words. Text in another channel's box isn't sent
 to the work: it stays there, and Pilot says where it is working. Work that was written to isn't saved as a command, nor
 learned from as one that went well by itself. It works the same with every model, and for subagents

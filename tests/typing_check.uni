@@ -1,0 +1,167 @@
+// Checks on a real Mac that what Pilot types and clicks never reaches Pilot's own windows as the
+// user's, and that what the user and their programs type does. A window of its own, made-up words, no
+// model, no other app touched.
+//
+//   scripts/uni run tests/typing_check.uni          about 20 seconds; leave the mouse and keys alone
+//   scripts/uni run tests/typing_check.uni --hand   then type a word yourself, or dictate one, and
+//                                                   press Return: with PILOT_KEY_TRACE=1 it says who
+//                                                   sent each key that a program did
+//   scripts/uni run tests/typing_check.uni --bare   without what keeps them out: the first two checks
+//                                                   have to fail, or this checks nothing
+//
+// The terminal needs Accessibility, and asks once to control System Events, which stands for a program
+// of the user's (dictation, a text expander) and then for one that a command line of Pilot's uses.
+@experimental import input
+@experimental import screen
+@experimental import ui
+import io
+import os
+import process
+import signal
+import time
+import pilot.native
+
+/// What the window was told, for the checks to read.
+struct Got {
+    text: String = ""
+    sent: List<String> = []
+    yes: i64 = 0
+}
+
+struct Asking implements ui.Component {
+    got: Mutex<Got>
+    @state text: String = ""
+
+    fn typed(mut self, own t: String) {
+        self.got.lock().text = t.copy()
+        self.text = t
+    }
+
+    fn send(mut self) {
+        self.got.lock().sent.push(self.text.copy())
+        self.typed(String.new())
+    }
+
+    fn yes(mut self) {
+        self.got.lock().yes += 1
+    }
+
+    fn view(self): ui.View<Asking> {
+        return Window("Typing check", width: 460, height: 200, focused: true) {
+            Column(padding: 20, gap: 16) {
+                Text("May Pilot delete “old gulls.txt”? (made up)")
+                Button("Do It", on_click: (mut me) => me.yes())
+                TextField(self.text, on_change: (mut me, t) => me.typed(t), label: "Message", placeholder: "Message", on_submit: (mut me) => me.send(), autofocus: true)
+            }
+        }
+    }
+}
+
+/// Has System Events type a line and press Return in the window in front.
+@blocking
+fn others_type(line: str): bool {
+    const o = process.command("/usr/bin/osascript", ["-e", "tell application \"System Events\" to keystroke \"{line}\"", "-e", "tell application \"System Events\" to key code 36"]).timeout_ms(8000).output_blocking().ok() ?? return false
+    return o.status.is_success()
+}
+
+fn say(ok: bool, what: str): bool {
+    print("{if ok { "ok  " } else { "FAIL" }}  {what}")
+    io.flush()
+    return ok
+}
+
+@blocking
+fn checks(got: Mutex<Got>, hand: bool): bool {
+    var well = true
+    // Comes forward, with the caret in the box.
+    time.sleep_blocking(1500)
+    const top = window_frame() ?? return say(false, "the window came up")
+    input.click(top.x + top.width / 2, top.y + 12)
+    time.sleep_blocking(700)
+    well = say(native.holds_keys() == 2, "Pilot's window is known to have the keys ({native.holds_keys()})") && well
+    // Pilot's own line and Return, as a step of its sends them.
+    for _ in 0..3 {
+        native.own_input()
+        input.type_text("They nest in colonies.\n")
+        time.sleep_blocking(400)
+    }
+    const a = got.lock().copy()
+    well = say(a.text.len == 0 && a.sent.len == 0 && native.kept_out() >= 6, "Pilot's own line and Return stay out of its box: “{a.text}” in it, {a.sent.len} sent, {native.kept_out()} kept out") && well
+    // Pilot's own click on the yes button, wherever it is: the whole row of the window is tried.
+    const before = native.kept_out()
+    if const f = window_frame() {
+        var y = f.y + 40
+        while y < f.y + f.height {
+            native.own_input()
+            input.click(f.x + 45, y)
+            time.sleep_blocking(60)
+            y += 10
+        }
+    }
+    time.sleep_blocking(300)
+    const yes = got.lock().yes
+    well = say(yes == 0 && native.kept_out() > before, "Pilot's own clicks don't press Do It: {yes} pressed, {native.kept_out() - before} kept out") && well
+    // A program of the user's, while Pilot works too: it goes in.
+    native.own_input()
+    if !say(others_type("from my dictation"), "System Events may type here") {
+        return false
+    }
+    time.sleep_blocking(500)
+    const b = got.lock().sent.copy()
+    well = say(b == ["from my dictation"], "what a program of yours types goes in, and is sent: {b.join(" | ")}") && well
+    // The same program, for a command line of Pilot's.
+    native.line_runs(true)
+    _ = others_type("from a line of Pilot")
+    time.sleep_blocking(500)
+    native.line_runs(false)
+    const c = got.lock().copy()
+    well = say(c.sent.len == 1 && c.text.len == 0, "what a command line of Pilot's has typed stays out: “{c.text}” in the box, {c.sent.len} sent") && well
+    if hand {
+        time.sleep_blocking(2000)
+        print("Now you: type a word, or dictate one, and press Return. Then press Do It. A minute at most.")
+        io.flush()
+        const until = time.now_ms() + 60000
+        while time.now_ms() < until {
+            const now = got.lock().copy()
+            if now.sent.len >= 2 && now.yes > 0 {
+                break
+            }
+            // Pilot works all the while.
+            native.own_input()
+            time.sleep_blocking(100)
+        }
+        const d = got.lock().copy()
+        well = say(d.sent.len >= 2 && d.yes > 0, "your own word was sent, and your click pressed Do It: {d.sent.join(" | ")}, {d.yes}") && well
+    }
+    return well
+}
+
+/// Where the window is.
+fn window_frame(): screen.Frame? {
+    for w in screen.windows(pid: signal.pid()) {
+        if w.layer == 0 && w.frame.height > 100 {
+            return Some(w.frame.copy())
+        }
+    }
+    return None
+}
+
+fn main() {
+    const args = os.args()
+    const got: Mutex<Got> = Mutex.new(Got {})
+    if !args.contains("--bare".copy()) {
+        native.watch_user()
+    }
+    if !input.available() || !input.is_trusted() {
+        print("This needs a Mac, and Accessibility for the program it is started from.")
+        return
+    }
+    const hand = args.contains("--hand".copy())
+    spawn(() => {
+        const well = checks(got, hand)
+        print(if well { "All as it should be." } else { "Not as it should be." })
+        io.flush()
+        os.exit(if well { 0 } else { 1 })
+    }).detach()
+    ui.run(Asking { got: got })
+}
