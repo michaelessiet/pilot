@@ -40,6 +40,9 @@ static const double NEVER_MS = 5000;
 /* For so long after it was given back, a pointer on the very spot again was put there by a part of
    the click that came late. */
 static const double AGAIN_MS = 600;
+/* The user's hand is still when the pointer hasn't moved for so long; a click that needs the pointer
+   waits for that, but no longer than MOST_MS. */
+static const double PAUSE_MS = 250, MOST_MS = 1500;
 /* Closer than this is the same place: the system may keep whole points. */
 static const double SAME = 1.5;
 /* Between two looks a hand doesn't go from further than FAR to nearer than NEAR of the spot. */
@@ -64,6 +67,12 @@ static uint32_t ups, ours;
    spot, when it was given back and when the count said so; and how often a late part of it had to be
    put right. */
 static double times[4] = {-1, -1, -1, 0};
+/* How long the last click waited for the user's hand to pause, and the one to come so far; and how many times the pointer was
+   taken since the program started. */
+static double waited_ms, waits_ms;
+static int32_t taken;
+/* When the user was last seen to move the pointer, and where it was then: Pilot's own moves aside. */
+static double moved_at = -1e12, seen_x, seen_y;
 
 static int32_t fake;
 static double fake_x, fake_y, fake_now;
@@ -91,8 +100,8 @@ static void place(double *x, double *y) {
 }
 
 static void put(double x, double y) {
-    fake_x = x;
-    fake_y = y;
+    seen_x = fake_x = x;
+    seen_y = fake_y = y;
 #ifdef __APPLE__
     if (fake) return;
     /* A warp too may hold the user's mouse back for a quarter of a second, on some versions of macOS
@@ -147,9 +156,13 @@ static void settle_given(double now, double x, double y) {
 
 /* Looks where the pointer is, and gives it back when it is time to. With the lock held. */
 static void settle(void) {
-    if (!away && !given) return;
     double now = clock_ms(), x, y;
     place(&x, &y);
+    /* The one jump to the spot is Pilot's. */
+    if (apart(x, y, seen_x, seen_y) > SAME && !(away && (using || !there || apart(x, y, spot_x, spot_y) <= SAME))) moved_at = now;
+    seen_x = x;
+    seen_y = y;
+    if (!away && !given) return;
     if (!using && !sure && let_go() - ups >= ours && (there || given)) {
         sure = 1;
         times[2] = now - since;
@@ -217,16 +230,41 @@ void pp_stays(double ms) {
     pthread_mutex_unlock(&lock);
 }
 
-/* `times`, for the check. */
+/* `times`, `waited_ms` and `taken`, for the check. */
 void pp_times(double *out) {
     pthread_mutex_lock(&lock);
     for (int i = 0; i < 4; i++) out[i] = times[i];
+    out[4] = waited_ms;
+    out[5] = taken;
     pthread_mutex_unlock(&lock);
+}
+
+/* Waits for the user's hand to pause, if they are using the mouse. Says for how many ms it did. */
+int32_t pp_pause(void) {
+    double waited = 0;
+    for (; on && waited < MOST_MS; waited += 10) {
+        pthread_mutex_lock(&lock);
+        double still = clock_ms() - moved_at;
+        if (fake) fake_now += still < PAUSE_MS ? 10 : 0;
+        pthread_mutex_unlock(&lock);
+#ifdef __APPLE__
+        if (!fake) still = fmin(still, CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventScrollWheel) * 1000);
+#endif
+        if (still >= PAUSE_MS) break;
+        if (!fake) usleep(10000);
+    }
+    pthread_mutex_lock(&lock);
+    waits_ms += waited;
+    pthread_mutex_unlock(&lock);
+    return (int32_t)waited;
 }
 
 /* Pilot is about to use the pointer, at (x, y) first, and lets a button go `count` times. */
 static void borrow(double x, double y, uint32_t count) {
     pthread_mutex_lock(&lock);
+    taken++;
+    waited_ms = waits_ms;
+    waits_ms = 0;
     if (on) {
         double at_x, at_y;
         settle();
@@ -392,19 +430,6 @@ void pp_scroll(double x, double y, int32_t lines) {
     (void)lines;
 #endif
     used(x, y);
-}
-
-/* Tells macOS that the pointer is where it is, from `source`, or as programs do by default: for
-   `tests/cursor_check.uni --hand`, to see whether the user's mouse stops for it. */
-void pp_nudge(int32_t default_way) {
-#ifdef __APPLE__
-    if (fake) return;
-    double x, y;
-    place(&x, &y);
-    post(CGEventCreateMouseEvent(default_way ? NULL : source(), kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft));
-#else
-    (void)default_way;
-#endif
 }
 
 /* A made-up pointer at (x, y), its button held or not, from now on, `later` ms after the last; and
