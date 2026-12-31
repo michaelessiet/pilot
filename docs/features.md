@@ -366,19 +366,22 @@ warning before it. With Reduce Motion on it doesn't glide.
 |---|---|
 | Presses a button, link, menu item, tab or checkbox that the app names for macOS (Accessibility) | Not touched |
 | Types, or presses keys | Not touched, unless a field takes no focus without a click |
-| Clicks a place it saw in a picture, or something the app doesn't name: many dashboard tiles, canvases, rows | Borrowed: it is there for about an eighth of a second and then back where you had it |
+| Clicks a place it saw in a picture, or something the app doesn't name: many dashboard tiles, canvases, rows | Borrowed: it is there for about an eighth of a second once the click is done, and then back where you had it |
 | Double clicks, drags and scrolls; a right click where the app offers no menu to macOS | Borrowed in the same way, for as long as the drag or the scroll takes |
 
 If you move the mouse just then, the pointer comes back at once, moved as far as you moved it. If you are holding a button down, to
-drag something, Pilot waits up to four seconds for you to let go, and tells the model if you don't. A click of yours in that eighth
-of a second lands where Pilot clicked. The keyboard is another matter: Pilot types in the app in front, so type elsewhere only when
-it is done. In the overlay look, moving the mouse still [stops Pilot](safety.md#how-to-stop-it).
+drag something, Pilot waits up to four seconds for you to let go, and tells the model if you don't. A busy Mac may get to the click
+late: until then the mouse is yours, and it comes back after the click all the same. Your mouse goes on working through a click,
+which macOS by itself may not allow for a quarter of a second after one. A click of yours in that eighth of a second lands where
+Pilot clicked. The keyboard is another matter: Pilot types in the app in front, so type elsewhere only when it is done. In the
+overlay look, moving the mouse still [stops Pilot](safety.md#how-to-stop-it).
 
 With several displays the cursor is on the one Pilot clicks on. Pilot and its subagents share the one cursor, as they share the
 screen: whoever has it moves it. A research has none, since it reads in a browser of its own.
 
-Tested without a Mac so far. `scripts/uni run tests/cursor_check.uni` counts, on a real one, which clicks land and whether the pointer
-comes back.
+Tested with a made-up mouse; not yet with a hand on a real one. `scripts/uni run tests/cursor_check.uni` counts, on a Mac, which clicks
+land and whether the pointer comes back. It moves the mouse itself: with `--hand` it leaves it to you, clicks while you use it, and
+says where you had it and where you got it back.
 
 ## Pilot in the background
 
