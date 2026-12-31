@@ -1,0 +1,391 @@
+// A trial: can a click reach a browser without the user's pointer? Counts it on a real Mac, for the
+// ways there are, public and private (native/pilot_hidden.m), on a page of its own.
+//
+//   scripts/uni run tests/hidden_check.uni [tries]     5 of each when it isn't said
+//
+// Open the address it prints in a browser copy with an empty profile (or in a Safari window), and
+// leave the mouse and the keys alone until the tables are there. The terminal needs Accessibility.
+// For the second table a TextEdit window of its own covers the page. It presses no keys and moves no
+// mouse, clicks only in the page it opened, and stops when macOS asks for something.
+@experimental import accessibility
+@experimental import input
+@experimental import screen
+@experimental import signal
+import file
+import fs
+import http
+import io
+import os
+import process
+import time
+import pilot.agent
+import pilot.screen.{Rect}
+
+extern fn ph_there(): i32
+extern fn ph_do(way: i32, kind: i32, pid: i32, window: i64, at: *f64, x0: f64, y0: f64, x1: f64, y1: f64, count: i32, front: i32, front_window: i64): i32
+
+fn have(): i32 {
+    unsafe {
+        return ph_there()
+    }
+}
+
+@blocking
+fn post(way: i64, kind: i64, page: Place, x0: f64, x1: f64, y: f64, count: i64, front: (i64, i64)): i64 {
+    var box = [page.at.x, page.at.y, page.at.w, page.at.h]
+    unsafe {
+        return ph_do(way as i32, kind as i32, page.pid as i32, page.id, &box[0], x0, y, x1, y, count as i32, front.0 as i32, front.1) as i64
+    }
+}
+
+const PORT = 8792
+const PAGE = "Pilot click check"
+/// How long a click has to show in the page, in ms.
+const SOON = 600
+
+/// As pilot_hidden.m has them; the last is no click, but the page's own action, through Accessibility.
+const WAYS = ["public", "public, told it is active", "hidden", "hidden, a click outside first", "hidden, that and the keys", "pressed through Accessibility"]
+const PRESSED = 5
+
+/// What is tried: the thing in the page, what it says when it was done, what is posted (0 a click, 1 a
+/// right click, 2 a drag, 3 a scroll), and how often.
+const THINGS = [
+    ("button", "button", 0, 1),
+    ("plain", "plain", 0, 1),
+    ("bare", "bare", 0, 1),
+    ("canvas", "canvas", 0, 1),
+    ("double", "double", 0, 2),
+    ("right", "right", 1, 1),
+    ("bare", "bare-right", 1, 1),
+    ("drag", "drag", 2, 1),
+    ("scroll", "scroll", 3, 1),
+]
+
+struct Heard {
+    times: Map<String, i64> = Map<String, i64>.new()
+    places: Map<String, Rect> = Map<String, Rect>.new()
+
+    fn count(self, what: str): i64 {
+        return self.times.get(what.copy()) ?? 0
+    }
+
+    fn all(self): i64 {
+        var n = 0
+        for _, v in self.times {
+            n += v
+        }
+        return n
+    }
+}
+
+fn numbers(line: str): (String, Rect)? {
+    const f = line.split(" ").to_list()
+    if f.len != 5 {
+        return None
+    }
+    return Some((f[0].copy(), Rect { x: f64.parse(f[1]).ok() ?? 0, y: f64.parse(f[2]).ok() ?? 0, w: f64.parse(f[3]).ok() ?? 0, h: f64.parse(f[4]).ok() ?? 0 }))
+}
+
+fn answer(req: http.Request, page: str, heard: Mutex<Heard>): http.Response {
+    if req.path() == "/did" {
+        heard.lock().times.get_or_insert(req.text(), 0) += 1
+        return http.empty(204)
+    }
+    if req.path() == "/places" {
+        for line in req.text().split("\n") {
+            if const p = numbers(line) {
+                heard.lock().places[p.0.copy()] = p.1.copy()
+            }
+        }
+        return http.empty(204)
+    }
+    return http.html(200, page)
+}
+
+/// A window: its program, its number for the window server, its place, and its element.
+struct Place {
+    pid: i64
+    id: i64
+    at: Rect
+    element: accessibility.Element
+}
+
+fn near(a: f64, b: f64): bool {
+    return a - b < 2 && b - a < 2
+}
+
+/// The first window whose title holds `title`, of any program.
+@blocking
+fn window_called(title: str): Place? {
+    var asked: List<i64> = []
+    for w in screen.windows() {
+        if w.layer != 0 || w.pid == signal.pid() || asked.contains(w.pid) {
+            continue
+        }
+        asked.push(w.pid)
+        const app = accessibility.application(w.pid)
+        app.set_timeout_ms(500)
+        for e in app.elements("AXWindows") ?? [] {
+            if !(e.title() ?? "").contains(title) {
+                continue
+            }
+            const f = (e.frame().ok() ?? None) ?? continue
+            for its in screen.windows(pid: w.pid) {
+                if its.layer == 0 && near(its.frame.x, f.x) && near(its.frame.y, f.y) && near(its.frame.width, f.width) && near(its.frame.height, f.height) {
+                    return Some(Place { pid: w.pid, id: its.id, at: Rect { x: f.x, y: f.y, w: f.width, h: f.height }, element: e.copy() })
+                }
+            }
+        }
+    }
+    return None
+}
+
+/// The place of the page in its window.
+@blocking
+fn page_in(p: Place): Rect? {
+    _ = accessibility.application(p.pid).enable_full_tree()
+    const all = p.element.snapshot(max_depth: 40, actions: false).ok() ?? return None
+    for n in all.all() {
+        if n.role == "AXWebArea" {
+            const f = n.frame ?? continue
+            return Some(Rect { x: f.x, y: f.y, w: f.width, h: f.height })
+        }
+    }
+    return None
+}
+
+/// The ordinary windows, front to back.
+@blocking
+fn order(): List<(i64, i64)> {
+    var out: List<(i64, i64)> = []
+    for w in screen.windows() {
+        if w.layer == 0 {
+            out.push((w.pid, w.id))
+        }
+    }
+    return out
+}
+
+/// The program that has the keys.
+@blocking
+fn focused(): i64 {
+    const app = accessibility.focused_application().ok() ?? return 0
+    return app.pid() ?? 0
+}
+
+@blocking
+fn asked_by_macos(): bool {
+    for w in screen.windows() {
+        if agent.is_system_prompt(w.app) {
+            return true
+        }
+    }
+    return false
+}
+
+@blocking
+fn bring(p: Place) {
+    _ = accessibility.application(p.pid).set("AXFrontmost", accessibility.Value.Flag(true))
+    _ = p.element.raise()
+    time.sleep_blocking(700)
+}
+
+/// The page's own action for what is at (x, y), without a click: 0 done, 1 not offered.
+@blocking
+fn press(p: Place, kind: i64, x: f64, y: f64): i64 {
+    const action = if kind == 0 { "AXPress" } else if kind == 1 { "AXShowMenu" } else { return 1 }
+    const e = accessibility.application(p.pid).element_at(x, y).ok() ?? return 1
+    if (e.role() ?? "") == "AXWebArea" || !(e.action_names() ?? []).contains(action) {
+        return 1
+    }
+    return if e.perform(action).is_ok() { 0 } else { 2 }
+}
+
+/// What came of one way with one thing.
+struct Cell {
+    tries: i64 = 0
+    landed: i64 = 0
+    twice: i64 = 0
+    other: i64 = 0
+    pointer: i64 = 0
+    order: i64 = 0
+    keys: i64 = 0
+    took: List<i64> = []
+    not_there: bool = false
+
+    fn text(self): String {
+        if self.not_there {
+            return "not offered".copy()
+        }
+        var out = "{self.landed}/{self.tries}"
+        for (n, what) in [(self.twice, "twice"), (self.other, "as something else"), (self.pointer, "POINTER MOVED"), (self.order, "WINDOWS MOVED"), (self.keys, "KEYS MOVED")] {
+            if n > 0 {
+                out.push(", {what} {n}")
+            }
+        }
+        return out
+    }
+}
+
+@blocking
+fn one(way: i64, thing: (str, str, i64, i64), page: Place, at: Rect, heard: Mutex<Heard>, tries: i64): Cell {
+    var cell = Cell {}
+    const (name, says, kind, count) = thing
+    const r = heard.lock().places.get(name.copy()) ?? Rect {}
+    const (cx, cy) = (at.x + r.x + r.w / 2, at.y + r.y + r.h / 2)
+    const (x0, x1) = if kind == 2 { (cx - 134, cx + 134) } else { (cx, cx) }
+    for i in 0..tries {
+        // Two misses say enough.
+        if cell.tries == 2 && cell.landed == 0 {
+            break
+        }
+        const before = heard.lock().count(says)
+        const all = heard.lock().all()
+        const (windows, keys) = (order(), focused())
+        const front = windows.first() ?? (0, 0)
+        const (px, py) = input.mouse_position()
+        const moved = Atomic.new(false)
+        const over = Atomic.new(false)
+        const watch = spawn(() => {
+            while !over.load() {
+                const (x, y) = input.mouse_position()
+                if x != px || y != py {
+                    moved.store(true)
+                }
+                time.sleep_blocking(2)
+            }
+        })
+        const began = time.now_ms()
+        const came = if way == PRESSED {
+            press(page, kind, cx, cy)
+        } else {
+            const n = if kind == 3 { if i % 2 == 0 { -5 } else { 5 } } else { count }
+            post(way, kind, page, x0, x1, cy, n, front)
+        }
+        const took = time.now_ms() - began
+        while came == 0 && heard.lock().count(says) == before && time.now_ms() - began < SOON + took {
+            time.sleep_blocking(5)
+        }
+        time.sleep_blocking(250)
+        over.store(true)
+        watch.wait()
+        if came == 1 {
+            cell.not_there = true
+            break
+        }
+        const got = heard.lock().count(says) - before
+        cell.tries += 1
+        cell.took.push(took)
+        cell.landed += if got == 1 { 1 } else { 0 }
+        cell.twice += if got > 1 { 1 } else { 0 }
+        cell.other += if heard.lock().all() - all > got { 1 } else { 0 }
+        cell.pointer += if moved.load() { 1 } else { 0 }
+        cell.order += if order() != windows { 1 } else { 0 }
+        cell.keys += if focused() != keys { 1 } else { 0 }
+    }
+    return cell
+}
+
+@blocking
+fn table(page: Place, at: Rect, heard: Mutex<Heard>, tries: i64): Result<void> {
+    print("")
+    print("| Way | Button | Tile | Tile macOS knows | Canvas | Double click | Right click | Right, tile macOS knows | Drag | Scroll | ms |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    for way in 0..WAYS.len {
+        var line = "| {WAYS[way]} |"
+        var took: List<i64> = []
+        for thing in THINGS {
+            if asked_by_macos() {
+                return error("macOS asks for something: answer it, then run this again")
+            }
+            const c = one(way, thing, page, at, heard, tries)
+            line.push(" {c.text()} |")
+            if thing.2 != 2 {
+                took.extend(c.took.copy())
+            }
+        }
+        took.sort()
+        line.push(" {if took.len > 0 { took[took.len / 2] } else { 0 }} |")
+        print(line)
+        io.flush()
+    }
+    return
+}
+
+@blocking
+fn main(): Result<void> {
+    const args = os.args()
+    var tries = 5
+    for a in args {
+        tries = i64.parse(a) ?? tries
+    }
+    if !accessibility.ask_trust() {
+        return error("allow this terminal in System Settings, Privacy & Security, Accessibility, then run it again")
+    }
+    const text = fs.read_text("tests/pages/clicks.html")?
+    const heard = Mutex.new(Heard {})
+    const server = http.listen(PORT, host: "127.0.0.1")?
+    const serving = server.copy()
+    spawn(() => {
+        _ = serving.run_blocking((req) => answer(req, text, heard))
+    }).detach()
+    const there = have()
+    print("Private functions on this Mac: SLEventPostToPid {there & 1 != 0}, SLPSPostEventRecordTo {there & 2 != 0}, CGEventSetWindowLocation {there & 4 != 0}, GetProcessForPID {there & 8 != 0}")
+    print("Open http://127.0.0.1:{PORT}/ in a browser copy with an empty profile.")
+    const until = time.now_ms() + 180000
+    var found: Place? = None
+    var at: Rect? = None
+    while at == None && time.now_ms() < until {
+        time.sleep_blocking(1000)
+        if heard.lock().places.len == 0 {
+            continue
+        }
+        if const w = window_called(PAGE) {
+            at = page_in(w)
+            found = Some(w)
+        }
+    }
+    const page = found ?? return error("the page didn't open in three minutes")
+    const where_at = at ?? return error("the page's window doesn't say where the page is")
+    print("Found it. Leave the mouse and the keys alone now.")
+    bring(page)
+    print("")
+    print("The browser in front:")
+    table(page, where_at, heard, tries)?
+
+    // Behind a window of another program, on a file of this check's own.
+    const stamp = "Pilot cover {time.now_ms()}"
+    const path = "/tmp/{stamp}.txt"
+    fs.write_text(path, "This window is the check's own. It closes it again.\n")?
+    const had = process.command("pgrep", ["-x", "TextEdit"]).output_blocking()?.text().trim().len > 0
+    _ = process.command("open", ["-a", "TextEdit", path]).output_blocking()?
+    time.sleep_blocking(1500)
+    match window_called(stamp) {
+        Some(cover) => {
+            _ = cover.element.move_to(page.at.x, page.at.y)
+            _ = cover.element.resize(page.at.w, page.at.h)
+            bring(cover)
+            print("")
+            print("The browser behind a TextEdit window:")
+            const done = table(page, where_at, heard, tries)
+            if const button = cover.element.element("AXCloseButton").ok() {
+                _ = button.press()
+            }
+            time.sleep_blocking(400)
+            if !had {
+                // Started for this, and with nothing open in it.
+                if (accessibility.application(cover.pid).elements("AXWindows") ?? []).len == 0 {
+                    _ = process.command("kill", ["{cover.pid}"]).output_blocking()
+                }
+            }
+            done?
+        }
+        None => print("TextEdit didn't open a window, so nothing was tried behind one")
+    }
+    _ = file.remove_all(path)
+    print("")
+    print("Two misses end a try. ms is what a click took, drags left out.")
+    io.flush()
+    server.stop()
+    os.exit(0)
+}

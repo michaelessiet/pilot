@@ -1972,6 +1972,13 @@ void pc_go(int32_t does, double x, double y) {
     (void)y;
 }
 void pc_away(void) {}
+int32_t ph_there(void) {
+    return 0;
+}
+int32_t ph_do(int32_t way, int32_t kind, int32_t pid, int64_t window, const double *at, double x0, double y0, double x1, double y1, int32_t count, int32_t front, int64_t front_window) {
+    (void)way, (void)kind, (void)pid, (void)window, (void)at, (void)x0, (void)y0, (void)x1, (void)y1, (void)count, (void)front, (void)front_window;
+    return 1;
+}
 void pd_say(const char *line) {
     (void)line;
 }
