@@ -141,7 +141,8 @@ static void settle_given(double now, double x, double y) {
     /* What was on its way as the pointer went back may also be a move from where it was then. */
     int32_t from_left = off_left < off && now - given_at <= UNSURE_MS;
     double near = sure && now - given_at > UNSURE_MS ? SAME : NEAR;
-    int32_t late = apart(home_x, home_y, spot_x, spot_y) > FAR && (from_left ? off_left : off) <= near;
+    double jump = from_left ? apart(home_x, home_y, left_x, left_y) : apart(home_x, home_y, spot_x, spot_y);
+    int32_t late = jump > FAR && (from_left ? off_left : off) <= near;
     if (!late) {
         home_x = x;
         home_y = y;
@@ -160,6 +161,7 @@ static void settle(void) {
     place(&x, &y);
     /* The one jump to the spot is Pilot's. */
     if (apart(x, y, seen_x, seen_y) > SAME && !(away && (using || !there || apart(x, y, spot_x, spot_y) <= SAME))) moved_at = now;
+    double jumped = apart(x, y, seen_x, seen_y);
     seen_x = x;
     seen_y = y;
     if (!away && !given) return;
@@ -185,6 +187,18 @@ static void settle(void) {
         times[0] = now - since;
     }
     if (using) return;
+    if (jumped > FAR && apart(x, y, home_x, home_y) < fmin(off, off_from)) {
+        /* Back at the user's place in one jump, which no hand on a mouse does from the spot. A tablet,
+           a shared screen or a program says where the pointer is to be, not how far it is to go: it
+           has it back already, and what it moved by isn't to be added once more. */
+        away = 0;
+        given = 1;
+        given_at = now;
+        times[1] = now - since;
+        left_x = home_x = x;
+        left_y = home_y = y;
+        return;
+    }
     if (!done_at) {
         if (!sure && off_from < off) {
             /* The drag, or the second click, is on its way. */
