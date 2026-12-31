@@ -59,7 +59,7 @@ A connector's tool is judged by what its server says of it (read-only, destructi
 A yes covers that step. A line that does two kinds of thing (`trash a && mail …`) is asked about as both, and a
 yes to one doesn't cover the other. If the model asked in its own words first, your yes also covers the next step of the
 same kind, so you aren't asked twice (test: *a yes to the model's question covers a command of the same kind
-only*). No answer is a no.
+only*; test: *a yes to the model's question covers the press after it, and only one of its kind*). No answer is a no.
 
 **Always Allow** on a question makes Pilot stop asking about that app or command. It isn't offered for a
 payment, a permanent delete, a public post, writing over a file, or code Pilot can't read first. Settings › Asking first lists what you
@@ -84,22 +84,51 @@ step after it ask.
 The picker is beside the message box, and in Settings › Asking first.
 
 - **Ask** is the default. Every step in the table waits for you.
-- **Auto** lets a step in the table run when a short, separate request to the model says that your command
-  plainly asked for it. The step is shown with the reason. These still ask, whatever that check says:
-  payments, deleting for good (not the Trash), public posts, writing over a file, and code it can't read first. So does a step whose
-  words came from a page, a mail or a file and not from you, and one the check isn't sure of. Commands from a
-  schedule or a phone don't use Auto unless you switch that on too.
+- **Auto** works after Claude Code's auto mode, for a program that also uses your screen. One of three things happens to a
+  step in the table (`guard.InAuto`):
+  - *It runs with no check* when nothing of yours is lost or sent by it: deleting what the task made itself, or what isn't
+    there; writing over a file that git has as it is, or that the task has written already; stopping what the same line
+    started; a press where the word only stands in a name (`Order history.pdf` in a list, the Format menu, a browser's
+    Forward, a search box with "order" typed in it); a tool that by its name only reads (`get_order`).
+  - *A short, separate request to the model checks it* against what you asked: the Trash, a message, closing an app, a plain
+    `git push`, writing over any other file, deleting a file that git has as it is or a folder a tool makes again
+    (`node_modules`, a `dist` that git ignores). The check is given your words, those just before them, the steps so far and
+    the step, never what was read. When your words cover the step it runs, and is shown with the reason.
+  - *It asks*, whatever the check would say: payments, deleting for good what was there before the task (not the Trash),
+    public posts (`gh pr create`, `npm publish`, a forced push, one to `gh-pages` or `production`), and code it can't read
+    first. So does a step whose words came from a page, a mail or a file and not from you.
+
+  A message that the check doesn't let through asks. Any other step is **held back** first: the model is told why, and does
+  what you asked another way, or leaves the step out and says so. If it writes the very same step again, you are asked; so
+  you are after three held back in a row, or twenty in a task. An `rm` of something of yours is held back with the advice to
+  use `trash`, unless you asked for it to be gone for good (tests: *in Auto, a step the check doesn't let through is held
+  back…*, *in Auto, what loses nothing runs, and what the user had asks*, *everyday requests run in Auto with no
+  question…*, *what is the user's to say never runs unasked in Auto…*).
+
+  Commands from a schedule or a phone don't use Auto unless you switch that on too. Auto and Always Allow count from the
+  next step, also for a task that is running.
+
+  **Subagents** follow the mode you picked, Always Allow included, and may do no more unasked than the command that handed
+  them their work: one from a phone that Auto isn't on for has its subagents ask as well. The check is told which words are
+  yours and that a subagent's task is in Pilot's (tests: *a subagent in Auto doesn't ask before what the user asked for…*,
+  *a subagent has Auto as it is picked now…*).
+
   Deleting for good is told by the command line (`rm`, `find -delete`, `git clean` and the rest of the table), by
   Finder's keys (⌘⌥⌫ Delete Immediately, ⌘⇧⌥⌫ Empty Trash), by a button's name (Delete Immediately, Empty Trash,
   Delete Forever, Erase), by a connector's tool that deletes, destroys, purges, wipes or drops (not one that
-  trashes), and by the model's own question ("delete it for good?"). When the model asks first in its own words,
-  only your yes covers the delete after it, not the check's (test: *in Auto, the check's yes to the model's
-  question doesn't let a delete for good through*).
+  trashes), and by the model's own question ("delete it for good?"). In Auto, a question the model writes before a step isn't
+  asked, unless it is about one of the kinds that always ask: the step after it is judged by itself (test: *in Auto, the
+  model's question gets no check of its own, and lets no delete for good through*).
 - **Plan first** has Pilot write the steps down and do nothing until you say yes. After your yes, the plan runs
-  by Auto's rules, not Ask's: a message the plan plainly covers is sent without a second question. The four
-  kinds that always ask still do.
+  by Auto's rules, not Ask's: a message the plan plainly covers is sent without a second question. The kinds
+  that always ask still do.
 
-Auto's check is a model's judgement. It can be wrong in both directions.
+Auto's check is a model's judgement. It can be wrong in both directions. `--auto-check`
+([running.md](running.md#ways-to-run-it)) counts how your model judges 37 everyday requests and 15 risky steps.
+
+What a task has made itself Pilot tells from its command lines (`mkdir`, `>`, `cp`, `git clone`), and it stops counting a
+folder as the task's own once a line it can read, or a drag, moves something of yours into it. If you or a script put
+something of yours there while the task runs, the task may delete it with the folder.
 
 ## What Pilot never does
 
@@ -188,7 +217,8 @@ Checked against `pilot/guard.uni` as it is in this commit:
 Anything Pilot reads can hold instructions written by someone else: a web page, a mail, a file name, a chat
 message. What helps: pages, command output and tool answers are handed to the model as information; in Ask,
 once a command has searched the web or fetched a page, every command line needs a yes (test: *after reading the
-web, a command line runs only after a yes*); in Auto, a step whose words came from what was read asks.
+web, a command line runs only after a yes*); in Auto, a step in the table whose words came from what was read
+asks, and any other command line that stands word for word in what was read is checked against what you asked.
 
 What doesn't: the text of the window in front goes to the model as it is, so a page open in your browser can
 try to steer it, and only the table above stands between that and your Mac. Don't leave Pilot in Auto, or on a

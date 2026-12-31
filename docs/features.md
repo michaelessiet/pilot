@@ -103,6 +103,8 @@ There is one screen, one mouse and one model server, so they are shared (`subage
   (`guard.mixes_work`). Pilot can't see what a script or a build opens from
   inside itself: that comes up whoever has the screen. What a subagent runs is stopped with it,
   and when Pilot quits.
+- **A subagent asks when Pilot would.** It follows Ask or Auto as you pick it, from its next step, and what you always
+  allow ([safety.md](safety.md#the-three-modes)).
 - **Subagents that only read** never click, type or press keys, so they run beside Pilot and
   each other without waiting.
 - **The model serves Pilot first:** a subagent doesn't start a request while one of Pilot's

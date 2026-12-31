@@ -173,7 +173,7 @@ item still works; set another `hotkey`.
 | Mode | What happens before a send, a delete, a public post or a payment |
 |---|---|
 | **Ask** (default) | Pilot waits for your yes, every time |
-| **Auto** | A second, short question to the model lets the step run if your command plainly asked for it. Payments, permanent deletes, public posts and overwriting a file still wait for you |
+| **Auto** | What loses nothing of yours runs. A second, short question to the model lets the rest run if your command asked for it; if not, Pilot finds another way or asks. Payments, public posts and deleting your things for good still wait for you. Subagents follow it too |
 | **Plan first** | Pilot writes every step down and does nothing until you say yes; the plan then runs by Auto's rules |
 
 `sudo` and anything that changes macOS's permissions are refused in every mode.
