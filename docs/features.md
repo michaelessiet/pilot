@@ -383,8 +383,8 @@ done. In the overlay look, moving the mouse still [stops Pilot](safety.md#how-to
 With several displays the cursor is on the one Pilot clicks on. Pilot and its subagents share the one cursor, as they share the
 screen: whoever has it moves it. A research has none, since it reads in a browser of its own.
 
-Pressing without the mouse and waiting for a pause haven't run on a Mac yet. `scripts/uni run tests/cursor_check.uni` counts there which
-clicks land and whether the pointer comes back. It moves the mouse itself: with `--hand` it leaves it to you, clicks while you use it,
+With a hand on the mouse this version hasn't been tried yet. `scripts/uni run tests/cursor_check.uni` counts on a Mac which clicks
+land and whether the pointer comes back. It moves the mouse itself: with `--hand` it leaves it to you, clicks while you use it,
 and says which clicks took it, for how long, and how long they waited.
 
 ## Pilot in the background
