@@ -368,17 +368,17 @@ warning before it. With Reduce Motion on it doesn't glide.
 | Clicks a place it saw in a picture, or a tile or icon without a name, where the app tells macOS that it can be pressed; the same for its menu (a right click), or a file to open | Not touched: it is pressed there without the mouse |
 | Types, or presses keys | Not touched, unless a field takes no focus without a click |
 | Scrolls where there is a scroll bar that macOS can set: most Mac apps and Safari | Not touched |
-| Clicks anything else: a drawing or a chart, a tile that the page doesn't tell macOS of, a row of a list; something pressed without the mouse a moment ago that is clicked again, as a few pages take only a real click | Borrowed: it is there for about an eighth of a second, and then back where you had it |
+| Clicks anything else: a drawing or a chart, a tile that the page doesn't tell macOS of, a row of a list; something pressed without the mouse a moment ago that is clicked again, as a few pages take only a real click | Borrowed: it is there for about a twentieth of a second, and then back where you had it |
 | Drags; double clicks and scrolls in Chrome, Brave and the like | Borrowed in the same way, for as long as the drag or the scroll takes |
 
 A click that needs your mouse waits for a pause in your hand, a quarter of a second without a move, and a second and a half at most.
 With nobody at the mouse it doesn't wait. If you go to another app meanwhile, Pilot doesn't click and tells the model so.
 
-If you move the mouse while Pilot has it, the pointer should be back within about 50 ms, moved as far as you moved it. If you are holding a button
-down, to drag something, Pilot waits up to four seconds for you to let go, and tells the model if you don't. A busy Mac may get to
-the click late: until then the mouse is yours, and it comes back after the click all the same. A click of yours in that eighth of a
-second lands where Pilot clicked. The keyboard is another matter: Pilot types in the app in front, so type elsewhere only when it is
-done. In the overlay look, moving the mouse still [stops Pilot](safety.md#how-to-stop-it).
+If you move the mouse while Pilot has it, it comes back sooner, moved as far as you moved it. If you are holding a button down, to
+drag something, Pilot waits up to four seconds for you to let go, and tells the model if you don't. A busy Mac may get to the click
+late: until then the mouse is yours, and it comes back after the click all the same. A click of yours in that moment lands where
+Pilot clicked. The keyboard is another matter: Pilot types in the app in front, so type elsewhere only when it is done. In the
+overlay look, moving the mouse still [stops Pilot](safety.md#how-to-stop-it).
 
 With several displays the cursor is on the one Pilot clicks on. Pilot and its subagents share the one cursor, as they share the
 screen: whoever has it moves it. A research has none, since it reads in a browser of its own.

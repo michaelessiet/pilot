@@ -28,10 +28,11 @@
 #endif
 
 /* How long the pointer stays where it clicked, in ms: an app may ask where it is as it handles the
-   click, and not only the click itself. `tests/cursor_check.uni --stays` counts what lands with less. */
-static double stays_ms = 120;
+   click, and not only the click itself. `tests/cursor_check.uni --stays` counts what lands with less:
+   in Chrome all of it did with 10, so this is for apps that are slower to look. */
+static double stays_ms = 50;
 /* The least of it once the user moves the mouse, who then has it back at once. */
-static double least_ms = 40;
+static double least_ms = 25;
 /* A drag, or a second click, whose first part moved the pointer and whose second doesn't within this
    time: the pointer is given back all the same. */
 static const double UNSURE_MS = 400;
@@ -56,6 +57,8 @@ static int32_t on;
 static int32_t away, using, there, given, sure;
 /* Where the user had it last, where Pilot's click or drag starts, and where it leaves the pointer. */
 static double home_x, home_y, from_x, from_y, spot_x, spot_y;
+/* Where it was as it was given back, the user's own move from the spot included. */
+static double left_x, left_y;
 /* Which of the two it was at when the click was found done: what it is off by is the user's doing. */
 static double was_x, was_y;
 /* When Pilot was done posting, when the pointer first came, when it was at the end of the click, when
@@ -134,14 +137,17 @@ static double apart(double ax, double ay, double bx, double by) {
 /* After the pointer was given back: it is the user's again, but for a part of the click that comes
    late and takes it to the spot once more. */
 static void settle_given(double now, double x, double y) {
-    double off = apart(x, y, spot_x, spot_y);
-    int32_t late = apart(home_x, home_y, spot_x, spot_y) > FAR && off <= (sure ? SAME : NEAR);
+    double off = apart(x, y, spot_x, spot_y), off_left = apart(x, y, left_x, left_y);
+    /* What was on its way as the pointer went back may also be a move from where it was then. */
+    int32_t from_left = off_left < off && now - given_at <= UNSURE_MS;
+    double near = sure && now - given_at > UNSURE_MS ? SAME : NEAR;
+    int32_t late = apart(home_x, home_y, spot_x, spot_y) > FAR && (from_left ? off_left : off) <= near;
     if (!late) {
         home_x = x;
         home_y = y;
     } else if (!pp_held()) {
-        home_x += x - spot_x;
-        home_y += y - spot_y;
+        home_x += x - (from_left ? left_x : spot_x);
+        home_y += y - (from_left ? left_y : spot_y);
         times[3] += 1;
         put(home_x, home_y);
     }
@@ -202,6 +208,8 @@ static void settle(void) {
     given = 1;
     given_at = now;
     times[1] = now - since;
+    left_x = x;
+    left_y = y;
     home_x += moved ? dx : 0;
     home_y += moved ? dy : 0;
     put(home_x, home_y);
@@ -220,7 +228,7 @@ void pp_gives_back(int32_t yes) {
 void pp_stays(double ms) {
     pthread_mutex_lock(&lock);
     stays_ms = ms;
-    least_ms = fmin(ms, 40);
+    least_ms = fmin(ms, 25);
     pthread_mutex_unlock(&lock);
 }
 
