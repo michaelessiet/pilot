@@ -522,8 +522,8 @@ with limits. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
   where it has read it before.
 
 Tested with a stand-in for each service, written from their documentation (Nexus's is
-[`tests/nexus_stand_in.py`](../tests/nexus_stand_in.py)). Together AI has also
-answered with a real key; OpenRouter and Fireworks Nexus haven't been tried with one. How well these models plan hasn't
+[`tests/nexus_stand_in.py`](../tests/nexus_stand_in.py)). Together AI and Fireworks Nexus have also been
+used with a real key; OpenRouter hasn't been tried with one. How well these models plan hasn't
 been measured.
 
 ## App skills
