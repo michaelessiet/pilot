@@ -181,6 +181,10 @@ answers only the one you allowed in its window, by its path. Others get nothing 
   project that go to another.
 - **What agents say** is information to Pilot, as a page is.
 
+A phone reaches Pilot Code only once you switch that on in Pilot Code, and only if it is one you added in Pilot. It can't
+switch Auto on or allow something for always, its yes counts only for the question it showed, and it merges only the
+changes it read (tests in `code/phone_test.uni`). [phone.md](phone.md#pilot-code-from-your-phone) has the rest.
+
 ## Research on websites
 
 A research ([docs/features.md](features.md#research-in-the-background)) reads websites in a browser of Pilot's own.
