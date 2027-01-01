@@ -171,6 +171,9 @@ isn't on the network, so no web page can reach it. Pilot Code asks macOS which p
 answers only the one you allowed in its window, by its path. Others get nothing and are shown to you once (test:
 *a program that knocks waits for your yes, and one you never let in does nothing, whatever it says*).
 
+- **Off is off.** Turn off in Pilot Code's settings holds from that moment, for what is under way too, and after a
+  restart. Only Allow under the question at the top of the window lets Pilot back in (tests: *what you turn off is off
+  at once and stays off*, *a second click where you turned Pilot off doesn't let it in again*).
 - **Whose words.** What Pilot writes reaches an agent marked as Pilot's, with what you said to Pilot in quotes. It
   is never taken for your word.
 - **Questions are yours.** Pilot's model has no tool that answers an agent's question, allows a command, merges, pushes or

@@ -170,7 +170,7 @@ Don't and Do it, and its end is told in the chat. What you press or write on the
 as yours; what Pilot passes on is shown there as "From Pilot". When two names fit, Pilot asks
 which one you mean. When nothing was asked of an agent after all, Pilot says so rather than "Done", with why.
 
-The first time, Pilot Code asks whether to let Pilot work with your agents. Turn off in Pilot Code's settings (the gear) takes it back.
+The first time, Pilot Code asks whether to let Pilot work with your agents. Turn off in Pilot Code's settings (the gear) takes it back at once; **Allow…** there has you asked again.
 What Pilot can't do there is in [safety.md](safety.md#pilot-codes-agents). Not yet: opening Pilot Code for you,
 picking a local model or one of Codex's by name, and an agent's own Ask or Auto.
 
