@@ -110,6 +110,8 @@ phone**, with its switch off.
 
 ## 4. The iPhone, with the made-up Pilot (ask first)
 
+On 1 January 2027 the owner said to use the simulator and not his phone. Skip this until he says otherwise.
+
 Ask once, in one message: the iPhone on a cable, unlocked, Developer Mode on, a free Apple account in Xcode › Settings ›
 Accounts, and **a yes to installing "Pilot Trial"**, which opens for 7 days. Trusting the developer, the camera and
 local network prompts, Face ID and any firewall prompt on the Mac are the owner's to answer.
