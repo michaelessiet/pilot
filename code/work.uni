@@ -37,6 +37,10 @@ pub enum Ask {
     PickCode(pick: String)
     Allow(project: i64, key: String)
     AddProject(dir: String)
+    /// Where new projects are made.
+    SetFolder(dir: String)
+    /// Stops what the Orchestrator handed out.
+    HaltGiven
     ForgetProject(project: i64)
     Remove(agent: i64)
     Changes(agent: i64)
@@ -59,7 +63,9 @@ pub enum Ask {
 /// What the crew tells the window.
 pub enum Told {
     /// Everything that was kept, as the window opens.
-    All(projects: List<Project>)
+    All(projects: List<Project>, over: Agent)
+    /// The folder new projects are made in; empty while you haven't said.
+    Folder(dir: String)
     Opened(project: Project)
     Heard(news: News)
     Changed(agent: i64, files: List<Changed>)
@@ -88,6 +94,10 @@ pub struct Line {
 
 pub struct Work {
     pub projects: List<Project> = []
+    /// The Orchestrator, with its conversation.
+    pub over: Agent = Agent { id: team.OVER_ALL, name: team.ORCHESTRATOR.copy(), over_all: true, state: Waiting }
+    /// The folder new projects are made in.
+    pub folder: String = ""
     /// What the agent `changes_of` changed.
     pub changed: List<Changed> = []
     pub changes_of: i64 = 0
@@ -112,7 +122,7 @@ pub struct Work {
     line: Line? = None
 
     pub fn made_up_team(): Work {
-        return Work { projects: sample.projects(), services: sample.services(), local: sample.servers(), uses: sample.uses(), links: sample.links(), ready: true, made_up: true }
+        return Work { projects: sample.projects(), over: sample.over(), folder: "~/Code", services: sample.services(), local: sample.servers(), uses: sample.uses(), links: sample.links(), ready: true, made_up: true }
     }
 
     /// The real one, kept in `at`: its threads are started, and tell it what there is.
@@ -173,17 +183,47 @@ pub struct Work {
 
     /// An agent without what was said.
     pub fn face(self, agent: i64): Agent {
+        if agent == team.OVER_ALL {
+            return self.over.face()
+        }
         const (i, k) = self.place(agent) ?? return Agent {}
         return self.projects[i].agents[k].face()
     }
 
     /// How many agents need you, in every project.
     pub fn needs(self): i64 {
-        var n = 0
+        var n = if self.over.state == Asking { 1 } else { 0 }
         for p in self.projects {
             n += p.needs()
         }
         return n
+    }
+
+    /// The projects still at work on what the Orchestrator handed them.
+    pub fn given(self): List<String> {
+        var out: List<String> = []
+        for p in self.projects {
+            var given = false
+            var busy = false
+            for a in p.agents {
+                given = given || a.given
+                busy = busy || ((a.lead || a.led) && (a.state == Working || a.state == Asking))
+            }
+            if given && busy {
+                out.push(p.name.copy())
+            }
+        }
+        return out
+    }
+
+    /// Changes what an agent is here, wherever it is.
+    fn change(mut self, agent: i64, own how: fn(mut Agent)) {
+        if agent == team.OVER_ALL {
+            how(mut self.over)
+            return
+        }
+        const (i, k) = self.place(agent) ?? return
+        how(mut self.projects[i].agents[k])
     }
 
     // ---- What is asked.
@@ -196,36 +236,65 @@ pub struct Work {
         }
         self.ask(Say(agent, words.copy()))
         if self.made_up {
-            const (i, k) = self.place(agent) ?? return
-            if self.projects[i].agents[k].state == Working && !self.projects[i].agents[k].lead {
-                self.projects[i].agents[k].queued.push(words)
-            } else {
-                self.projects[i].agents[k].items.push(Item { kind: You, text: words })
-                self.projects[i].agents[k].items.push(Item { kind: Said, text: "This team is made up, so nobody here can answer yet. It shows where the answer will be." })
-            }
+            self.change(agent, (mut a) => {
+                if a.state == Working && a.works() {
+                    a.queued.push(words.copy())
+                } else {
+                    a.items.push(Item { kind: You, text: words.copy() })
+                    a.items.push(Item { kind: Said, text: "This team is made up, so nobody here can answer yet. It shows where the answer will be." })
+                }
+            })
         }
     }
 
     pub fn answer(mut self, agent: i64, a: Answer) {
         const yes = a != Refuse
         self.ask(Reply(agent, a.copy()))
-        const (i, k) = self.place(agent) ?? return
         // The question goes at once, before the agent says so itself: it is answered only once.
-        self.projects[i].agents[k].state = Working
-        self.projects[i].agents[k].asks.clear()
-        self.projects[i].agents[k].wants.clear()
-        self.projects[i].agents[k].doing = if yes { "Going on".copy() } else { "Looking for a way without it".copy() }
+        self.change(agent, (mut a) => {
+            a.state = Working
+            a.asks.clear()
+            a.wants.clear()
+            a.doing = if yes { "Going on".copy() } else if a.over_all { "Leaving it".copy() } else { "Looking for a way without it".copy() }
+        })
     }
 
     pub fn stop(mut self, agent: i64) {
         self.ask(Halt(agent))
-        const (i, k) = self.place(agent) ?? return
+        const made_up = self.made_up
+        self.change(agent, (mut a) => {
+            if made_up {
+                a.state = Stopped
+            } else if a.state == Working || a.state == Asking {
+                // At once; that it has stopped it says itself.
+                a.doing = "Stopping".copy()
+            }
+        })
+    }
+
+    /// Stops the leads the Orchestrator gave work, and the agents those started.
+    pub fn stop_given(mut self) {
+        self.ask(HaltGiven)
         if self.made_up {
-            self.projects[i].agents[k].state = Stopped
-        } else if self.projects[i].agents[k].state == Working || self.projects[i].agents[k].state == Asking {
-            // At once; that it has stopped it says itself.
-            self.projects[i].agents[k].doing = "Stopping".copy()
+            const names = self.given()
+            for i in 0..self.projects.len {
+                if !names.contains(self.projects[i].name.copy()) {
+                    continue
+                }
+                for k in 0..self.projects[i].agents.len {
+                    self.projects[i].agents[k].given = false
+                    if self.projects[i].agents[k].state == Working {
+                        self.projects[i].agents[k].state = Stopped
+                    }
+                }
+            }
         }
+    }
+
+    /// Says where new projects are made, from here on.
+    pub fn set_folder(mut self, dir: str) {
+        self.folder = dir.copy()
+        self.ask(SetFolder(dir.copy()))
     }
 
     /// Starts an agent of your own on a task. The made-up team's has its id at once; a real one is
@@ -295,12 +364,16 @@ pub struct Work {
     /// Picks an agent's own model, or none of its own with an empty `to`.
     pub fn pick_agent(mut self, agent: i64, to: str) {
         self.ask(PickAgent(agent, to.copy()))
-        const (i, k) = self.place(agent) ?? return
-        self.projects[i].agents[k].pick = to.copy()
-        if self.made_up {
-            self.projects[i].agents[k].shared = to.len == 0
-            self.projects[i].agents[k].model = hub.said(hub.follows(to, hub.used(self.uses, 1)), self.services).0.copy()
-        }
+        const made_up = self.made_up
+        const mine = to.copy()
+        const name = hub.said(hub.follows(to, hub.used(self.uses, 1)), self.services).0.copy()
+        self.change(agent, (mut a) => {
+            a.pick = mine.copy()
+            if made_up {
+                a.shared = mine.len == 0
+                a.model = name.copy()
+            }
+        })
     }
 
     pub fn add_project(mut self, dir: str) {
@@ -380,6 +453,9 @@ pub struct Work {
 
     /// The connections an agent may use.
     pub fn plugs_of(self, agent: i64): List<String> {
+        if agent == team.OVER_ALL {
+            return connect.on_for([], self.over.plugs)
+        }
         const (i, k) = self.place(agent) ?? return []
         return connect.on_for(self.projects[i].plugs, self.projects[i].agents[k].plugs)
     }
@@ -387,8 +463,12 @@ pub struct Work {
     /// Turns one on or off for an agent alone.
     pub fn plug_agent(mut self, agent: i64, link: str) {
         const on = !self.plugs_of(agent).contains(link.copy())
-        const (i, k) = self.place(agent) ?? return
-        self.projects[i].agents[k].plugs = connect.turned(self.projects[i].plugs, self.projects[i].agents[k].plugs, link, on)
+        if agent == team.OVER_ALL {
+            self.over.plugs = connect.turned([], self.over.plugs, link, on)
+        } else {
+            const (i, k) = self.place(agent) ?? return
+            self.projects[i].agents[k].plugs = connect.turned(self.projects[i].plugs, self.projects[i].agents[k].plugs, link, on)
+        }
         self.ask(PlugAgent(agent, link.copy(), on))
     }
 
@@ -433,11 +513,13 @@ pub struct Work {
 
     pub fn got(mut self, t: Told) {
         match t {
-            All(projects) => {
+            All(projects, over) => {
                 self.projects = projects.copy()
+                self.over = over.copy()
                 self.ready = true
                 self.name_uses()
             }
+            Folder(dir) => self.folder = dir.copy()
             Opened(p) => {
                 self.opened(p)
                 self.name_uses()
@@ -529,6 +611,11 @@ pub struct Work {
                     }
                 }
             }
+            Face(a) if a.over_all => {
+                var now = a.copy()
+                now.items = self.over.items.copy()
+                self.over = now
+            }
             Face(a) => {
                 const (i, k) = self.place(a.id) ?? return
                 const files = self.projects[i].agents[k].files
@@ -543,6 +630,16 @@ pub struct Work {
                 if self.changes_of == a.id && (a.files != files || a.plus + a.minus != plus) {
                     self.read_changes(a.id)
                 }
+            }
+            Made(p) => {
+                self.opened(p)
+                self.name_uses()
+            }
+            Added(id, x) if id == team.OVER_ALL => {
+                if x.kind == Said {
+                    _ = self.writing.remove(id)
+                }
+                self.over.items.push(x.copy())
             }
             Added(id, x) => {
                 const (i, k) = self.place(id) ?? return
@@ -573,7 +670,8 @@ fn start(own at: String, line: Line) {
 @blocking
 fn serve(at: str, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>) {
     const (crew, all) = Crew.open(at, settings_now())
-    told.send(Told.All(all))
+    told.send(Told.All(all, crew.over_all()))
+    told.send(Folder(choice.folder_of(choice.file_of(settings_now()))))
     attend(crew, quick, slow, told)
 }
 
@@ -590,6 +688,13 @@ fn attend(crew: Crew, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Tol
 @blocking
 fn settings_now(): Settings {
     const file = "{setup.folder()}/settings.toml"
+    return setup.read(file).ok() ?? Settings { file: file.copy() }
+}
+
+/// The same for a crew, which has its own file when it is a trial's.
+@blocking
+fn now_of(crew: Crew): Settings {
+    const file = crew.settings_file()
     return setup.read(file).ok() ?? Settings { file: file.copy() }
 }
 
@@ -613,23 +718,26 @@ fn answer_all(crew: Crew, asks: Channel<Ask>, told: Channel<Told>) {
 fn answer_one(crew: Crew, a: Ask, told: Channel<Told>): Result<void> {
     match a {
         Say(id, text) => {
-            crew.use_settings(settings_now())
+            crew.use_settings(now_of(crew))
             crew.say(id, text)
         }
         Reply(id, answer) => crew.answer(id, answer.copy())
         Halt(id) => crew.stop(id)
         Begin(project, task, mode, pick) => {
-            crew.use_settings(settings_now())
+            crew.use_settings(now_of(crew))
             _ = crew.start(project, task, mode, pick: pick)
         }
         SetMode(id, m) => crew.set_mode(id, m)
         PickAgent(id, pick) => crew.set_pick(id, pick)
         PickProject(id, pick) => crew.pick_project(id, pick)
         PickCode(pick) => {
-            const s = settings_now()
+            const s = now_of(crew)
             choice.keep_code(choice.file_of(s), pick)?
             crew.use_settings(s)
+            crew.name_all()
         }
+        SetFolder(dir) => choice.keep_folder(choice.file_of(now_of(crew)), dir)?
+        HaltGiven => crew.stop_given()
         Allow(project, key) => crew.always(project, key)
         AddProject(dir) => told.send(Opened(crew.add_project(dir)?))
         ForgetProject(id) => crew.forget_project(id)
@@ -643,7 +751,7 @@ fn answer_one(crew: Crew, a: Ask, told: Channel<Told>): Result<void> {
             const m = crew.merge(id)?
             told.send(if m.clashes.len > 0 { Clashed(id, m.clashes.copy()) } else { Merged(id) })
         }
-        Models(ask) => told.send(found(settings_now(), ask))
+        Models(ask) => told.send(found(now_of(crew), ask))
         Links(reach) => {
             const all = crew.pool.listed()
             told.send(Linked(all.copy()))
