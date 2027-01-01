@@ -2,10 +2,11 @@
 
 A small app in uni for an iPhone: the chat with Pilot on your Mac, its questions, and the Mac's screen live.
 It answers one question, whether uni can carry the whole app. It's a program of its own beside Pilot and isn't
-part of Pilot's releases. Nothing on the Mac changes for it: it's let in and speaks as
-[the phone page](../docs/phone.md) does, through Pilot's tunnel or on your own network.
+part of Pilot's releases. It has a second section for Pilot Code, which it reaches by itself, with Pilot open or closed.
 
-**State:** tried on Linux against a made-up Pilot, as a whole and page by page. Not yet run on an iPhone.
+It's let in and speaks as [the phone page](../docs/phone.md) does, through Pilot's tunnel or on your own network.
+
+**State:** tried on Linux against a made-up Pilot and a real Pilot Code with written replies, as a whole and page by page. Not yet run on an iPhone.
 
 ## Try it
 
@@ -15,11 +16,15 @@ part of Pilot's releases. Nothing on the Mac changes for it: it's let in and spe
 cd mobile
 sh tests/check.sh                       # the whole app by touch against a made-up Pilot, on this computer
 python3 tests/picture.py /tmp/pages && ./uni run tests/pages.uni /tmp/pages      # a picture of every page
+(cd .. && scripts/uni run tests/code_for_phone.uni) > /tmp/pages/team.json && ./uni run tests/code_pages.uni /tmp/pages   # Pilot Code's pages
 ./uni run:ios --release                 # on a simulator or an iPhone, on a Mac with Xcode: it asks which
 ```
 
 The made-up Pilot (`../tests/phone_stand_in.uni`) has real keys and real pairing, and made-up chats and a
 made-up screen: `cd .. && mobile/uni run tests/phone_stand_in.uni /tmp/stand-in`.
+
+[`tests/code_check.mjs`](tests/code_check.mjs) tries the Pilot Code section whole: a real tunnel end and Pilot Code on this
+computer, its agents on written replies, and the app by touch with Pilot closed. It says how to run it.
 
 What the app takes after it: `--pair LINK`, for a simulator, which has no camera, and `--measure`, which prints
 the memory it takes and how the screen goes.
@@ -30,6 +35,8 @@ the memory it takes and how the screen goes.
 |---|---|
 | `app/app.uni` | The window, the pages before the phone is let in, and the sections. Another section is a case of `Section` |
 | `app/chat.uni`, `app/talk.uni` | The Pilot section: what it draws, and what it knows |
+| `app/code/page.uni`, `app/code/state.uni`, `app/code/line.uni` | The Pilot Code section: what it draws, what it knows, and its own line to the Mac |
+| `code/*.uni`, `pilot/work.uni` | Links to Pilot Code's own looks, diffs, code colours and names for things, so that both draw alike |
 | `app/screen.uni`, `app/video.uni`, `app/decode*.uni` | The Mac's screen: the panel, the asking and the order, the decoder |
 | `app/gate.uni`, `app/scan.uni`, `app/camera*.uni` | Adding the phone |
 | `app/session.uni` | What is going on with the Mac while the app is open: news, asks and answers, by name |
