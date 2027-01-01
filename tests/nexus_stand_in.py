@@ -7,13 +7,15 @@ In a test copy's settings.toml:   nexus_url = "http://127.0.0.1:9912/inference/v
 The key that works is fw_test-key-nexus; any other gets 401. What was asked is printed, never the key.
 It answers any command with:  say "Nexus stand-in heard: <command>"  then done.
 Written from docs.fireworks.ai as read on 31 December 2026. The real service may differ: the fields of its list and the
-words of its refusals aren't documented.
+words of its refusals aren't documented. Fast versions (docs as read on 1 January 2027) are in the list as `serverlessModes`, as Fireworks'
+reference for a model has them, and are asked by their short ids; that Nexus's list fills them in isn't documented.
 `auto` is answered by glm-5p3 and deepseek-v4p1-flash in turn. Models with a trick:
   oak-limit        429, the plan's limit
   oak-plan         403, not on this plan
   oak-billing      402
   oak-no-pictures  its list doesn't say so, and it refuses a picture
   oak-thinks       refuses reasoning_effort "none"
+  oak-gone         its fast version is refused, 404
 """
 import json, re, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,7 +26,23 @@ LIST = [{"name": OWN + "glm-5p3", "displayName": "GLM-5.3", "contextLength": 104
         {"name": OWN + "kimi-k3", "displayName": "Kimi K3", "contextLength": 1048576, "supportsImageInput": True},
         {"name": OWN + "deepseek-v4p1-flash", "displayName": "DeepSeek V4.1 Flash", "contextLength": 1048576, "supportsImageInput": True}]
 LIST += [{"name": OWN + f"oak-{n}", "displayName": f"Oak {n.replace('-', ' ')}"} for n in ("limit", "plan", "billing", "no-pictures", "thinks")]
-REFUSES = {"oak-limit": (429, "Session usage limit reached"), "oak-plan": (403, "This model is not on your plan"), "oak-billing": (402, "Payment required")}
+LIST += [{"name": OWN + "deepseek-v4p1-flash-1214", "displayName": "DeepSeek V4.1 Flash 1214", "contextLength": 1048576, "supportsImageInput": True},
+         {"name": OWN + "kimi-k3p1-pro", "displayName": "Kimi K3.1 Pro", "contextLength": 1048576, "supportsImageInput": True},
+         {"name": OWN + "oak-gone", "displayName": "Oak gone"}]
+
+
+def mode(model, name, use="", times=1.0):
+    """A way to run a model, with its prices: as the API has money, whole dollars as text and the rest in billionths."""
+    prices = [int(p * times * 1_000_000_000) for p in (0.15, 0.003, 0.6)]
+    return {"name": f"{OWN}{model}/serverlessModes/{name}", "usageIdentifier": use, "serviceTier": "priority" if name == "priority" else "",
+            "skuInfos": [{"sku": f"{name}-{i}", "amount": {"currencyCode": "USD", "units": str(p // 1_000_000_000), "nanos": p % 1_000_000_000}, "unit": "1M tokens"} for i, p in enumerate(prices)]}
+
+
+FAST = {f"{n}-ultrafast": n for n in ("deepseek-v4p1-flash-1214", "kimi-k3p1-pro", "oak-gone")}
+for fast, n in FAST.items():
+    next(m for m in LIST if m["name"] == OWN + n)["serverlessModes"] = [
+        mode(n, "default"), mode(n, "priority", times=1.5), mode(n, "fast", f"accounts/fireworks/routers/{fast}", 2.5)]
+REFUSES = {"oak-gone-ultrafast": (404, "Model id not found"), "oak-limit": (429, "Session usage limit reached"), "oak-plan": (403, "This model is not on your plan"), "oak-billing": (402, "Payment required")}
 turns = 0
 
 
@@ -75,7 +93,7 @@ class H(BaseHTTPRequestHandler):
             return self.no(400, "The stand-in takes streamed chat completions, no tools, and thinking as reasoning_effort only")
         if name in REFUSES:
             return self.no(*REFUSES[name])
-        if name != "auto" and OWN + name not in [m["name"] for m in LIST]:
+        if name != "auto" and name not in FAST and OWN + name not in [m["name"] for m in LIST]:
             return self.no(404, "Model id not found")
         if name == "oak-no-pictures" and pictures:
             return self.no(400, "This model does not support image input")

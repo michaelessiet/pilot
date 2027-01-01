@@ -559,6 +559,28 @@ with limits. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
 - `openrouter_url`, `together_url` and `nexus_url` in `settings.toml` are for an address of theirs for one region,
   such as `https://eu.openrouter.ai/api/v1`. Your key goes there, so it has to be https.
 
+### Fast
+
+Together AI and Fireworks Nexus run some models faster too, at a higher price (Fireworks calls it Ultra-fast). With
+such a model picked, a **Fast** switch is in the message box, beside how much it thinks: in the chat window with
+its cost on it, in the floating chat as a bolt. It is in the model's menu too. The code is [`pilot/fast.uni`](../pilot/fast.uni).
+
+- **It is off until you switch it on**, and off again for any other model you pick. It is kept as the model is: for
+  Pilot, or for a channel that has a model of its own. Switched while Pilot works, it is for your next message.
+- **What it costs** is worked out from the service's own list, when that gives prices: on 1 January 2027, twice the price at
+  Together AI, and 2.5 to 4 times at Fireworks by its price page. A Nexus plan is used up that much faster.
+- **Everything Pilot asks that model goes to the fast version**: your commands, the short requests after them, Auto's
+  check, and subagents that start from then on. One model does it all, as without Fast, and a step that waits for a
+  check waits less. It also means that all of it costs more.
+- **Which models have one** comes from the service's list, read when you save the key or open Settings › Providers. Should Nexus's list
+  name none, those its documentation names are offered, and their cost is only said to be higher.
+- **A model without one** has no switch. The menu says so, and names the versions that have one: DeepSeek V4.1 Flash has none,
+  DeepSeek V4.1 Flash 1214 does.
+- **Nexus Auto** has no switch either. In what Fireworks calls a drop, when fast costs no more, Nexus goes over by
+  itself; its documentation doesn't say whether that reaches programs such as Pilot.
+- **When the fast version is refused or gone**, Pilot says so and that Fast can be switched off. It never goes back to the
+  standard one by itself.
+
 **Fireworks Nexus** differs in a few things, by its documentation as read on 31 December 2026:
 
 - **The key** has to be made in Nexus (nexus.fireworks.ai, Settings, API Keys). Fireworks' other site,
@@ -579,7 +601,8 @@ with limits. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
   where it has read it before.
 
 Tested with a stand-in for each service, written from their documentation (Nexus's is
-[`tests/nexus_stand_in.py`](../tests/nexus_stand_in.py)). Together AI and Fireworks Nexus have also been
+[`tests/nexus_stand_in.py`](../tests/nexus_stand_in.py), Together AI's
+[`tests/together_stand_in.py`](../tests/together_stand_in.py)). Fast has only been tried with those. Together AI and Fireworks Nexus have also been
 used with a real key; OpenRouter hasn't been tried with one. How well these models plan hasn't
 been measured.
 
