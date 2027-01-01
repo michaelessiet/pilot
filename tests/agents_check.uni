@@ -1,0 +1,296 @@
+// Force-quits Pilot's agents in the middle of a job, for real, and counts what an idle one costs:
+// with made-up things only, a model written here and a folder of its own.
+//
+//   scripts/uni run tests/agents_check.uni           a quit and a force quit, about half a minute
+//   scripts/uni run tests/agents_check.uni --idle    what an agent that rests costs, half a minute
+//   scripts/uni run tests/agents_check.uni --freeze  the process held still for two and a half
+//                                                    minutes, as a Mac's sleep holds it
+//   scripts/uni run tests/agents_check.uni --hang    the model never answers the first time, about
+//                                                    two and a half minutes
+//   scripts/uni run tests/agents_check.uni --two     two Pilots open with one home: each line once,
+//                                                    and the second takes over when the first is gone
+//   scripts/uni run tests/agents_check.uni --model   only the made-up model, for trying the app: an
+//                                                    agent for "write three lines" or "delete the
+//                                                    old file"
+//
+// It runs the part of Pilot that keeps the agents (`menubar.agents_alone`) in a process of its own
+// with HOME in a folder of its own, a command line and nothing on the screen. Everything goes when it
+// ends, unless something failed. It is no stand-in for trying the app on a Mac.
+import file
+import fs
+import http
+import io
+import json
+import os
+import process
+import time
+import pilot.menubar
+import pilot.setup
+import pilot.standing
+import pilot.subagents
+import pilot.subagents.{SubEvent}
+
+const PORT = 8793
+/// Where the agents of the app itself write, with `--model`.
+const FOR_APP = "/tmp/pilot-agents-app"
+
+/// What the made-up model is asked, and how it goes on: it writes three lines into a file in `dir`, the
+/// second one after `slow` seconds, and after it was cut off it blindly tries the slow one again.
+/// With "delete the old file" for a goal it does that, which is asked about.
+fn plan_for(asked: str, dir: str, slow: i64): String {
+    if !asked.contains("always-on agent of Pilot") {
+        return "say \"I am made up.\"\ndone\n".copy()
+    }
+    const at = "{dir}/lines"
+    const two = "run \"sleep {slow}; echo two >> {at}\"\n"
+    if asked.contains("for this goal: delete the old file") {
+        return if asked.contains("user said no to") || asked.contains("user answered no to") {
+            "say \"The old file is still there.\"\ndone\n"
+        } else if asked.contains("did: run \"rm") || asked.contains("rm {dir}/old.txt\" printed") {
+            "say \"The old file is gone.\"\ndone\n"
+        } else {
+            "run \"rm {dir}/old.txt\"\nsay \"The old file is gone.\"\ndone\n"
+        }.copy()
+    }
+    if asked.contains("echo three") {
+        return "say \"Three lines are there.\"\ndone\n".copy()
+    }
+    if asked.contains("CUT OFF") {
+        // Held back, it looks, and adds only what isn't there.
+        if asked.contains("cat {at}") {
+            return "run \"grep -q two {at} || echo two >> {at}; echo three >> {at}\"\n"
+        }
+        return if asked.contains("under way when you were cut off, so") { "run \"cat {at}\"\n" } else { two }
+    }
+    if asked.contains("echo two") {
+        return "run \"echo three >> {at}\"\n"
+    }
+    return if asked.contains("echo one") { two } else { "run \"echo one >> {at}\"\n" }
+}
+
+/// What the request says since the last command, whole: the made-up model goes by nothing else.
+fn said_in(body: str): String {
+    const v = json.parse(body).ok() ?? return body.copy()
+    var out = String.new()
+    for m in v.items_of("messages") {
+        out.push("{m.get("role").as_text() ?? ""}: {m.get("content").as_text() ?? m.get("content").to_json()}\n")
+    }
+    return out
+}
+
+/// Answers each connection by itself: an app keeps some open that it asks nothing on. The first
+/// `hang` plans asked for never get an answer.
+async fn model(own dir: String, slow: i64, hang: i64) {
+    const server = http.listen(PORT, host: "127.0.0.1").ok() ?? panic("no port {PORT} to listen on")
+    const asked = Atomic<i64>.new(0)
+    _ = await server.run((req) => answer(req, dir.copy(), slow, hang, asked))
+}
+
+async fn answer(req: http.Request, own dir: String, slow: i64, hang: i64, asked: Atomic<i64>): http.Response {
+    if req.method != "POST" {
+        return http.respond(200, "\{\"data\":[\{\"id\":\"made-up\"\}]\}", content_type: "application/json")
+    }
+    if asked.fetch_add(1) < hang {
+        await time.sleep(600000)
+    }
+    const plan = json.text(plan_for(said_in(req.text()), dir, slow)).to_json()
+    return http.respond(200, "data: \{\"choices\":[\{\"index\":0,\"delta\":\{\"content\":{plan}\},\"finish_reason\":null\}]\}\n\ndata: \{\"choices\":[\{\"index\":0,\"delta\":\{\},\"finish_reason\":\"stop\"\}]\}\n\ndata: [DONE]\n\n", content_type: "text/event-stream")
+}
+
+/// Pilot's agents, as they run in it, until this process is killed or told to quit.
+@blocking
+fn keep(make: str) {
+    const s = setup.Settings { server: "http://127.0.0.1:{PORT}/v1", model: "made-up" }
+    // Auto, so that the made-up commands aren't asked about: none of them deletes anything.
+    const crew = menubar.Crew { line_only: true }
+    crew.leave.auto.store(true)
+    crew.leave.away.store(true)
+    const board = crew.board
+    const its = crew.copy()
+    var keeper = spawn(() => menubar.agents_alone(s, its))
+    if make.len > 0 {
+        board.send(SubEvent { kind: "keep_line", chat: "Check", text: make.copy() })
+    }
+    // A file called `quit` is the quit.
+    while !fs.exists("{os.env("HOME") ?? ""}/quit") {
+        time.sleep_blocking(100)
+    }
+    board.close()
+    keeper.wait()
+}
+
+/// Starts it in `home`; `make` is what `/agent` is given, nothing for one kept from before.
+@blocking
+fn start(home: str, make: str): process.Child {
+    _ = fs.remove("{home}/quit")
+    return process.command(os.args()[0], ["keep", make]).env("HOME", home).spawn() ?? panic("it didn't start")
+}
+
+@blocking
+fn lines(home: str): List<String> {
+    var out: List<String> = []
+    for l in (fs.read_text("{home}/lines") ?? "").split("\n") {
+        if l.len > 0 {
+            out.push(l.copy())
+        }
+    }
+    return out
+}
+
+/// The agent as its file has it now.
+@blocking
+fn kept(home: str): subagents.Sub {
+    const v = json.parse(fs.read_text("{home}/.pilot/subagents.json") ?? "").ok() ?? return subagents.Sub {}
+    for item in v.items_of("subagents") {
+        return subagents.sub_from(item) ?? continue
+    }
+    return subagents.Sub {}
+}
+
+/// Waits until `ok`, which `p` is to bring about; what didn't come when it took too long ends the check.
+@blocking
+fn until(p: process.Child, what: str, ms: i64, ok: fn(): bool) {
+    const end = time.now_ms() + ms
+    while !ok() {
+        if time.now_ms() > end {
+            print("FAILED: {what}")
+            _ = p.kill()
+            os.exit(1)
+        }
+        time.sleep_blocking(50)
+    }
+}
+
+/// The processor time a process has used, in ms (`ps` says it in hundredths of a second or whole ones).
+@blocking
+fn used_ms(pid: i64): i64 {
+    const o = process.command("ps", ["-o", "time=", "-p", "{pid}"]).output_blocking().ok() ?? return 0
+    var ms = 0.0
+    for part in o.text().trim().split(":") {
+        ms = ms * 60.0 + (f64.parse(part).ok() ?? 0.0) * 1000.0
+    }
+    return ms as i64
+}
+
+@blocking
+fn cut_off(home: str, how: str) {
+    _ = fs.remove("{home}/lines")
+    _ = file.remove_all("{home}/.pilot")
+    var p = start(home, "write three lines")
+    until(p, "its first line", 20000, () => lines(home).len == 1)
+    time.sleep_blocking(1500)
+    if how == "quit" {
+        _ = fs.write_text("{home}/quit", "")
+        _ = p.wait_blocking()
+    } else {
+        _ = p.kill()
+        _ = p.wait_blocking()
+    }
+    const s = kept(home)
+    print("{how} in the middle of its second command line; its file says: {s.state}, and {lines(home).len} line is written")
+    const again = time.now_ms()
+    p = start(home, "")
+    until(p, "its work to be done after a {how}", 40000, () => kept(home).state == "done")
+    const got = lines(home).join(", ")
+    print("  opened again, it was done after {(time.now_ms() - again) / 1000} s: {got}")
+    _ = fs.write_text("{home}/quit", "")
+    _ = p.wait_blocking()
+    if got != "one, two, three" {
+        print("FAILED: each line is to be there once")
+        os.exit(1)
+    }
+}
+
+@blocking
+fn for_app() {
+    _ = fs.remove("{FOR_APP}/lines")
+    _ = fs.create_dir(FOR_APP)
+    _ = fs.write_text("{FOR_APP}/old.txt", "old\n")
+    print("The made-up model answers at http://127.0.0.1:{PORT}/v1; its agents work in {FOR_APP}. Control-C ends it.")
+    io.flush()
+}
+
+async fn main() {
+    const args = os.args()
+    const what = if args.len > 1 { args[1].copy() } else { String.new() }
+    if what == "keep" {
+        const make = if args.len > 2 { args[2].copy() } else { String.new() }
+        await spawn(() => keep(make))
+    } else if what == "--model" {
+        await spawn(() => for_app())
+        await model(FOR_APP.copy(), 60, 0)
+    } else {
+        const home = "/tmp/pilot-agents-check-{time.now_ms()}"
+        const hang = if what == "--hang" { 1 } else { 0 }
+        const dir = home.copy()
+        spawn(() => look(what, home)).detach()
+        await model(dir, 4, hang)
+    }
+}
+
+/// The checks, each with Pilot's agents in a process of their own. It ends the program.
+@blocking
+fn look(what: String, home: String) {
+    _ = fs.create_dir(home)
+    time.sleep_blocking(300)
+    if what == "--idle" {
+        var p = start(home, "every 24h write three lines")
+        time.sleep_blocking(5000)
+        const before = used_ms(p.pid)
+        time.sleep_blocking(30000)
+        print("An agent that rests used {used_ms(p.pid) - before} ms of the processor in 30 s")
+        _ = fs.write_text("{home}/quit", "")
+        _ = p.wait_blocking()
+    } else if what == "--freeze" {
+        var p = start(home, "write three lines")
+        until(p, "its first line", 20000, () => lines(home).len == 1)
+        time.sleep_blocking(1000)
+        _ = process.command("kill", ["-STOP", "{p.pid}"]).output_blocking()
+        print("held still in the middle of its second command line")
+        time.sleep_blocking(150000)
+        _ = process.command("kill", ["-CONT", "{p.pid}"]).output_blocking()
+        const again = time.now_ms()
+        until(p, "its work to be done after it was held still", 40000, () => kept(home).state == "done")
+        print("let go, it was done after {(time.now_ms() - again) / 1000} s: {lines(home).join(", ")}; it counts {(kept(home).keeps ?? standing.Keeps {}).worked_ms / 1000} s of work")
+        _ = fs.write_text("{home}/quit", "")
+        _ = p.wait_blocking()
+    } else if what == "--two" {
+        var p = start(home, "write three lines")
+        until(p, "its first line", 20000, () => lines(home).len == 1)
+        var q = start(home, "")
+        time.sleep_blocking(12000)
+        print("two open, the first at work: {lines(home).join(", ")}")
+        const twice = lines(home).len != 3
+        // Made by the first, while the second only looks on.
+        _ = p.kill()
+        _ = p.wait_blocking()
+        _ = fs.remove("{home}/lines")
+        var v = fs.read_text("{home}/.pilot/subagents.json") ?? ""
+        _ = fs.write_text("{home}/.pilot/subagents.json", v.replace("\"state\": \"done\"", "\"state\": \"working\""))
+        until(q, "the second to take over", 60000, () => lines(home).len > 0)
+        print("the first killed, the second works: {lines(home).join(", ")}")
+        _ = fs.write_text("{home}/quit", "")
+        _ = q.wait_blocking()
+        if twice {
+            print("FAILED: each line is to be there once")
+            os.exit(1)
+        }
+    } else if what == "--hang" {
+        // The model takes the first plan asked for and never answers.
+        var p = start(home, "write three lines")
+        const from = time.now_ms()
+        until(p, "the model to be given up on", 200000, () => (kept(home).keeps ?? standing.Keeps {}).trouble.len > 0)
+        print("given up on after {(time.now_ms() - from) / 1000} s: {(kept(home).keeps ?? standing.Keeps {}).trouble}")
+        until(p, "its work to be done after that", 90000, () => kept(home).state == "done")
+        print("  done after {(time.now_ms() - from) / 1000} s: {lines(home).join(", ")}")
+        _ = fs.write_text("{home}/quit", "")
+        _ = p.wait_blocking()
+    } else {
+        cut_off(home, "quit")
+        cut_off(home, "force quit")
+        print("ok: each line was written once")
+    }
+    _ = file.remove_all(home)
+    io.flush()
+    os.exit(0)
+}

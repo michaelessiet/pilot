@@ -144,7 +144,8 @@ Write or talk to it while it works, and it takes that into account without start
 [docs/features.md](docs/features.md#writing-to-pilot-while-it-works).
 
 It also keeps chats and channels, remembers what you tell it, learns how your apps work, hands work to subagents,
-[researches on websites in the background](docs/features.md#research-in-the-background), runs things on a schedule, and
+[researches on websites in the background](docs/features.md#research-in-the-background), runs things on a schedule,
+[keeps agents at a goal](docs/features.md#always-on-agents) that wake at a time or when something happens, and
 [draws on your screen](docs/features.md#drawing-on-the-screen): a circle round the button you asked about, a diagram, a
 cat, or a task shown one step at a time. [docs/features.md](docs/features.md) goes through all of it.
 

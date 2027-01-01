@@ -165,13 +165,17 @@ export const working = (s) => ['queued', 'working', 'waiting', 'asking'].include
 const tone = (s) => ({ asking: 'ask', done: '', failed: 'bad', stopped: 'idle', queued: 'idle' }[s.state] ?? 'busy');
 const doing = (s) => ({ queued: 'Waiting to start', waiting: s.yours ? 'You have its page open' : s.web ? 'Waiting for a page' : 'Waiting for the screen', asking: 'Needs your answer', stopped: 'Stopped', failed: "Didn't finish" }[s.state] || (working(s) ? s.steps.at(-1) || 'Thinking' : plainWords(s.entries.at(-1)?.answer || 'Done')));
 
+/** An always-on agent, which rests between two stretches of work, and how it stands. */
+const rests = (s) => s.keeps && !working(s);
+
 export function tasks() {
   sheet('Tasks', (me) => {
     const l = P.live(), subs = P.parts().subs || [], done = P.parts().tasks || [];
     const now = [l.busy && l.said ? line(me, l.asking ? 'ask' : 'busy', l.said, l.asking || l.steps.at(-1)?.text || 'Thinking', l.chat, () => P.goTo(l.chat)) : null, ...subs.filter(working).map((s) => line(me, tone(s), s.name || s.task, doing(s), s.chat, () => sub(s.id)))].filter(Boolean);
     return [h('div', { class: 'group' }, item(me, { symbol: 'crew', label: 'Start a subagent', note: 'It works on its own while Pilot goes on.', on: () => newSub() })),
       ...(now.length ? [h('p', { class: 'group-name' }, 'Now'), h('div', { class: 'group' }, now)] : []),
-      ...(subs.some((s) => !working(s)) ? [h('p', { class: 'group-name' }, 'Subagents'), h('div', { class: 'group' }, subs.filter((s) => !working(s)).map((s) => line(me, tone(s), s.name || s.task, doing(s), s.chat, () => sub(s.id))))] : []),
+      ...(subs.some(rests) ? [h('p', { class: 'group-name' }, 'Always on'), h('div', { class: 'group' }, subs.filter(rests).map((s) => line(me, 'idle', s.name || s.task, `${s.when} · ${s.stands}`, s.chat, () => sub(s.id))))] : []),
+      ...(subs.some((s) => !working(s) && !s.keeps) ? [h('p', { class: 'group-name' }, 'Subagents'), h('div', { class: 'group' }, subs.filter((s) => !working(s) && !s.keeps).map((s) => line(me, tone(s), s.name || s.task, doing(s), s.chat, () => sub(s.id))))] : []),
       ...(done.length ? [h('p', { class: 'group-name' }, 'Done'), h('div', { class: 'group' }, done.map((t) => line(me, t.ok ? '' : 'bad', t.title, plainWords(t.line), t.chat, () => P.goTo(t.chat, t.at), P.ago(t.at))))] : now.length ? [] : [nothing('What Pilot does for you is listed here.')])];
   });
 }
@@ -193,10 +197,12 @@ export function sub(id) {
   sheet(find().name || 'Subagent', (me) => {
     const s = find();
     if (!s) { setTimeout(me.close); return nothing('This subagent was removed.'); }
-    return [h('div', {}, s.entries.map((e) => h('article', { class: 'turn' }, h('div', { class: 'you' }, e.said), (e.added || []).flatMap((a) => P.added(a)), e.did?.length ? h('details', {}, h('summary', {}, `Did ${e.did.length} step${e.did.length === 1 ? '' : 's'}`), h('ol', { class: 'steps' }, e.did.map((d) => h('li', {}, h('i', { class: 'mark' }, icon('check', 12)), h('div', {}, d))))) : null, h('div', { class: `pilot${e.ok === false ? ' bad' : ''}` }, markdown(e.answer || 'Done.', P.copy)))),
-      working(s) ? h('article', { class: 'turn' }, h('div', { class: 'you' }, s.doing || s.task), (s.added || []).flatMap((a) => P.added(a, true)), s.steps.length ? h('ol', { class: 'steps' }, s.steps.map((d, k) => h('li', { class: k === s.steps.length - 1 ? 'doing' : '' }, h('i', { class: 'mark' }, k === s.steps.length - 1 ? null : icon('check', 12)), h('div', {}, d)))) : null, s.asking ? null : h('p', { class: 'sheet-text' }, s.reply || doing(s))) : null),
+    return [s.keeps ? h('p', { class: 'sheet-text' }, `${s.task} · ${s.when} · ${s.stands}`) : null,
+      h('div', {}, s.entries.map((e) => h('article', { class: 'turn' }, s.keeps && e.from ? h('p', { class: 'sheet-text' }, e.from) : h('div', { class: 'you' }, e.said), (e.added || []).flatMap((a) => P.added(a)), e.did?.length ? h('details', {}, h('summary', {}, `Did ${e.did.length} step${e.did.length === 1 ? '' : 's'}`), h('ol', { class: 'steps' }, e.did.map((d) => h('li', {}, h('i', { class: 'mark' }, icon('check', 12)), h('div', {}, d))))) : null, h('div', { class: `pilot${e.ok === false ? ' bad' : ''}` }, markdown(e.answer || 'Done.', P.copy)))),
+      working(s) ? h('article', { class: 'turn' }, s.keeps && s.doing === s.task ? null : h('div', { class: 'you' }, s.doing || s.task), (s.added || []).flatMap((a) => P.added(a, true)), s.steps.length ? h('ol', { class: 'steps' }, s.steps.map((d, k) => h('li', { class: k === s.steps.length - 1 ? 'doing' : '' }, h('i', { class: 'mark' }, k === s.steps.length - 1 ? null : icon('check', 12)), h('div', {}, d)))) : null, s.asking ? null : h('p', { class: 'sheet-text' }, s.reply || doing(s))) : null),
     s.asking ? P.question(s.asking, (yes) => P.act({ kind: 'sub', id, what: 'answer', n: s.ask_n, yes })) : null,
     write,
+    rests(s) ? h('div', { class: 'sheet-end' }, s.keeps.paused ? btn('Resume', () => P.act({ kind: 'sub', id, what: 'pause', on: true })) : [btn('Work now', () => P.act({ kind: 'sub', id, what: 'wake', on: true })), btn('Pause', () => P.act({ kind: 'sub', id, what: 'pause', on: false }))]) : null,
     h('div', { class: 'sheet-end' }, working(s) ? btn('Stop', () => P.act({ kind: 'sub', id, what: 'stop' }), 'danger') : btn('Remove', async () => { if (await P.act({ kind: 'sub', id, what: 'remove' }) !== null) me.close(); }, 'danger'))];
   });
 }

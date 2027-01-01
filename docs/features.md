@@ -119,6 +119,68 @@ There is one screen, one mouse and one model server, so they are shared (`subage
 Not yet: subagents don't stop when you move the mouse (Stop in the window stops them), and
 they read files and web pages only through the screen, as Pilot does, apart from research:
 
+### Always-on agents
+
+A subagent does one piece of work and is over. An always-on agent is kept until you remove it: something
+wakes it, it works, it says what it found in its chat, and it rests until the next time. The **Agents** page,
+in the chat window's list, shows them all: what each is for, what wakes it, what it does now or when it is next
+due, what it said last, and a question when it needs you. The list has an amber dot while one does.
+
+**To make one**, press *New Agent* and say what it is for and what wakes it, write it in the box
+(`/agent weekdays at 9 read what is new in my mail`), or ask for it in a chat ("keep an eye on that build and
+fix what breaks"): the model then makes one (`agent "when" "goal"`), and Pilot asks you first when the words
+came from a page or a mail it read. What can wake one:
+
+| | |
+|---|---|
+| **Until it's done** | It starts now and goes on, through quits and sleep, until its goal is reached |
+| **At a time** | `weekdays at 9:00`, `every 30m`, `tomorrow at 5pm`, as scheduled tasks take them |
+| **When a folder changes** | `when ~/Downloads changes, …`: a file that is still being written is waited for. What the agent itself writes there wakes it once more at most |
+| **When there's news** | `when Ana writes in Slack, …`: a watch on a connected service ([below](#pilot-in-the-background)), which asks the model only when something changed |
+
+It can also ask to be woken once more by itself ("look again in an hour").
+
+**It carries on** when the chat window is closed, when Pilot quits, updates or crashes, and when the Mac slept.
+Each step that changes something is written down before it is done (`~/.pilot/agents/ID/log.jsonl`, in
+`pilot/standing.uni`). When it was cut off in the middle of one, it is told so, and the same step again is held
+back until it has looked whether it happened (tests: *after a force quit it goes on where it was, and looks before it does a step again*;
+`scripts/uni run tests/agents_check.uni` kills one for real). A time that passed while it couldn't work wakes it once, not once for each time it missed, and it
+is told how late it is. Two Pilots open at once don't both do the work: the first has the agents, and the other takes over
+when it is gone (`tests/agents_check.uni --two`). A damaged list of agents is put aside and the last good one used, and
+Pilot tells you. When Pilot closed three times in a row in the middle of its work, it asks you whether to go on.
+
+**What it can't do:** work while the Mac is asleep, its lid is closed, or Pilot isn't open. No app can: macOS
+stops them all. While an agent works, Pilot keeps the Mac from falling asleep by itself if it is plugged in
+(a switch on the Agents page, `caffeinate -s`): not on battery, nor while an agent rests or waits for your
+answer, and a closed lid always wins. Turn on
+*Open Pilot when I log in* so that they go on after a restart.
+
+**It asks, and waits.** Before it sends, pays or deletes anything it asks, in Auto too
+([safety.md](safety.md#always-on-agents)). A question waits for you as long as it takes, also through a quit:
+it is no yes and no no. Meanwhile the agent rests. Its question is on the Agents page, in the task panel, on your
+phone, and in a notification.
+
+**What it may use.** Each agent works at most 4 hours a day, and its requests cost at most $2 a day: a guess on the
+high side, from the length of what is sent and the listed price. Where Pilot knows no price (Claude, Codex and Nexus, whatever
+your plan there), it counts $3 and $15 per million tokens, so that there is always a limit. Thinking that a
+provider doesn't show isn't in it, nor is what its watch over a connected service asks, which rests while a question or a limit
+holds the agent. Sleep and waiting for you don't count. At a limit it
+stops and asks whether to go on that day; the next day it goes on by itself. Both are set on the
+Agents page. At most three agents work at once on a hosted model, one on the model on this Mac. One that rests has no thread and asks the
+model nothing: Pilot looks at the clock and the folders twice a minute, and only while there is an agent to
+wake. When the model lets it wait for half a minute, its row says so. A model that says nothing for two minutes is
+given up on, and it tries again at the next look, then after 1, 2, 5, 15 and then every 30 minutes, with the same
+model (`scripts/uni run tests/agents_check.uni --hang` leaves one hanging for real).
+
+It works with whatever provider and model Pilot uses, with command lines and connected tools where it can, and
+takes the screen in turns as a subagent does. Between two times it remembers what it wrote down for itself
+(*What it keeps in mind*, on its own page) and its last answers. Write to it there, or from your phone, and it
+goes on with your words.
+
+With `history = false` nothing is kept on the disk, and an agent ends when Pilot quits.
+
+Checked on a Mac with a made-up model only, and not with real sleep. Not there yet: an agent can't start another one, and each uses the model Pilot uses.
+
 ### Research in the background
 
 Ask for something that takes a few websites to answer ("research which e-bikes under €2,000 have a
@@ -455,11 +517,13 @@ and without a schedule of yours.
 - **Scheduled tasks know more times**: `weekdays at 9 …`, `every monday and thursday at
   17:30 …`, and for once only `tomorrow at 5pm …`, `on 2026-12-24 at 9:00 …`, `in 20
   minutes …`. The model can schedule one when you ask for something at a time (`schedule`).
+- **An [always-on agent](#always-on-agents)** does more than a scheduled task, which runs a command once at its
+  time, as if you had typed it: it remembers the last times, goes on after a quit, and can wait for your answer.
 - **Open Pilot when I log in** (*Settings › General*, off by default): a launch agent in
   `~/Library/LaunchAgents` that opens Pilot.app at login, so all of this goes on without you
   starting it. Only for Pilot.app, not a run from the terminal.
 
-Watches and scheduled tasks run while Pilot is open; with the login switch on, that is
+Watches, scheduled tasks and agents run while Pilot is open; with the login switch on, that is
 whenever you are logged in.
 
 Not yet checked on a real Mac: the watches are tested with a made-up mailbox and a scripted
