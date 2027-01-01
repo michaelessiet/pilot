@@ -266,9 +266,9 @@ a yes. `/undo` goes back to before the last command.
 
 **Settings:**
 
-- *General*: text size (also ⌘+ and ⌘−), spacing, a notification when a command ends or
-  Pilot needs an answer while you are elsewhere, the daily check for a newer version, and
-  the welcome shown on a first run.
+- *General*: the chat's text size in points, 10 to 32 (also ⌘+ and ⌘−, a point at a time),
+  spacing, a notification when a command ends or Pilot needs an answer while you are
+  elsewhere, the daily check for a newer version, and the welcome shown on a first run.
 - *Model*: temperature, top-p and the longest reply. *Model library* says whether each model
   fits this Mac's memory.
 - *Instructions*: your own words given to the model before every message, kept as presets
