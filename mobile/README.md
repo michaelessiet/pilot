@@ -27,7 +27,8 @@ made-up screen: `cd .. && mobile/uni run tests/phone_stand_in.uni /tmp/stand-in`
 computer, its agents on written replies, and the app by touch with Pilot closed. It says how to run it.
 
 What the app takes after it: `--pair LINK`, for a simulator, which has no camera, and `--measure`, which prints
-the memory it takes and how the screen goes.
+the memory it takes and how the screen goes. `--tour` has the app write, read and watch by itself for that.
+It sends a message to the chat that is open, so give it the made-up Pilot.
 
 ## How it's made
 
