@@ -320,7 +320,7 @@ schedule or an always-on agent, with things you wouldn't want a stranger's web p
   left out isn't read, and nothing is done in it*).
 - **A private window.** When your browser's private window is in front, an online model is told only that one is there. If
   your command is about it, Pilot asks first, once for that command (test: *a private window goes to an online model only after a
-  yes*). It is known by the title that macOS gives it. Chrome, Edge, Brave and Firefox say there that a window is private;
+  yes*). Text you select in it isn't taken along to the floating chat, and the titles of that browser's windows go untold. It is known by the title that macOS gives it. Chrome, Edge, Brave and Firefox say there that a window is private;
   a browser that doesn't is read like any other.
 - **A channel on your Mac's own model.** A channel that you gave a model on this Mac isn't searched or recalled from for
   an online model in another channel (test: *recall finds messages by time and by words…*). What Pilot remembers about you
