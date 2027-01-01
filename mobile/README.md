@@ -15,14 +15,14 @@ part of Pilot's releases. Nothing on the Mac changes for it: it's let in and spe
 cd mobile
 sh tests/check.sh                       # the whole app by touch against a made-up Pilot, on this computer
 python3 tests/picture.py /tmp/pages && ./uni run tests/pages.uni /tmp/pages      # a picture of every page
-./uni build --target ios-sim --app .    # for the simulator, on a Mac
-./uni build --target ios --app .        # for an iPhone
+./uni run:ios --release                 # on a simulator or an iPhone, on a Mac with Xcode: it asks which
 ```
 
 The made-up Pilot (`../tests/phone_stand_in.uni`) has real keys and real pairing, and made-up chats and a
 made-up screen: `cd .. && mobile/uni run tests/phone_stand_in.uni /tmp/stand-in`.
 
-`main.uni` names what the app takes on the command line: `--pair LINK` and `--measure`.
+What the app takes after it: `--pair LINK`, for a simulator, which has no camera, and `--measure`, which prints
+the memory it takes and how the screen goes.
 
 ## How it's made
 
