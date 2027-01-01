@@ -1,0 +1,1549 @@
+// What the pieces of code are, for their colours: in a reply's code blocks and in a file's changes.
+// Each language is read by its words, strings and comments, in one pass from the top, and not parsed:
+// tree-sitter's grammars for ten of these languages are 27 MB, four times the app. A language that isn't
+// known here has no colours, and none is guessed from the code.
+//
+// An ink is one byte for each byte of the code: 0 for plain, or a place in `NAMES`, which the theme
+// gives a colour (`look.code_colors`).
+@experimental import ui
+@experimental import ui.editor
+import math
+
+const KEYWORD: u8 = 1
+const TYPE: u8 = 2
+const FUNCTION: u8 = 3
+const STRING: u8 = 4
+const ESCAPE: u8 = 5
+const NUMBER: u8 = 6
+const COMMENT: u8 = 7
+const CONSTANT: u8 = 8
+const ATTRIBUTE: u8 = 9
+const ADDED: u8 = 10
+const REMOVED: u8 = 11
+
+const NAMES: [str; 12] = ["", "keyword", "type", "function", "string", "string.escape", "number", "comment", "constant", "attribute", "diff.plus", "diff.minus"]
+
+/// Longer code than this stays plain: a file made by a program, which nobody reads.
+const MOST: i64 = 2000000
+
+// ---- Which language.
+
+/// The language a code block's first word names, or "" for one not known here.
+pub fn of_word(word: str): str {
+    return match word.to_lower() {
+        "js" | "jsx" | "javascript" | "javascriptreact" | "mjs" | "cjs" | "node" => "js"
+        "ts" | "typescript" | "mts" | "cts" => "ts"
+        "tsx" | "typescriptreact" => "tsx"
+        "py" | "python" | "python3" | "py3" | "pyi" => "py"
+        "rs" | "rust" => "rust"
+        "go" | "golang" => "go"
+        "swift" => "swift"
+        "c" => "c"
+        "h" | "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp"
+        "kt" | "kts" | "kotlin" => "kotlin"
+        "java" => "java"
+        "sh" | "bash" | "zsh" | "shell" => "sh"
+        "console" | "shell-session" | "shellsession" | "terminal" => "console"
+        "html" | "htm" | "xhtml" | "xml" | "svg" | "plist" | "vue" | "svelte" => "html"
+        "css" => "css"
+        "scss" | "less" => "scss"
+        "json" | "jsonc" | "json5" => "json"
+        "yaml" | "yml" => "yaml"
+        "toml" | "ini" => "toml"
+        "sql" | "sqlite" | "postgres" | "postgresql" | "mysql" => "sql"
+        "md" | "markdown" | "mdx" => "md"
+        "diff" | "patch" => "diff"
+        "uni" => "uni"
+        _ => ""
+    }
+}
+
+/// The language of a file, by its name.
+pub fn of_file(path: str): str {
+    const file = path[(path.rfind("/") ?? -1) + 1..path.len]
+    if file == "Cargo.lock" || file == "uv.lock" || file == "poetry.lock" {
+        return "toml"
+    }
+    if file == ".bashrc" || file == ".zshrc" || file == ".profile" || file == ".bash_profile" || file == ".zprofile" {
+        return "sh"
+    }
+    const dot = file.rfind(".") ?? return ""
+    return of_word(file[dot + 1..file.len])
+}
+
+// ---- What is asked of it.
+
+/// The named pieces of a code block, in order, as `md.Markdown(highlight:)` wants them.
+pub fn highlights(language: str, code: str): List<editor.Highlight> {
+    var tongue = of_word(language)
+    if tongue.len == 0 && language.contains(".") {
+        // A block may name its file in place of its language.
+        tongue = of_file(language)
+    }
+    var out: List<editor.Highlight> = []
+    if tongue.len == 0 {
+        return out
+    }
+    const ink = inks(tongue, code)
+    var at = 0
+    while at < ink.len {
+        const end = same_to(ink, at, ink.len)
+        if ink[at] != 0 {
+            out.push(editor.Highlight { start: at, end: end, name: NAMES[ink[at] as i64].copy() })
+        }
+        at = end
+    }
+    return out
+}
+
+/// The name the theme colours an ink by.
+pub fn name(ink: u8): str {
+    return NAMES[ink as i64]
+}
+
+/// Where the run of one ink that starts at `from` ends, by `to`.
+pub fn same_to(ink: [u8], from: i64, to: i64): i64 {
+    var i = from + 1
+    while i < to && ink[i] == ink[from] {
+        i += 1
+    }
+    return i
+}
+
+/// The inks of a diff of the file `path`, a byte for each of the diff's: of its lines' code, without the
+/// mark before each. The new lines are read together and the old ones together, each with the lines
+/// around them, so that neither closes what the other opened.
+pub fn of_diff(path: str, diff: str): List<u8> {
+    const tongue = of_file(path)
+    if tongue.len == 0 || diff.len > MOST {
+        return []
+    }
+    var out = List<u8>.filled(0, diff.len)
+    var now = Side {}
+    var was = Side {}
+    var inside = !diff.starts_with("diff ") && !diff.starts_with("---")
+    var at = 0
+    while at < diff.len {
+        const end = line_end(diff, at)
+        if has(diff, at, "@@") || has(diff, at, "diff ") {
+            was.read(tongue, mut out)
+            now.read(tongue, mut out)
+            inside = has(diff, at, "@@")
+        } else if inside && end > at {
+            const c = diff[at]
+            if c == 43 || c == 32 {
+                now.add(diff, at + 1, at + 1, end)
+            }
+            if c == 45 || c == 32 {
+                was.add(diff, if c == 45 { at + 1 } else { -1 }, at + 1, end)
+            }
+            was.changed = was.changed || c == 45
+            now.changed = true
+        }
+        at = end + 1
+    }
+    was.read(tongue, mut out)
+    now.read(tongue, mut out)
+    return out
+}
+
+/// The lines one side of a change has, and where each is in the diff: -1 for one whose inks the other side gives.
+struct Side {
+    code: String = ""
+    from: List<i64> = []
+    changed: bool = false
+
+    fn add(mut self, diff: str, at: i64, from: i64, to: i64) {
+        self.from.push(at)
+        self.code.push(diff[from..to])
+        self.code.push("\n")
+    }
+
+    /// Writes its inks in the diff's, and starts over.
+    fn read(mut self, tongue: str, mut out: List<u8>) {
+        if self.changed {
+            const ink = inks(tongue, self.code)
+            var k = 0
+            var to = 0
+            for i in 0..ink.len {
+                if self.code[i] == 10 {
+                    k += 1
+                    to = i + 1
+                } else if ink[i] != 0 && self.from[k] >= 0 {
+                    out[self.from[k] + i - to] = ink[i]
+                }
+            }
+        }
+        self.code = ""
+        self.from = []
+        self.changed = false
+    }
+}
+
+/// The inks of `code` in a language that `of_word` or `of_file` gave.
+pub fn inks(tongue: str, code: str): List<u8> {
+    var out = List<u8>.filled(0, code.len)
+    if code.len > MOST {
+        return out
+    }
+    match tongue {
+        "" => {}
+        "json" => known(ui.Language.Json, code, mut out)
+        "uni" => known(ui.Language.Uni, code, mut out)
+        "html" => markup(code, mut out)
+        "css" => styles(code, false, mut out)
+        "scss" => styles(code, true, mut out)
+        "yaml" => yaml(code, mut out)
+        "toml" => toml(code, mut out)
+        "md" => prose(code, mut out)
+        "diff" => changes(code, mut out)
+        "sh" => _ = shell(code, 0, 0, mut out)
+        "console" => session(code, mut out)
+        _ => {
+            const t = tongue_of(tongue)
+            var from = 0
+            if t.block {
+                // A piece of a file may start inside a comment.
+                const close = seek(code, 0, "*/")
+                if close < code.len && seek(code, 0, "/*") > close && starred(code, close) {
+                    from = close + 2
+                    paint(mut out, 0, from, COMMENT)
+                }
+            }
+            _ = t.read(code, from, 0, mut out)
+        }
+    }
+    return out
+}
+
+/// Whether what is before the `*/` at `close` reads as a comment: each of its lines starts with a star.
+fn starred(code: str, close: i64): bool {
+    var at = 0
+    while at <= close {
+        var i = at
+        while i < close && (code[i] == 32 || code[i] == 9) {
+            i += 1
+        }
+        if code[i] != 42 {
+            return false
+        }
+        at = line_end(code, at) + 1
+    }
+    return true
+}
+
+/// The two languages uni reads itself.
+fn known(l: ui.Language, code: str, mut out: List<u8>) {
+    for p in ui.highlight(l, code) {
+        const ink: u8 = match p.token {
+            Keyword => KEYWORD
+            Type => TYPE
+            Function => FUNCTION
+            String => STRING
+            Escape => ESCAPE
+            Number => NUMBER
+            Comment => COMMENT
+            Constant => CONSTANT
+            Attribute => ATTRIBUTE
+            _ => 0
+        }
+        paint(mut out, p.start, p.end, ink)
+    }
+}
+
+/// Reads `code[from..to]` in a language of its own, as a page's script is.
+fn within(tongue: str, code: str, from: i64, to: i64, mut out: List<u8>) {
+    if tongue.len == 0 || to <= from {
+        return
+    }
+    const ink = inks(tongue, code[from..to])
+    for i in 0..ink.len {
+        out[from + i] = ink[i]
+    }
+}
+
+// ---- Reading bytes.
+
+fn paint(mut out: List<u8>, from: i64, to: i64, ink: u8) {
+    var i = from
+    while i < to && i < out.len {
+        out[i] = ink
+        i += 1
+    }
+}
+
+/// Whether `code` has `what` at `i`.
+fn has(code: str, i: i64, what: str): bool {
+    if i < 0 || i + what.len > code.len {
+        return false
+    }
+    for k in 0..what.len {
+        if code[i + k] != what[k] {
+            return false
+        }
+    }
+    return true
+}
+
+/// Where `what` is from `i` on, or the end.
+fn seek(code: str, i: i64, what: str): i64 {
+    var at = i
+    while at < code.len {
+        if code[at] == what[0] && has(code, at, what) {
+            return at
+        }
+        at += 1
+    }
+    return code.len
+}
+
+fn line_end(code: str, i: i64): i64 {
+    var at = i
+    while at < code.len && code[at] != 10 {
+        at += 1
+    }
+    return at
+}
+
+fn blanks(code: str, i: i64): i64 {
+    var at = i
+    while at < code.len && (code[at] == 32 || code[at] == 9) {
+        at += 1
+    }
+    return at
+}
+
+fn starts_word(c: u8): bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c >= 128
+}
+
+fn digit(c: u8): bool {
+    return c >= 48 && c <= 57
+}
+
+fn in_word(c: u8): bool {
+    return starts_word(c) || digit(c)
+}
+
+fn word_end(code: str, i: i64): i64 {
+    var at = i
+    while at < code.len && in_word(code[at]) {
+        at += 1
+    }
+    return at
+}
+
+/// Where the name at `i` ends, where names may have a dash in them, or a dot or a colon.
+fn name_end(code: str, i: i64): i64 {
+    var at = i
+    while at < code.len && (in_word(code[at]) || code[at] == 45 || code[at] == 46 || code[at] == 58) {
+        at += 1
+    }
+    return at
+}
+
+/// Where a number ends: its digits, its base or unit, a fraction and an exponent.
+fn number_end(code: str, i: i64): i64 {
+    const plain = !(code[i] == 48 && i + 1 < code.len && (code[i + 1] == 120 || code[i + 1] == 88))
+    var at = i
+    while at < code.len {
+        const c = code[at]
+        const point = c == 46 && at + 1 < code.len && digit(code[at + 1])
+        const sign = plain && (c == 43 || c == 45) && at > i && (code[at - 1] == 101 || code[at - 1] == 69) && at + 1 < code.len && digit(code[at + 1])
+        if !in_word(c) && !point && !sign {
+            break
+        }
+        at += 1
+    }
+    return at
+}
+
+/// Reads a string from its quote at `i`, with no more in it than escapes, and gives its end. One that
+/// isn't closed ends with its line, or with the code when it may have several.
+fn quoted(code: str, i: i64, escapes: bool, lines: bool, mut out: List<u8>): i64 {
+    const quote = code[i]
+    out[i] = STRING
+    var at = i + 1
+    while at < code.len {
+        const c = code[at]
+        if c == quote {
+            out[at] = STRING
+            return at + 1
+        }
+        if c == 10 && !lines {
+            return at
+        }
+        if escapes && c == 92 && at + 1 < code.len && code[at + 1] != 10 {
+            paint(mut out, at, at + 2, ESCAPE)
+            at += 2
+            continue
+        }
+        out[at] = STRING
+        at += 1
+    }
+    return at
+}
+
+// ---- Languages with words, strings, comments and brackets.
+
+/// What is different from one to the next.
+struct Tongue {
+    /// The ink of a word that always has one.
+    words: Map<String, u8> = Map<String, u8>.new()
+    /// Words that are keywords only where a name follows, and names elsewhere.
+    soft: Map<String, u8> = Map<String, u8>.new()
+    /// What starts a comment that goes to the line's end.
+    remark: String = "//"
+    /// Whether `/* */` is a comment, and whether one can be in another.
+    block: bool = true
+    nests: bool = false
+    /// Whether `"""` starts a string of several lines.
+    triple: bool = false
+    /// Whether a single quote holds one character, and none is a word with a quote before it.
+    single: bool = false
+    /// Whether a string between backticks is one, with `${ }` in it.
+    template: bool = false
+    /// What opens code in a string, and what closes it: `\(` in Swift, `$\{` in Kotlin.
+    opens: String = ""
+    closes: u8 = 125
+    /// Letters before a quote that are part of the string.
+    marks: List<String> = []
+    /// Whether tags can stand where a value can.
+    tags: bool = false
+    pattern: bool = false
+    /// Whether a capital name that is called makes a value of a type.
+    makes: bool = true
+    /// Whether a word is the same in capitals.
+    any_case: bool = false
+    /// What a hash starts: "line" for C's directives, "word" for Swift's, "list" for Rust's attributes.
+    hash: String = ""
+
+    /// Reads from `from` to the end, or to the bracket `close` that no other opened, and gives where it is.
+    fn read(self, code: str, from: i64, close: u8, mut out: List<u8>): i64 {
+        const open: u8 = if close == 41 { 40 } else { 123 }
+        var depth = 0
+        // Whether what was read last is a value, after which `/` divides and `<` compares.
+        var value = false
+        var i = from
+        while i < code.len {
+            const c = code[i]
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                i += 1
+                continue
+            }
+            if close != 0 && c == close {
+                if depth == 0 {
+                    return i
+                }
+                depth -= 1
+            } else if close != 0 && c == open {
+                depth += 1
+            }
+            if c == self.remark[0] && has(code, i, self.remark) {
+                const end = line_end(code, i)
+                paint(mut out, i, end, COMMENT)
+                i = end
+                continue
+            }
+            if c == 47 && self.block && has(code, i, "/*") {
+                const end = self.comment_end(code, i)
+                paint(mut out, i, end, COMMENT)
+                i = end
+                continue
+            }
+            if c == 34 || c == 39 || (c == 96 && self.template) {
+                i = self.text(code, i, i, mut out)
+                value = true
+                continue
+            }
+            if digit(c) {
+                const end = number_end(code, i)
+                paint(mut out, i, end, NUMBER)
+                i = end
+                value = true
+                continue
+            }
+            if starts_word(c) {
+                const end = word_end(code, i)
+                const q = self.text_after(code, i, end)
+                if q >= 0 {
+                    i = self.text(code, i, q, mut out)
+                    value = true
+                    continue
+                }
+                const ink = self.word(code, i, end)
+                var to = end
+                if ink == FUNCTION && self.hash == "list" && end < code.len && code[end] == 33 {
+                    to = end + 1
+                }
+                paint(mut out, i, to, ink)
+                value = ink != KEYWORD
+                i = to
+                continue
+            }
+            if c == 64 && i + 1 < code.len && starts_word(code[i + 1]) {
+                var end = word_end(code, i + 1)
+                while end + 1 < code.len && code[end] == 46 && starts_word(code[end + 1]) {
+                    end = word_end(code, end + 1)
+                }
+                paint(mut out, i, end, ATTRIBUTE)
+                i = end
+                continue
+            }
+            if c == 35 && self.hash.len > 0 {
+                const end = self.hashed(code, i, mut out)
+                if end > i {
+                    i = end
+                    continue
+                }
+            }
+            if c == 60 && self.tags && !value && tag_here(code, i) {
+                i = self.tag(code, i, 0, mut out)
+                value = true
+                continue
+            }
+            if c == 47 && self.pattern && !value {
+                const end = pattern_end(code, i)
+                if end > i {
+                    paint(mut out, i, end, STRING)
+                    i = end
+                    value = true
+                    continue
+                }
+            }
+            value = c == 41 || c == 93
+            i += 1
+        }
+        return i
+    }
+
+    fn comment_end(self, code: str, i: i64): i64 {
+        var at = i + 2
+        var depth = 1
+        while at < code.len {
+            if has(code, at, "*/") {
+                depth -= 1
+                at += 2
+                if depth == 0 {
+                    return at
+                }
+            } else if self.nests && has(code, at, "/*") {
+                depth += 1
+                at += 2
+            } else {
+                at += 1
+            }
+        }
+        return at
+    }
+
+    /// The quote of a string that the letters `i` to `end` belong to, or -1.
+    fn text_after(self, code: str, i: i64, end: i64): i64 {
+        if self.marks.len == 0 || end - i > 2 || end >= code.len {
+            return -1
+        }
+        var q = end
+        if self.hash == "list" {
+            // r#"..."#
+            while q < code.len && code[q] == 35 {
+                q += 1
+            }
+        }
+        if q >= code.len || (code[q] != 34 && (code[q] != 39 || self.hash == "list")) {
+            return -1
+        }
+        const w = code[i..end].to_lower()
+        for m in self.marks {
+            if m == w {
+                return q
+            }
+        }
+        return -1
+    }
+
+    /// Reads a string whose quote is at `q` and whose letters before it start at `i`, and gives its end.
+    fn text(self, code: str, i: i64, q: i64, mut out: List<u8>): i64 {
+        const quote = code[q]
+        if quote == 39 && self.single && i == q {
+            return self.letter(code, i, mut out)
+        }
+        paint(mut out, i, q, STRING)
+        const raw = q > i && (code[i] == 114 || code[i] == 82 || code[q - 1] == 114 || code[q - 1] == 35)
+        if q > i && self.hash == "list" && raw {
+            var close = "\"".copy()
+            close.push("#".repeat(q - word_end(code, i)))
+            const end = seek(code, q + 1, close)
+            const to = if end < code.len { end + close.len } else { end }
+            paint(mut out, q, to, STRING)
+            return to
+        }
+        const three = self.triple && q + 2 < code.len && code[q + 1] == quote && code[q + 2] == quote
+        var opens = self.opens.copy()
+        var closes = self.closes
+        if quote == 96 {
+            opens = "$\{"
+        } else if self.marks.contains("f") {
+            opens = if q > i && (code[i] == 102 || code[i] == 70 || code[q - 1] == 102) { "\{".copy() } else { "".copy() }
+            closes = 125
+        }
+        const lines = three || quote == 96 || self.hash == "list" || self.any_case
+        var at = if three { q + 3 } else { q + 1 }
+        paint(mut out, q, at, STRING)
+        while at < code.len {
+            const c = code[at]
+            if c == quote && (!three || (at + 2 < code.len && code[at + 1] == quote && code[at + 2] == quote)) {
+                const end = if three { at + 3 } else { at + 1 }
+                paint(mut out, at, end, STRING)
+                return end
+            }
+            if c == 10 && !lines {
+                return at
+            }
+            if opens.len > 0 && c == opens[0] && has(code, at, opens) {
+                if opens == "\{" && has(code, at, "\{\{") {
+                    paint(mut out, at, at + 2, ESCAPE)
+                    at += 2
+                    continue
+                }
+                paint(mut out, at, at + opens.len, ESCAPE)
+                at = self.read(code, at + opens.len, closes, mut out)
+                if at < code.len {
+                    out[at] = ESCAPE
+                    at += 1
+                }
+                continue
+            }
+            if c == 92 && !raw && !self.any_case && at + 1 < code.len && code[at + 1] != 10 {
+                paint(mut out, at, at + 2, ESCAPE)
+                at += 2
+                continue
+            }
+            out[at] = STRING
+            at += 1
+        }
+        return at
+    }
+
+    /// One character between single quotes, or a name with a quote before it, as Rust's lifetimes are.
+    fn letter(self, code: str, i: i64, mut out: List<u8>): i64 {
+        var at = i + 1
+        if at < code.len && code[at] == 92 {
+            at += 2
+            while at < code.len && in_word(code[at]) || has(code, at, "\{") || has(code, at, "\}") {
+                at += 1
+            }
+        } else if at < code.len && code[at] != 39 && code[at] != 10 {
+            at += 1
+            while at < code.len && (code[at] & 0xc0) == 0x80 {
+                at += 1
+            }
+        }
+        if at < code.len && code[at] == 39 {
+            paint(mut out, i, at + 1, STRING)
+            return at + 1
+        }
+        if i + 1 < code.len && starts_word(code[i + 1]) && self.hash == "list" {
+            const end = word_end(code, i + 1)
+            paint(mut out, i, end, TYPE)
+            return end
+        }
+        return i + 1
+    }
+
+    fn word(self, code: str, i: i64, end: i64): u8 {
+        const w = code[i..end]
+        const member = i > 0 && code[i - 1] == 46 && !(i > 1 && code[i - 2] == 46)
+        const next: u8 = if end < code.len { code[end] } else { 10 }
+        if !member {
+            if const ink = if self.any_case { self.words.get(w.to_lower()) } else { self.words.get(w) } {
+                return ink
+            }
+            if const ink = self.soft.get(w) {
+                const k = blanks(code, end)
+                if k > end && k < code.len && (starts_word(code[k]) || code[k] == 123 || code[k] == 42 || code[k] == 34 || code[k] == 39 || code[k] == 91) {
+                    return ink
+                }
+            }
+        }
+        const capital = w[0] >= 65 && w[0] <= 90
+        var caps = capital && w.len > 1
+        for b in w.bytes() {
+            if b >= 97 && b <= 122 {
+                caps = false
+            }
+        }
+        const called = next == 40 || (next == 33 && self.hash == "list" && end + 1 < code.len && code[end + 1] != 61) || (next == 60 && self.single == (self.hash == "list") && called_with_types(code, end))
+        if self.any_case {
+            return if called { FUNCTION } else { 0 }
+        }
+        if called && !(capital && self.makes) {
+            return FUNCTION
+        }
+        if caps {
+            return CONSTANT
+        }
+        if capital && (self.makes || !member) {
+            return TYPE
+        }
+        return 0
+    }
+
+    /// What a hash starts, read to its end, or `i` when it starts nothing.
+    fn hashed(self, code: str, i: i64, mut out: List<u8>): i64 {
+        if self.hash == "list" {
+            var at = if i + 1 < code.len && code[i + 1] == 33 { i + 2 } else { i + 1 }
+            if at >= code.len || code[at] != 91 {
+                return i
+            }
+            var depth = 0
+            while at < code.len {
+                if code[at] == 91 {
+                    depth += 1
+                } else if code[at] == 93 {
+                    depth -= 1
+                    if depth == 0 {
+                        break
+                    }
+                }
+                at += 1
+            }
+            const end = if at < code.len { at + 1 } else { at }
+            paint(mut out, i, end, ATTRIBUTE)
+            return end
+        }
+        const first = blanks(code, i + 1)
+        const end = word_end(code, first)
+        if end == first {
+            return i
+        }
+        if self.hash == "line" {
+            var k = i - 1
+            while k >= 0 && (code[k] == 32 || code[k] == 9) {
+                k -= 1
+            }
+            if k >= 0 && code[k] != 10 {
+                return i
+            }
+        }
+        paint(mut out, i, end, KEYWORD)
+        const at = blanks(code, end)
+        if code[first..end] == "include" && at < code.len && code[at] == 60 {
+            const to = line_end(code, at)
+            var close = at
+            while close < to && code[close] != 62 {
+                close += 1
+            }
+            close = if close < to { close + 1 } else { to }
+            paint(mut out, at, close, STRING)
+            return close
+        }
+        return end
+    }
+
+    /// Reads a tag at `i`, its attributes and what is in it, and gives its end.
+    fn tag(self, code: str, i: i64, depth: i64, mut out: List<u8>): i64 {
+        var at = name_end(code, i + 1)
+        paint(mut out, i + 1, at, KEYWORD)
+        while true {
+            if at >= code.len {
+                return at
+            }
+            const c = code[at]
+            if has(code, at, "/>") {
+                return at + 2
+            }
+            if c == 62 {
+                at += 1
+                break
+            }
+            if c == 34 || c == 39 {
+                at = quoted(code, at, false, true, mut out)
+            } else if c == 123 {
+                at = self.read(code, at + 1, 125, mut out) + 1
+            } else if starts_word(c) {
+                const end = name_end(code, at)
+                paint(mut out, at, end, ATTRIBUTE)
+                at = end
+            } else if c == 60 || c == 59 {
+                // No tag after all.
+                return at
+            } else {
+                at += 1
+            }
+        }
+        while at < code.len {
+            if has(code, at, "</") {
+                const end = name_end(code, at + 2)
+                paint(mut out, at + 2, end, KEYWORD)
+                return if end < code.len && code[end] == 62 { end + 1 } else { end }
+            }
+            if code[at] == 123 {
+                at = self.read(code, at + 1, 125, mut out) + 1
+            } else if code[at] == 60 && depth < 200 && tag_here(code, at) {
+                at = self.tag(code, at, depth + 1, mut out)
+            } else {
+                at += 1
+            }
+        }
+        return code.len
+    }
+}
+
+/// Whether a `<` where a value can stand opens a tag, and not a function's types.
+fn tag_here(code: str, i: i64): bool {
+    if i + 1 >= code.len {
+        return false
+    }
+    if code[i + 1] == 62 {
+        return true
+    }
+    if !starts_word(code[i + 1]) {
+        return false
+    }
+    const k = blanks(code, name_end(code, i + 1))
+    return k < code.len && code[k] != 44 && !has(code, k, "extends ")
+}
+
+/// Whether the `<` at `i` closes again before a `(`, with nothing but types between.
+fn called_with_types(code: str, i: i64): bool {
+    var depth = 0
+    var k = i
+    while k < code.len && k < i + 80 {
+        const c = code[k]
+        if c == 60 {
+            depth += 1
+        } else if c == 62 {
+            depth -= 1
+            if depth == 0 {
+                return k + 1 < code.len && code[k + 1] == 40
+            }
+        } else if !in_word(c) && c != 32 && c != 44 && c != 46 && c != 91 && c != 93 && c != 58 && c != 39 && c != 38 && c != 124 {
+            return false
+        }
+        k += 1
+    }
+    return false
+}
+
+/// Where a pattern between slashes ends, with its letters, or `i` when its line closes none.
+fn pattern_end(code: str, i: i64): i64 {
+    var at = i + 1
+    var set = false
+    while at < code.len && code[at] != 10 {
+        const c = code[at]
+        if c == 92 {
+            at += 2
+            continue
+        }
+        if c == 91 {
+            set = true
+        } else if c == 93 {
+            set = false
+        } else if c == 47 && !set {
+            return word_end(code, at + 1)
+        }
+        at += 1
+    }
+    return i
+}
+
+fn inked(groups: [(str, u8)]): Map<String, u8> {
+    var out: Map<String, u8> = Map<String, u8>.new()
+    for (list, ink) in groups {
+        for w in list.split(" ") {
+            out[w.copy()] = ink
+        }
+    }
+    return out
+}
+
+const JS: str = "async await break case catch class const continue debugger default delete do else export extends finally for function if import in instanceof let new of return static super switch this throw try typeof var void while with yield"
+const TS: str = "abstract as asserts declare enum get implements infer interface is keyof module namespace override private protected public readonly satisfies set type unique"
+const C: str = "auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while"
+const C_TYPES: str = "bool char double float int long short signed unsigned void size_t ssize_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t uintptr_t intptr_t"
+
+fn tongue_of(name: str): Tongue {
+    return match name {
+        "js" => Tongue { words: inked([(JS, KEYWORD), ("true false null undefined NaN Infinity", CONSTANT)]), soft: inked([("as from get set", KEYWORD)]), template: true, tags: true, pattern: true }
+        "ts" | "tsx" => Tongue { words: inked([(JS, KEYWORD), ("true false null undefined NaN Infinity", CONSTANT), ("string number boolean any unknown never object bigint symbol", TYPE)]), soft: inked([(TS, KEYWORD), ("from", KEYWORD)]), template: true, tags: name == "tsx", pattern: true }
+        "py" => Tongue { words: inked([("and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield", KEYWORD), ("True False None Ellipsis", CONSTANT), ("self cls", CONSTANT), ("int str float bool bytes list dict set tuple object", TYPE)]), soft: inked([("match case type", KEYWORD)]), remark: "#", block: false, triple: true, marks: ["f".copy(), "r".copy(), "b".copy(), "u".copy(), "rb".copy(), "br".copy(), "fr".copy(), "rf".copy()] }
+        "rust" => Tongue { words: inked([("as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self static struct super trait type unsafe use where while", KEYWORD), ("true false None", CONSTANT), ("bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize Self", TYPE)]), soft: inked([("union", KEYWORD)]), nests: true, single: true, marks: ["r".copy(), "b".copy(), "br".copy(), "c".copy(), "cr".copy()], hash: "list" }
+        "go" => Tongue { words: inked([("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var", KEYWORD), ("true false nil iota", CONSTANT), ("any bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr", TYPE)]), single: true, template: true, makes: false }
+        "swift" => Tongue { words: inked([("actor any as associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough fileprivate for func guard if import in init inout internal is let nonisolated operator private protocol public repeat rethrows return self some static struct subscript super switch throw throws try typealias var where while", KEYWORD), ("true false nil", CONSTANT), ("Self", TYPE)]), soft: inked([("final get indirect lazy mutating nonmutating open optional override required set unowned weak willSet didSet", KEYWORD)]), nests: true, triple: true, opens: "\\(", closes: 41, hash: "word" }
+        "c" => Tongue { words: inked([(C, KEYWORD), (C_TYPES, TYPE), ("true false NULL nullptr", CONSTANT)]), single: true, makes: false, marks: ["l".copy(), "u".copy(), "u8".copy()], hash: "line" }
+        "cpp" => Tongue { words: inked([(C, KEYWORD), ("alignas alignof catch class co_await co_return co_yield concept consteval constexpr constinit const_cast decltype delete dynamic_cast explicit export friend mutable namespace new noexcept operator private protected public reinterpret_cast requires static_assert static_cast template this thread_local throw try typeid typename using virtual", KEYWORD), (C_TYPES, TYPE), ("char8_t char16_t char32_t wchar_t", TYPE), ("true false NULL nullptr", CONSTANT)]), soft: inked([("final override", KEYWORD)]), single: true, makes: false, marks: ["l".copy(), "u".copy(), "u8".copy()], hash: "line" }
+        "kotlin" => Tongue { words: inked([("as break class continue do else for fun if in interface is object package return super this throw try typealias typeof val var when while import", KEYWORD), ("true false null", CONSTANT)]), soft: inked([("abstract actual annotation by catch companion const constructor crossinline data enum expect external final finally get infix init inline inner internal lateinit noinline open operator out override private protected public reified sealed set suspend tailrec vararg where", KEYWORD)]), nests: true, triple: true, single: true, opens: "$\{" }
+        "java" => Tongue { words: inked([("abstract assert break case catch class const continue default do else enum extends final finally for goto if implements import instanceof interface native new package private protected public return static strictfp super switch synchronized this throw throws transient try volatile while", KEYWORD), ("true false null", CONSTANT), ("boolean byte char double float int long short void", TYPE)]), soft: inked([("record sealed permits var yield non-sealed", KEYWORD)]), triple: true, single: true }
+        _ => Tongue { words: inked([("add all alter and as asc begin between by cascade case check column commit constraint create cross database default delete desc distinct drop else end except exists explain foreign from full grant group having if ilike in index inner insert intersect into is join key left like limit not null offset on or order outer over partition pragma primary references replace returning revoke right rollback select set table then transaction trigger union unique update using values view when where with without", KEYWORD), ("true false", CONSTANT), ("bigint bigserial blob boolean bytea char date decimal double int integer json jsonb numeric real serial smallint text time timestamp timestamptz uuid varchar", TYPE)]), remark: "--", any_case: true }
+    }
+}
+
+// ---- Pages and their styles.
+
+fn markup(code: str, mut out: List<u8>) {
+    var i = 0
+    while i < code.len {
+        const c = code[i]
+        if c == 38 {
+            // &amp; and &#39;
+            var end = i + 1
+            while end < code.len && (in_word(code[end]) || code[end] == 35) {
+                end += 1
+            }
+            if end > i + 1 && end < code.len && code[end] == 59 {
+                paint(mut out, i, end + 1, ESCAPE)
+                i = end
+            }
+            i += 1
+            continue
+        }
+        if c != 60 {
+            i += 1
+            continue
+        }
+        if has(code, i, "<!--") {
+            const end = seek(code, i, "-->") + 3
+            paint(mut out, i, end, COMMENT)
+            i = end
+            continue
+        }
+        if has(code, i, "<!") || has(code, i, "<?") {
+            const end = seek(code, i, ">") + 1
+            paint(mut out, i, end, COMMENT)
+            i = end
+            continue
+        }
+        const first = if has(code, i, "</") { i + 2 } else { i + 1 }
+        if first >= code.len || !starts_word(code[first]) {
+            i += 1
+            continue
+        }
+        var at = name_end(code, first)
+        paint(mut out, first, at, KEYWORD)
+        const tag = code[first..at].to_lower()
+        var typed = false
+        while at < code.len && code[at] != 62 && code[at] != 60 {
+            if code[at] == 34 || code[at] == 39 {
+                at = quoted(code, at, false, true, mut out)
+            } else if in_word(code[at]) || code[at] == 64 || code[at] == 58 {
+                const end = math.max(name_end(code, at), at + 1)
+                paint(mut out, at, end, ATTRIBUTE)
+                typed = typed || (code[at..end] == "lang" && (has(code, end, "=\"ts\"") || has(code, end, "='ts'")))
+                at = end
+            } else {
+                at += 1
+            }
+        }
+        i = if at < code.len && code[at] == 62 { at + 1 } else { at }
+        if first == at || code[first - 1] == 47 || (at > 0 && code[at - 1] == 47) {
+            continue
+        }
+        if tag == "script" || tag == "style" {
+            const end = seek(code, i, if tag == "script" { "</script" } else { "</style" })
+            within(if tag == "style" { "css" } else if typed { "ts" } else { "js" }, code, i, end, mut out)
+            i = end
+        }
+    }
+}
+
+fn styles(code: str, lines: bool, mut out: List<u8>) {
+    var i = 0
+    while i < code.len {
+        const c = code[i]
+        if has(code, i, "/*") {
+            const end = seek(code, i + 2, "*/") + 2
+            paint(mut out, i, end, COMMENT)
+            i = end
+            continue
+        }
+        if lines && has(code, i, "//") {
+            const end = line_end(code, i)
+            paint(mut out, i, end, COMMENT)
+            i = end
+            continue
+        }
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 59 || c == 123 || c == 125 {
+            i += 1
+            continue
+        }
+        // What starts here: a rule for what its words name, or a property and its value.
+        var end = i
+        while end < code.len && code[end] != 59 && code[end] != 123 && code[end] != 125 {
+            if code[end] == 34 || code[end] == 39 {
+                const quote = code[end]
+                end += 1
+                while end < code.len && code[end] != quote && code[end] != 10 {
+                    end += 1
+                }
+            }
+            if end < code.len {
+                end += 1
+            }
+        }
+        if c == 64 {
+            const to = name_end(code, i + 1)
+            paint(mut out, i, to, KEYWORD)
+            i = style_value(code, to, end, mut out)
+        } else if end < code.len && code[end] == 123 {
+            while i < end {
+                const b = code[i]
+                if b == 34 || b == 39 {
+                    i = quoted(code, i, true, false, mut out)
+                } else if b == 58 {
+                    var to = i
+                    while to < end && code[to] == 58 {
+                        to += 1
+                    }
+                    while to < end && (in_word(code[to]) || code[to] == 45) {
+                        to += 1
+                    }
+                    paint(mut out, i, to, FUNCTION)
+                    i = math.max(to, i + 1)
+                } else if in_word(b) || b == 46 || b == 35 || b == 45 {
+                    const from = i
+                    i += 1
+                    while i < end && (in_word(code[i]) || code[i] == 45) {
+                        i += 1
+                    }
+                    paint(mut out, from, i, TYPE)
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            var to = i
+            while to < end && code[to] != 58 {
+                to += 1
+            }
+            paint(mut out, i, to, if c == 45 && has(code, i, "--") || c == 36 { CONSTANT } else { ATTRIBUTE })
+            i = style_value(code, to, end, mut out)
+        }
+    }
+}
+
+fn style_value(code: str, from: i64, end: i64, mut out: List<u8>): i64 {
+    var i = from
+    while i < end {
+        const c = code[i]
+        if c == 34 || c == 39 {
+            i = quoted(code, i, true, false, mut out)
+        } else if has(code, i, "/*") {
+            const to = seek(code, i + 2, "*/") + 2
+            paint(mut out, i, to, COMMENT)
+            i = to
+        } else if c == 35 {
+            const to = word_end(code, i + 1)
+            paint(mut out, i, to, NUMBER)
+            i = math.max(to, i + 1)
+        } else if digit(c) || (c == 46 && i + 1 < end && digit(code[i + 1])) {
+            const to = number_end(code, if c == 46 { i + 1 } else { i })
+            paint(mut out, i, to, NUMBER)
+            i = to
+        } else if c == 33 {
+            const to = word_end(code, i + 1)
+            paint(mut out, i, to, KEYWORD)
+            i = math.max(to, i + 1)
+        } else if starts_word(c) || c == 45 || c == 36 || c == 64 {
+            var to = i + 1
+            while to < end && (in_word(code[to]) || code[to] == 45) {
+                to += 1
+            }
+            if c == 36 || has(code, i, "--") {
+                paint(mut out, i, to, CONSTANT)
+            } else if to < end && code[to] == 40 {
+                paint(mut out, i, to, FUNCTION)
+                if code[i..to] == "url" && to + 1 < end && code[to + 1] != 34 && code[to + 1] != 39 {
+                    const close = seek(code, to, ")")
+                    paint(mut out, to + 1, if close < end { close } else { end }, STRING)
+                    to = if close < end { close } else { end }
+                }
+            }
+            i = to
+        } else {
+            i += 1
+        }
+    }
+    return math.max(i, end)
+}
+
+// ---- Settings, read a line at a time.
+
+/// A value on its line: a string, a number, true or false.
+fn plain_value(code: str, from: i64, end: i64, mut out: List<u8>) {
+    var i = from
+    while i < end {
+        const c = code[i]
+        if c == 34 || c == 39 {
+            i = quoted(code, i, c == 34, false, mut out)
+            continue
+        }
+        if c == 35 && (i == from || code[i - 1] == 32 || code[i - 1] == 9) {
+            paint(mut out, i, end, COMMENT)
+            return
+        }
+        if c == 32 || c == 9 || c == 44 || c == 91 || c == 93 || c == 123 || c == 125 || c == 61 {
+            i += 1
+            continue
+        }
+        var to = i
+        while to < end && code[to] != 32 && code[to] != 9 && code[to] != 44 && code[to] != 93 && code[to] != 125 && code[to] != 61 {
+            to += 1
+        }
+        const w = code[i..to]
+        if w == "true" || w == "false" || w == "null" || w == "~" || w == "yes" || w == "no" {
+            paint(mut out, i, to, CONSTANT)
+        } else if digit(c) || ((c == 45 || c == 43) && to > i + 1 && digit(code[i + 1])) {
+            var number = true
+            for k in i..to {
+                const b = code[k]
+                number = number && (in_word(b) && !(b >= 103 && b <= 122) || b == 46 || b == 45 || b == 43 || b == 58)
+            }
+            paint(mut out, i, to, if number { NUMBER } else { 0 })
+        } else if c == 38 || c == 42 || c == 33 {
+            paint(mut out, i, to, TYPE)
+        } else if blanks(code, to) < end && code[blanks(code, to)] == 61 {
+            paint(mut out, i, to, ATTRIBUTE)
+        }
+        i = to
+    }
+}
+
+fn yaml(code: str, mut out: List<u8>) {
+    var at = 0
+    // How far in the key is whose text goes on over the lines under it, or -1.
+    var held = -1
+    while at < code.len {
+        const end = line_end(code, at)
+        var i = blanks(code, at)
+        const room = i - at
+        var column = room
+        if i >= end {
+            at = end + 1
+            continue
+        }
+        if held >= 0 && room > held {
+            paint(mut out, i, end, STRING)
+            at = end + 1
+            continue
+        }
+        held = -1
+        if code[i] == 35 || has(code, at, "---") || has(code, at, "...") {
+            paint(mut out, i, end, COMMENT)
+            at = end + 1
+            continue
+        }
+        while i + 1 < end && code[i] == 45 && code[i + 1] == 32 {
+            i = blanks(code, i + 1)
+        }
+        // A key ends with a colon that a blank or the line's end follows.
+        var k = i
+        if k < end && (code[k] == 34 || code[k] == 39) {
+            const quote = code[k]
+            k += 1
+            while k < end && code[k] != quote {
+                k += 1
+            }
+        }
+        while k < end && !(code[k] == 58 && (k + 1 == end || code[k + 1] == 32)) {
+            if code[k] == 35 && k > i && code[k - 1] == 32 || code[i] == 123 || code[i] == 91 {
+                k = end
+            } else {
+                k += 1
+            }
+        }
+        if k < end {
+            paint(mut out, i, k, ATTRIBUTE)
+            column = i - at
+            i = blanks(code, k + 1)
+        }
+        if i < end && (code[i] == 124 || code[i] == 62) {
+            held = column
+            paint(mut out, i, end, 0)
+        } else {
+            plain_value(code, i, end, mut out)
+        }
+        at = end + 1
+    }
+}
+
+fn toml(code: str, mut out: List<u8>) {
+    var at = 0
+    while at < code.len {
+        const end = line_end(code, at)
+        const i = blanks(code, at)
+        if i >= end {
+            at = end + 1
+            continue
+        }
+        if code[i] == 35 || code[i] == 59 {
+            paint(mut out, i, end, COMMENT)
+            at = end + 1
+            continue
+        }
+        var k = i
+        while k < end && code[k] != 61 && code[k] != 35 {
+            k += 1
+        }
+        if code[i] == 91 && (k >= end || code[k] == 35) {
+            var close = i
+            while close < end && code[close] != 35 {
+                close += 1
+            }
+            paint(mut out, i, close, TYPE)
+            paint(mut out, close, end, COMMENT)
+            at = end + 1
+            continue
+        }
+        var from = i
+        if k < end && code[k] == 61 {
+            paint(mut out, i, k, ATTRIBUTE)
+            from = blanks(code, k + 1)
+        }
+        if has(code, from, "\"\"\"") || has(code, from, "'''") {
+            const close = seek(code, from + 3, code[from..from + 3]) + 3
+            paint(mut out, from, close, STRING)
+            at = line_end(code, if close < code.len { close } else { code.len }) + 1
+            continue
+        }
+        plain_value(code, from, end, mut out)
+        at = end + 1
+    }
+}
+
+// ---- Commands.
+
+const SHELL: str = " if then else elif fi for while until do done case esac in function select time "
+
+/// Reads commands from `from` to the end, or to the bracket `close`, and gives where it is.
+fn shell(code: str, from: i64, close: u8, mut out: List<u8>): i64 {
+    // Whether a command's name is next.
+    var first = true
+    var heads: List<String> = []
+    var i = from
+    while i < code.len {
+        const c = code[i]
+        if close != 0 && c == close {
+            return i
+        }
+        if c == 10 {
+            first = true
+            i += 1
+            // What stands under a command as its input, to the word it named.
+            for word in heads {
+                while i < code.len {
+                    const end = line_end(code, i)
+                    const last = code[i..end].trim() == word
+                    paint(mut out, i, end, if last { KEYWORD } else { STRING })
+                    i = end + 1
+                    if last {
+                        break
+                    }
+                }
+            }
+            heads = []
+            continue
+        }
+        if c == 32 || c == 9 || c == 13 {
+            i += 1
+            continue
+        }
+        const fresh = i == from || code[i - 1] == 32 || code[i - 1] == 9 || code[i - 1] == 10 || code[i - 1] == 59 || code[i - 1] == 40
+        if c == 35 && fresh {
+            const end = line_end(code, i)
+            paint(mut out, i, end, COMMENT)
+            i = end
+            continue
+        }
+        if has(code, i, "$ ") && first {
+            // The sign a terminal waits with.
+            out[i] = COMMENT
+            i += 1
+            continue
+        }
+        if c == 39 {
+            i = quoted(code, i, false, true, mut out)
+            first = false
+            continue
+        }
+        if c == 34 {
+            i = shell_text(code, i, mut out)
+            first = false
+            continue
+        }
+        if c == 36 {
+            i = shell_name(code, i, mut out)
+            first = false
+            continue
+        }
+        if c == 92 {
+            paint(mut out, i, i + 2, if i + 1 < code.len && code[i + 1] == 10 { 0 } else { ESCAPE })
+            i += 2
+            continue
+        }
+        if c == 59 || c == 38 || c == 124 || c == 40 || c == 96 || c == 123 || c == 41 || c == 125 {
+            first = true
+            i += 1
+            continue
+        }
+        if has(code, i, "<<") && !has(code, i, "<<<") {
+            var at = i + 2
+            while at < code.len && (code[at] == 45 || code[at] == 32 || code[at] == 34 || code[at] == 39 || code[at] == 92) {
+                at += 1
+            }
+            const end = word_end(code, at)
+            if end > at && close == 0 {
+                paint(mut out, at, end, KEYWORD)
+                heads.push(code[at..end].copy())
+            }
+            i = math.max(end, i + 2)
+            if i < code.len && (code[i] == 34 || code[i] == 39) {
+                i += 1
+            }
+            continue
+        }
+        if c == 60 || c == 62 {
+            i += 1
+            continue
+        }
+        var end = i
+        while end < code.len && !ends_command_word(code[end]) {
+            end += 1
+        }
+        if end == i {
+            i += 1
+            continue
+        }
+        const w = code[i..end]
+        if first && SHELL.contains(" {w} ") {
+            paint(mut out, i, end, KEYWORD)
+            first = w != "for" && w != "case" && w != "function" && w != "select"
+        } else if !first && fresh && (w == "in" || w == "do") {
+            paint(mut out, i, end, KEYWORD)
+            first = w == "do"
+        } else if first && assigns(w) {
+            const to = i + (w.find("=") ?? 0)
+            paint(mut out, i, to, ATTRIBUTE)
+            if to + 1 == end && end < code.len && (code[end] == 34 || code[end] == 39 || code[end] == 36) {
+                // Its value, after which a command may follow.
+                end = if code[end] == 34 { shell_text(code, end, mut out) } else if code[end] == 39 { quoted(code, end, false, true, mut out) } else { shell_name(code, end, mut out) }
+            }
+        } else if first {
+            paint(mut out, i, end, FUNCTION)
+            first = w == "sudo" || w == "env" || w == "exec" || w == "nohup" || w == "xargs" || w == "!"
+        } else if c == 45 && fresh {
+            const eq = w.find("=") ?? w.len
+            paint(mut out, i, i + eq, ATTRIBUTE)
+        }
+        i = end
+    }
+    return i
+}
+
+fn ends_command_word(c: u8): bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 59 || c == 38 || c == 124 || c == 40 || c == 41 || c == 60 || c == 62 || c == 34 || c == 39 || c == 96 || c == 36 || c == 92
+}
+
+/// Whether a word gives a name a value: `PORT=3000`.
+fn assigns(w: str): bool {
+    const end = word_end(w, 0)
+    return end > 0 && end < w.len && w[end] == 61 && !digit(w[0])
+}
+
+/// A string between double quotes, with names and commands in it.
+fn shell_text(code: str, i: i64, mut out: List<u8>): i64 {
+    out[i] = STRING
+    var at = i + 1
+    while at < code.len {
+        const c = code[at]
+        if c == 34 {
+            out[at] = STRING
+            return at + 1
+        }
+        if c == 92 && at + 1 < code.len {
+            paint(mut out, at, at + 2, ESCAPE)
+            at += 2
+        } else if c == 36 {
+            const end = shell_name(code, at, mut out)
+            if end == at + 1 {
+                out[at] = STRING
+            }
+            at = end
+        } else {
+            out[at] = STRING
+            at += 1
+        }
+    }
+    return at
+}
+
+/// `$name`, `$\{name\}` or `$(a command)`.
+fn shell_name(code: str, i: i64, mut out: List<u8>): i64 {
+    if has(code, i, "$(") {
+        const end = shell(code, i + 2, 41, mut out)
+        return if end < code.len { end + 1 } else { end }
+    }
+    if has(code, i, "$\{") {
+        const end = seek(code, i, "\}") + 1
+        paint(mut out, i, end, CONSTANT)
+        return if end < code.len { end } else { code.len }
+    }
+    var end = word_end(code, i + 1)
+    if end == i + 1 && end < code.len && (code[end] == 64 || code[end] == 63 || code[end] == 35 || code[end] == 42 || code[end] == 33 || code[end] == 36) {
+        end += 1
+    }
+    if end > i + 1 {
+        paint(mut out, i, end, CONSTANT)
+    }
+    return end
+}
+
+/// What a terminal showed: the lines after its sign are commands, and the rest is what they printed.
+fn session(code: str, mut out: List<u8>) {
+    var at = 0
+    while at < code.len {
+        const end = line_end(code, at)
+        if has(code, at, "$ ") {
+            out[at] = COMMENT
+            within("sh", code, at + 2, end, mut out)
+        }
+        at = end + 1
+    }
+}
+
+// ---- Prose and changes.
+
+fn prose(code: str, mut out: List<u8>) {
+    var at = 0
+    while at < code.len {
+        const end = line_end(code, at)
+        const i = blanks(code, at)
+        if has(code, i, "```") || has(code, i, "~~~") {
+            const fence = code[i..i + 3]
+            paint(mut out, i, end, COMMENT)
+            var to = end + 1
+            while to < code.len && !has(code, blanks(code, to), fence) {
+                to = line_end(code, to) + 1
+            }
+            const body = if to < code.len { to } else { code.len }
+            within(of_word(code[i + 3..end].trim()), code, if end + 1 < body { end + 1 } else { body }, body, mut out)
+            const last = line_end(code, body)
+            paint(mut out, body, last, COMMENT)
+            at = last + 1
+            continue
+        }
+        if i < end && code[i] == 35 {
+            paint(mut out, i, end, KEYWORD)
+        } else if i < end && code[i] == 62 {
+            paint(mut out, i, end, COMMENT)
+        } else {
+            var k = i
+            var marker = i
+            while marker < end && digit(code[marker]) {
+                marker += 1
+            }
+            if marker > i && has(code, marker, ". ") || marker == i && (has(code, i, "- ") || has(code, i, "* ") || has(code, i, "+ ")) {
+                paint(mut out, i, marker + 1, ATTRIBUTE)
+                k = marker + 1
+            }
+            while k < end {
+                if code[k] == 96 {
+                    k = quoted(code, k, false, false, mut out)
+                } else if has(code, k, "](") {
+                    var to = k + 2
+                    while to < end && code[to] != 41 {
+                        to += 1
+                    }
+                    paint(mut out, k + 2, to, STRING)
+                    k = to
+                } else {
+                    k += 1
+                }
+            }
+        }
+        at = end + 1
+    }
+}
+
+fn changes(code: str, mut out: List<u8>) {
+    var at = 0
+    while at < code.len {
+        const end = line_end(code, at)
+        if has(code, at, "+++") || has(code, at, "---") || has(code, at, "@@") || has(code, at, "diff ") || has(code, at, "index ") {
+            paint(mut out, at, end, COMMENT)
+        } else if code[at] == 43 {
+            paint(mut out, at, end, ADDED)
+        } else if code[at] == 45 {
+            paint(mut out, at, end, REMOVED)
+        }
+        at = end + 1
+    }
+}
+
+// ---- Tests.
+
+/// The pieces of code that have an ink, each with its name.
+fn told(language: str, code: str): String {
+    var out: List<String> = []
+    for h in highlights(language, code) {
+        out.push("{code[h.start..h.end].replace("\n", "⏎")}={h.name}")
+    }
+    return out.join(", ")
+}
+
+test "a language's words, strings, comments and calls have their inks" {
+    assert told("ts", "export const a: string = f(1.5) // no") == "export=keyword, const=keyword, string=type, f=function, 1.5=number, // no=comment"
+    assert told("ts", "x.class; type A = B; const type = 2") == "type=keyword, A=type, B=type, const=keyword, 2=number"
+    assert told("js", "`a $\{b(1)\} \\n`") == "`a =string, $\{=string.escape, b=function, 1=number, \}=string.escape,  =string, \\n=string.escape, `=string"
+    assert told("js", "a / b / c; x = /[/]y/g") == "/[/]y/g=string"
+    assert told("py", "def f(self): # hi\n  return f\"\{x\} it's\" + '''a\nb'''") == "def=keyword, f=function, self=constant, # hi=comment, return=keyword, f\"=string, \{=string.escape, \}=string.escape,  it's\"=string, '''a⏎b'''=string"
+    assert told("rust", "#[test]\nfn f<'a>(x: &'a str) \{ println!(\"\{\}\", 'x') \}") == "#[test]=attribute, fn=keyword, f=function, 'a=type, 'a=type, str=type, println!=function, \"\{\}\"=string, 'x'=string"
+    assert told("go", "func (s *Server) Run() error \{ return fmt.Errorf(`a\nb`) \}") == "func=keyword, Server=type, Run=function, error=type, return=keyword, Errorf=function, `a⏎b`=string"
+    assert told("swift", "let a = \"n: \\(f(1))\" /* a /* b */ c */") == "let=keyword, \"n: =string, \\(=string.escape, f=function, 1=number, )=string.escape, \"=string, /* a /* b */ c */=comment"
+    assert told("c", "#include <a.h>\nint main(void) \{ return 'a'; \}") == "#include=keyword, <a.h>=string, int=type, main=function, void=type, return=keyword, 'a'=string"
+    assert told("sql", "SELECT count(*) FROM t WHERE a = 'it''s' -- x") == "SELECT=keyword, count=function, FROM=keyword, WHERE=keyword, 'it''s'=string, -- x=comment"
+}
+
+test "commands, tags, styles and settings have their inks" {
+    assert told("sh", "# a\nPORT=3000 npm run dev --port=\"$PORT\" | grep -v 'x y' && echo done") == "# a=comment, PORT=attribute, npm=function, --port=attribute, \"=string, $PORT=constant, \"=string, grep=function, -v=attribute, 'x y'=string, echo=function"
+    assert told("sh", "for f in *.ts; do cat \"$f\"; done") == "for=keyword, in=keyword, do=keyword, cat=function, \"=string, $f=constant, \"=string, done=keyword"
+    assert told("sh", "cat <<EOF\nit's\nEOF\nls") == "cat=function, EOF=keyword, it's=string, EOF=keyword, ls=function"
+    assert told("console", "$ ls -a\nfor a while") == "$=comment, ls=function, -a=attribute"
+    assert told("tsx", "return <A b=\"c\" d=\{f(1)\}>don't \{x\} if<br /></A>") == "return=keyword, A=keyword, b=attribute, \"c\"=string, d=attribute, f=function, 1=number, br=keyword, A=keyword"
+    assert told("html", "<!-- a --><p class=\"b\">it's &amp; if</p><script>let a</script>") == "<!-- a -->=comment, p=keyword, class=attribute, \"b\"=string, &amp;=string.escape, p=keyword, script=keyword, let=keyword, script=keyword"
+    assert told("css", "a:hover, .b \{ color: #fff; margin: 0 1.5em !important \}") == "a=type, :hover=function, .b=type, color=attribute, #fff=number, margin=attribute, 0=number, 1.5em=number, !important=keyword"
+    assert told("yaml", "# a\non:\n  - run: |\n      echo 1\n    n: 12 # b\n    u: http://a.b") == "# a=comment, on=attribute, run=attribute, echo 1=string, n=attribute, 12=number, # b=comment, u=attribute"
+    assert told("toml", "[a.b]\nc = \"d\" # e\nf = true") == "[a.b]=type, c =attribute, \"d\"=string, # e=comment, f =attribute, true=constant"
+    assert told("json", "\{\"a\": 1\}") == "\"a\"=attribute, 1=number"
+    assert told("md", "# A\n- `b` [c](d)\n```sh\nls\n```") == "# A=keyword, -=attribute, `b`=string, d=string, ```sh=comment, ls=function, ```=comment"
+    assert told("diff", "@@ -1 +1 @@\n-a\n+b\n c") == "@@ -1 +1 @@=comment, -a=diff.minus, +b=diff.plus"
+}
+
+test "what is unknown stays plain, and what has no end reads to the last byte" {
+    assert told("", "const a = 1") == "" && told("text", "const a = 1") == "" && told("brainfuck", "+++") == ""
+    assert of_file("src/a/Page.tsx") == "tsx" && of_file("LICENSE") == "" && of_file("a.b/c") == "" && of_file("x.PY") == "py"
+    assert told("src/a.py", "None") == "None=constant"
+    // Every cut of a piece of code, as it is while it is written.
+    for (language, code) in [("tsx", "const a = <T,>(x: T) => <A b='c' \{...d\}>é `$\{</A>; /re[/"), ("py", "f'''\{a:\{b\}\} \\N' é @x.y r\"\\\" 0x1F"), ("rust", "r##\"a\"# b\"##; 'é' '\\u\{1F\}' 'a #![x[1]] /* /* */"), ("sh", "a=$(b \"$\{c\" | d `e`) <<-'X' \\\n$1 $"), ("html", "<a b='c<!-- <script lang=\"ts\">&a;</scr <?x"), ("scss", "a\{b:url(c d:e;&:hover\{@x $y;//z\n--w:\"1"), ("yaml", "- - 'a: b\n  ? |\n  é\n&a !b [c: d"), ("toml", "[[a\n'b' = '''\n= \"\"\""), ("md", "1. ](a `\n~~~js\nlet"), ("kotlin", "\"$\{\"a\" + '\\n'\} $b\" \"\"\""), ("sql", "'a \"b /* c"), ("cpp", "  # define X(a) L\"\\"), ("swift", "#if \"\\(a(\"\\(b"), ("go", "'\\''`"), ("css", "\}\}a\{b"), ("diff", "+\n-"), ("console", "$ \n$ a")] {
+        for end in 0..code.len + 1 {
+            if end == code.len || (code[end] & 0xc0) != 0x80 {
+                assert inks(of_word(language), code[0..end]).len == end
+            }
+        }
+    }
+}
+
+test "a change's two sides are read apart, and the marks before its lines are no code" {
+    const diff = "@@ -1,3 +1,3 @@\n const a = 1\n-/* b\n+let c = \"d\"\n if (a) \{\}\n"
+    const ink = of_diff("x.ts", diff)
+    var out: List<String> = []
+    var at = 0
+    while at < ink.len {
+        const end = same_to(ink, at, ink.len)
+        if ink[at] != 0 {
+            out.push("{diff[at..end]}={name(ink[at])}")
+        }
+        at = end
+    }
+    assert out.join(", ") == "const=keyword, 1=number, /* b=comment, let=keyword, \"d\"=string, if=keyword"
+    assert of_diff("notes.txt", diff).len == 0
+}

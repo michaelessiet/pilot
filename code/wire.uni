@@ -1,0 +1,99 @@
+// A program of a provider's that is talked to in JSON, a message a line each way: Claude Code and
+// Codex. It runs in the agent's copy of the project, with the account and the keys Pilot's settings
+// name and nothing else of Pilot's (`providers.command`).
+import json
+import pilot.providers
+import pilot.subagents
+import process
+import time
+
+pub struct Wire {
+    child: process.Child? = None
+    pending: String = ""
+    /// The end of what it wrote beside its messages: why it ended, when it did by itself.
+    grumbles: String = ""
+
+    /// Starts `program` in `dir`; `programs` is where it, and what it runs, finds others.
+    @blocking
+    pub fn open(program: str, args: [String], env: Map<String, String>, dir: str, programs: str): Result<Wire> {
+        var c = providers.command(program, args, env).cwd(dir).env("PWD", dir)
+        if programs.len > 0 {
+            // Its own folder stays first: Node is there for a program installed with npm.
+            const at = program.rfind("/") ?? 0
+            c = c.env("PATH", if at > 0 { "{program[0..at]}:{programs}" } else { programs.copy() })
+        }
+        const child = c.stdin(process.Stdio.Piped).stdout(process.Stdio.Piped).stderr(process.Stdio.Piped).new_process_group().spawn()?
+        return Wire { child: Some(child) }
+    }
+
+    pub fn is_open(self): bool {
+        return self.child != None
+    }
+
+    @blocking
+    pub fn write(self, m: json.Value): Result<void> {
+        const c = self.child ?? return error("it isn't running")
+        return c.stdin.write_blocking("{m.to_json()}\n")
+    }
+
+    /// The next message, or none within `ms`. An error once the program has ended.
+    @blocking
+    pub fn read(mut self, ms: i64): Result<json.Value?> {
+        const until = time.now_ms() + ms
+        var quiet = 0
+        while true {
+            while const nl = self.pending.find("\n") {
+                const line = self.pending[0..nl].trim().copy()
+                self.pending = self.pending[nl + 1..self.pending.len].copy()
+                if line.len > 0 {
+                    return Some(json.parse(line).ok() ?? continue)
+                }
+            }
+            const c = self.child ?? return error("it isn't running")
+            if const more = c.stderr.with_timeout(1).read_blocking().ok() {
+                self.grumbles.push(String.from_utf8_lossy(more))
+                if self.grumbles.len > 4000 {
+                    const from = self.grumbles.ceil_char_boundary(self.grumbles.len - 2000)
+                    self.grumbles = self.grumbles[from..self.grumbles.len].copy()
+                }
+            }
+            match c.stdout.with_timeout(1).read_blocking() {
+                Ok(got) => {
+                    if got.len == 0 {
+                        const why = self.grumbles.trim().copy()
+                        self.close()
+                        return error(if why.len > 0 { "it ended: {why}" } else { "it ended".copy() })
+                    }
+                    self.pending.push(String.from_utf8_lossy(got))
+                    quiet = 0
+                    continue
+                }
+                Err(_) => {}
+            }
+            if time.now_ms() >= until {
+                return None
+            }
+            quiet += 1
+            subagents.rest(if quiet < 50 { 5 } else { 25 })
+        }
+        return None
+    }
+
+    @blocking
+    pub fn close(mut self) {
+        if const c = self.child {
+            _ = c.terminate_blocking(grace_ms: 2000)
+        }
+        self.child = None
+        self.pending.clear()
+    }
+}
+
+/// An object of text fields, for messages.
+pub fn object(fields: [(str, str)]): json.Value {
+    var o = json.object()
+    for f in fields {
+        o.set(f.0, json.text(f.1))
+    }
+    return o
+}

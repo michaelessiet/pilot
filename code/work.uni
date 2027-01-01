@@ -1,0 +1,817 @@
+// What Pilot Code's window shows, and what can be asked of it: the projects with their teams, the open
+// agent's changes, the models there are. No view is here, so that how the window looks can change
+// without this. `got` takes what the crew tells (`code/crew.uni`), and the rest asks something of it,
+// on threads of its own: nothing here waits. With no crew (`Work.made_up`), the same asks change the
+// made-up team in place, for the pictures and the tests.
+import code.choice
+import code.connect
+import code.connect.{Found, Link, Reached}
+import code.copies
+import code.crew.{Crew}
+import code.desk.{Answer, News}
+import code.hub
+import code.hub.{Local, Use}
+import code.sample
+import code.store
+import code.team
+import code.team.{Agent, Changed, Item, Mode, Project, State}
+import math
+import pilot.hosted
+import pilot.providers
+import pilot.providers.{Status}
+import pilot.servers
+import pilot.setup
+import pilot.setup.{Settings}
+@experimental import testing
+import time
+
+/// Something asked of the crew.
+pub enum Ask {
+    Say(agent: i64, text: String)
+    Reply(agent: i64, answer: Answer)
+    Halt(agent: i64)
+    Begin(project: i64, task: String, mode: Mode, pick: String)
+    SetMode(agent: i64, mode: Mode)
+    PickAgent(agent: i64, pick: String)
+    PickProject(project: i64, pick: String)
+    PickCode(pick: String)
+    Allow(project: i64, key: String)
+    AddProject(dir: String)
+    /// Where new projects are made.
+    SetFolder(dir: String)
+    /// Stops what the Orchestrator handed out.
+    HaltGiven
+    ForgetProject(project: i64)
+    Remove(agent: i64)
+    Changes(agent: i64)
+    /// Which branch a project is on now.
+    Branch(project: i64)
+    Merge(agent: i64)
+    /// The models and accounts there are; `ask` has the services asked for theirs.
+    Models(ask: bool)
+    /// The connections there are; `reach` has each one reached, to see how it stands.
+    Links(reach: bool)
+    Reach(link: String)
+    SignIn(link: String)
+    Give(link: String, what: String, value: String)
+    Search(words: String)
+    AddLink(name: String)
+    PlugProject(project: i64, link: String, on: bool)
+    PlugAgent(agent: i64, link: String, on: bool)
+}
+
+/// What the crew tells the window.
+pub enum Told {
+    /// Everything that was kept, as the window opens.
+    All(projects: List<Project>, over: Agent)
+    /// The folder new projects are made in; empty while you haven't said.
+    Folder(dir: String)
+    Opened(project: Project)
+    Heard(news: News)
+    Changed(agent: i64, files: List<Changed>)
+    /// The files that would clash if the agent were merged now; none when it would go in whole.
+    Fits(agent: i64, clashes: List<String>)
+    Merged(agent: i64)
+    /// Nothing was merged: these files clash, and the agent settles them.
+    Clashed(agent: i64, files: List<String>)
+    Found(services: List<Status>, local: List<Local>, pilot: String, code: String)
+    OnBranch(project: i64, branch: String)
+    Linked(links: List<Link>, missing: String)
+    /// How one connection stands now.
+    Stands(link: Link)
+    InLibrary(found: List<Found>)
+    /// Something you asked for that couldn't be done, and why.
+    Trouble(text: String)
+}
+
+/// The way to the crew's threads, and back.
+pub struct Line {
+    /// What is done at once, and what may take a while (git, and the services).
+    pub quick: Channel<Ask> = Channel<Ask>.new()
+    pub slow: Channel<Ask> = Channel<Ask>.new()
+    pub told: Channel<Told> = Channel<Told>.new()
+}
+
+pub struct Work {
+    pub projects: List<Project> = []
+    /// The Orchestrator, with its conversation.
+    pub over: Agent = Agent { id: team.OVER_ALL, name: team.ORCHESTRATOR.copy(), over_all: true, state: Waiting }
+    /// The folder new projects are made in.
+    pub folder: String = ""
+    /// What the agent `changes_of` changed.
+    pub changed: List<Changed> = []
+    pub changes_of: i64 = 0
+    /// Whether that was held against the branch, and the files that clash with it.
+    pub held: bool = false
+    pub clashes: List<String> = []
+    pub services: List<Status> = []
+    pub local: List<Local> = []
+    /// Who uses which model: Pilot, Pilot Code, then the projects with one of their own.
+    pub uses: List<Use> = [Use { name: "Pilot" }, Use { name: "Pilot Code" }]
+    /// The connections Pilot has, and what a search in the library found.
+    pub links: List<Link> = []
+    /// The list of them that a trial names, when it isn't there.
+    pub missing: String = ""
+    pub found: List<Found> = []
+    pub searching: bool = false
+    /// What agents are saying, not yet whole.
+    pub writing: Map<i64, String> = Map<i64, String> {}
+    /// What couldn't be done, until it is read.
+    pub trouble: String = ""
+    /// Whether what was kept has been read.
+    pub ready: bool = false
+    pub made_up: bool = false
+    line: Line? = None
+
+    pub fn made_up_team(): Work {
+        return Work { projects: sample.projects(), over: sample.over(), folder: "~/Code", services: sample.services(), local: sample.servers(), uses: sample.uses(), links: sample.links(), ready: true, made_up: true }
+    }
+
+    /// The real one, kept in `at`: its threads are started, and tell it what there is.
+    pub fn open(at: str): Work {
+        const line = Line {}
+        start(at.copy(), line)
+        return Work { line: Some(line) }
+    }
+
+    /// One with a crew that is there already, for tests.
+    pub fn of(crew: Crew): Work {
+        const l = Line {}
+        const quick = l.quick
+        const slow = l.slow
+        const told = l.told
+        const c = crew.copy()
+        spawn(() => attend(c, quick, slow, told)).detach()
+        return Work { line: Some(l), ready: true }
+    }
+
+    /// Where the crew tells things, for the window's stream; none for the made-up team.
+    pub fn told(self): Channel<Told>? {
+        const l = self.line ?? return None
+        return Some(l.told)
+    }
+
+    fn ask(self, own a: Ask) {
+        const l = self.line ?? return
+        const slow = match a {
+            AddProject(_) => true
+            Changes(_) => true
+            Merge(_) => true
+            Remove(_) => true
+            Models(_) => true
+            Search(_) => true
+            _ => false
+        }
+        if slow {
+            l.slow.send(a)
+        } else {
+            l.quick.send(a)
+        }
+    }
+
+    // ---- What there is.
+
+    /// Where an agent is: its project's place in `projects`, and its own in that one's `agents`.
+    pub fn place(self, agent: i64): (i64, i64)? {
+        for i in 0..self.projects.len {
+            for k in 0..self.projects[i].agents.len {
+                if self.projects[i].agents[k].id == agent {
+                    return (i, k)
+                }
+            }
+        }
+        return None
+    }
+
+    /// An agent without what was said.
+    pub fn face(self, agent: i64): Agent {
+        if agent == team.OVER_ALL {
+            return self.over.face()
+        }
+        const (i, k) = self.place(agent) ?? return Agent {}
+        return self.projects[i].agents[k].face()
+    }
+
+    /// How many agents need you, in every project.
+    pub fn needs(self): i64 {
+        var n = if self.over.state == Asking { 1 } else { 0 }
+        for p in self.projects {
+            n += p.needs()
+        }
+        return n
+    }
+
+    /// The projects still at work on what the Orchestrator handed them.
+    pub fn given(self): List<String> {
+        var out: List<String> = []
+        for p in self.projects {
+            var given = false
+            var busy = false
+            for a in p.agents {
+                given = given || a.given
+                busy = busy || ((a.lead || a.led) && (a.state == Working || a.state == Asking))
+            }
+            if given && busy {
+                out.push(p.name.copy())
+            }
+        }
+        return out
+    }
+
+    /// Changes what an agent is here, wherever it is.
+    fn change(mut self, agent: i64, own how: fn(mut Agent)) {
+        if agent == team.OVER_ALL {
+            how(mut self.over)
+            return
+        }
+        const (i, k) = self.place(agent) ?? return
+        how(mut self.projects[i].agents[k])
+    }
+
+    // ---- What is asked.
+
+    /// What you write to an agent: at once to one that waits, and next to one that works.
+    pub fn say(mut self, agent: i64, text: str) {
+        const words = text.trim().copy()
+        if words.len == 0 {
+            return
+        }
+        self.ask(Say(agent, words.copy()))
+        if self.made_up {
+            self.change(agent, (mut a) => {
+                if a.state == Working && a.works() {
+                    a.queued.push(words.copy())
+                } else {
+                    a.items.push(Item { kind: You, text: words.copy() })
+                    a.items.push(Item { kind: Said, text: "This team is made up, so nobody here can answer yet. It shows where the answer will be." })
+                }
+            })
+        }
+    }
+
+    pub fn answer(mut self, agent: i64, a: Answer) {
+        const yes = a != Refuse
+        self.ask(Reply(agent, a.copy()))
+        // The question goes at once, before the agent says so itself: it is answered only once.
+        self.change(agent, (mut a) => {
+            a.state = Working
+            a.asks.clear()
+            a.wants.clear()
+            a.doing = if yes { "Going on".copy() } else if a.over_all { "Leaving it".copy() } else { "Looking for a way without it".copy() }
+        })
+    }
+
+    pub fn stop(mut self, agent: i64) {
+        self.ask(Halt(agent))
+        const made_up = self.made_up
+        self.change(agent, (mut a) => {
+            if made_up {
+                a.state = Stopped
+            } else if a.state == Working || a.state == Asking {
+                // At once; that it has stopped it says itself.
+                a.doing = "Stopping".copy()
+            }
+        })
+    }
+
+    /// Stops the leads the Orchestrator gave work, and the agents those started.
+    pub fn stop_given(mut self) {
+        self.ask(HaltGiven)
+        if self.made_up {
+            const names = self.given()
+            for i in 0..self.projects.len {
+                if !names.contains(self.projects[i].name.copy()) {
+                    continue
+                }
+                for k in 0..self.projects[i].agents.len {
+                    self.projects[i].agents[k].given = false
+                    if self.projects[i].agents[k].state == Working {
+                        self.projects[i].agents[k].state = Stopped
+                    }
+                }
+            }
+        }
+    }
+
+    /// Says where new projects are made, from here on.
+    pub fn set_folder(mut self, dir: str) {
+        self.folder = dir.copy()
+        self.ask(SetFolder(dir.copy()))
+    }
+
+    /// Starts an agent of your own on a task. The made-up team's has its id at once; a real one is
+    /// told of as it is born.
+    pub fn begin(mut self, project: i64, task: str, mode: Mode, pick: str = ""): i64 {
+        const words = task.trim().copy()
+        if words.len == 0 {
+            return 0
+        }
+        self.ask(Begin(project, words.copy(), mode.copy(), pick.copy()))
+        if !self.made_up {
+            return 0
+        }
+        for i in 0..self.projects.len {
+            if self.projects[i].id == project {
+                const id = self.projects[i].agents.len + project * 10
+                self.projects[i].agents.push(Agent { id: id, name: words.shorten(28).copy(), task: words.copy(), mode: mode.copy(), model: hub.said(hub.used(self.uses, 1), self.services).0.copy(), doing: "Reading the project", items: [Item { kind: You, text: words.copy() }] })
+                return id
+            }
+        }
+        return 0
+    }
+
+    pub fn set_mode(mut self, agent: i64, m: Mode) {
+        self.ask(SetMode(agent, m.copy()))
+        const (i, k) = self.place(agent) ?? return
+        self.projects[i].agents[k].mode = m.copy()
+    }
+
+    /// Picks the model at a place of `uses`: Pilot Code's own, or a project's. Pilot's is picked in
+    /// Pilot.
+    pub fn pick(mut self, place: i64, to: str) {
+        if place <= 0 || place >= self.uses.len {
+            return
+        }
+        self.uses[place].pick = to.copy()
+        if place == 1 {
+            self.ask(PickCode(to.copy()))
+            return
+        }
+        for p in self.projects {
+            if p.name == self.uses[place].name {
+                self.ask(PickProject(p.id, to.copy()))
+            }
+        }
+    }
+
+    /// Picks the model of a project: its lead's, and that of each agent without one of its own. Empty
+    /// for Pilot Code's.
+    pub fn pick_project(mut self, project: i64, to: str) {
+        self.ask(PickProject(project, to.copy()))
+        const name = hub.said(hub.follows(to, hub.used(self.uses, 1)), self.services).0.copy()
+        for i in 0..self.projects.len {
+            if self.projects[i].id == project {
+                self.projects[i].pick = to.copy()
+                if self.made_up {
+                    for k in 0..self.projects[i].agents.len {
+                        if self.projects[i].agents[k].pick.len == 0 && self.projects[i].agents[k].shared {
+                            self.projects[i].agents[k].model = name.copy()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Picks an agent's own model, or none of its own with an empty `to`.
+    pub fn pick_agent(mut self, agent: i64, to: str) {
+        self.ask(PickAgent(agent, to.copy()))
+        const made_up = self.made_up
+        const mine = to.copy()
+        const name = hub.said(hub.follows(to, hub.used(self.uses, 1)), self.services).0.copy()
+        self.change(agent, (mut a) => {
+            a.pick = mine.copy()
+            if made_up {
+                a.shared = mine.len == 0
+                a.model = name.copy()
+            }
+        })
+    }
+
+    pub fn add_project(mut self, dir: str) {
+        self.ask(AddProject(dir.copy()))
+        if self.made_up {
+            const id = self.projects.len + 1
+            const name = dir.split("/").to_list().last() ?? "Project"
+            self.projects.push(Project { id: id, name: name.copy(), dir: dir.copy(), color: "#7c4fd0", agents: [Agent { id: id * 10, name: "Lead", lead: true, state: Waiting, model: hub.said(hub.used(self.uses, 1), self.services).0.copy() }] })
+        }
+    }
+
+    pub fn forget_project(mut self, project: i64) {
+        self.ask(ForgetProject(project))
+        self.projects.retain((p) => p.id != project)
+    }
+
+    pub fn remove(mut self, agent: i64) {
+        self.ask(Remove(agent))
+        for i in 0..self.projects.len {
+            self.projects[i].agents.retain((a) => a.id != agent)
+        }
+    }
+
+    /// Has a project's branch read again: you may have switched it, in another program.
+    pub fn look_at_branch(self, project: i64) {
+        if project > 0 {
+            self.ask(Branch(project))
+        }
+    }
+
+    /// Has the changes of an agent read, into `changed`.
+    pub fn read_changes(mut self, agent: i64) {
+        if self.changes_of != agent {
+            self.changed.clear()
+            self.changes_of = agent
+            self.held = false
+        }
+        self.ask(Changes(agent))
+        if self.made_up {
+            self.changed = sample.changes_of(agent)
+        }
+    }
+
+    pub fn merge(mut self, agent: i64) {
+        self.ask(Merge(agent))
+        if self.made_up {
+            const (i, k) = self.place(agent) ?? return
+            self.projects[i].agents[k].state = Done
+        }
+    }
+
+    /// Has the accounts and models looked up, for the page of models.
+    pub fn look_up_models(self, ask: bool) {
+        self.ask(Models(ask))
+    }
+
+    // ---- Connections.
+
+    /// Has the connections read, and with `reach` each one reached.
+    pub fn look_up_links(self, reach: bool) {
+        self.ask(Links(reach))
+    }
+
+    /// Turns a connection on or off for a project's agents.
+    pub fn plug_project(mut self, project: i64, link: str) {
+        for i in 0..self.projects.len {
+            if self.projects[i].id == project {
+                const on = !self.projects[i].plugs.contains(link.copy())
+                self.projects[i].plugs.retain((p) => p != link)
+                if on {
+                    self.projects[i].plugs.push(link.copy())
+                }
+                self.ask(PlugProject(project, link.copy(), on))
+            }
+        }
+    }
+
+    /// The connections an agent may use.
+    pub fn plugs_of(self, agent: i64): List<String> {
+        if agent == team.OVER_ALL {
+            return connect.on_for([], self.over.plugs)
+        }
+        const (i, k) = self.place(agent) ?? return []
+        return connect.on_for(self.projects[i].plugs, self.projects[i].agents[k].plugs)
+    }
+
+    /// Turns one on or off for an agent alone.
+    pub fn plug_agent(mut self, agent: i64, link: str) {
+        const on = !self.plugs_of(agent).contains(link.copy())
+        if agent == team.OVER_ALL {
+            self.over.plugs = connect.turned([], self.over.plugs, link, on)
+        } else {
+            const (i, k) = self.place(agent) ?? return
+            self.projects[i].agents[k].plugs = connect.turned(self.projects[i].plugs, self.projects[i].agents[k].plugs, link, on)
+        }
+        self.ask(PlugAgent(agent, link.copy(), on))
+    }
+
+    /// Reaches one again.
+    pub fn reach(mut self, link: str) {
+        self.stand(link, "")
+        self.ask(Reach(link.copy()))
+    }
+
+    pub fn sign_in(mut self, link: str) {
+        self.stand(link, "")
+        self.ask(SignIn(link.copy()))
+    }
+
+    /// Gives one the value it needs, for the keychain.
+    pub fn give(mut self, link: str, what: str, value: str) {
+        self.stand(link, "")
+        self.ask(Give(link.copy(), what.copy(), value.copy()))
+    }
+
+    fn stand(mut self, link: str, state: str) {
+        for i in 0..self.links.len {
+            if self.links[i].id == link && !self.made_up {
+                self.links[i].state = state.copy()
+            }
+        }
+    }
+
+    pub fn search(mut self, words: str) {
+        self.searching = !self.made_up
+        self.ask(Search(words.copy()))
+        if self.made_up {
+            self.found = sample.found()
+        }
+    }
+
+    pub fn add_link(mut self, name: str) {
+        self.ask(AddLink(name.copy()))
+    }
+
+    // ---- What is told.
+
+    pub fn got(mut self, t: Told) {
+        match t {
+            All(projects, over) => {
+                self.projects = projects.copy()
+                self.over = over.copy()
+                self.ready = true
+                self.name_uses()
+            }
+            Folder(dir) => self.folder = dir.copy()
+            Opened(p) => {
+                self.opened(p)
+                self.name_uses()
+            }
+            Heard(n) => self.heard(n)
+            Changed(agent, files) => {
+                if self.changes_of == agent {
+                    self.changed = files.copy()
+                }
+            }
+            Fits(agent, files) => {
+                if self.changes_of == agent {
+                    self.held = true
+                    self.clashes = files.copy()
+                }
+            }
+            Merged(_) => {}
+            Clashed(agent, files) => self.trouble = "{self.face(agent).name} clashes with what came in since, in {files.join(", ")}. It settles that now, and you can merge it after.".copy()
+            Found(services, local, pilot, code) => {
+                self.services = services.copy()
+                self.local = local.copy()
+                self.uses[0].pick = pilot.copy()
+                self.uses[1].pick = code.copy()
+            }
+            OnBranch(project, branch) => {
+                for i in 0..self.projects.len {
+                    if self.projects[i].id == project && self.projects[i].branch != branch {
+                        self.projects[i].branch = branch.copy()
+                    }
+                }
+            }
+            Linked(links, missing) => {
+                self.missing = missing.copy()
+                // One that was reached keeps how it stood until it is reached again.
+                var all = links.copy()
+                for i in 0..all.len {
+                    for l in self.links {
+                        if l.id == all[i].id && all[i].state.len == 0 {
+                            all[i] = l.copy()
+                        }
+                    }
+                }
+                self.links = all
+            }
+            Stands(l) => {
+                for i in 0..self.links.len {
+                    if self.links[i].id == l.id {
+                        self.links[i] = l.copy()
+                        return
+                    }
+                }
+                self.links.push(l.copy())
+            }
+            InLibrary(found) => {
+                self.found = found.copy()
+                self.searching = false
+            }
+            Trouble(text) => {
+                self.trouble = text.copy()
+                self.searching = false
+            }
+        }
+    }
+
+    fn opened(mut self, p: Project) {
+        for x in self.projects {
+            if x.id == p.id {
+                return
+            }
+        }
+        self.projects.push(p.copy())
+    }
+
+    /// The rows of the page of models, one for each project under the first two.
+    fn name_uses(mut self) {
+        var all: List<Use> = [self.uses[0].copy(), self.uses[1].copy()]
+        for p in self.projects {
+            all.push(Use { name: p.name.copy(), color: p.color.copy(), pick: p.pick.copy() })
+        }
+        self.uses = all
+    }
+
+    fn heard(mut self, n: News) {
+        match n {
+            Born(a) => {
+                for i in 0..self.projects.len {
+                    if self.projects[i].id == a.project && self.place(a.id) == None {
+                        self.projects[i].agents.push(a.copy())
+                        return
+                    }
+                }
+            }
+            Face(a) if a.over_all => {
+                var now = a.copy()
+                now.items = self.over.items.copy()
+                self.over = now
+            }
+            Face(a) => {
+                const (i, k) = self.place(a.id) ?? return
+                const files = self.projects[i].agents[k].files
+                const plus = self.projects[i].agents[k].plus + self.projects[i].agents[k].minus
+                // Its conversation stays with it.
+                var now = a.copy()
+                now.items = self.projects[i].agents[k].items.copy()
+                if now.since_ms > 0 {
+                    now.time = team.spent(now.worked_ms + math.max(0, time.now_ms() - now.since_ms))
+                }
+                self.projects[i].agents[k] = now
+                if self.changes_of == a.id && (a.files != files || a.plus + a.minus != plus) {
+                    self.read_changes(a.id)
+                }
+            }
+            Made(p) => {
+                self.opened(p)
+                self.name_uses()
+            }
+            Added(id, x) if id == team.OVER_ALL => {
+                if x.kind == Said {
+                    _ = self.writing.remove(id)
+                }
+                self.over.items.push(x.copy())
+            }
+            Added(id, x) => {
+                const (i, k) = self.place(id) ?? return
+                if x.kind == Said {
+                    _ = self.writing.remove(id)
+                }
+                self.projects[i].agents[k].items.push(x.copy())
+            }
+            Unsaid(id) => {
+                _ = self.writing.remove(id)
+            }
+            Words(id, text) => {
+                const before = self.writing.get(id) ?? ""
+                self.writing[id] = "{before}{text}"
+            }
+            Always(project, key) => self.ask(Allow(project, key.copy()))
+        }
+    }
+}
+
+// ---- The crew's threads.
+
+/// Reads what was kept, and does what is asked until the program ends.
+fn start(own at: String, line: Line) {
+    const quick = line.quick
+    const slow = line.slow
+    const told = line.told
+    spawn(() => serve(at, quick, slow, told)).detach()
+}
+
+@blocking
+fn serve(at: str, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>) {
+    const (crew, all) = Crew.open(at, settings_now())
+    told.send(Told.All(all, crew.over_all()))
+    told.send(Folder(choice.folder_of(choice.file_of(settings_now()))))
+    attend(crew, quick, slow, told)
+}
+
+@blocking
+fn attend(crew: Crew, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>) {
+    const news = crew.news
+    spawn(() => pass_on(news, told)).detach()
+    const other = crew.copy()
+    spawn(() => answer_all(other, slow, told)).detach()
+    answer_all(crew, quick, told)
+}
+
+/// Pilot's settings as they are in its file, which is not made here.
+@blocking
+fn settings_now(): Settings {
+    const file = "{setup.folder()}/settings.toml"
+    return setup.read(file).ok() ?? Settings { file: file.copy() }
+}
+
+/// The same for a crew, which has its own file when it is a trial's.
+@blocking
+fn now_of(crew: Crew): Settings {
+    const file = crew.settings_file()
+    return setup.read(file).ok() ?? Settings { file: file.copy() }
+}
+
+@blocking
+fn pass_on(news: Channel<News>, told: Channel<Told>) {
+    while const n = news.receive_blocking() {
+        told.send(Heard(n))
+    }
+}
+
+@blocking
+fn answer_all(crew: Crew, asks: Channel<Ask>, told: Channel<Told>) {
+    while const a = asks.receive_blocking() {
+        if const why = answer_one(crew, a, told).err() {
+            told.send(Trouble(why.message.copy()))
+        }
+    }
+}
+
+@blocking
+fn answer_one(crew: Crew, a: Ask, told: Channel<Told>): Result<void> {
+    match a {
+        Say(id, text) => {
+            crew.use_settings(now_of(crew))
+            crew.say(id, text)
+        }
+        Reply(id, answer) => crew.answer(id, answer.copy())
+        Halt(id) => crew.stop(id)
+        Begin(project, task, mode, pick) => {
+            crew.use_settings(now_of(crew))
+            _ = crew.start(project, task, mode, pick: pick)
+        }
+        SetMode(id, m) => crew.set_mode(id, m)
+        PickAgent(id, pick) => crew.set_pick(id, pick)
+        PickProject(id, pick) => crew.pick_project(id, pick)
+        PickCode(pick) => {
+            const s = now_of(crew)
+            choice.keep_code(choice.file_of(s), pick)?
+            crew.use_settings(s)
+            crew.name_all()
+        }
+        SetFolder(dir) => choice.keep_folder(choice.file_of(now_of(crew)), dir)?
+        HaltGiven => crew.stop_given()
+        Allow(project, key) => crew.always(project, key)
+        AddProject(dir) => told.send(Opened(crew.add_project(dir)?))
+        ForgetProject(id) => crew.forget_project(id)
+        Remove(id) => crew.remove(id)
+        Branch(id) => told.send(OnBranch(id, crew.see_branch(id)))
+        Changes(id) => {
+            told.send(Told.Changed(id, crew.changes(id)?))
+            told.send(Fits(id, crew.clashes(id)?))
+        }
+        Merge(id) => {
+            const m = crew.merge(id)?
+            told.send(if m.clashes.len > 0 { Clashed(id, m.clashes.copy()) } else { Merged(id) })
+        }
+        Models(ask) => told.send(found(now_of(crew), ask))
+        Links(reach) => {
+            const all = crew.pool.listed()
+            told.send(Linked(all.copy(), crew.pool.missing()))
+            if reach {
+                for l in all {
+                    if l.state != "off" {
+                        pass_when(crew.pool.reach(l.id), told)
+                    }
+                }
+            }
+        }
+        Reach(id) => pass_when(crew.pool.reach(id, again: true), told)
+        SignIn(id) => pass_when(crew.pool.sign_in(id), told)
+        Give(id, what, value) => {
+            const kept = crew.pool.give(id, what, value)
+            pass_when(crew.pool.reach(id, again: true), told)
+            kept?
+        }
+        Search(words) => told.send(InLibrary(if words.contains("://") { [crew.pool.at_address(words)?] } else { crew.pool.search(words)? }))
+        AddLink(name) => {
+            const l = crew.pool.add(name)?
+            told.send(Stands(l.copy()))
+            pass_when(crew.pool.reach(l.id), told)
+        }
+        PlugProject(project, link, on) => crew.plug_project(project, link, on)
+        PlugAgent(agent, link, on) => crew.plug_agent(agent, link, on)
+    }
+    return
+}
+
+/// Tells how a connection stands once that is known: a program may take a while to be fetched, and you
+/// to sign in.
+fn pass_when(back: Channel<Reached>, told: Channel<Told>) {
+    spawn(() => {
+        if const r = back.receive_blocking() {
+            told.send(Stands(r.link.copy()))
+        }
+    }).detach()
+}
+
+/// The accounts and models there are. Nothing is signed in to; with `ask`, the services with a key are
+/// asked what they have, which costs nothing.
+@blocking
+fn found(s: Settings, ask: bool): Told {
+    const how = s.providers_setup()
+    var all: List<Status> = [providers.claude_status(how), providers.codex_status(how)]
+    for id in providers.HOSTED {
+        all.push(hosted.status(id, how, ask).0.copy())
+    }
+    const h = s.host()
+    var names: List<String> = []
+    const rows = h.models()
+    for r in rows.ok() ?? [] {
+        names.push(r.id.copy())
+    }
+    return Found(all, [Local { kind: h.kind.copy(), name: h.name(), running: rows.is_ok(), models: names }], choice.of_pilot(s), choice.of_code(choice.file_of(s)))
+}
