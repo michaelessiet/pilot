@@ -20,6 +20,7 @@ import fs
 import json
 import os
 import path
+import pilot.guard
 import pilot.providers
 import pilot.subagents
 import process
@@ -55,19 +56,25 @@ pub enum Call {
 pub enum Heard {
     Words(text: String)
     Asked(call: Call)
+    /// The words since the last call were the model thinking, and not said to anyone.
+    Thought
 }
 
 /// Whose calls a reply is read for: an agent's, all of them; only a lead's orders, when whoever writes
 /// brings its other tools itself; or the Orchestrator's, who has no others.
 pub enum Whose { Agents, Leads, Over }
 
-const LINES: [str; 9] = ["read", "list", "find", "stop", "run", "use", "new", "add", "clone"]
+const LINES: [str; 10] = ["read", "list", "find", "stop", "run", "use", "new", "add", "clone", "call"]
 const TEAM: [str; 3] = ["start", "tell", "stop"]
 const OVER: [str; 5] = ["ask", "new", "add", "clone", "use"]
 const BLOCKS: [str; 5] = ["write", "edit", "start", "tell", "ask"]
 
 /// Whether `word` is a call for the one who writes.
 fn known(word: str, whose: Whose): bool {
+    if word == "call" {
+        // How a call comes that a service told apart from the text (`llm.Lm.own_tools`).
+        return true
+    }
     return match whose {
         Agents => word == "use" || !OVER.contains(word)
         Leads => TEAM.contains(word)
@@ -80,41 +87,68 @@ pub fn hired(lead: bool, over_all: bool): Whose {
     return if over_all { Over } else if lead { Leads } else { Agents }
 }
 
-/// Takes the calls out of a reply, piece by piece as it comes.
+/// The marks some models leave around their thinking in what they write.
+const THINKS = "<think>"
+const THOUGHT = "</think>"
+
+/// How a call starts that a model writes in a markup of its own, and how it ends.
+const MARKUP: [str; 4] = ["<tool_call", "<function", "<invoke", "<tool_use"]
+const MARKUP_ENDS: [str; 4] = ["</tool_call>", "</function>", "</invoke>", "</tool_use>"]
+
+/// Takes the calls out of a reply, piece by piece as it comes, and the model's thinking with its marks.
 pub struct Reader {
     pub whose: Whose = Agents
     /// The line being written, while it may be a call.
     line: String = ""
-    /// Whether the line so far was given on as words.
+    /// Whether the line so far was given on as words, and how those end.
     passed: bool = false
+    tail: String = ""
     /// The block being read: its word, what it is about, and its lines.
     block: String = ""
     about: String = ""
     lines: List<String> = []
+    /// Whether the block is a command line that goes on over several lines.
+    open: bool = false
+    /// Between the marks of a model's thinking, and what may be the start of such a mark.
+    thinking: bool = false
+    held: String = ""
 
     /// What `piece` adds.
     pub fn feed(mut self, piece: str): List<Heard> {
         var out: List<Heard> = []
         var words = String.new()
-        var rest = piece
+        const all = "{self.held}{piece}"
+        self.held.clear()
+        var rest = all[0..all.len]
         while rest.len > 0 {
-            const nl = rest.find("\n")
-            const part = if const n = nl { rest[0..n] } else { rest }
-            if self.block.len > 0 || !self.passed {
-                self.line.push(part)
-                // A line that can't be a call goes on at once, so that words stream.
-                if self.block.len == 0 && !may_be_call(self.line, self.whose) {
-                    words.push(self.line)
-                    self.line.clear()
-                    self.passed = true
+            if self.thinking {
+                if const k = rest.find(THOUGHT) {
+                    self.thinking = false
+                    rest = rest[k + THOUGHT.len..rest.len]
+                    continue
                 }
-            } else {
-                words.push(part)
+                self.held = rest[rest.len - begun(rest, [THOUGHT])..rest.len].copy()
+                break
             }
-            const n = nl ?? break
-            rest = rest[n + 1..rest.len]
+            const nl = rest.find("\n")
+            var upto = nl ?? rest.len
+            var mark = String.new()
+            if self.block.len == 0 {
+                // In a file it writes, a mark is the file's.
+                if const at = self.marked(rest[0..upto]) {
+                    upto = at.0
+                    mark = at.1.copy()
+                } else if nl == None {
+                    upto = rest.len - begun(rest, [THINKS, THOUGHT])
+                    self.held = rest[upto..rest.len].copy()
+                }
+            }
+            self.part(rest[0..upto], mut words)
+            if mark.len == 0 && nl == None {
+                break
+            }
             if self.block.len == 0 && self.passed {
-                words.push("\n")
+                words.push(if mark.len > 0 { "" } else { "\n" })
             } else {
                 const whole = self.line.copy()
                 self.line.clear()
@@ -125,10 +159,18 @@ pub struct Reader {
                     }
                     out.push(h)
                 } else if self.block.len == 0 {
-                    words.push("{whole}\n")
+                    words.push(if mark.len > 0 { whole.copy() } else { "{whole}\n" })
                 }
             }
             self.passed = false
+            self.tail.clear()
+            rest = rest[upto + (if mark.len > 0 { mark.len } else { 1 })..rest.len]
+            if mark == THINKS {
+                self.thinking = true
+            } else if mark == THOUGHT {
+                words.clear()
+                out.push(Thought)
+            }
         }
         if words.len > 0 {
             out.push(Heard.Words(words))
@@ -136,9 +178,98 @@ pub struct Reader {
         return out
     }
 
+    /// Where a line has a mark of thinking, and which: one that starts it only where nothing was said
+    /// before it on the line, and none that stands in backticks, as words about it do.
+    fn marked(self, line: str): (i64, String)? {
+        if const k = line.find(THINKS) {
+            if line[0..k].trim().len == 0 && self.line.trim().len == 0 && !self.passed {
+                return Some((k, THINKS.copy()))
+            }
+        }
+        if const k = line.find(THOUGHT) {
+            if !line[0..k].ends_with("`") && !(k == 0 && self.tail.ends_with("`")) {
+                return Some((k, THOUGHT.copy()))
+            }
+        }
+        return None
+    }
+
+    /// A part of a line. Words stream at once; what may be a call waits for the line's end, also one that
+    /// comes after a sentence on the same line.
+    fn part(mut self, text: str, mut words: String) {
+        var rest = text
+        while rest.len > 0 {
+            if self.block.len > 0 {
+                self.line.push(rest)
+                return
+            }
+            if !self.passed {
+                self.line.push(rest)
+                if may_be_call(self.line, self.whose) {
+                    return
+                }
+                // What was held back starts with an @ or a mark, which is looked at no more.
+                const all = self.line.copy()
+                self.line.clear()
+                self.passed = true
+                const first = all.ceil_char_boundary(all.len - left_trimmed(all).len + 1)
+                self.say(all[0..first], mut words)
+                if const k = self.after_sentence(all[first..all.len]) {
+                    self.say(all[first..first + k], mut words)
+                    self.passed = false
+                    self.part(all[first + k..all.len], mut words)
+                } else {
+                    self.say(all[first..all.len], mut words)
+                }
+                return
+            }
+            const k = self.after_sentence(rest) ?? rest.len
+            self.say(rest[0..k], mut words)
+            if k < rest.len {
+                self.passed = false
+            }
+            rest = rest[k..rest.len]
+        }
+    }
+
+    fn say(mut self, text: str, mut words: String) {
+        words.push(text)
+        self.tail.push(text)
+        if self.tail.len > 40 {
+            const from = self.tail.ceil_char_boundary(self.tail.len - 8)
+            self.tail = self.tail[from..self.tail.len].copy()
+        }
+    }
+
+    /// Where in `text`, which goes on after what was said on this line, a sentence is over and an @ comes.
+    fn after_sentence(self, text: str): i64? {
+        var from = 0
+        while const k = text[from..text.len].find("@") {
+            const at = from + k
+            const before = "{self.tail}{text[0..at]}"
+            const t = before.trim()
+            if before.ends_with(" ") && [".", ":", "!", "?", ")", "…", "”", "\""].iter().any((e) => t.ends_with(e)) {
+                return Some(at)
+            }
+            from = at + 1
+        }
+        return None
+    }
+
     /// The reply is over: what its last line was, and a block it never closed.
     pub fn finish(mut self): List<Heard> {
         var out: List<Heard> = []
+        // What looked like the start of a mark was none.
+        const left = self.held.copy()
+        self.held.clear()
+        if left.len > 0 && !self.thinking {
+            var words = String.new()
+            self.part(left, mut words)
+            if words.len > 0 {
+                out.push(Heard.Words(words))
+            }
+        }
+        self.thinking = false
         if self.line.len > 0 {
             const whole = self.line.copy()
             self.line.clear()
@@ -148,6 +279,9 @@ pub struct Reader {
                 out.push(Heard.Words(whole))
             }
         }
+        if self.block == "markup" {
+            out.push(Heard.Asked(self.close() ?? Call.Wrong("")))
+        }
         if self.block.len > 0 {
             // A start or a tell that runs to the end is whole. A file that does may be cut short, and
             // would replace one that isn't.
@@ -156,23 +290,43 @@ pub struct Reader {
                     out.push(Heard.Asked(c))
                 }
             } else {
-                out.push(Heard.Asked(Wrong(if self.block == "use" { "The arguments of @use {self.about} aren't whole JSON, so it wasn't used." } else { "Your @{self.block} {self.about} never came to its @end {self.block}, so nothing was changed. Write it again, in smaller parts if it is long." })))
+                out.push(Heard.Asked(Wrong(if self.open { "This command line never came to its end, so it wasn't run: {cut_line(self.lines.join("\n")) ?? "it is cut short"}. Write it whole." } else if self.block == "use" { "The arguments of @use {self.about} aren't whole JSON, so it wasn't used." } else { "Your @{self.block} {self.about} never came to its @end {self.block}, so nothing was changed. Write it again, in smaller parts if it is long." })))
                 self.block.clear()
                 self.lines.clear()
             }
         }
         self.passed = false
+        self.tail.clear()
+        self.open = false
         return out
     }
 
     /// Whether something is being written that isn't words: "write src/a.ts".
     pub fn writing(self): String {
-        return if self.block.len > 0 { "{self.block} {self.about}" } else { String.new() }
+        return if self.block.len > 0 && self.block != "markup" { "{self.block} {self.about}" } else { String.new() }
     }
 
     /// A whole line: a call it makes or ends. None for words, and for a line inside a block.
     fn ended(mut self, raw: str): Heard? {
         const t = raw.trim()
+        if self.block == "markup" {
+            self.lines.push(raw.copy())
+            if !MARKUP_ENDS.iter().any((e) => t.contains(e)) {
+                return None
+            }
+            return Some(Heard.Asked(self.close()?))
+        }
+        if self.block == "run" && self.open {
+            self.lines.push(if raw.ends_with("\r") { raw[0..raw.len - 1].copy() } else { raw.copy() })
+            if t != "@end run" && cut_line(self.lines.join("\n")) != None {
+                return None
+            }
+            if t == "@end run" {
+                _ = self.lines.pop()
+            }
+            self.open = false
+            return Some(Heard.Asked(self.close()?))
+        }
         if self.block == "use" {
             // Arguments over several lines end where they are whole.
             self.lines.push(raw.copy())
@@ -199,6 +353,16 @@ pub struct Reader {
             self.lines.push(if raw.ends_with("\r") { raw[0..raw.len - 1].copy() } else { raw.copy() })
             return None
         }
+        if const m = markup(t) {
+            // Only the wrapping around such calls: nothing is said with it.
+            if m.len == 0 {
+                return Some(Heard.Words(""))
+            }
+            self.block = "markup".copy()
+            self.about = String.new()
+            self.lines = [raw.copy()]
+            return if MARKUP_ENDS.iter().any((e) => t.contains(e)) { Some(Heard.Asked(self.close()?)) } else { None }
+        }
         if !t.starts_with("@") {
             return None
         }
@@ -217,6 +381,18 @@ pub struct Reader {
         if !LINES.contains(word) {
             return None
         }
+        if word == "call" {
+            const end = about.find(" ") ?? about.len
+            return Some(Heard.Asked(self.own(about[0..end], about[end..about.len].trim())))
+        }
+        if word == "run" && cut_line(about) != None {
+            // A script given in the line, or a command that goes on: it ends where the shell has it whole.
+            self.block = "run".copy()
+            self.about = String.new()
+            self.lines = [about.copy()]
+            self.open = true
+            return None
+        }
         if word == "use" {
             const end = about.find(" ") ?? about.len
             const args = about[end..about.len].trim()
@@ -228,6 +404,13 @@ pub struct Reader {
             }
         }
         return Some(Heard.Asked(line_call(word, about)))
+    }
+
+    /// A call by name, when it is for one of the tools whoever writes has here.
+    fn own(self, name: str, args: str): Call {
+        const v = json.parse(if args.len > 0 { args } else { "\{\}" }).ok() ?? return Call.Wrong("The arguments of {name} aren't JSON. Your tools are lines that start with @, as you were told.")
+        const (word, c) = by_name(name, v)
+        return if known(word, self.whose) { c } else { Call.Wrong("You have no tool {name} here.") }
     }
 
     /// Objective-C has lines that are just @end.
@@ -242,6 +425,10 @@ pub struct Reader {
         var lines = self.lines.copy()
         self.block.clear()
         self.lines.clear()
+        if word == "markup" {
+            const (name, args) = called(lines.join("\n")) ?? return Some(Call.Wrong("You wrote a call in a form that can't be read here. Your tools are lines that start with @, as you were told."))
+            return Some(self.own(name, args))
+        }
         if word != "run" && about.len == 0 {
             return Some(Call.Wrong("@{word} needs {if word == "write" || word == "edit" { "a file's path" } else if word == "ask" { "a project's name" } else { "an agent's name" }} after it."))
         }
@@ -262,11 +449,165 @@ pub struct Reader {
     }
 }
 
+/// Whether a line of a model's own markup starts a call: what it starts with, and nothing when it is only
+/// the wrapping around calls. None for any other line.
+fn markup(t: str): String? {
+    if !t.starts_with("<") {
+        return None
+    }
+    const p = plain_tags(t)
+    const alone = p.trim()
+    if (alone.starts_with("<function_calls") || alone.starts_with("<tool_calls") || alone.starts_with("</")) && !p.contains("\"") && !p.contains("=") {
+        for w in ["function_calls", "tool_calls", "tool_call", "function", "invoke", "tool_use"] {
+            if alone == "<{w}>" || alone == "</{w}>" {
+                return Some(String.new())
+            }
+        }
+        return None
+    }
+    for m in MARKUP {
+        if p.starts_with(m) && p[m.len..p.len].starts_with(if m == "<function" { "=" } else if m == "<invoke" { " " } else { ">" }) {
+            return Some(m.copy())
+        }
+    }
+    return None
+}
+
+/// DeepSeek's mark in its tags taken off: `<｜DSML｜invoke` is `<invoke`.
+fn plain_tags(t: str): String {
+    var out = t.copy()
+    for m in ["｜DSML｜", "|DSML|"] {
+        out = out.replace("{m} ", "").replace(m, "")
+    }
+    return out
+}
+
+/// The name and arguments, as JSON, of a call in a model's own markup: JSON in `<tool_call>`, or a tag for
+/// each argument.
+fn called(text: str): (String, String)? {
+    const t = plain_tags(text)
+    for (from, to, each, mid) in [("<invoke name=\"", "\"", "<parameter name=\"", "\""), ("<function=", ">", "<parameter=", ">")] {
+        const k = t.find(from) ?? continue
+        var rest = t[k + from.len..t.len]
+        const end = rest.find(to) ?? return None
+        const name = rest[0..end].trim().copy()
+        var args = json.object()
+        while const a = rest.find(each) {
+            rest = rest[a + each.len..rest.len]
+            const e = rest.find(mid) ?? break
+            const key = rest[0..e].trim().copy()
+            const gt = rest[e..rest.len].find(">") ?? break
+            rest = rest[e + gt + 1..rest.len]
+            const close = rest.find("</parameter>") ?? rest.len
+            args.set(key, json.text(rest[0..close].trim()))
+            rest = rest[close..rest.len]
+        }
+        return Some((name, args.to_json()))
+    }
+    const from = t.find("\{") ?? return None
+    const to = t.rfind("\}") ?? return None
+    const v = json.parse(t[from..to + 1]).ok() ?? return None
+    for key in ["arguments", "parameters", "input"] {
+        if v.has(key) {
+            const a = v.get(key)
+            return Some((v.get("name").as_text() ?? return None, a.as_text() ?? a.to_json()))
+        }
+    }
+    return Some((v.get("name").as_text() ?? return None, "\{\}".copy()))
+}
+
+/// The first of `keys` that `v` has, as text.
+fn given(v: json.Value, keys: [str]): String {
+    for k in keys {
+        if v.has(k) {
+            const x = v.get(k)
+            return x.as_text() ?? x.to_json()
+        }
+    }
+    return String.new()
+}
+
+/// What a call by another name for one of the tools here stands for; its word, and the call.
+fn by_name(name: str, args: json.Value): (String, Call) {
+    const n = (name.to_lower().replace("functions.", "").split(":").to_list()[0]).replace("-", "_")
+    const at = given(args, ["path", "file_path", "file", "filename", "at", "target_file", "dir", "directory", "folder"])
+    const who = given(args, ["name", "agent", "project"])
+    const text = given(args, ["text", "task", "message", "content", "prompt"])
+    for (names, word) in [(" read read_file view view_file cat open_file ", "read"), (" write write_file create_file create ", "write"), (" edit edit_file str_replace replace replace_in_file str_replace_editor ", "edit"), (" run bash shell exec run_command execute execute_command terminal ", "run"), (" list ls list_files list_dir list_directory ", "list"), (" find grep search search_files grep_search ", "find")] {
+        if !names.contains(" {n} ") {
+            continue
+        }
+        const call = match word {
+            "read" => {
+                const from = args.get("from").as_int() ?? (args.get("start_line").as_int() ?? (args.get("offset").as_int() ?? 1))
+                const to = args.get("to").as_int() ?? (args.get("end_line").as_int() ?? 0)
+                Call.Read(at, from, to)
+            }
+            "write" => Call.Write(at, given(args, ["content", "text", "contents", "file_text"]))
+            "edit" => Call.Edit(at, [(given(args, ["old_string", "old", "old_str", "search"]), given(args, ["new_string", "new", "new_str", "replace"]))])
+            "run" => Call.Run(given(args, ["command", "cmd", "line", "script"]))
+            "list" => Call.List(at)
+            _ => Call.Find(given(args, ["what", "pattern", "query", "regex", "text", "q"]), at)
+        }
+        const empty = match call {
+            Read(a, _, _) => a.len == 0
+            Write(a, _) => a.len == 0
+            Edit(a, swaps) => a.len == 0 || swaps[0].0.len == 0
+            Run(line) => line.trim().len == 0
+            Find(what, _) => what.len == 0
+            _ => false
+        }
+        return (word.copy(), if empty { Call.Wrong("Your call of {name} says too little. Your tools are lines that start with @, as you were told.") } else { call })
+    }
+    return match n {
+        "start" => ("start".copy(), Call.Start(who, text))
+        "tell" => ("tell".copy(), Call.Tell(who, text))
+        "stop" => ("stop".copy(), Call.Stop(who))
+        "ask" => ("ask".copy(), Call.Ask(who, text))
+        "new" => ("new".copy(), Call.New(who))
+        _ => ("use".copy(), Call.Use(name.trim().copy(), args.to_json()))
+    }
+}
+
+/// Why a command line isn't whole yet: a script without its end, or a quote that is still open.
+fn cut_line(line: str): String? {
+    if const why = guard.cut_short(line) {
+        return Some(why)
+    }
+    if line.contains("<<") {
+        // What is in the script is its own.
+        return None
+    }
+    var quote = ' '
+    var skip = false
+    for ch in line.chars() {
+        if skip {
+            skip = false
+        } else if ch == '\\' && quote != '\'' {
+            skip = true
+        } else if quote != ' ' {
+            quote = if ch == quote { ' ' } else { quote }
+        } else if ch == '"' || ch == '\'' {
+            quote = ch
+        }
+    }
+    return if quote != ' ' { Some("a quote in it is never closed".copy()) } else { None }
+}
+
 /// Whether a line that starts like this may turn out to be a call.
 fn may_be_call(line: str, whose: Whose): bool {
     const t = left_trimmed(line)
     if t.len == 0 {
         return true
+    }
+    if t.starts_with("<") {
+        const p = plain_tags(t)
+        for w in ["<tool_call", "<function", "<invoke", "<tool_use", "</tool_call", "</function", "</invoke", "</tool_use", "<｜DSML｜", "<|DSML|"] {
+            if p.starts_with(w) || w.starts_with(p.trim()) || w.starts_with(t.trim()) {
+                return true
+            }
+        }
+        return false
     }
     if !t.starts_with("@") {
         return false
@@ -772,6 +1113,17 @@ pub fn end_to_end(own c: process.Command, stop: Atomic<bool>, ms: i64 = 600000):
     return Ran { code: st.code, out: String.from_utf8_lossy(got) }
 }
 
+/// How many characters at the end of `text` may be the start of one of `marks`.
+fn begun(text: str, marks: [str]): i64 {
+    for n in 1..THOUGHT.len {
+        const size = THOUGHT.len - n
+        if size <= text.len && marks.iter().any((m) => size < m.len && text.ends_with(m[0..size])) {
+            return size
+        }
+    }
+    return 0
+}
+
 /// What a program printed, as it can be read: no colours, a line that writes over itself as it ended,
 /// and when it is long its start and its end.
 pub fn readable(text: str, most: i64): String {
@@ -914,6 +1266,7 @@ fn all(text: str, size: i64): List<Heard> {
         const n = if rest.len < size { rest.len } else { size }
         for h in r.feed(rest[0..n]) {
             match h {
+                Thought => words.clear()
                 Words(t) => words.push(t)
                 Asked(c) => {
                     if words.len > 0 {
@@ -928,6 +1281,7 @@ fn all(text: str, size: i64): List<Heard> {
     }
     for h in r.finish() {
         match h {
+            Thought => words.clear()
             Words(t) => words.push(t)
             Asked(c) => {
                 if words.len > 0 {
@@ -1045,4 +1399,81 @@ test "a connection's tool is asked for with its arguments, on one line or more" 
         assert match got[5] { Asked(c) => match c { Wrong(w) => w.contains("aren't whole JSON"), _ => false }, _ => false }
     }
     assert line_call("use", "a.b c") != Call.Use("a.b", "c")
+}
+
+/// The words said in a reply, and its calls, as a person and Pilot Code are left with them.
+fn heard(reply: str, size: i64, whose: Whose = Agents): (String, List<Call>) {
+    var r = Reader { whose: whose }
+    var words = String.new()
+    var calls: List<Call> = []
+    var rest = reply
+    var over = false
+    while !over {
+        const n = rest.ceil_char_boundary(if rest.len < size { rest.len } else { size })
+        over = rest.len == 0
+        for h in (if over { r.finish() } else { r.feed(rest[0..n]) }) {
+            match h {
+                Words(t) => words.push(t)
+                Asked(c) => calls.push(c.copy())
+                Thought => words.clear()
+            }
+        }
+        rest = rest[n..rest.len]
+    }
+    return (words, calls)
+}
+
+test "a call after a sentence on its line is done, and words about one are only words" {
+    for size in [1, 4, 9, 1000] {
+        const (w, c) = heard("The agent changed nothing. Let me check the file myself. @read a.txt 1-50\nNow.\n", size)
+        assert w == "The agent changed nothing. Let me check the file myself. Now.\n" && c == [Read("a.txt", 1, 50)]
+        const (w2, c2) = heard("I'll give it away: @start Lines\nCount the lines.\n@end start\n", size)
+        assert w2 == "I'll give it away: " && c2 == [Start("Lines", "Count the lines.")]
+        for said in ["Write to me@run.example. It works.\n", "The `@read` line reads a file, and @run runs one.\n", "See a. @media print\n", "  indented @ and < signs, a < b.\n", "Use the `</think>` mark, or `<think>`.\n"] {
+            const (w3, c3) = heard(said, size)
+            if w3 != said || c3.len > 0 {
+                panic("{said} came out as {w3}")
+            }
+        }
+    }
+}
+
+test "a model's thinking and its marks are never said, and a call they stand beside is whole" {
+    for size in [1, 3, 8, 1000] {
+        const (w, c) = heard("@read a.txt 1-200</think></think>a.txt has 12 words.\n", size)
+        assert w == "a.txt has 12 words.\n" && c == [Read("a.txt", 1, 200)]
+        const (w2, c2) = heard("<think>I could @run x.\n@run rm a.txt\n</think>\n\nIt has three lines.\n@list\n", size)
+        assert w2.trim() == "It has three lines." && c2 == [List("")]
+        // Without the mark it starts with, and one that never ends.
+        assert heard("They want the lines.\nSo I read it.</think>Three lines.", size).0 == "Three lines."
+        const (w3, c3) = heard("<think>Let me see. @read a.txt\n@read a.txt\n", size)
+        assert w3 == "" && c3.len == 0
+        // In a file it writes, a mark is the file's.
+        assert heard("@write a.md\n<think>x</think>\n@end write\n", size).1 == [Write("a.md", "<think>x</think>\n")]
+    }
+}
+
+test "a script given to a command is run whole, and not said" {
+    const script = "python3 - <<'PY'\nones=['zero','one']\n@run\nfor i in ones:\n    print(i)\nPY"
+    const quoted = "python3 -c \"\nones=['zero','one']\nprint(len(ones))\n\" > b.txt"
+    for size in [1, 6, 1000] {
+        const (w, c) = heard("I'll write them.\n@run {script}\nDone.\n@run {quoted}\n@run echo it \\\n  goes on\n@run npm test\n", size)
+        assert w == "I'll write them.\nDone.\n" && c == [Run(script.copy()), Run(quoted.copy()), Run("echo it \\\n  goes on"), Run("npm test")]
+        const (w2, c2) = heard("@run cat > a.txt <<'EOF'\none\ntwo\n", size)
+        assert w2 == "" && c2.len == 1 && match c2[0] { Wrong(why) => why.contains("never came to its end") && why.contains("EOF"), _ => false }
+    }
+}
+
+test "a call in a model's own format is the tool it stands for" {
+    for size in [1, 11, 1000] {
+        for (text, call) in [("<tool_call>\{\"name\": \"read_file\", \"arguments\": \{\"path\": \"a.txt\"\}\}</tool_call>\n", Call.Read("a.txt", 1, 0)), ("<tool_call>\n\{\"name\": \"bash\", \"arguments\": \"\{\\\"command\\\": \\\"npm test\\\"\}\"\}\n</tool_call>", Call.Run("npm test")), ("<function=write>\n<parameter=path>\na.txt\n</parameter>\n<parameter=content>\none\n</parameter>\n</function>\n</tool_call>\n", Call.Write("a.txt", "one")), ("<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"grep\">\n<｜DSML｜parameter name=\"pattern\" string=\"true\">two</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\n", Call.Find("two", "")), ("@call functions.read:0 \{\"path\":\"a.txt\",\"from\":2,\"to\":3\}\n", Call.Read("a.txt", 2, 3)), ("@call notes.find \{\"q\":\"x\"\}\n", Call.Use("notes.find", "\{\"q\":\"x\"\}"))] {
+            const (w, c) = heard("Looking.\n{text}", size)
+            if w != "Looking.\n" || c != [call.copy()] {
+                panic("{text}: {w}")
+            }
+        }
+        // A lead whose program has its own tools gives only orders, and a tag in words is words.
+        assert match heard("@call bash \{\"command\":\"rm a\"\}\n", size, whose: Leads).1[0] { Wrong(why) => why.contains("no tool bash"), _ => false }
+        assert heard("<div>\n<function> is a tag\n", size).0 == "<div>\n<function> is a tag\n"
+    }
 }

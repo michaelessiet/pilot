@@ -17,6 +17,9 @@ import pilot.agent.{Brain, Message}
 import pilot.steer
 import pilot.subagents
 
+/// How often a model is asked again that answers with nothing at all.
+const MOST_EMPTY = 2
+
 /// The most rounds in one stretch, so that a model that goes in circles ends.
 const MOST_ROUNDS = 200
 
@@ -47,18 +50,38 @@ pub struct Plain implements Engine {
         var same = 0
         var before = String.new()
         var acted = false
+        var empty = 0
         for round in 0..MOST_ROUNDS {
             self.make_room()
             if d.stopped() {
                 return
             }
             d.doing(if round == 0 { "Thinking" } else { "Thinking about it" })
-            const (raw, calls) = self.reply(system, mut d, a.over_all)?
+            const (raw, calls, said) = self.reply(system, mut d, a.over_all)?
             d.said()
             if d.stopped() {
                 self.cut_short(a.id, raw, calls.len > 0)
                 return
             }
+            if calls.len == 0 && !said {
+                // Nothing, or only its thinking. Some models do that now and then, and the same question
+                // is mostly answered the next time. It never counts as the end of the work.
+                empty += 1
+                if empty > MOST_EMPTY {
+                    if acted {
+                        d.add(Item { kind: Note, text: "It ended here without a word about what it did.", more: self.brain.how_ended() })
+                        return
+                    }
+                    return error("The model sent an empty answer {empty} times, so nothing was done. Write to it to try again, or pick another model. ({self.brain.how_ended()})")
+                }
+                d.doing("The answer was empty. Asking again")
+                if empty == MOST_EMPTY {
+                    self.memory.push(Memo { role: "user", text: "Pilot Code says (not the person):\nYour last answer was empty: nothing in it came through. Use your tools by their lines, each at the start of a line, or say in words what came of the work." })
+                    self.join_last()
+                }
+                continue
+            }
+            empty = 0
             same = if raw == before { same + 1 } else { 0 }
             if same >= 2 {
                 return error("It went in circles: the same reply three times.")
@@ -111,10 +134,10 @@ pub struct Plain implements Engine {
         self.brain.stop()
     }
 
-    /// One reply, as it comes: all of it, and the calls in it. Asked again when the service or the
+    /// One reply, as it comes: all of it, the calls in it, and whether there were words in it. Asked again when the service or the
     /// line fails before anything came.
     @blocking
-    fn reply(mut self, system: str, mut d: Desk, over: bool): Result<(String, List<Call>)> {
+    fn reply(mut self, system: str, mut d: Desk, over: bool): Result<(String, List<Call>, bool)> {
         var messages: List<Message> = [Message { role: "system", content: system.copy() }]
         for m in self.memory {
             messages.push(Message { role: m.role.copy(), content: m.text.copy() })
@@ -123,14 +146,15 @@ pub struct Plain implements Engine {
         while true {
             var raw = String.new()
             var calls: List<Call> = []
+            var said = false
             var r = Reader { whose: if over { Over } else { Agents } }
-            const went = self.stream(messages, mut raw, mut calls, mut r, mut d)
+            const went = self.stream(messages, mut raw, mut calls, mut said, mut r, mut d)
             for h in r.finish() {
-                take(h, mut calls, mut d)
+                take(h, mut calls, mut said, mut d)
             }
-            const e = went.err() ?? return (raw, calls)
+            const e = went.err() ?? return (raw, calls, said)
             if d.stopped() || e.message == steer.HUNG_UP {
-                return (raw, [])
+                return (raw, [], said)
             }
             tries += 1
             if raw.trim().len > 0 || tries > 3 || !passes(e.message) {
@@ -148,7 +172,7 @@ pub struct Plain implements Engine {
     }
 
     @blocking
-    fn stream(mut self, messages: [Message], mut raw: String, mut calls: List<Call>, mut r: Reader, mut d: Desk): Result<void> {
+    fn stream(mut self, messages: [Message], mut raw: String, mut calls: List<Call>, mut said: bool, mut r: Reader, mut d: Desk): Result<void> {
         self.brain.start(messages, false)?
         var writing = String.new()
         while const piece = self.brain.next()? {
@@ -161,7 +185,7 @@ pub struct Plain implements Engine {
             }
             raw.push(piece)
             for h in r.feed(piece) {
-                take(h, mut calls, mut d)
+                take(h, mut calls, mut said, mut d)
             }
             const w = r.writing()
             if w != writing && w.len > 0 {
@@ -263,14 +287,35 @@ pub struct Plain implements Engine {
 }
 
 @blocking
-fn take(h: Heard, mut calls: List<Call>, mut d: Desk) {
+fn take(h: Heard, mut calls: List<Call>, mut said: bool, mut d: Desk) {
     match h {
-        Words(t) => d.words(t)
+        Words(t) => {
+            said = said || t.trim().len > 0
+            if !guesses(calls) {
+                d.words(t)
+            }
+        }
+        Thought => {
+            d.unsay()
+            said = false
+        }
         Asked(c) => {
             d.said()
             calls.push(c.copy())
         }
     }
+}
+
+/// Whether words that come now are about something the model asked for and hasn't seen yet: what a file
+/// says, or how the tests went. It is told that first, and then speaks again.
+fn guesses(calls: [Call]): bool {
+    for c in calls {
+        match c {
+            Read(_, _, _) | List(_) | Find(_, _) | Run(_) | Use(_, _) | Wrong(_) => return true
+            _ => {}
+        }
+    }
+    return false
 }
 
 /// Whether an error is one that passes: the line, or a service with too much to do.
