@@ -64,6 +64,7 @@ Qwen4-35B-A3B on the Mac, 3.1 s with Claude Sonnet and 5.4 s with a Codex model.
 - Pilot's own cursor, and your pointer coming back after a click ([features.md](features.md#pilots-own-cursor)): with nobody at the
   mouse every kind of click lands on a Mac, and the pointer comes back each time. With a hand on it, the version before was in the
   way. Pressing without the mouse, waiting for a pause and giving it back sooner came after that, and no hand has tried them yet.
-  A file in Finder says that it can be opened without the mouse, but it still takes it; why isn't known yet.
+  A folder in Finder was opened and then double-clicked as well, as Finder opens it and says that it didn't. That is mended, and clicks
+  in Safari and Chromium browsers are given to their window, which needs no mouse: 10 of 10 landed of each kind, with nobody at it.
 - Subagents don't stop when you move the mouse; Stop in the window stops them.
 - There is no cancelling of the Mac's own sound from other apps, so a loud video can still confuse it.

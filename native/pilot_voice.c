@@ -2000,6 +2000,27 @@ void pd_say(const char *line) {
     (void)line;
 }
 void po_watch(void) {}
+int32_t pg_give(int32_t pid, int64_t window, const double *at, int32_t kind, double x0, double y0, double x1, double y1, int32_t count, int32_t how) {
+    (void)pid;
+    (void)window;
+    (void)at;
+    (void)kind;
+    (void)x0;
+    (void)y0;
+    (void)x1;
+    (void)y1;
+    (void)count;
+    (void)how;
+    return 0;
+}
+void pg_reads(int64_t window, const double *at, double x, double y, int32_t how, double *out) {
+    (void)window;
+    (void)at;
+    (void)x;
+    (void)y;
+    (void)how;
+    out[0] = out[1] = out[2] = -1;
+}
 int32_t po_holds(void) {
     return 0;
 }

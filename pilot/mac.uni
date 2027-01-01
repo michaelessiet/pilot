@@ -152,6 +152,8 @@ const QUIET: [str; 9] = ["AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutAre
 /// each element what it can do would double the time a look takes, so the role decides, and a
 /// press that fails is a click.
 const REACH_MS = 150
+/// How long a file has to open, asked to, before it is double-clicked, in milliseconds.
+const OPENS_MS = 500
 const PRESSED: [str; 11] = ["AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle", "AXTab", "AXComboBox"]
 
 pub struct Mac implements Desktop {
@@ -186,6 +188,8 @@ pub struct Mac implements Desktop {
     /// Why the last thing at a place wasn't pressed there, and got the mouse: for
     /// `tests/cursor_check.uni`.
     pub not_reached: String = ""
+    /// Whether a click may be given to a window without the mouse (`give`): the check counts both ways.
+    pub gives: bool = true
     /// The elements of the latest look, by path, to act on.
     elements: Map<String, accessibility.Element> = Map<String, accessibility.Element>.new()
     /// What was found out of the page's parts that have no name (`ask_unnamed`): of those read now,
@@ -325,6 +329,15 @@ pub struct Mac implements Desktop {
         self.read_pid = c.pid
         _ = self.asked.remove(c.pid)
         return Screen { app: c.app.copy(), window: "(no window)", note: front.refused_note(c.app) }
+    }
+
+    /// Reads app `pid`, whatever else is there: for `tests/cursor_check.uni` beside a prompt of macOS's,
+    /// at which `look` stops. Whoever uses it sees to it that nothing is over what is pressed.
+    @blocking
+    pub fn look_at(mut self, pid: i64): Result<Screen> {
+        const s = self.read(Candidate { pid: pid, app: "" })?
+        self.stand_in = 0
+        return s
     }
 
     /// Reads one app's front window, or errors when the app doesn't answer.
@@ -624,6 +637,7 @@ pub struct Mac implements Desktop {
                     return false
                 }
                 self.last_press.note(x, y, now)
+                const was = if action == "AXOpen" { in_use(app) } else { String.new() }
                 const began = time.now_ms()
                 match one.perform(action) {
                     Ok(_) => {
@@ -633,6 +647,11 @@ pub struct Mac implements Desktop {
                     Err(e) => {
                         const took = time.now_ms() - began
                         self.not_reached = "{role} {action}: {e.message}, after {took} ms"
+                        if action == "AXOpen" {
+                            // Finder says no to this, and opens the folder all the same. A double
+                            // click then would open what is at that place in it.
+                            return opened_anyway(app, one, x, y, was)
+                        }
                         // It may well have done it: what opens a dialog answers when that closes. A
                         // click now would land on what came up; the same place again gets the mouse.
                         return reach.may_be_done(front.is_silent(e.message), took)
@@ -647,6 +666,36 @@ pub struct Mac implements Desktop {
             one = (one.parent().ok() ?? None) ?? return false
         }
         return false
+    }
+
+    /// Gives a click at `n` to the browser's window, without the mouse, where that is known to arrive
+    /// (`reach.takes_given`): what the page is told of as of any other click. Nobody says whether it
+    /// did. When nothing came of it, the model is told and clicks there again, and then it is the
+    /// mouse's, so nothing is clicked twice for that. False leaves it to the mouse at once.
+    @blocking
+    fn give(mut self, n: Node, what: native.Given): bool {
+        const (x, y) = (n.frame.center_x(), n.frame.center_y())
+        const now = time.now_ms()
+        if self.read_pid <= 0 || !self.gives || !native.may_give() || self.last_press.is_again(x, y, now) {
+            return false
+        }
+        const shown = screen.windows()
+        const w = reach.given_to(shown, signal.pid(), self.read_pid, x, y) ?? return false
+        if !reach.takes_given(w.app) {
+            return false
+        }
+        const end = match what {
+            Drag(x1, y1) => if const e = reach.given_to(shown, signal.pid(), self.read_pid, x1, y1) { e.id } else { 0 }
+            _ => w.id
+        }
+        if end != w.id {
+            return false
+        }
+        if !native.give(what, w.pid, w.id, Rect { x: w.frame.x, y: w.frame.y, w: w.frame.width, h: w.frame.height }, x, y) {
+            return false
+        }
+        self.last_press.note(x, y, now)
+        return true
     }
 
     /// Scrolls what is at (x, y) by its scroll bar, where the app has one that can be set; a browser
@@ -802,7 +851,7 @@ pub struct Mac implements Desktop {
                         }
                     }
                 }
-                if self.reach("AXPress", n) {
+                if self.reach("AXPress", n) || self.give(n, native.Given.Click(1)) {
                     return
                 }
                 const (x, y) = (n.frame.center_x(), n.frame.center_y())
@@ -810,7 +859,7 @@ pub struct Mac implements Desktop {
             }
             DoubleClick(_) => {
                 const n = node ?? return error("nothing to click")
-                if self.reach("AXOpen", n) {
+                if self.reach("AXOpen", n) || self.give(n, native.Given.Click(2)) {
                     return
                 }
                 const (x, y) = (n.frame.center_x(), n.frame.center_y())
@@ -823,7 +872,7 @@ pub struct Mac implements Desktop {
                         return
                     }
                 }
-                if self.reach("AXShowMenu", n) {
+                if self.reach("AXShowMenu", n) || self.give(n, native.Given.RightClick) {
                     return
                 }
                 const (x, y) = (n.frame.center_x(), n.frame.center_y())
@@ -999,6 +1048,9 @@ pub struct Mac implements Desktop {
                 // The agent gives both ends as places on the screen, in points.
                 const (x0, y0) = plan.point(from) ?? return error("nowhere to drag from")
                 const (x1, y1) = plan.point(to) ?? return error("nowhere to drag to")
+                if self.give(Node { role: "point", frame: Rect { x: x0 as f64, y: y0 as f64 } }, native.Given.Drag(x1 as f64, y1 as f64)) {
+                    return
+                }
                 native.drag(x0 as f64, y0 as f64, x1 as f64, y1 as f64, still: self.as_it_is())?
             }
             Hold(k, ms) => {
@@ -1396,6 +1448,29 @@ fn top_window_frame(): screen.Frame? {
         }
     }
     return None
+}
+
+/// What is in use, to see whether something opened: the app in front, and the window in use of `app`
+/// and how many it has.
+@blocking
+fn in_use(app: accessibility.Element): String {
+    const title = if const w = app.element("AXFocusedWindow").ok() { w.title() ?? "" } else { "" }
+    return "{top_pid()} {(app.elements("AXWindows") ?? []).len} {title}"
+}
+
+/// Whether `it`, a file's icon at (x, y) in `app`, was opened by being asked to, though the app said no:
+/// something else is in use than `was`, or another thing is at that place.
+@blocking
+fn opened_anyway(app: accessibility.Element, it: accessibility.Element, x: f64, y: f64, was: str): bool {
+    const until = time.now_ms() + OPENS_MS
+    while time.now_ms() < until {
+        if in_use(app) != was {
+            return true
+        }
+        time.sleep_blocking(20)
+    }
+    const there = app.element_at(x, y).ok() ?? return true
+    return !there.is_same(it)
 }
 
 /// The app with the window on top, of the ordinary windows on screen; 0 for none.

@@ -4,6 +4,7 @@
 //   scripts/uni run tests/cursor_check.uni [rounds]     10 when it isn't said
 //   scripts/uni run tests/cursor_check.uni --hand       with your own hand on the mouse
 //   scripts/uni run tests/cursor_check.uni --stays 5    what lands with the pointer there for less
+//   scripts/uni run tests/cursor_check.uni --given 5    only the clicks given to the browser's window
 //
 // Open the address it prints in a browser copy with an empty profile, in front. The terminal needs
 // Accessibility. It asks no model.
@@ -16,8 +17,10 @@
 // It presses no keys, and clicks only where its own page or its own folder is on top: anything over
 // them, such as a chat that floats, is left alone. The Finder windows it opens it closes again.
 //
-// A click counts as landed when the page got it once. "posted" is a click sent to the browser alone,
-// which leaves the pointer where it is and which Pilot doesn't use: the count says whether it could.
+// A click counts as landed when the page got it once. The first table is Pilot's way, and where it says
+// so the same with the mouse alone. The second is of clicks given to the browser's window, which leave
+// the pointer where it is (native/pilot_given.m): Pilot's way of making them and others, in front, and
+// behind a Finder window of the check's own. It is tried in any browser, also where Pilot doesn't use it.
 @experimental import accessibility
 @experimental import input
 @experimental import screen
@@ -29,6 +32,7 @@ import os
 import process
 import signal
 import time
+import pilot.agent
 import pilot.cursor.{Pointer}
 import pilot.mac.{Mac}
 import pilot.native
@@ -36,6 +40,7 @@ import pilot.overlay
 import pilot.overlay.{Mark}
 import pilot.plan
 import pilot.plan.{Act}
+import pilot.reach
 import pilot.reach.{Last}
 import pilot.screen.{Node, Rect}
 
@@ -47,6 +52,8 @@ const SOON = 1200
 struct Heard {
     times: Map<String, i64> = Map<String, i64>.new()
     places: Map<String, Rect> = Map<String, Rect>.new()
+    /// The mouse events that reached the page, wherever in it.
+    seen: List<String> = []
 
     fn count(self, what: str): i64 {
         return self.times.get(what.copy()) ?? 0
@@ -61,17 +68,24 @@ fn numbers(line: str): (String, Rect)? {
     return Some((f[0].copy(), Rect { x: f64.parse(f[1]).ok() ?? 0, y: f64.parse(f[2]).ok() ?? 0, w: f64.parse(f[3]).ok() ?? 0, h: f64.parse(f[4]).ok() ?? 0 }))
 }
 
-fn answer(req: http.Request, page: str, heard: Mutex<Heard>): http.Response {
-    if req.path() == "/did" {
-        heard.lock().times.get_or_insert(req.text(), 0) += 1
-        return http.empty(204)
-    }
-    if req.path() == "/places" {
-        for line in req.text().split("\n") {
-            if const p = numbers(line) {
+/// Keeps what the page said: a line for each thing that happened, that it saw, or that is somewhere.
+fn note(heard: Mutex<Heard>, said: str) {
+    for line in said.split("\n") {
+        if line.starts_with("did ") {
+            heard.lock().times.get_or_insert(line[4..line.len].copy(), 0) += 1
+        } else if line.starts_with("seen ") {
+            heard.lock().seen.push(line[5..line.len].copy())
+        } else if line.starts_with("place ") {
+            if const p = numbers(line[6..line.len]) {
                 heard.lock().places[p.0.copy()] = p.1.copy()
             }
         }
+    }
+}
+
+fn answer(req: http.Request, page: str, heard: Mutex<Heard>): http.Response {
+    if req.path() == "/said" {
+        note(heard, req.text())
         return http.empty(204)
     }
     return http.html(200, page)
@@ -88,6 +102,8 @@ struct Row {
     most_ms: i64 = 0
     /// How many of them took the user's mouse.
     took: i64 = 0
+    /// What the page saw of the first that missed.
+    missed: String = ""
 
     fn line(self): String {
         return "| {self.what} | {self.landed}/{self.tries} | {self.twice} | {self.took}/{self.tries} | {self.away} | {self.most_ms} ms |"
@@ -111,6 +127,7 @@ fn try_it(mut row: Row, rest: Rest, heard: Mutex<Heard>, what: str, step: fn(): 
     input.move_mouse(rest.x, rest.y)
     time.sleep_blocking(250)
     const before = heard.lock().count(what)
+    const from = heard.lock().seen.len
     const taken = native.click_times()[5]
     const began = time.now_ms()
     step()
@@ -122,6 +139,11 @@ fn try_it(mut row: Row, rest: Rest, heard: Mutex<Heard>, what: str, step: fn(): 
     time.sleep_blocking(300)
     const got = heard.lock().count(what) - before
     const (x, y) = input.mouse_position()
+    if got != 1 && row.missed.len == 0 {
+        const seen = heard.lock().seen.copy()
+        row.missed = if seen.len > from { seen[from..(if seen.len < from + 8 { seen.len } else { from + 8 })].join("; ") } else { "nothing" }
+        print("  {row.what}: landed {got} times; the page saw {row.missed}")
+    }
     row.tries += 1
     row.took += if native.click_times()[5] > taken { 1 } else { 0 }
     row.landed += if got == 1 { 1 } else { 0 }
@@ -130,10 +152,45 @@ fn try_it(mut row: Row, rest: Rest, heard: Mutex<Heard>, what: str, step: fn(): 
     row.most_ms = if took > row.most_ms { took } else { row.most_ms }
 }
 
+/// Where the page starts on the screen, by where it says that the pointer is: what a browser answers
+/// leaves out a banner of its own above the page (Safari's).
+@blocking
+fn page_start(heard: Mutex<Heard>, said: Rect): Rect {
+    const (x, y) = (said.x + said.w / 2, said.y + said.h / 2)
+    for i in 0..3 {
+        input.move_mouse(x + i as f64 * 5, y)
+        time.sleep_blocking(300)
+    }
+    const (px, py) = input.mouse_position()
+    const seen = heard.lock().seen.copy()
+    for i in 0..seen.len {
+        const line = seen[seen.len - 1 - i].copy()
+        if line.starts_with("pointermove ") {
+            const f = line[12..line.len].split(",").to_list()
+            const (cx, cy) = (f64.parse(f[0]).ok() ?? 0, f64.parse(if f.len > 1 { f[1] } else { "" }).ok() ?? 0)
+            const (left, top) = (px - cx, py - cy)
+            if apart(left, top, said.x, said.y) > 2 {
+                print("  the page starts at {left as i64},{top as i64}; the browser said {said.x as i64},{said.y as i64}")
+            }
+            return Rect { x: left, y: top, w: said.w, h: said.h }
+        }
+    }
+    print("  the page didn't see the pointer, so its place is as the browser said")
+    return said.copy()
+}
+
 /// The page in the browser in front: where it starts on the screen, and its named button.
 @blocking
-fn find_page(m: shared mut Mac): Result<(Rect, Node?)> {
-    const s = m.look()?
+fn find_page(m: shared mut Mac, said: Rect): Result<(Rect, Node?)> {
+    var s = m.look()?
+    if agent.is_system_prompt(s.app) {
+        // A prompt of macOS's is the user's to answer, and Pilot stops there. The page is tried beside it,
+        // as each click is looked at first: nothing that is under something else gets one.
+        const pid = whose(said.center_x(), said.center_y())
+        _ = accessibility.application(pid).set("AXFrontmost", accessibility.Value.Flag(true))
+        time.sleep_blocking(500)
+        s = m.look_at(pid)?
+    }
     var page: Rect? = None
     var button: Node? = None
     for n in s.nodes {
@@ -263,22 +320,27 @@ fn is_mine(pid: i64): bool {
     return (i64.parse(o.text().trim()) ?? 0) == signal.pid()
 }
 
-/// Whether what a click at (x, y) reaches is app `pid`'s. The cursor is drawn over everything, but
-/// clicks go through it: where only it is seen there, the window right under it counts.
+/// Whose a click at (x, y) is, or 0. The cursor is drawn over everything, but clicks go through it: where
+/// only it is seen there, the window right under it counts.
 @blocking
-fn on_top(pid: i64, x: f64, y: f64): bool {
-    const e = accessibility.element_at(x, y).ok() ?? return false
-    const over = e.pid() ?? return false
-    if over == pid || !is_mine(over) {
-        return over == pid
+fn whose(x: f64, y: f64): i64 {
+    const over = (accessibility.element_at(x, y).ok()?.pid().ok()) ?? 0
+    if over > 0 && !is_mine(over) {
+        return over
     }
     for w in screen.windows() {
         const f = w.frame.copy()
         if x >= f.x && x < f.x + f.width && y >= f.y && y < f.y + f.height && !is_mine(w.pid) {
-            return w.pid == pid
+            return w.pid
         }
     }
-    return false
+    return 0
+}
+
+/// Whether what a click at (x, y) reaches is app `pid`'s.
+@blocking
+fn on_top(pid: i64, x: f64, y: f64): bool {
+    return whose(x, y) == pid
 }
 
 /// The Finder windows on the check's own folders, whose names hold `stamp`.
@@ -327,6 +389,9 @@ fn finder(mut m: Mac, cursor: Pointer, rounds: i64): Result<List<Row>> {
     const dir = "/tmp/Pilot click check {stamp}"
     fs.create_dir(dir)?
     fs.create_dir("{dir}/{inside}")?
+    // Where the folder was, once it is open: a second double click would open this one.
+    const deeper = "Deeper {stamp}"
+    fs.create_dir("{dir}/{inside}/{deeper}")?
     defer clear_away(dir)
     const pid = i64.parse(process.command("pgrep", ["-x", "Finder"]).output_blocking()?.text().trim()) ?? return error("it isn't running")
     const app = accessibility.application(pid)
@@ -371,7 +436,8 @@ fn finder(mut m: Mac, cursor: Pointer, rounds: i64): Result<List<Row>> {
                 }
             }
         }
-        const s = m.look()?
+        const before_it = m.look()?
+        const s = if agent.is_system_prompt(before_it.app) { m.look_at(pid)? } else { before_it }
         if s.app != "Finder" {
             print("  Finder, {i + 1}: Pilot reads {s.app}, not Finder, so it uses the mouse")
         }
@@ -386,13 +452,13 @@ fn finder(mut m: Mac, cursor: Pointer, rounds: i64): Result<List<Row>> {
         const took = time.now_ms() - began
         if i == 0 || (m.not_reached.len > 0 && m.not_reached != said) {
             said = m.not_reached.copy()
-            print("  Finder, {i + 1}: {if said.len > 0 { "not opened without the mouse, {said}" } else { "opened without the mouse" }}")
+            print("  Finder, {i + 1}: {if native.click_times()[5] > taken { "double-clicked" } else { "asked to open it" }}; it said {if said.len > 0 { m.not_reached.copy() } else { "yes".copy() }}")
         }
         const opened = time.now_ms()
-        while own_windows(app, inside).len == 0 && time.now_ms() - opened < 3000 {
+        while own_windows(app, inside).len == 0 && own_windows(app, deeper).len == 0 && time.now_ms() - opened < 3000 {
             time.sleep_blocking(50)
         }
-        if own_windows(app, inside).len == 0 {
+        if own_windows(app, inside).len == 0 && own_windows(app, deeper).len == 0 {
             print("  Finder, {i + 1}: not opened after 3 s; clicked at {fx as i64},{fy as i64}, {native.click_times().iter().map((t) => "{t as i64}").to_list().join(" ")}")
         }
         time.sleep_blocking(400)
@@ -401,109 +467,18 @@ fn finder(mut m: Mac, cursor: Pointer, rounds: i64): Result<List<Row>> {
         row.took += if native.click_times()[5] > taken { 1 } else { 0 }
         row.most_ms = if took > row.most_ms { took } else { row.most_ms }
         row.away += if apart(x, y, hx, hy) > 3 { 1 } else { 0 }
-        row.landed += if own_windows(app, inside).len > 0 { 1 } else { 0 }
+        if apart(x, y, hx, hy) > 3 {
+            print("  Finder, {i + 1}: the mouse is at {x as i64},{y as i64} and not {hx as i64},{hy as i64}; {native.click_times().iter().map((t) => "{t as i64}").to_list().join(" ")}")
+        }
+        const both = own_windows(app, deeper).len > 0
+        row.twice += if both { 1 } else { 0 }
+        row.landed += if !both && own_windows(app, inside).len > 0 { 1 } else { 0 }
         if close_own(app, stamp) > 0 {
             print("  Finder has a window of the check's still open, among your tabs: close it yourself")
             return [row]
         }
     }
-    if row.took > 0 {
-        other_ways(app, inside, stamp, dir)?
-    }
     return [row, rolled(mut m, app, pid, stamp, dir, rounds)?]
-}
-
-/// The element of the check's folder in Finder's window in front.
-@blocking
-fn folder_in(app: accessibility.Element, inside: str): accessibility.Element? {
-    const w = app.element("AXFocusedWindow").ok() ?? return None
-    const seen = w.snapshot(max_depth: 16).ok() ?? return None
-    for n in seen.all() {
-        const f = n.frame ?? continue
-        if f.width > 0 && (n.title.starts_with(inside) || n.value.starts_with(inside)) {
-            return app.element_at(f.x + f.width / 2, f.y + f.height / 2).ok()
-        }
-    }
-    return None
-}
-
-/// The item of the app's menus for cmd+O, whatever it is called in the user's language.
-@blocking
-fn open_item(app: accessibility.Element): accessibility.Element? {
-    const bar = app.element("AXMenuBar").ok() ?? return None
-    for top in bar.children() ?? [] {
-        for menu in top.children() ?? [] {
-            for it in menu.children() ?? [] {
-                const plain = match it.attribute_or_none("AXMenuItemCmdModifiers") {
-                    Ok(Some(Number(n))) => n == 0
-                    _ => false
-                }
-                if plain && (it.text("AXMenuItemCmdChar") ?? "") == "O" {
-                    return Some(it.copy())
-                }
-            }
-        }
-    }
-    return None
-}
-
-/// When Pilot's own way to open a folder without the mouse fails: what macOS says to it, and whether
-/// another would do. Nothing here touches the mouse or a key.
-@blocking
-fn other_ways(app: accessibility.Element, inside: str, stamp: str, dir: str): Result<void> {
-    for way in ["asked to open", "selected, then asked to open", "selected, then Open in the menu"] {
-        _ = process.command("open", ["-a", "Finder", dir]).output_blocking()?
-        time.sleep_blocking(1500)
-        const found = folder_in(app, inside)
-        if found == None {
-            print("  Finder, {way}: its folder wasn't found")
-            _ = close_own(app, stamp)
-            continue
-        }
-        const it = found ?? continue
-        if way == "asked to open" {
-            print("  Finder's folder has {(it.attribute_names() ?? []).join(" ")}")
-        }
-        var told: List<String> = []
-        if way != "asked to open" {
-            const one = it.set("AXSelected", accessibility.Value.Flag(true))
-            told.push("AXSelected {if const e = one.err() { e.message } else { "set" }}")
-            // The list that it is in knows it as itself or as the group round it.
-            var up = it.parent().ok() ?? None
-            for _ in 0..4 {
-                if const list = up {
-                    if list.is_settable("AXSelectedChildren") {
-                        const all = list.set("AXSelectedChildren", accessibility.Value.List([accessibility.Value.Element(it.copy())]))
-                        told.push("AXSelectedChildren of {list.role() ?? ""} {if const e = all.err() { e.message } else { "set" }}")
-                    }
-                    up = list.parent().ok() ?? None
-                }
-            }
-            time.sleep_blocking(150)
-        }
-        const began = time.now_ms()
-        var no: String = "done"
-        if way.ends_with("the menu") {
-            if const item = open_item(app) {
-                if const e = item.press().err() {
-                    no = e.message.copy()
-                }
-            } else {
-                no = "no menu item for cmd+O"
-            }
-        } else if const e = it.perform("AXOpen").err() {
-            no = e.message.copy()
-        }
-        told.push("{no} after {time.now_ms() - began} ms")
-        const from = time.now_ms()
-        while own_windows(app, inside).len == 0 && time.now_ms() - from < 2000 {
-            time.sleep_blocking(50)
-        }
-        print("  Finder, {way}: {if own_windows(app, inside).len > 0 { "opened" } else { "not opened" }}; {told.join("; ")}")
-        if close_own(app, stamp) > 0 {
-            break
-        }
-    }
 }
 
 /// Where the first thing that Finder's window lists is on the screen.
@@ -534,7 +509,8 @@ fn rolled(mut m: Mac, app: accessibility.Element, pid: i64, stamp: str, dir: str
     const f = w.frame()? ?? return error("Finder's window has no place")
     const (x, y) = (f.x + f.width * 0.6, f.y + f.height * 0.6)
     for i in 0..rounds {
-        const s = m.look()?
+        const before_it = m.look()?
+        const s = if agent.is_system_prompt(before_it.app) { m.look_at(pid)? } else { before_it }
         if s.app != "Finder" || !(w.title() ?? "").contains(stamp) || !on_top(pid, x, y) {
             print("  Finder, {i + 1}: not scrolled, its folder isn't in front")
             continue
@@ -559,6 +535,112 @@ fn rolled(mut m: Mac, app: accessibility.Element, pid: i64, stamp: str, dir: str
     return row
 }
 
+/// The browser's window in front that holds (x, y).
+@blocking
+fn window_at(pid: i64, x: f64, y: f64): screen.Window? {
+    for w in screen.windows(pid: pid) {
+        const f = w.frame.copy()
+        if w.layer == 0 && x >= f.x && x < f.x + f.width && y >= f.y && y < f.y + f.height {
+            return Some(w.copy())
+        }
+    }
+    return None
+}
+
+/// How a given click is made (`native.give`), as the table calls them.
+const HOWS = ["Pilot's way", "by the window's height", "by the window's top", "by its place on the screen"]
+
+/// One line: each thing given `tries` clicks made `how`; two misses end one.
+@blocking
+fn given_line(name: str, how: i64, w: screen.Window, rest: Rest, heard: Mutex<Heard>, spot: fn(str): Node, tries: i64): String {
+    const at = Rect { x: w.frame.x, y: w.frame.y, w: w.frame.width, h: w.frame.height }
+    var line = "| {name} |"
+    var away = 0
+    for what in ["plain", "button", "canvas", "double", "right", "drag"] {
+        const n = spot(what)
+        const (x, y) = if what == "drag" { (n.frame.x - 134, n.frame.y) } else { (n.frame.x, n.frame.y) }
+        var row = Row { what: "given, {name}, {what}" }
+        for _ in 0..tries {
+            if row.tries == 2 && row.landed == 0 {
+                break
+            }
+            try_it(mut row, rest, heard, what, () => {
+                const it = match what {
+                    "double" => native.Given.Click(2)
+                    "right" => native.Given.RightClick
+                    "drag" => native.Given.Drag(x + 268, y)
+                    _ => native.Given.Click(1)
+                }
+                _ = native.give(it, w.pid, w.id, at, x, y, how: how)
+            })
+        }
+        away += row.away
+        line.push(" {row.landed}/{row.tries}{if row.twice > 0 { ", twice {row.twice}" } else { "" }} |")
+    }
+    line.push(" {away} |")
+    return line
+}
+
+/// Clicks given to the browser's window, in front and behind a Finder window of the check's own.
+@blocking
+fn given_table(pid: i64, rest: Rest, heard: Mutex<Heard>, spot: fn(str): Node, tries: i64): List<String> {
+    var lines: List<String> = []
+    const n = spot("plain")
+    const found = window_at(pid, n.frame.x, n.frame.y)
+    if found == None {
+        print("  the browser's window wasn't found, so nothing was given to it")
+        return lines
+    }
+    const w = found ?? return lines
+    const at = Rect { x: w.frame.x, y: w.frame.y, w: w.frame.width, h: w.frame.height }
+    print("  {w.app}'s window {w.id} is at {at.x as i64},{at.y as i64} {at.w as i64}x{at.h as i64}, the tile at {n.frame.x as i64},{n.frame.y as i64}, in the page at {(n.frame.x - rest.x) as i64 + 8},{(n.frame.y - rest.y) as i64 + 8}; Pilot {if reach.takes_given(w.app) { "gives clicks to it" } else { "uses the mouse there" }}")
+    for how in 0..HOWS.len {
+        const (id, x, y) = native.given_reads(w.id, at, n.frame.x, n.frame.y, how)
+        print("  AppKit reads such a click, {HOWS[how]}, as in window {id as i64} at {x as i64},{y as i64}")
+        lines.push(given_line(HOWS[how], how, w, rest, heard, spot, tries))
+    }
+
+    const stamp = "{time.now_ms()}"
+    const dir = "/tmp/Pilot click check {stamp}"
+    if fs.create_dir(dir).is_error() {
+        return lines
+    }
+    _ = process.command("open", ["-a", "Finder", dir]).output_blocking()
+    time.sleep_blocking(1500)
+    const finder_pid = i64.parse((process.command("pgrep", ["-x", "Finder"]).output_blocking().ok()?.text() ?? "").trim()) ?? 0
+    const app = accessibility.application(finder_pid)
+    for its in own_windows(app, stamp) {
+        _ = its.move_to(at.x, at.y)
+        _ = its.resize(at.w, at.h)
+    }
+    time.sleep_blocking(800)
+    const now = window_at(pid, n.frame.x, n.frame.y)
+    const still = if const b = now { b.id == w.id && b.frame.x == w.frame.x && b.frame.y == w.frame.y && b.frame.width == w.frame.width } else { false }
+    if still && on_top(finder_pid, n.frame.x, n.frame.y) && on_top(finder_pid, rest.x, rest.y) {
+        const would = reach.given_to(screen.windows(), signal.pid(), pid, n.frame.x, n.frame.y) != None
+        print("  behind another window, Pilot would {if would { "give the click all the same: WRONG" } else { "not give it" }}")
+        lines.push(given_line("{HOWS[0]}, behind another window", 0, w, rest, heard, spot, if tries < 3 { tries } else { 3 }))
+    } else {
+        const over = own_windows(app, stamp).iter().map((it) => if const f = it.frame().ok() ?? None { "{f.x as i64},{f.y as i64} {f.width as i64}x{f.height as i64}" } else { "nowhere" }).to_list().join("; ")
+        print("  nothing was tried behind Finder's window: it is at {over}; over the tile {on_top(finder_pid, n.frame.x, n.frame.y)}, over the page's corner {on_top(finder_pid, rest.x, rest.y)}, the browser as it was {still}")
+    }
+    _ = close_own(app, stamp)
+    clear_away(dir)
+    _ = accessibility.application(pid).set("AXFrontmost", accessibility.Value.Flag(true))
+    time.sleep_blocking(500)
+    return lines
+}
+
+fn print_given(lines: [String]) {
+    print("")
+    print("| Given to the window, without the mouse | Tile | Button | Canvas | Double click | Right click | Drag | Mouse moved |")
+    print("|---|---|---|---|---|---|---|---|")
+    for line in lines {
+        print(line)
+    }
+    io.flush()
+}
+
 @blocking
 fn main(): Result<void> {
     const args = os.args()
@@ -569,9 +651,11 @@ fn main(): Result<void> {
     var rounds = 10
     var hand = false
     var by_stays = false
+    var only_given = false
     for a in args {
         hand = hand || a == "--hand"
         by_stays = by_stays || a == "--stays"
+        only_given = only_given || a == "--given"
         rounds = i64.parse(a) ?? rounds
     }
     if !Mac.allowed(ask: true) {
@@ -606,7 +690,7 @@ fn main(): Result<void> {
     while found == None && time.now_ms() < until {
         time.sleep_blocking(1000)
         if heard.lock().places.len > 0 {
-            match find_page(m) {
+            match find_page(m, heard.lock().places.get("origin") ?? Rect {}) {
                 Ok(it) => found = Some(it)
                 Err(e) => {
                     if !told {
@@ -621,17 +705,27 @@ fn main(): Result<void> {
     print(if hand { "Found it." } else { "Found it. Leave the mouse alone now: between the tries it goes to the page's top left corner." })
     const window = Rect { x: at.x, y: at.y, w: at.w, h: at.h }
     const places = heard.lock().places.copy()
+    // As the page says where it is: in Safari, Accessibility has its web page start under the bars.
+    var from = places.get("origin") ?? at
+    if !hand {
+        // A banner of the browser's own may come down a few seconds after the page (Safari's does).
+        for _ in 0..3 {
+            time.sleep_blocking(4000)
+            from = page_start(heard, from)
+        }
+    }
     const spot = (what: str) => {
         const r = places.get(what.copy()) ?? Rect {}
-        return Node { role: "point", frame: Rect { x: at.x + r.x + r.w / 2, y: at.y + r.y + r.h / 2 } }
+        return Node { role: "point", frame: Rect { x: from.x + r.x + r.w / 2, y: from.y + r.y + r.h / 2 } }
     }
     // The page's own process, which every click is checked against.
     const middle_of = named ?? Node { role: "button" }
-    const there = accessibility.element_at(middle_of.frame.center_x(), middle_of.frame.center_y())?
-    if ![there.title() ?? "", there.description() ?? "", there.value_text() ?? ""].contains("Named button") {
-        return error("something is over the page: take it away and run this again")
+    const pid = whose(middle_of.frame.center_x(), middle_of.frame.center_y())
+    const its = accessibility.application(pid)
+    const title = its.element("AXFocusedWindow").ok()?.title().ok() ?? ""
+    if !title.contains("Pilot click check") {
+        return error("something is over the page, of {its.title() ?? "an app"} ({title}), at {middle_of.frame.center_x() as i64},{middle_of.frame.center_y() as i64}: take it away and run this again")
     }
-    const pid = there.pid()?
     if hand {
         by_hand(m, cursor, heard, [("bare", "a tile macOS knows", spot("bare")), ("plain", "a tile it doesn't know", spot("plain")), ("canvas", "a drawing", spot("canvas"))], pid, window, if rounds < 12 { 12 } else { rounds })?
         _ = cursor.away()
@@ -641,7 +735,13 @@ fn main(): Result<void> {
         server.stop()
         os.exit(0)
     }
-    const rest = Rest { x: at.x + 8, y: at.y + 8 }
+    const rest = Rest { x: from.x + 8, y: from.y + 8 }
+    if only_given {
+        print_given(given_table(pid, rest, heard, spot, rounds))
+        marks.close()
+        server.stop()
+        os.exit(0)
+    }
     const shows = cursor.copy()
     // As a step of Pilot's does it: the cursor is told, and then the step is done.
     const bar = spot("drag").frame
@@ -662,6 +762,7 @@ fn main(): Result<void> {
     var rows: List<Row> = []
 
     if by_stays {
+        m.gives = false
         print("| The pointer stays for | Tile | Canvas | Double click | Right click | Drag | Scroll |")
         print("|---|---|---|---|---|---|---|")
         for ms in [120, 60, 30, 10] {
@@ -727,62 +828,61 @@ fn main(): Result<void> {
     }
     rows.push(roll)
 
-    // The mouse in use: a made-up hand moves it to the right all through the click, and has to end
-    // where its own way leads.
-    var busy = Row { what: "a tile, while the mouse is moving" }
-    for _ in 0..rounds {
-        const over = Atomic.new(false)
-        const steps = Atomic.new(0)
-        input.move_mouse(rest.x, rest.y)
-        time.sleep_blocking(200)
-        const mover = spawn(() => {
-            while !over.load() {
-                const (x, y) = input.mouse_position()
-                input.move_mouse(x + 2, y)
-                _ = steps.fetch_add(2)
-                time.sleep_blocking(12)
-            }
-        })
-        const before = heard.lock().count("plain")
-        const taken = native.click_times()[5]
-        time.sleep_blocking(100)
-        does(Click("x"), spot("plain"))
-        const by_then = steps.load()
-        time.sleep_blocking(500)
-        over.store(true)
-        mover.wait()
-        time.sleep_blocking(200)
-        const (x, y) = input.mouse_position()
-        const got = heard.lock().count("plain") - before
-        busy.tries += 1
-        busy.took += if native.click_times()[5] > taken { 1 } else { 0 }
-        busy.landed += if got == 1 { 1 } else { 0 }
-        busy.twice += if got > 1 { 1 } else { 0 }
-        // The hand moves along a line, which the tile isn't on. How far along it, only roughly: a step
-        // taken from where the pointer was a moment before is lost.
-        const (away, along) = (y - rest.y, x - rest.x - steps.load() as f64)
-        if away > 3 || away < -3 || along > 60 || along < -60 {
-            busy.away += 1
-            print("  {busy.what}: at {x as i64},{y as i64}, and not {rest.x as i64 + steps.load()},{rest.y as i64}; the hand was at {rest.x as i64 + by_then} as the tile at {spot("plain").frame.x as i64},{spot("plain").frame.y as i64} was clicked; {native.click_times().iter().map((t) => "{t as i64}").to_list().join(" ")}")
-        }
-    }
-    rows.push(busy)
-
-    // Not used by Pilot: would a click sent to the browser alone do?
-    var id = 0
-    for w in screen.windows(pid: pid) {
-        if id == 0 && w.layer == 0 {
-            id = w.id
-        }
-    }
-    for (what, name) in [("plain", "posted: a tile with no name"), ("canvas", "posted: a circle on a canvas"), ("button", "posted: a named button")] {
+    m.gives = false
+    for (what, act, name) in [("plain", Act.Click("x"), "a tile macOS doesn't know, with the mouse"), ("double", Act.DoubleClick("x"), "a double click, with the mouse"), ("right", Act.RightClick("x"), "a right click, with the mouse")] {
         var row = Row { what: name.copy() }
         for _ in 0..rounds {
-            const n = spot(what)
-            try_it(mut row, rest, heard, what, () => native.post_click(pid, id, n.frame.x, n.frame.y))
+            try_it(mut row, rest, heard, what, () => does(act.copy(), spot(what)))
         }
         rows.push(row)
     }
+
+    // The mouse in use: a made-up hand moves it to the right all through the click, and has to end
+    // where its own way leads.
+    for gives in [true, false] {
+        m.gives = gives
+        var busy = Row { what: if gives { "a tile, while the mouse is moving" } else { "the same, with the mouse" } }
+        for _ in 0..rounds {
+            const over = Atomic.new(false)
+            const steps = Atomic.new(0)
+            input.move_mouse(rest.x, rest.y)
+            time.sleep_blocking(200)
+            const mover = spawn(() => {
+                while !over.load() {
+                    const (x, y) = input.mouse_position()
+                    input.move_mouse(x + 2, y)
+                    _ = steps.fetch_add(2)
+                    time.sleep_blocking(12)
+                }
+            })
+            const before = heard.lock().count("plain")
+            const taken = native.click_times()[5]
+            time.sleep_blocking(100)
+            does(Click("x"), spot("plain"))
+            const by_then = steps.load()
+            time.sleep_blocking(500)
+            over.store(true)
+            mover.wait()
+            time.sleep_blocking(200)
+            const (x, y) = input.mouse_position()
+            const got = heard.lock().count("plain") - before
+            busy.tries += 1
+            busy.took += if native.click_times()[5] > taken { 1 } else { 0 }
+            busy.landed += if got == 1 { 1 } else { 0 }
+            busy.twice += if got > 1 { 1 } else { 0 }
+            // The hand moves along a line, which the tile isn't on. How far along it, only roughly: a
+            // step taken from where the pointer was a moment before is lost.
+            const (away, along) = (y - rest.y, x - rest.x - steps.load() as f64)
+            if away > 3 || away < -3 || along > 60 || along < -60 {
+                busy.away += 1
+                print("  {busy.what}: at {x as i64},{y as i64}, and not {rest.x as i64 + steps.load()},{rest.y as i64}; the hand was at {rest.x as i64 + by_then} as the tile at {spot("plain").frame.x as i64},{spot("plain").frame.y as i64} was clicked; {native.click_times().iter().map((t) => "{t as i64}").to_list().join(" ")}")
+            }
+        }
+        rows.push(busy)
+    }
+    m.gives = true
+
+    const given = given_table(pid, rest, heard, spot, if rounds < 5 { rounds } else { 5 })
     var in_finder = Mac {}
     match finder(mut in_finder, cursor, rounds) {
         Ok(both) => rows.extend(both)
@@ -795,7 +895,7 @@ fn main(): Result<void> {
     for r in rows {
         print(r.line())
     }
-    io.flush()
+    print_given(given)
     time.sleep_blocking(600)
     marks.close()
     server.stop()
