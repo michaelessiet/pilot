@@ -1,0 +1,853 @@
+// Pilot Code from your phone, with Pilot open or closed. The phones are those you let in with Pilot
+// (Settings › Phone there): this reads Pilot's list of them (`pilot/devices.uni`, a `guest_door`) and
+// never writes it. The way is Pilot's tunnel too, where Pilot Code has a place of its own
+// (`pilot/relay.uni`, `relay/`): it dials out, opens no port, and what passes is sealed from the phone to
+// here. Off until you switch it on, in Pilot Code.
+//
+// A message is JSON with what it asks in `do`, none of which means anything to Pilot, so that one given
+// to the wrong program does nothing there:
+//
+//   code/watch   what is new, held until there is something: how every project and agent stands, and
+//                more of the conversation that is open on the phone
+//   code/older   what was said before that
+//   code/changes an agent's changes, each file with its diff
+//   code/act     something you do: write, start, stop, answer, merge. Asked twice, it is done once.
+//
+// Everything in `act` is a tap of yours on a phone you let in. No agent has a way to it: the keys are the
+// phone's, and nothing listens here. What needs you to have seen something names it: an answer the
+// question's number, a merge the changes you read. As with Pilot, letting an agent do everything unasked
+// (Auto) and *Always* are for the Mac alone.
+import code.crew.{Crew}
+import code.desk.{News}
+import code.door
+import code.fresh
+import code.store
+import code.team
+import code.team.{Agent, Changed, Item, Mode, State}
+import crypto
+import encoding
+import file
+import fs
+import http
+import json
+import math
+import os
+import pilot.devices
+import pilot.devices.{Door, Opened, Refused}
+import pilot.phone as page
+import pilot.relay
+import pilot.relay.{Place}
+import pilot.remote
+import pilot.remote.{Board, Call, Tries}
+import pilot.seal.{Pair}
+import process
+@experimental import signal
+import time
+import toml
+
+/// The most of a conversation sent at once, in things said and in bytes, and the most of one thing's
+/// output.
+const SOME: i64 = 40
+const MOST_TALK: i64 = 300000
+const MOST_OUT: i64 = 6000
+/// The most of all diffs, and of one: what is longer is read on the Mac.
+const MOST_DIFFS: i64 = 700000
+const MOST_DIFF: i64 = 80000
+/// How long something done may take before the phone is told to look again. Less than the tunnel waits.
+const ACT_MS: i64 = 35000
+/// Conversations held ready.
+const MOST_OPEN_TALKS: i64 = 6
+
+// ---- What the phone is shown.
+
+/// What an agent is saying, not yet whole: `n` is another for each thing said.
+struct Saying {
+    n: i64 = 0
+    text: String = ""
+}
+
+/// A conversation as it is in its file, and how much of that was read.
+struct Talk {
+    items: List<String> = []
+    read: i64 = 0
+}
+
+/// All that phones are shown, kept up as the crew tells its news.
+pub struct Feed {
+    at: String = ""
+    board: Board = Board {}
+    saying: Map<i64, Saying> = Map<i64, Saying>.new()
+    said: i64 = 0
+    talks: Map<i64, Talk> = Map<i64, Talk>.new()
+    agents: Set<i64> = Set<i64>.new()
+
+    /// How everything stands, from the start or after a project or an agent came or went.
+    @blocking
+    pub fn sync(mut self, crew: Crew) {
+        self.at = crew.at.copy()
+        var projects = json.array()
+        var now = Set<i64>.new()
+        for (p, name) in crew.named_projects() {
+            var o = json.object()
+            o.set("id", json.int(p.id))
+            for (k, v) in [("name", name.copy()), ("color", p.color.copy()), ("branch", p.branch.copy()), ("dir", fresh.short(p.dir))] {
+                o.set(k, json.text(v))
+            }
+            projects.push(o)
+            for a in crew.agents(p.id) {
+                _ = now.insert(a.id)
+                self.face(a)
+                if a.lead {
+                    self.last(a.id)
+                }
+            }
+        }
+        if const a = crew.agent(team.OVER_ALL) {
+            self.face(a)
+        }
+        _ = self.board.put("projects", projects.to_json())
+        const were = self.agents.iter().map((x) => x).to_list()
+        for id in were {
+            if !now.contains(id) {
+                _ = self.board.put("agent {id}", "null")
+                _ = self.saying.remove(id)
+                _ = self.talks.remove(id)
+            }
+        }
+        self.agents = now
+    }
+
+    fn face(mut self, a: Agent) {
+        if !a.over_all {
+            _ = self.agents.insert(a.id)
+        }
+        _ = self.board.put("agent {a.id}", agent_json(a))
+    }
+
+    /// What a lead said last, for its project's card.
+    @blocking
+    fn last(mut self, lead: i64) {
+        const all = store.talk(self.at, lead)
+        var i = all.len - 1
+        while i >= 0 {
+            if all[i].kind == Said || all[i].kind == Note {
+                self.last_is(lead, all[i].text)
+                return
+            }
+            i -= 1
+        }
+    }
+
+    fn last_is(mut self, lead: i64, text: str) {
+        _ = self.board.put("last {lead}", json.text(text.replace("**", "").replace("\n", " ").shorten(240)).to_json())
+    }
+
+    /// What happened, in the order it did.
+    @blocking
+    pub fn heard(mut self, n: News) {
+        match n {
+            Born(a) => self.face(a)
+            Face(a) => if a.over_all || self.agents.contains(a.id) { self.face(a) }
+            Added(id, x) => {
+                if x.kind == Said {
+                    self.hush(id)
+                }
+                if x.kind == Said || x.kind == Note {
+                    // Only leads have a line like this.
+                    if self.is_lead(id) {
+                        self.last_is(id, x.text)
+                    }
+                }
+                if self.talks.contains(id) {
+                    self.read_on(id)
+                }
+            }
+            Words(id, text) => {
+                if text.len == 0 {
+                    self.hush(id)
+                    return
+                }
+                if !self.saying.contains(id) || (self.saying.get(id) ?? Saying {}).text.len == 0 {
+                    self.said += 1
+                    self.saying[id] = Saying { n: self.said }
+                }
+                self.saying[id].text.push(text)
+            }
+            _ => {}
+        }
+    }
+
+    fn is_lead(self, id: i64): bool {
+        return self.board.text("agent {id}").contains("\"lead\":true")
+    }
+
+    fn hush(mut self, id: i64) {
+        if self.saying.contains(id) {
+            self.said += 1
+            self.saying[id] = Saying { n: self.said }
+        }
+    }
+
+    /// Takes in what was added to a conversation's file.
+    @blocking
+    fn read_on(mut self, id: i64) {
+        const path = store.talk_file(self.at, id)
+        const size = if const i = file.info(path).ok() { i.size } else { 0 }
+        const from = self.talks[id].read
+        if size <= from {
+            return
+        }
+        const text = String.from_utf8_lossy(read_from(path, from, size - from).ok() ?? [])
+        var at = 0
+        while at < text.len {
+            // A line being written is read when it is whole.
+            const end = text[at..text.len].find("\n") ?? break
+            if const line = for_phone(text[at..at + end]) {
+                self.talks[id].items.push(line)
+            }
+            at += end + 1
+        }
+        self.talks[id].read = from + at
+    }
+
+    @blocking
+    fn open_talk(mut self, id: i64) {
+        if self.talks.contains(id) {
+            return
+        }
+        while self.talks.len >= MOST_OPEN_TALKS {
+            var one = 0
+            for k, _ in self.talks {
+                one = k
+            }
+            _ = self.talks.remove(one)
+        }
+        self.talks[id] = Talk {}
+        self.read_on(id)
+    }
+
+    /// Some of a conversation, from `from` to `to`, no more than goes in one answer: the start gives way.
+    fn piece(self, id: i64, from: i64, to: i64): (i64, String) {
+        var k = to
+        var size = 0
+        while k > from && size < MOST_TALK {
+            k -= 1
+            size += self.talks[id].items[k].len
+        }
+        return (k, self.talks[id].items[k..to].join(","))
+    }
+
+    /// What is new of a conversation; None when nothing is.
+    @blocking
+    fn more(mut self, s: Seen): String? {
+        if s.agent != team.OVER_ALL && !self.agents.contains(s.agent) {
+            return None
+        }
+        self.open_talk(s.agent)
+        const total = self.talks[s.agent].items.len
+        const w = self.saying.get(s.agent).copy() ?? Saying {}
+        if s.have == total && w.n == s.n && w.text.len == s.at {
+            return None
+        }
+        const first = if s.have < 0 || s.have > total { math.max(0, total - SOME) } else { s.have }
+        const (from, items) = self.piece(s.agent, first, total)
+        const at = if w.n == s.n && s.at <= w.text.len { s.at } else { 0 }
+        return Some("\{\"agent\":{s.agent},\"from\":{from},\"total\":{total},\"items\":[{items}],\"n\":{w.n},\"at\":{at},\"words\":{json.text(w.text[at..w.text.len]).to_json()}\}")
+    }
+
+    @blocking
+    fn older(mut self, agent: i64, before: i64): String {
+        if agent != team.OVER_ALL && !self.agents.contains(agent) {
+            return "\{\"from\":0,\"items\":[]\}".copy()
+        }
+        self.open_talk(agent)
+        const to = math.clamp(before, 0, self.talks[agent].items.len)
+        const (from, items) = self.piece(agent, math.max(0, to - SOME), to)
+        return "\{\"from\":{from},\"items\":[{items}]\}"
+    }
+}
+
+/// What an agent's conversation has that the phone hasn't.
+struct Seen {
+    agent: i64
+    /// How many things said it has (-1 for none of this conversation yet), and how much of what is being
+    /// said now.
+    have: i64
+    n: i64
+    at: i64
+}
+
+fn agent_json(a: Agent): String {
+    var o = json.object()
+    for (k, v) in [("name", a.name.copy()), ("task", a.task.copy()), ("doing", a.doing.copy()), ("model", a.model.copy()), ("branch", a.branch.copy()), ("asks", a.asks.copy()), ("wants", a.wants.copy())] {
+        o.set(k, json.text(v))
+    }
+    for (k, n) in [("id", a.id), ("project", a.project), ("plus", a.plus), ("minus", a.minus), ("files", a.files), ("step", a.step), ("steps", a.steps), ("worked_ms", a.worked_ms), ("since_ms", a.since_ms), ("question", a.question)] {
+        o.set(k, json.int(n))
+    }
+    o.set("state", json.text(store.state_key(a.state)))
+    o.set("mode", json.text(store.mode_key(a.mode)))
+    o.set("lead", json.boolean(a.lead))
+    o.set("led", json.boolean(a.led))
+    o.set("given", json.boolean(a.given))
+    var q = json.array()
+    for t in a.queued {
+        q.push(json.text(t))
+    }
+    o.set("queued", q)
+    return o.to_json()
+}
+
+/// One line of a conversation's file as the phone gets it: its output no longer than is read there, the end
+/// of it first to keep.
+fn for_phone(line: str): String? {
+    var v = json.parse(line).ok()?
+    const more = v.get("m").as_text() ?? ""
+    if more.len > MOST_OUT {
+        v.set("m", json.text("…{ending(more, MOST_OUT)}"))
+    }
+    const text = v.get("t").as_text() ?? ""
+    if text.len > MOST_OUT * 8 {
+        v.set("t", json.text("{text.shorten(MOST_OUT * 8)}"))
+    }
+    return Some(v.to_json())
+}
+
+@blocking
+fn read_from(path: str, from: i64, n: i64): Result<List<u8>> {
+    const f = file.open(path)?
+    _ = f.seek(from)?
+    var out: List<u8> = []
+    while out.len < n {
+        const some = f.read(n - out.len)?
+        if some.len == 0 {
+            break
+        }
+        out.extend(some)
+    }
+    return out
+}
+
+/// The last `n` bytes of `text`, from the start of a character.
+fn ending(text: str, n: i64): str {
+    var from = text.len - n
+    while from < text.len && text[from] & 192 == 128 {
+        from += 1
+    }
+    return text[from..text.len]
+}
+
+
+// ---- Where phones come in.
+
+/// How it stands, for the window.
+pub struct Standing {
+    /// Where it is reached; empty while it isn't, and then `why` says so.
+    pub address: String = ""
+    pub why: String = ""
+    /// The names of the phones Pilot let in.
+    pub phones: List<String> = []
+}
+
+/// What the window and the crew's threads hold of it. Copies are the same one.
+pub struct Phones {
+    pub calls: Channel<Call> = Channel<Call>.new()
+    pub told: Channel<Standing> = Channel<Standing>.new()
+    pub feed: Mutex<Feed> = Mutex.new(Feed {})
+    /// Whether the Mac is kept from going to sleep while phones may come in, as Pilot's settings say.
+    pub awake: Atomic<bool> = Atomic<bool>.new(false)
+    /// This Mac's key at the tunnel, for the one who dials.
+    keys: Channel<Pair> = Channel<Pair>.new()
+
+    /// Starts answering phones, for a crew that is there. Nothing is reached until `dial`.
+    @blocking
+    pub fn open(crew: Crew, dir: str, keychain: bool = true): Phones {
+        const p = Phones {}
+        p.feed.lock().sync(crew)
+        const its = p.copy()
+        const c = crew.copy()
+        const home = dir.copy()
+        spawn(() => keep(its, c, home, keychain)).detach()
+        return p
+    }
+
+    /// News of the crew's, for the phones.
+    @blocking
+    pub fn heard(self, n: News) {
+        self.feed.lock().heard(n)
+        self.news()
+    }
+
+    /// A project or an agent came or went.
+    @blocking
+    pub fn sync(self, crew: Crew) {
+        self.feed.lock().sync(crew)
+        self.news()
+    }
+
+    fn news(self) {
+        if !self.calls.is_closed() {
+            self.calls.send(Call.News)
+        }
+    }
+
+    /// Keeps Pilot Code reachable at the tunnel `address` until it is cancelled.
+    pub async fn dial(self, address: String, told: Channel<relay.Told>) {
+        // The key is asked for, as it is only read once this is switched on.
+        self.calls.send(Call.Site("key"))
+        const me = await self.keys.receive() ?? return
+        const at = relay.place(address, relay.name_of(me.open), app: "/code") ?? Place {}
+        if at.dial.len == 0 {
+            told.send(relay.Told { kind: "down", text: "That isn't a tunnel's address." })
+            return
+        }
+        await relay.keep_line(at, me, self.calls, told)
+    }
+}
+
+/// Where Pilot keeps its list of phones.
+pub fn home(): String {
+    return "{os.home() ?? "/tmp"}/.pilot"
+}
+
+/// How it is set: whether phones may come in, and the tunnel Pilot uses, empty when it has none.
+pub struct Setting {
+    pub on: bool = false
+    pub address: String = ""
+}
+
+/// Whether phones may come in, in Pilot's settings file.
+@blocking
+pub fn is_on(file: str): bool {
+    const t = toml.parse(fs.read_text(file).ok() ?? "").ok() ?? return false
+    return t.get("code_phone")?.as_bool() ?? false
+}
+
+// ---- Who has the keys.
+
+struct Waiting {
+    m: Opened
+    back: Channel<http.Response>
+    boot: String = ""
+    since: i64 = 0
+    seen: Seen? = None
+    ticket: i64 = 0
+    until_ms: i64 = 0
+}
+
+struct Asked {
+    who: String
+    ticket: i64
+    over: bool = false
+    ok: bool = false
+    text: String = ""
+}
+
+struct Keeper {
+    /// None until it is switched on: the keychain is left alone before.
+    door: Door = Door {}
+    opened: bool = false
+    dir: String
+    keychain: bool
+    crew: Crew
+    phones: Phones
+    tries: Tries = Tries {}
+    waiting: List<Waiting> = []
+    asked: List<Asked> = []
+    tickets: i64 = 0
+    names: List<String> = []
+    site: String = ""
+    why: String = ""
+    holding: process.Child? = None
+
+    @blocking
+    fn open(mut self) {
+        if !self.opened {
+            self.door = devices.guest_door(self.dir, keychain: self.keychain)
+            self.door.mac = page.mac_name()
+            self.opened = true
+        }
+    }
+
+    fn no(self, m: Opened, why: str): http.Response {
+        return remote.sealed(self.door, m, "error", json.text(why).to_json())
+    }
+
+    /// A request from the tunnel, answered now or later.
+    @blocking
+    fn web(mut self, req: http.Request, back: Channel<http.Response>, now: i64) {
+        const path = req.path()
+        if self.site.len == 0 || req.method != "POST" || (path != "/visit" && path != "/say") {
+            back.send(remote.refused(Refused { status: 404, why: "Not found" }))
+            return
+        }
+        const from = req.header("origin") ?? ""
+        if from.len > 0 && from != self.site {
+            back.send(remote.refused(Refused { status: 403, why: "Not from here." }))
+            return
+        }
+        const caller = req.header("x-forwarded-for") ?? "here"
+        if path == "/say" {
+            match self.door.take(req.body, now) {
+                Ok(m) => self.say(m, back, now)
+                Err(e) => {
+                    const slow = e.status != 401 && !self.tries.allow(caller, now)
+                    back.send(remote.refused(if slow { remote.too_many() } else { e }))
+                }
+            }
+            return
+        }
+        const v = if req.body.len <= remote.MOST_OPEN { req.json().ok() ?? json.object() } else { json.object() }
+        self.door.look()
+        const known = self.door.knows(v.get("device").as_text() ?? "")
+        if req.body.len > remote.MOST_OPEN || (!known && !self.tries.allow(caller, now)) {
+            back.send(remote.refused(remote.too_many()))
+            return
+        }
+        back.send(remote.answered(self.door.visit(v, now)))
+    }
+
+    @blocking
+    fn say(mut self, m: Opened, back: Channel<http.Response>, now: i64) {
+        const (v, _) = remote.split(m.data)
+        const its = Opened { device: m.device.copy(), visit: m.visit.copy(), n: m.n }
+        match v.get("do").as_text() ?? "" {
+            "code/watch" => {
+                const open = v.get("open")
+                const seen = if open.has("agent") { Some(Seen { agent: open.get("agent").as_int() ?? 0, have: open.get("have").as_int() ?? -1, n: open.get("n").as_int() ?? 0, at: open.get("at").as_int() ?? 0 }) } else { None }
+                const w = Waiting { m: its, back: back, boot: v.get("boot").as_text() ?? "", since: v.get("since").as_int() ?? 0, seen: seen, until_ms: now + remote.WATCH_MS }
+                if const news = self.news(w) {
+                    back.send(remote.sealed(self.door, m, "ok", news))
+                } else {
+                    self.waiting.push(w)
+                }
+            }
+            "code/older" => {
+                const text = self.phones.feed.lock().older(v.get("agent").as_int() ?? 0, v.get("before").as_int() ?? 0)
+                back.send(remote.sealed(self.door, m, "ok", text))
+            }
+            "code/changes" => {
+                // Git is asked, which may take a while: on a thread of its own.
+                self.tickets += 1
+                self.waiting.push(Waiting { m: its, back: back, ticket: self.tickets, until_ms: now + ACT_MS })
+                const (ticket, crew, calls) = (self.tickets, self.crew.copy(), self.phones.calls)
+                const id = v.get("agent").as_int() ?? 0
+                spawn(() => {
+                    done(calls, ticket, changes(crew, id))
+                }).detach()
+            }
+            "code/act" => self.act(v, its, back, now)
+            _ => back.send(self.no(m, "Pilot Code on your Mac is older than this app. Update it there."))
+        }
+    }
+
+    /// What a phone that waits is told: what is new on the board, and of the conversation it has open.
+    @blocking
+    fn news(self, w: Waiting): String? {
+        const board = self.phones.feed.lock().board.newer(w.boot, w.since)
+        const talk = if const s = w.seen { self.phones.feed.lock().more(s) } else { None }
+        if board == None && talk == None {
+            return None
+        }
+        return Some("\{\"board\":{board ?? "null".copy()},\"talk\":{talk ?? "null".copy()}\}")
+    }
+
+    // ---- What you do on the phone.
+
+    @blocking
+    fn act(mut self, v: json.Value, m: Opened, back: Channel<http.Response>, now: i64) {
+        const who = "{m.device} {v.get("key").as_text() ?? "{encoding.hex(m.visit)} {m.n}"}"
+        for a in self.asked {
+            if a.who == who {
+                // Asked again, as the answer was lost on the way.
+                if a.over {
+                    back.send(remote.sealed(self.door, m, if a.ok { "ok" } else { "error" }, a.text))
+                } else {
+                    self.waiting.push(Waiting { m: m.copy(), back: back, ticket: a.ticket, until_ms: now + ACT_MS })
+                }
+                return
+            }
+        }
+        self.tickets += 1
+        const ticket = self.tickets
+        self.asked.push(Asked { who: who, ticket: ticket })
+        while self.asked.len > 60 {
+            _ = self.asked.remove(0)
+        }
+        self.waiting.push(Waiting { m: m.copy(), back: back, ticket: ticket, until_ms: now + ACT_MS })
+        const kind = v.get("kind").as_text() ?? ""
+        const phones = self.phones.copy()
+        const crew = self.crew.copy()
+        if ["merge", "remove"].contains(kind) {
+            const what = v.copy()
+            spawn(() => {
+                const got = does(crew, what)
+                phones.sync(crew)
+                done(phones.calls, ticket, got)
+            }).detach()
+            return
+        }
+        // The rest is quick, and is done in the order it was asked.
+        match does(crew, v) {
+            Ok(text) => self.did(ticket, true, text)
+            Err(e) => self.did(ticket, false, e.message)
+        }
+    }
+
+    fn did(mut self, ticket: i64, ok: bool, text: str) {
+        const data = if ok { text.copy() } else { json.text(text).to_json() }
+        for i in 0..self.asked.len {
+            if self.asked[i].ticket == ticket {
+                self.asked[i].over = true
+                self.asked[i].ok = ok
+                self.asked[i].text = data.copy()
+            }
+        }
+        var left: List<Waiting> = []
+        for w in self.waiting {
+            if w.ticket == ticket {
+                w.back.send(remote.sealed(self.door, w.m, if ok { "ok" } else { "error" }, data))
+            } else {
+                left.push(w.copy())
+            }
+        }
+        self.waiting = left
+    }
+
+    /// Answers those that waited: with what is new, or that nothing is when their time is up.
+    @blocking
+    fn tend(mut self, now: i64) {
+        if self.waiting.len == 0 {
+            return
+        }
+        // One removed in Pilot is told nothing more.
+        self.door.look()
+        var left: List<Waiting> = []
+        for w in self.waiting {
+            if !self.door.visiting(w.m.visit) {
+                w.back.send(remote.refused(Refused { status: if w.ticket == 0 { 401 } else { 410 }, why: if w.ticket == 0 { "Open it again.".copy() } else { GONE.copy() } }))
+                continue
+            }
+            if w.ticket == 0 {
+                if const news = self.news(w) {
+                    w.back.send(remote.sealed(self.door, w.m, "ok", news))
+                    continue
+                }
+            }
+            if now >= w.until_ms {
+                w.back.send(if w.ticket == 0 { remote.sealed(self.door, w.m, "ok", "") } else { self.no(w.m, "That takes a while. Look at the agent before you try again.") })
+                continue
+            }
+            left.push(w.copy())
+        }
+        self.waiting = left
+    }
+
+    /// Keeps the Mac awake while phones can come in, and never after Pilot Code is gone (-w).
+    @blocking
+    fn stay_up(mut self, up: bool) {
+        if up && self.holding == None && self.phones.awake.load() {
+            self.holding = process.command("/usr/bin/caffeinate", ["-i", "-s", "-w", "{signal.pid()}"]).spawn().ok()
+        } else if !up {
+            if const c = self.holding {
+                _ = c.kill()
+            }
+            self.holding = None
+        }
+    }
+
+    fn patience(self, now: i64): i64 {
+        var least: i64 = if self.opened { 5000 } else { 3600000 }
+        for w in self.waiting {
+            least = math.min(least, w.until_ms - now)
+        }
+        return math.max(1, least)
+    }
+
+    /// Tells the window who may come in and where, when that changed.
+    @blocking
+    fn stand(mut self, always: bool = false) {
+        const names = self.door.devices.iter().map((d) => d.name.copy()).to_list()
+        if always || names != self.names {
+            self.names = names
+            self.phones.told.send(Standing { address: self.site.copy(), why: self.why.copy(), phones: self.names.copy() })
+        }
+    }
+}
+
+const GONE = "Pilot Code didn't answer. Look at the agent before you try again."
+
+
+/// Answers phones until the program ends.
+@blocking
+fn keep(phones: Phones, crew: Crew, dir: str, keychain: bool) {
+    var k = Keeper { dir: dir.copy(), keychain: keychain, crew: crew.copy(), phones: phones.copy() }
+    while true {
+        const next = phones.calls.receive_timeout_blocking(k.patience(time.now_ms()))
+        const now = time.now_ms()
+        if const got = next.ok() {
+            const call = got ?? return
+            match call {
+                Web(req, back) => k.web(req, back, now)
+                Did(ticket, ok, text) => k.did(ticket, ok, text)
+                // Switched on: the keys are read, and the one who dials gets its own.
+                Site(what) if what == "key" => {
+                    k.open()
+                    phones.keys.send(devices.tunnel_key(dir, keychain: keychain))
+                    k.stand(always: true)
+                }
+                Site(why) => {
+                    k.site = ""
+                    k.why = why.copy()
+                    k.door.close()
+                    k.stay_up(false)
+                    k.stand(always: true)
+                }
+                Tunnel(address) => {
+                    k.site = address.copy()
+                    k.why = ""
+                    k.door.site.origin = address.copy()
+                    k.door.site.host = remote.host_of(address)
+                    k.door.site.line = true
+                    k.stay_up(true)
+                    k.stand(always: true)
+                }
+                _ => {}
+            }
+        }
+        k.tend(now)
+        if k.opened {
+            k.door.look()
+            k.stand()
+        }
+    }
+}
+
+fn done(calls: Channel<Call>, ticket: i64, got: Result<String>) {
+    calls.send(match got {
+        Ok(text) => Call.Did(ticket, true, text.copy())
+        Err(e) => Call.Did(ticket, false, e.message.copy())
+    })
+}
+
+/// What an agent changed, for the phone: `mark` stands for all of it, and a merge names it.
+@blocking
+fn changes(crew: Crew, id: i64): Result<String> {
+    const a = crew.agent(id) ?? return error("That agent isn't there any more.")
+    const all = crew.changes(id)?
+    const clashes = crew.clashes(id)?
+    var files = json.array()
+    var left = MOST_DIFFS
+    for c in all {
+        var o = json.object()
+        for (k, v) in [("path", c.path.copy()), ("state", c.state.copy())] {
+            o.set(k, json.text(v))
+        }
+        o.set("plus", json.int(c.plus))
+        o.set("minus", json.int(c.minus))
+        if c.diff.len <= MOST_DIFF && c.diff.len <= left {
+            left -= c.diff.len
+            o.set("diff", json.text(c.diff))
+        } else {
+            o.set("long", json.boolean(true))
+        }
+        files.push(o)
+    }
+    var o = json.object()
+    o.set("files", files)
+    var clash = json.array()
+    for c in clashes {
+        clash.push(json.text(c))
+    }
+    o.set("clashes", clash)
+    o.set("mark", json.text(mark_of(all)))
+    // How the last tests it ran went, as the Mac says it.
+    for x in store.talk(crew.at, id) {
+        if x.kind == Ran && x.text.contains("test") && x.text.len < 60 {
+            o.set("tests", json.text(x.text))
+            o.set("passed", json.boolean(x.ok))
+        }
+    }
+    return o.to_json()
+}
+
+fn mark_of(all: [Changed]): String {
+    var text = String.new()
+    for c in all {
+        text.push("{c.state} {c.path} {c.plus} {c.minus} {c.diff.len}\n{c.diff}\n")
+    }
+    return encoding.hex(crypto.sha256(text.bytes().to_list())[0..16])
+}
+
+/// Does what you tapped on the phone; its answer, as JSON.
+@blocking
+fn does(crew: Crew, v: json.Value): Result<String> {
+    const id = v.get("id").as_int() ?? 0
+    const text = (v.get("text").as_text() ?? "").trim().copy()
+    const nothing = "null".copy()
+    match v.get("kind").as_text() ?? "" {
+        "say" => {
+            _ = crew.agent(id) ?? return error("That agent isn't there any more.")
+            crew.renew()
+            crew.say(id, text)
+            return nothing
+        }
+        "start" => {
+            const p = crew.project(v.get("project").as_int() ?? 0) ?? return error("That project isn't there any more.")
+            if text.len == 0 {
+                return error("Say what it should do.")
+            }
+            crew.renew()
+            return "{crew.start(p.id, text, mode(v)?)}"
+        }
+        "stop" => {
+            crew.stop(id)
+            return nothing
+        }
+        "stop-given" => {
+            crew.stop_given()
+            return nothing
+        }
+        "answer" => {
+            _ = door.answer_of(crew, v)?
+            return nothing
+        }
+        "mode" => {
+            _ = crew.agent(id) ?? return error("That agent isn't there any more.")
+            crew.set_mode(id, mode(v)?)
+            return nothing
+        }
+        "merge" => {
+            const a = crew.agent(id) ?? return error("That agent isn't there any more.")
+            if v.get("mark").as_text() != Some(mark_of(crew.changes(id)?)) {
+                return error("{a.name} changed something since you read this. Nothing was merged: read it again.")
+            }
+            const m = crew.merge(id)?
+            var o = json.object()
+            var clash = json.array()
+            for c in m.clashes {
+                clash.push(json.text(c))
+            }
+            o.set("clashes", clash)
+            return o.to_json()
+        }
+        "remove" => {
+            const a = crew.agent(id) ?? return error("That agent isn't there any more.")
+            if !a.works() || crew.busy(id) {
+                return error("{a.name} is at work. Stop it first.")
+            }
+            crew.remove(id)
+            return nothing
+        }
+        _ => return error("Pilot Code on your Mac is older than this app. Update it there.")
+    }
+}
+
+/// What an agent may do unasked, as the phone may say it: everything but Auto.
+fn mode(v: json.Value): Result<Mode> {
+    const w = v.get("mode").as_text() ?? "edit"
+    if w == "auto" {
+        return error("Auto is switched on at the Mac.")
+    }
+    return store.mode_of(w)
+}

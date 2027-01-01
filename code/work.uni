@@ -13,6 +13,8 @@ import code.door
 import code.door.{Door, Standing}
 import code.hub
 import code.hub.{Local, Use}
+import code.phone
+import code.phone.{Phones, Setting}
 import code.sample
 import code.store
 import code.team
@@ -22,6 +24,8 @@ import pilot.door as way
 import pilot.hosted
 import pilot.providers
 import pilot.providers.{Status}
+import pilot.relay
+import pilot.remote.{Call}
 import pilot.servers
 import pilot.setup
 import pilot.setup.{Settings}
@@ -63,6 +67,9 @@ pub enum Ask {
     PlugAgent(agent: i64, link: String, on: bool)
     /// Your yes or no to Pilot working with the agents (`code/door.uni`).
     LetIn(program: String, yes: bool)
+    /// Pilot Code on your phone, on or off; and how that is set now, which Pilot may have changed.
+    OnPhone(on: bool)
+    PhoneSet
 }
 
 /// What the crew tells the window.
@@ -87,6 +94,10 @@ pub enum Told {
     InLibrary(found: List<Found>)
     /// Whether Pilot waits to be let in, or is.
     Knocked(now: Standing)
+    /// What answers phones, as the window opens; how it is set; and who may come in.
+    Answers(phones: Phones)
+    PhoneIs(now: Setting)
+    PhoneStands(now: phone.Standing)
     /// Something you asked for that couldn't be done, and why.
     Trouble(text: String)
 }
@@ -123,6 +134,12 @@ pub struct Work {
     pub writing: Map<i64, String> = Map<i64, String> {}
     /// Pilot at the door, as it waits or was let in.
     pub knock: Standing = Standing {}
+    /// Pilot Code on your phone: what answers there, how it is set, who may come in, and how the way
+    /// there is (`up` or `down`, and the address or why).
+    pub phones: Phones? = None
+    pub phone: Setting = Setting {}
+    pub phone_stands: phone.Standing = phone.Standing {}
+    pub phone_way: relay.Told = relay.Told { kind: "" }
     /// What couldn't be done, until it is read.
     pub trouble: String = ""
     /// Whether what was kept has been read.
@@ -524,6 +541,56 @@ pub struct Work {
         self.knock = Standing { lets: if yes { program.copy() } else { String.new() }, shut: if yes { String.new() } else { program.copy() } }
     }
 
+    /// Lets the phones Pilot knows in here too, or no longer.
+    pub fn use_phone(mut self, on: bool) {
+        self.phone.on = on
+        self.ask(OnPhone(on))
+        if !on {
+            self.phone_way = relay.Told { kind: "" }
+            if const p = self.phones {
+                p.calls.send(Call.Site(""))
+            }
+        }
+    }
+
+    /// Has the setting read again: Pilot has the tunnel's address.
+    pub fn look_at_phone(self) {
+        self.ask(PhoneSet)
+    }
+
+    /// How that stands, in a line, and whether there is something for you to do.
+    pub fn phone_says(self): (String, bool) {
+        if !self.phone.on {
+            return ("Work with your agents from Pilot on your phone, also while Pilot is closed here.".copy(), false)
+        }
+        if self.phone.address.len == 0 {
+            return ("Pilot has no tunnel yet. Set one up in Pilot, under Settings › Phone.".copy(), true)
+        }
+        if self.phone_way.kind != "up" {
+            return (if self.phone_way.text.len > 0 { self.phone_way.text.copy() } else { "Connecting to Pilot's tunnel…".copy() }, self.phone_way.text.len > 0)
+        }
+        const names = self.phone_stands.phones
+        if names.len == 0 {
+            return ("Ready. Add your phone in Pilot, under Settings › Phone.".copy(), true)
+        }
+        return ("Ready for {names.join(", ")}. Phones are added and removed in Pilot.", false)
+    }
+
+    /// The tunnel phones are to come by; empty for none.
+    pub fn phone_address(self): String {
+        return if self.phone.on && self.phones != None { self.phone.address.copy() } else { String.new() }
+    }
+
+    /// How the way there is now.
+    pub fn phone_told(mut self, t: relay.Told) {
+        if t.kind == "up" {
+            if const p = self.phones {
+                p.calls.send(Call.Tunnel(t.text.copy()))
+            }
+        }
+        self.phone_way = t.copy()
+    }
+
     // ---- What is told.
 
     pub fn got(mut self, t: Told) {
@@ -592,6 +659,9 @@ pub struct Work {
                 self.searching = false
             }
             Knocked(now) => self.knock = now.copy()
+            Answers(phones) => self.phones = Some(phones.copy())
+            PhoneIs(now) => self.phone = now.copy()
+            PhoneStands(now) => self.phone_stands = now.copy()
             Trouble(text) => {
                 self.trouble = text.copy()
                 self.searching = false
@@ -695,13 +765,33 @@ fn serve(at: str, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>) 
             None
         }
     }
-    attend(crew, quick, slow, told, d)
+    const p = Phones.open(crew, phone.home())
+    told.send(Answers(p.copy()))
+    told.send(phone_now(crew, p))
+    attend(crew, quick, slow, told, d, p)
+}
+
+/// How Pilot Code on your phone is set.
+@blocking
+fn phone_now(crew: Crew, p: Phones): Told {
+    const s = now_of(crew)
+    p.awake.store(s.remote_awake)
+    return PhoneIs(Setting { on: phone.is_on(choice.file_of(s)), address: if s.remote_relay.len > 0 { s.remote_relay.copy() } else { setup.TUNNEL.copy() } })
 }
 
 @blocking
-fn attend(crew: Crew, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>, d: Door? = None) {
-    const news = crew.news
-    spawn(() => pass_on(news, told)).detach()
+fn attend(crew: Crew, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>, d: Door? = None, p: Phones? = None) {
+    const its = crew.copy()
+    const to = p.copy()
+    spawn(() => pass_on(its, told, to)).detach()
+    if const at = p {
+        const stands = at.told
+        spawn(() => {
+            while const s = stands.receive_blocking() {
+                told.send(PhoneStands(s))
+            }
+        }).detach()
+    }
     if const at = d {
         const stands = at.told
         spawn(() => {
@@ -711,8 +801,9 @@ fn attend(crew: Crew, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Tol
         }).detach()
     }
     const other = crew.copy()
-    spawn(() => answer_all(other, slow, told)).detach()
-    answer_all(crew, quick, told, d)
+    const too = p.copy()
+    spawn(() => answer_all(other, slow, told, p: too)).detach()
+    answer_all(crew, quick, told, d, p)
 }
 
 /// Pilot's settings as they are in its file, which is not made here.
@@ -730,14 +821,21 @@ fn now_of(crew: Crew): Settings {
 }
 
 @blocking
-fn pass_on(news: Channel<News>, told: Channel<Told>) {
-    while const n = news.receive_blocking() {
+fn pass_on(crew: Crew, told: Channel<Told>, p: Phones?) {
+    while const n = crew.news.receive_blocking() {
+        if const to = p {
+            to.heard(n)
+            match n {
+                Made(_) => to.sync(crew)
+                _ => {}
+            }
+        }
         told.send(Heard(n))
     }
 }
 
 @blocking
-fn answer_all(crew: Crew, asks: Channel<Ask>, told: Channel<Told>, d: Door? = None) {
+fn answer_all(crew: Crew, asks: Channel<Ask>, told: Channel<Told>, d: Door? = None, p: Phones? = None) {
     while const a = asks.receive_blocking() {
         match a {
             LetIn(program, yes) => {
@@ -750,6 +848,13 @@ fn answer_all(crew: Crew, asks: Channel<Ask>, told: Channel<Told>, d: Door? = No
         }
         if const why = answer_one(crew, a, told).err() {
             told.send(Trouble(why.message.copy()))
+        }
+        if const to = p {
+            match a {
+                AddProject(_) | ForgetProject(_) | Remove(_) | Branch(_) => to.sync(crew)
+                OnPhone(_) | PhoneSet => told.send(phone_now(crew, to))
+                _ => {}
+            }
         }
     }
 }
@@ -818,7 +923,8 @@ fn answer_one(crew: Crew, a: Ask, told: Channel<Told>): Result<void> {
         }
         PlugProject(project, link, on) => crew.plug_project(project, link, on)
         PlugAgent(agent, link, on) => crew.plug_agent(agent, link, on)
-        LetIn(_, _) => {}
+        LetIn(_, _) | PhoneSet => {}
+        OnPhone(on) => choice.keep_phone(choice.file_of(now_of(crew)), on)?
     }
     return
 }

@@ -18,6 +18,11 @@
 // starts with nothing but the page's cookies. For those, a cookie that only the Mac can read
 // says which phone it was, and its passkey signs the phone's new key (`back`). Neither is
 // enough alone: a passkey that a cloud keychain copied to another device has no cookie.
+//
+// Pilot Code lets in the same phones (`code/phone.uni`). Its door is a `guest`: it reads the list
+// Pilot keeps and never writes it, so a phone removed in Pilot is out of both, and can't come back
+// because two programs wrote at once. What it alone knows, when a phone last came to it, is in a
+// file of its own, which Pilot reads before it forgets a phone that wasn't used.
 
 import crypto
 import encoding
@@ -140,6 +145,16 @@ pub fn open_door(dir: str, keychain: bool = true): Door {
     return d
 }
 
+/// Pilot Code's door, to the phones let in by Pilot.
+@blocking
+pub fn guest_door(dir: str, keychain: bool = true): Door {
+    var d = open_door(dir, keychain: keychain)
+    d.guest = true
+    d.stamp = ""
+    d.look()
+    return d
+}
+
 /// This Mac's key pair: in the login keychain, or in a file only its user reads.
 @blocking
 fn identity(dir: str, mac: bool, name: str = "identity"): Pair {
@@ -234,6 +249,9 @@ pub struct Door {
     pub mac: String = "Mac"
     pub site: Site = Site {}
     pub devices: List<Device> = []
+    /// Whether the list is another program's: only read, and read again when it changes.
+    guest: bool = false
+    stamp: String = ""
     coming: Coming? = None
     visits: Map<String, Visit> = Map<String, Visit>.new()
     returning: Map<String, Returning> = Map<String, Returning>.new()
@@ -243,6 +261,14 @@ pub struct Door {
         if self.dir.len == 0 {
             return
         }
+        if self.guest {
+            var seen = json.object()
+            for d in self.devices {
+                seen.set(d.id, json.int(d.seen_ms))
+            }
+            _ = write_private("{self.dir}/devices-seen.json", seen.to_json())
+            return
+        }
         var list = json.array()
         for d in self.devices {
             list.push(d.to_json())
@@ -250,6 +276,46 @@ pub struct Door {
         var o = json.object()
         o.set("devices", list)
         _ = write_private("{self.dir}/devices.json", o.to_json())
+    }
+
+    /// When a phone last came to the other program, as far as it says.
+    @blocking
+    fn seen_there(self, id: str): i64 {
+        const v = json.parse(fs.read_text("{self.dir}/devices-seen.json").ok() ?? "").ok() ?? json.object()
+        return v.get(id).as_int() ?? 0
+    }
+
+    /// For a guest: reads the list again if it changed. Who is no longer on it is out, in the middle
+    /// of a visit too.
+    @blocking
+    pub fn look(mut self) {
+        if !self.guest {
+            return
+        }
+        const i = file.info("{self.dir}/devices.json").ok()
+        const stamp = if const x = i { "{x.modified_ms} {x.size}" } else { "none".copy() }
+        if stamp == self.stamp {
+            return
+        }
+        self.stamp = stamp
+        const v = json.parse(fs.read_text("{self.dir}/devices.json").ok() ?? "").ok() ?? json.object()
+        var now: List<Device> = []
+        for item in v.items_of("devices") {
+            var one = device_from(item) ?? continue
+            const here = if const k = self.find(one.id) { self.devices[k].seen_ms } else { self.seen_there(one.id) }
+            one.seen_ms = if here > one.seen_ms { here } else { one.seen_ms }
+            now.push(one)
+        }
+        self.devices = now
+        var over: List<String> = []
+        for k, w in self.visits {
+            if self.find(w.device) == None {
+                over.push(k.copy())
+            }
+        }
+        for k in over {
+            _ = self.visits.remove(k)
+        }
     }
 
     fn find(self, id: str): i64? {
@@ -392,15 +458,18 @@ pub struct Door {
     /// Mac could have written.
     @blocking
     pub fn visit(mut self, v: json.Value, now: i64): Result<json.Value, Refused> {
+        self.look()
         const i = self.find(v.get("device").as_text() ?? "") ?? return Err(no("This device was removed. Add it again on your Mac."))
         const mine = bytes_of(v, "key")
         const once = bytes_of(v, "once")
         if !self.devices[i].keys.contains(mine) {
             return Err(no("This device was removed. Add it again on your Mac."))
         }
-        if now - self.devices[i].seen_ms > UNUSED_MS {
-            const id = self.devices[i].id.copy()
-            self.remove(id)
+        if now - self.devices[i].seen_ms > UNUSED_MS && now - self.seen_there(self.devices[i].id) > UNUSED_MS {
+            if !self.guest {
+                const id = self.devices[i].id.copy()
+                self.remove(id)
+            }
             return Err(no("This device wasn't used for three months, so your Mac forgot it. Add it again."))
         }
         const here = seal.pair()
@@ -454,6 +523,7 @@ pub struct Door {
         if body.len < 40 {
             return Err(no("Not a message.", status: 400))
         }
+        self.look()
         const id = body[0..16].copy()
         const k = encoding.hex(id)
         const n = seal.number_at(body, 16)
@@ -572,10 +642,10 @@ pub struct Door {
 // ---- Tests: a phone, made up here, on the other side.
 
 /// What the phone's page does (assets/web/link.js), with the same steps.
-struct TestPhone {
+pub struct TestPhone {
     me: Pair = Pair {}
     mac: List<u8> = []
-    id: String = ""
+    pub id: String = ""
     cookie: String = ""
     visit: List<u8> = []
     up: List<u8> = []
@@ -583,18 +653,31 @@ struct TestPhone {
 
     /// Says something as message `n`, as it goes over the network.
     fn say(self, n: i64, text: str): List<u8> {
-        return joined([self.visit, seal.number(n), seal.seal(self.up, n, self.visit, plain(text))])
+        return self.send(n, plain(text))
+    }
+
+    pub fn send(self, n: i64, own data: List<u8>): List<u8> {
+        return joined([self.visit, seal.number(n), seal.seal(self.up, n, self.visit, data)])
     }
 
     /// Opens the page: the keys for a visit.
     @blocking
     fn come(mut self, mut d: Door, now: i64): bool {
         const once = seal.pair()
+        return self.came(once, d.visit(self.asks(once), now).ok() ?? return false)
+    }
+
+    /// Its half of a visit, with a pair of keys made for it.
+    pub fn asks(self, once: Pair): json.Value {
         var o = json.object()
         o.set("device", json.text(self.id))
         o.set("key", b64(self.me.open))
         o.set("once", b64(once.open))
-        const a = d.visit(o, now).ok() ?? return false
+        return o
+    }
+
+    /// The Mac's half; false when it isn't the Mac's.
+    pub fn came(mut self, once: Pair, a: json.Value): bool {
         const theirs = bytes_of(a, "once")
         self.visit = bytes_of(a, "visit")
         const agreed = joined([seal.agree(once.secret, theirs) ?? [], seal.agree(self.me.secret, theirs) ?? [], seal.agree(once.secret, self.mac) ?? [], seal.agree(self.me.secret, self.mac) ?? []])
@@ -602,6 +685,14 @@ struct TestPhone {
         self.up = up
         self.down = down
         return seal.open(self.down, 0, self.visit, bytes_of(a, "word")) == Some(plain("welcome"))
+    }
+
+    /// The answer to message `n`; None when it isn't the Mac's.
+    pub fn hears(self, n: i64, answer: [u8]): List<u8>? {
+        if answer.len < 8 || seal.number_at(answer, 0) != n {
+            return None
+        }
+        return seal.open(self.down, n, self.visit, answer[8..answer.len].copy())
     }
 }
 
@@ -646,7 +737,7 @@ fn test_passkey(p: TestPhone, secret: List<u8>, first: json.Value, site: Site, f
 
 /// A phone let in.
 @blocking
-fn test_pair(mut d: Door, now: i64): TestPhone? {
+pub fn test_pair(mut d: Door, now: i64): TestPhone? {
     var p = TestPhone { me: seal.pair() }
     const (first, secret) = test_scan(p, d.show_code(now))
     const a = d.pair_start(first, now).ok() ?? return None
@@ -748,4 +839,24 @@ test "the devices are kept in a file only you can read, and a phone's name stays
     assert !text.contains(p.cookie) && !again.lines()[0].contains("key")
     const mode = process.command("/bin/ls", ["-l", "{dir}/devices.json"]).output_blocking().ok()
     assert (mode?.text() ?? "").starts_with("-rw-------")
+}
+
+test "Pilot Code lets in the phones Pilot has, writes none of them, and keeps one in that only it sees" {
+    const dir = file.temp_dir("pilot-guest-") ?? panic("no temporary folder")
+    var d = open_door(dir, keychain: false)
+    d.site = Site { origin: "https://mac.example.ts.net", host: "mac.example.ts.net" }
+    var p = test_pair(mut d, TEST_NOW) ?? panic("not let in")
+    var g = guest_door(dir, keychain: false)
+    assert g.me.open == d.me.open && g.devices.len == 1 && p.come(mut g, TEST_NOW)
+    const list = fs.read_text("{dir}/devices.json").ok() ?? ""
+    const later = TEST_NOW + UNUSED_MS - 1000
+    assert p.come(mut g, later) && g.take(p.say(1, "hi"), later).is_ok()
+    assert (fs.read_text("{dir}/devices.json").ok() ?? "") == list
+    // Pilot wasn't used for three months, and Pilot Code was.
+    assert p.come(mut d, TEST_NOW + UNUSED_MS + 1000) && d.devices.len == 1
+    // One that neither saw is forgotten, by Pilot.
+    const long = later + UNUSED_MS * 2
+    assert !p.come(mut g, long) && g.devices.len == 1 && !p.come(mut d, long) && d.devices.len == 0
+    assert !p.come(mut g, TEST_NOW) && g.devices.len == 0
+    _ = file.remove_all(dir)
 }
