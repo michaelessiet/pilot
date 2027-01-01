@@ -3,9 +3,11 @@
 // the system tells it which program knocks: it answers the one you let in (`code/door.uni`). A question
 // and its answer are a line of JSON each, one pair to a connection. What may be asked is Pilot Code's
 // to say; what Pilot makes of it is `pilot/coders.uni`.
+import crypto
 import file
 import fs
 import json
+import math
 import os
 import pilot.subagents
 @experimental import testing
@@ -15,6 +17,9 @@ extern fn pd_connect(path: *u8): i32
 extern fn pd_listen(path: *u8): i32
 extern fn pd_accept(fd: i32): i32
 extern fn pd_who(fd: i32, out: *u8, size: i32): i32
+extern fn pd_mark(fd: i32, out: *u8, size: i32): i32
+extern fn pd_sign(fd: i32, out: *u8, size: i32): i32
+extern fn pd_fits(fd: i32, sign: *u8): i32
 extern fn pd_read(fd: i32, to: *u8, most: i64): i64
 extern fn pd_write(fd: i32, from: *u8, size: i64): i64
 extern fn pd_close(fd: i32)
@@ -44,17 +49,68 @@ pub struct Caller {
     end: shared End
     /// The program it is, by its path; empty when the system doesn't say, or it is another user's.
     pub program: String = ""
+    /// This run of it, which no other program has, nor the same process once it runs another.
+    mark: String = ""
 
-    /// What it asks.
+    /// What it asks. It is first told a word, which it has to say with what it asks: what was written before
+    /// it was looked at, by a program that then became another, is no question of that other's. Nor is
+    /// anything when it isn't the same program any more.
     @blocking
     pub fn asks(self): json.Value? {
-        return json.parse(line(self.end.fd, SAY_MS)?).ok()
+        const word = crypto.random_bytes(16).iter().map((b) => "{b}").to_list().join(".")
+        var hello = json.object()
+        hello.set("say", json.text(word))
+        if !say(self.end.fd, hello) {
+            return None
+        }
+        const v = json.parse(line(self.end.fd, SAY_MS)?).ok()?
+        const same = self.mark.len > 0 && (about(self.end.fd, Mark) ?? "") == self.mark
+        return if same && v.get("say").as_text() == Some(word) { Some(v) } else { None }
+    }
+
+    /// What its signature says every version of it meets: its name and its signer, or this very build when
+    /// nobody signed it. Empty when it has no signature at all, and None when the system can't vouch for it.
+    pub fn sign(self): String? {
+        return about(self.end.fd, Sign)
+    }
+
+    /// Whether it meets `sign`, unaltered, as it runs.
+    pub fn fits(self, sign: str): bool {
+        const c = sign.to_c()
+        var ok: i32 = 0
+        unsafe {
+            ok = pd_fits(self.end.fd, c.ptr)
+        }
+        return ok == 1
     }
 
     @blocking
     pub fn told(self, v: json.Value): bool {
         return say(self.end.fd, v)
     }
+}
+
+/// What the system says of the program at the other end.
+enum Fact { Path, Mark, Sign }
+
+fn about(fd: i32, what: Fact): String? {
+    var out = List<u8>.filled(0, if what == Sign { 16384 } else { 4096 })
+    var ok: i32 = 0
+    unsafe {
+        ok = match what {
+            Path => pd_who(fd, &out[0], out.len as i32)
+            Mark => pd_mark(fd, &out[0], out.len as i32)
+            Sign => pd_sign(fd, &out[0], out.len as i32)
+        }
+    }
+    if ok < 0 {
+        return None
+    }
+    var n = 0
+    while n < out.len && out[n] != 0 {
+        n += 1
+    }
+    return Some(String.from_utf8_lossy(out[0..n]))
 }
 
 /// The door, held open by Pilot Code.
@@ -81,16 +137,9 @@ pub struct Open {
             waited += each
         }
         const end = shared End { fd: fd }
-        var name = List<u8>.filled(0, 4096)
-        var known = 0
-        unsafe {
-            known = pd_who(fd, &name[0], name.len as i32) as i64
-        }
-        var n = 0
-        while n < name.len && name[n] != 0 {
-            n += 1
-        }
-        return Some(Caller { end: end, program: if known == 1 { String.from_utf8_lossy(name[0..n]) } else { String.new() } })
+        // Which run of it first: what is found out after is then held against that.
+        const mark = about(fd, Mark) ?? ""
+        return Some(Caller { end: end, program: about(fd, Path) ?? "", mark: mark })
     }
 
     /// Takes the door away, when Pilot Code ends.
@@ -126,7 +175,11 @@ pub fn ask(at: str, what: json.Value, ms: i64 = 20000): Result<json.Value> {
         return error(CLOSED.copy())
     }
     const end = shared End { fd: fd }
-    if !say(end.fd, what) {
+    // Its word first, which shows that this was asked by who is asked about.
+    const hello = json.parse(line(end.fd, math.min(ms, SAY_MS)) ?? return error("Pilot Code didn't answer."))?
+    var asked = what.copy()
+    asked.set("say", hello.get("say"))
+    if !say(end.fd, asked) {
         return error(CLOSED.copy())
     }
     const got = line(end.fd, ms) ?? return error("Pilot Code didn't answer.")
@@ -209,6 +262,33 @@ test "what is asked at the door is answered, by the program that holds it, to on
     const got = ask(at, v).ok() ?? panic("no answer")
     assert got.get("said").as_text() == Some("{long}!")
     assert t.wait().starts_with("/")
+    // What was written before the word was heard is nobody's question.
+    const early = o.copy()
+    const none = spawn(() => {
+        const c = early.next(5000) ?? return "nobody".copy()
+        return if c.asks() == None { "no question".copy() } else { "taken".copy() }
+    })
+    const end = at.to_c()
+    var fd: i32 = -1
+    unsafe {
+        fd = pd_connect(end.ptr)
+    }
+    const raw = shared End { fd: fd }
+    assert say(raw.fd, v) && none.wait() == "no question"
+    // On a Mac, this very build: it meets its own signature, and no other.
+    const mine = o.copy()
+    const signs = spawn(() => {
+        const c = mine.next(5000) ?? return "nobody".copy()
+        const s = c.sign() ?? return "not vouched for".copy()
+        _ = c.asks()
+        _ = c.told(json.object())
+        if s.len == 0 {
+            return if c.fits("anchor apple") { "fits without a signature".copy() } else { "".copy() }
+        }
+        return if c.fits(s) && !c.fits("anchor apple") && !c.fits("identifier \"some.other.app\"") && !c.fits("no requirement") { "".copy() } else { s }
+    })
+    _ = ask(at, json.object())
+    assert signs.wait() == ""
     const mode = file.info(at).ok() ?? panic("no socket")
     assert mode.mode % 0o1000 == 0o600
     o.close()

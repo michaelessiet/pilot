@@ -168,8 +168,10 @@ something of yours there while the task runs, the task may delete it with the fo
 
 Pilot reaches Pilot Code through a file on this Mac (`~/.pilot/pilot-code.sock`) that only your user can open. It
 isn't on the network, so no web page can reach it. Pilot Code asks macOS which program is at the other end, and
-answers only the one you allowed in its window, by its path. Others get nothing and are shown to you once (test:
-*a program that knocks waits for your yes, and one you never let in does nothing, whatever it says*).
+answers only the one you allowed in its window, by its path and its signature: a newer Pilot by the same signer comes
+in unasked, and another program put in its place is asked about again (test: *another program in Pilot's place is asked
+about again*). A Pilot built without a certificate has no signer, so each new build is asked about once. Others
+get nothing and are shown to you once (test: *a program that knocks waits for your yes, and one you never let in does nothing, whatever it says*).
 
 - **Off is off.** Turn off in Pilot Code's settings holds from that moment, for what is under way too, and after a
   restart. Only Allow under the question at the top of the window lets Pilot back in (tests: *what you turn off is off
@@ -248,8 +250,9 @@ Checked against `pilot/guard.uni` as it is in this commit:
 - **Buttons with other names.** A Send button drawn as an icon with no name, called "OK", or in a language not
   listed above isn't recognized. Return sends only in the chat apps and chat pages listed in `guard.uni`; a page
   is known by its window's title and its message box, so a chat that names itself differently isn't one.
-- **A program in the allowed one's place.** Pilot Code knows Pilot by its path, not by its signature. A program
-  that can replace the Pilot you allowed comes in as Pilot. It could already do what you can on this Mac.
+- **A program that changes Pilot as it runs.** Pilot Code checks Pilot's signature, not what was done to Pilot after
+  it started. Nor does a signature say much of a Pilot that isn't signed at all, as one built on an Intel Mac may be:
+  that one is known by its path alone.
 - **A connector that lies.** A tool whose server marks it read-only is never asked about.
 
 ## Words that try to steer it
