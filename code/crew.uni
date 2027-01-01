@@ -1,0 +1,699 @@
+// The crew: every project's agents at work, each on a thread of its own while it has something to do.
+// The window gives orders here and hears what happens as news; a lead's orders come here too. What an
+// agent is, and all that was said, is kept as it happens (`code/store.uni`), so that it goes on after a
+// restart.
+import code.choice
+import code.copies
+import code.copies.{Copy, Merged}
+import code.desk
+import code.desk.{Answer, Desk, Engine, From, Letter, News, Seat}
+import code.hub
+import code.plain.{Plain, Script}
+import code.store
+import code.team
+import code.team.{Agent, Changed, Item, Mode, Project, State}
+import code.tools
+import code.tools.{Call}
+import file
+import fs
+import os
+import path
+import pilot.providers
+import pilot.setup.{Settings}
+import pilot.subagents
+import process
+@experimental import testing
+import time
+
+/// The most agents a lead may have at work at once.
+const MOST_LED = 8
+
+/// The colours projects get, one after another.
+const COLORS: [str; 6] = ["#bf5636", "#3b6fd4", "#2e8457", "#8a5bb8", "#b07a1e", "#2f8fa5"]
+
+struct Inside {
+    projects: List<Project> = []
+    seats: Map<i64, Seat> = Map<i64, Seat> {}
+    last: i64 = 0
+    settings: Settings = Settings {}
+    /// What is picked for Pilot Code itself.
+    pick: String = ""
+    programs: String = ""
+}
+
+/// Replies for the lead and for the agents it starts, in the order they are to say them.
+pub struct Trial {
+    pub lead: Channel<String>
+    pub led: Channel<String>
+}
+
+/// Copies are the same crew.
+pub struct Crew {
+    pub at: String = ""
+    pub news: Channel<News> = Channel<News>.new()
+    /// In tests, what its agents are to say, in place of a model.
+    pub trial: Trial? = None
+    inside: Mutex<Inside> = Mutex.new(Inside {})
+
+    /// The crew kept in `at`, with its projects as they were.
+    @blocking
+    pub fn open(at: str, s: Settings): (Crew, List<Project>) {
+        const c = Crew { at: at.copy() }
+        const all = store.load(at)
+        var i = Inside { settings: s.copy(), pick: choice.of_code(choice.file_of(s)) }
+        for p in all {
+            for a in p.agents {
+                i.last = if a.id > i.last { a.id } else { i.last }
+                i.seats[a.id] = Seat.of(a, at, c.news, p.always)
+            }
+            i.projects.push(bare(p))
+        }
+        put(mut c.inside.lock(), i)
+        return (c, all)
+    }
+
+    /// Pilot's settings as they are now, for the agents that start from here on.
+    @blocking
+    pub fn use_settings(self, s: Settings) {
+        const pick = choice.of_code(choice.file_of(s))
+        self.inside.lock().settings = s.copy()
+        self.inside.lock().pick = pick
+    }
+
+    pub fn project(self, id: i64): Project? {
+        for p in all_projects(self.inside.lock()) {
+            if p.id == id {
+                return Some(bare(p))
+            }
+        }
+        return None
+    }
+
+    fn seat(self, id: i64): Seat? {
+        return self.inside.lock().seats.get(id).copy()
+    }
+
+    /// Every seat of a project, the lead's first.
+    fn seats(self, project: i64): List<Seat> {
+        var out: List<Seat> = []
+        for s in listed(self.inside.lock()) {
+            if s.agent().project == project {
+                out.push(s.copy())
+            }
+        }
+        out.sort_by((a, b) => a.id < b.id)
+        return out
+    }
+
+    pub fn agent(self, id: i64): Agent? {
+        const s = self.seat(id) ?? return None
+        return Some(s.agent())
+    }
+
+    /// A project's agents, the first made first.
+    pub fn agents(self, project: i64): List<Agent> {
+        var out: List<Agent> = []
+        for s in self.seats(project) {
+            out.push(s.agent())
+        }
+        return out
+    }
+
+    /// Whether an agent's thread is running.
+    pub fn busy(self, id: i64): bool {
+        const s = self.seat(id) ?? return false
+        return s.at_work()
+    }
+
+    /// The model an agent of `project` runs on: "provider\tmodel".
+    pub fn pick_of(self, a: Agent): String {
+        const project = self.project(a.project) ?? Project {}
+        const s = self.inside.lock().settings.copy()
+        const code = self.inside.lock().pick.copy()
+        return choice.nearest(a.pick, project.pick, code, choice.of_pilot(s))
+    }
+
+    // ---- Projects.
+
+    /// Adds a folder kept in git as a project, with a lead.
+    @blocking
+    pub fn add_project(self, dir: str): Result<Project> {
+        const why = copies.trouble(dir)
+        if why.len > 0 {
+            return error(why)
+        }
+        const root = copies.root(dir)
+        var n = 0
+        for p in all_projects(self.inside.lock()) {
+            if p.dir == root {
+                return error("{p.name} is here already.")
+            }
+            n = if p.id > n { p.id } else { n }
+        }
+        const p = Project { id: n + 1, name: path.base(root).copy(), dir: root.copy(), color: COLORS[n % COLORS.len].copy(), branch: "" }
+        self.inside.lock().projects.push(bare(p))
+        self.keep_projects()?
+        var with = bare(p)
+        with.agents.push(self.make(Agent { name: "Lead", lead: true, project: p.id, dir: root, state: Waiting, doing: "Waiting for you" }))
+        return with
+    }
+
+    @blocking
+    fn keep_projects(self): Result<void> {
+        var list: List<Project> = []
+        for p in all_projects(self.inside.lock()) {
+            list.push(bare(p))
+        }
+        return store.keep_projects(self.at, list)
+    }
+
+    /// Picks a project's model; empty for Pilot Code's.
+    @blocking
+    pub fn pick_project(self, id: i64, pick: str) {
+        picked(mut self.inside.lock(), id, pick)
+        _ = self.keep_projects()
+    }
+
+    /// Takes a project off the list. Its folder stays as it is, and so do the agents' branches.
+    @blocking
+    pub fn forget_project(self, id: i64) {
+        for s in self.seats(id) {
+            s.halt()
+        }
+        self.inside.lock().projects.retain((p) => p.id != id)
+        _ = self.keep_projects()
+    }
+
+    // ---- Agents.
+
+    /// A new agent's seat, kept and told.
+    @blocking
+    fn make(self, own a: Agent): Agent {
+        a.id = next(mut self.inside.lock())
+        a.made_ms = time.now_ms()
+        a.model = self.said(a)
+        a.shared = a.pick.len == 0
+        const always = (self.project(a.project) ?? Project {}).always.copy()
+        const s = Seat.of(a, self.at, self.news, always)
+        self.inside.lock().seats[a.id] = s.copy()
+        _ = store.keep(self.at, a)
+        self.news.send(News.Born(a.face()))
+        return a
+    }
+
+    /// The model's name, as it is said.
+    fn said(self, a: Agent): String {
+        const pick = self.pick_of(a)
+        const at = pick.find("\t") ?? return String.new()
+        const provider = pick[0..at]
+        const id = pick[at + 1..pick.len]
+        if provider == providers.CLAUDE {
+            for m in providers.claude_models() {
+                if m.id == id {
+                    return m.label.copy()
+                }
+            }
+        }
+        if id.len == 0 {
+            return if provider == providers.LOCAL { "The model on this Mac".copy() } else { providers.label(provider).copy() }
+        }
+        return (providers.called(provider, id).split("/").to_list().last() ?? id).copy()
+    }
+
+    /// Starts an agent on a part of the work, in a copy of its own.
+    @blocking
+    pub fn start(self, project: i64, task: str, mode: Mode, name: str = "", pick: str = "", led: bool = false): i64 {
+        const title = if name.trim().len > 0 { name.trim().shorten(40).copy() } else { title_of(task) }
+        const a = self.make(Agent { name: self.free_name(project, title), task: first_line(task), project: project, mode: mode.copy(), pick: pick.copy(), led: led, state: Working, doing: "Making its copy of the project" })
+        self.letter(a.id, Letter { from: if led { From.Chief } else { From.Person }, text: task.trim().copy() })
+        return a.id
+    }
+
+    /// A name no other agent of the project has: orders go by it.
+    fn free_name(self, project: i64, name: str): String {
+        var n = 1
+        while true {
+            const its = if n == 1 { name.copy() } else { "{name} {n}" }
+            if self.named(project, its) == None {
+                return its
+            }
+            n += 1
+        }
+        return name.copy()
+    }
+
+    fn named(self, project: i64, name: str): Seat? {
+        for s in self.seats(project) {
+            if s.agent().name.to_lower() == name.trim().to_lower() {
+                return Some(s.copy())
+            }
+        }
+        return None
+    }
+
+    /// What you write to an agent: it reads it at once, or as soon as it can.
+    @blocking
+    pub fn say(self, id: i64, text: str) {
+        if text.trim().len > 0 {
+            self.letter(id, Letter { text: text.trim().copy() })
+        }
+    }
+
+    @blocking
+    fn letter(self, id: i64, own l: Letter) {
+        const s = self.seat(id) ?? return
+        if s.put(l) {
+            const crew = self.copy()
+            spawn(() => work(crew, s)).detach()
+        }
+    }
+
+    pub fn answer(self, id: i64, a: Answer) {
+        if const s = self.seat(id) {
+            s.answer(a)
+        }
+    }
+
+    pub fn stop(self, id: i64) {
+        if const s = self.seat(id) {
+            s.halt()
+        }
+    }
+
+    @blocking
+    pub fn set_mode(self, id: i64, m: Mode) {
+        if const s = self.seat(id) {
+            s.change((mut a) => a.mode = m.copy())
+        }
+    }
+
+    /// Picks an agent's own model, for its next turn; empty to follow the project.
+    @blocking
+    pub fn set_pick(self, id: i64, pick: str) {
+        if const s = self.seat(id) {
+            const p = pick.copy()
+            s.change((mut a) => a.pick = p.copy())
+            const name = self.said(s.agent())
+            s.change((mut a) => {
+                a.model = name.copy()
+                a.shared = a.pick.len == 0
+            })
+        }
+    }
+
+    /// A command you said may always run in a project.
+    @blocking
+    pub fn always(self, project: i64, key: str) {
+        allowed(mut self.inside.lock(), project, key)
+        for s in self.seats(project) {
+            s.allow(key)
+        }
+        _ = self.keep_projects()
+    }
+
+    /// What an agent changed, with each file's diff.
+    @blocking
+    pub fn changes(self, id: i64): Result<List<Changed>> {
+        const a = (self.seat(id) ?? return error("There is no such agent.")).agent()
+        if a.lead || a.dir.len == 0 {
+            return []
+        }
+        const c = copy_of(a)
+        var all = copies.changes(c)?
+        for i in 0..all.len {
+            if i < 200 {
+                all[i].diff = copies.diff(c, all[i].path)
+            }
+        }
+        return all
+    }
+
+    /// The files that would clash if it were merged now.
+    @blocking
+    pub fn clashes(self, id: i64): Result<List<String>> {
+        const a = (self.seat(id) ?? return error("There is no such agent.")).agent()
+        const p = self.project(a.project) ?? return error("There is no such project.")
+        return copies.clashes(p.dir, copy_of(a))
+    }
+
+    /// Brings an agent's work into your branch, as you said. When it clashes with what came in since,
+    /// nothing is merged, and the agent is asked to settle it.
+    @blocking
+    pub fn merge(self, id: i64): Result<Merged> {
+        const s = self.seat(id) ?? return error("There is no such agent.")
+        if s.at_work() {
+            return error("It is still at work. Stop it first, or wait for it.")
+        }
+        const a = s.agent()
+        const p = self.project(a.project) ?? return error("There is no such project.")
+        const c = copy_of(a)
+        const m = copies.merge(p.dir, c, if a.task.len > 0 { a.task.copy() } else { a.name.copy() })?
+        if m.clashes.len > 0 {
+            const (now, left) = copies.catch_up(p.dir, c)?
+            s.change((mut x) => x.base = now.base.copy())
+            self.letter(id, Letter { from: House, text: if left.len > 0 { "The project has changed since you started. What changed is merged into your copy, and these files hold both sides between conflict marks: {left.join(", ")}. Settle each so that both changes do what they were for, take the marks out, and run the tests." } else { "The project has changed since you started, and that is merged into your copy now. Check that your work still holds, and run the tests." } })
+            return m
+        }
+        _ = copies.remove(p.dir, c)
+        s.change((mut x) => {
+            x.state = Done
+            x.doing = "Merged".copy()
+        })
+        return m
+    }
+
+    /// Ends an agent and takes its copy away. Work that wasn't merged can still be found in git, under
+    /// refs/pilot/gone.
+    @blocking
+    pub fn remove(self, id: i64) {
+        const s = self.seat(id) ?? return
+        const a = s.agent()
+        s.halt()
+        var waited = 0
+        while s.at_work() && waited < 100 {
+            subagents.rest(50)
+            waited += 1
+        }
+        if const p = self.project(a.project) {
+            if !a.lead && a.dir.len > 0 {
+                _ = copies.remove(p.dir, copy_of(a))
+            }
+        }
+        _ = self.inside.lock().seats.remove(id)
+        store.forget(self.at, id)
+    }
+
+    // ---- A lead's orders.
+
+    /// Does one, and gives what went wrong, if anything did.
+    @blocking
+    fn order(self, lead: Agent, c: Call, mut d: Desk): String {
+        match c {
+            Start(name, task) => {
+                if task.trim().len == 0 {
+                    return "{name} wasn't started: it was given nothing to do."
+                }
+                var busy = 0
+                for s in self.seats(lead.project) {
+                    if s.at_work() && !s.agent().lead {
+                        busy += 1
+                    }
+                }
+                if busy >= MOST_LED {
+                    return "{name} wasn't started: {busy} agents are at work already. Wait until one ends."
+                }
+                const id = self.start(lead.project, task, lead.mode, name: name, led: true)
+                const its = (self.seat(id) ?? return "{name} wasn't started.").agent().name
+                d.add(Item { kind: Handed, text: first_line(task), more: its.copy() })
+                return if its != name.trim() { "There was a {name} already, so the new agent's name is {its}." } else { String.new() }
+            }
+            Tell(name, text) => {
+                const s = self.named(lead.project, name) ?? return "There is no agent named {name}."
+                if s.agent().state == Done {
+                    return "{name} is merged and over. Start another."
+                }
+                self.letter(s.id, Letter { from: Chief, text: text.copy() })
+                d.add(Item { kind: Handed, text: first_line(text), more: s.agent().name.copy() })
+                return String.new()
+            }
+            Stop(name) => {
+                (self.named(lead.project, name) ?? return "There is no agent named {name}.").halt()
+                return String.new()
+            }
+            _ => return String.new()
+        }
+    }
+
+    /// How the team stands, for the lead.
+    fn standing(self, project: i64): String {
+        var out: List<String> = []
+        for s in self.seats(project) {
+            const a = s.agent()
+            if !a.lead {
+                out.push("{a.name}: {team.state_word(a.state).to_lower()}")
+            }
+        }
+        return if out.len == 0 { "You have no agents yet.".copy() } else { "Your team now. {out.join("; ")}." }
+    }
+
+    /// Tells the lead that one of its agents is done with what it was given.
+    @blocking
+    fn report(self, a: Agent, last: str) {
+        if !a.led {
+            return
+        }
+        for s in self.seats(a.project) {
+            if s.agent().lead {
+                const how = if a.state == Failed { "couldn't go on" } else if a.state == Stopped { "was stopped" } else if a.files > 0 { "is done, and the person can read its changes: {a.files} files, {a.plus} lines added, {a.minus} taken out" } else { "has answered, and changed nothing" }
+                const l = Letter { from: House, text: "{a.name} {how}. What it said last:\n{last.shorten(3000)}" }
+                // What you stopped doesn't set the lead to work again: it reads of it with your next
+                // words.
+                if a.state == Stopped || s.agent().state == Stopped {
+                    s.hold(l)
+                } else {
+                    self.letter(s.id, l)
+                }
+                return
+            }
+        }
+    }
+
+    fn settings(self): (Settings, String) {
+        const s = self.inside.lock().settings.copy()
+        const at = self.inside.lock().programs.copy()
+        return (s, at)
+    }
+}
+
+fn put(mut i: Inside, own all: Inside) {
+    i = all
+}
+
+fn next(mut i: Inside): i64 {
+    i.last += 1
+    return i.last
+}
+
+fn all_projects(i: Inside): List<Project> {
+    var out: List<Project> = []
+    for p in i.projects {
+        out.push(bare(p))
+    }
+    return out
+}
+
+fn listed(i: Inside): List<Seat> {
+    var out: List<Seat> = []
+    for _, s in i.seats {
+        out.push(s.copy())
+    }
+    return out
+}
+
+fn picked(mut i: Inside, id: i64, pick: str) {
+    for k in 0..i.projects.len {
+        if i.projects[k].id == id {
+            i.projects[k].pick = pick.copy()
+        }
+    }
+}
+
+fn allowed(mut i: Inside, id: i64, key: str) {
+    for k in 0..i.projects.len {
+        if i.projects[k].id == id && !i.projects[k].always.contains(key.copy()) {
+            i.projects[k].always.push(key.copy())
+        }
+    }
+}
+
+/// A project without its agents.
+fn bare(p: Project): Project {
+    return Project { id: p.id, name: p.name.copy(), dir: p.dir.copy(), color: p.color.copy(), branch: p.branch.copy(), pick: p.pick.copy(), always: p.always.copy() }
+}
+
+fn copy_of(a: Agent): Copy {
+    return Copy { dir: a.dir.copy(), branch: a.branch.copy(), base: a.base.copy() }
+}
+
+fn first_line(t: str): String {
+    const s = t.trim()
+    const end = s.find("\n") ?? s.len
+    return s[0..end].trim().shorten(140).copy()
+}
+
+/// A short name out of what an agent was asked: its first words.
+pub fn title_of(task: str): String {
+    var out = String.new()
+    for w in first_line(task).split(" ") {
+        if out.len + w.len > 26 {
+            break
+        }
+        if out.len > 0 {
+            out.push(" ")
+        }
+        out.push(w)
+    }
+    while out.ends_with(",") || out.ends_with(".") || out.ends_with(":") {
+        out = out[0..out.len - 1].copy()
+    }
+    return if out.len == 0 { "Agent".copy() } else { out }
+}
+
+/// An agent's thread: its letters, one turn after another, until there are none.
+@blocking
+fn work(crew: Crew, seat: Seat) {
+    seat.stop.store(false)
+    seat.mail.open()
+    // The one that runs it, once it is known which.
+    var engine: List<Box<any Engine>> = []
+    var d = Desk { seat: seat.copy(), programs: programs(crew) }
+    var runs = String.new()
+    while true {
+        const letters = seat.take() ?? break
+        seat.change((mut a) => {
+            a.state = Working
+            a.since_ms = time.now_ms()
+            a.doing = "Starting".copy()
+        })
+        for l in letters {
+            match l.from {
+                Person => d.add(Item { kind: You, text: l.text.copy() })
+                Chief => d.add(Item { kind: Lead, text: l.text.copy() })
+                House => {}
+            }
+        }
+        d.orders.clear()
+        d.last.clear()
+        const a = seat.agent()
+        var went = ready(crew, seat)
+        if went.is_ok() {
+            // Another model was picked since: what ran the last one is closed.
+            const pick = crew.pick_of(a)
+            if pick != runs {
+                shut(mut engine)
+                engine = [running(crew, a, pick)]
+                runs = pick
+            }
+            var told: List<Letter> = []
+            for l in letters {
+                told.push(Letter { from: l.from.copy(), text: l.text.copy() })
+            }
+            if a.lead {
+                told.push(Letter { from: House, text: crew.standing(a.project) })
+            }
+            went = one_turn(mut engine, told, mut d)
+        }
+        d.done()
+        const stopped = d.stopped()
+        var wrong: List<String> = []
+        if !stopped && went.is_ok() {
+            for c in d.orders.copy() {
+                const w = crew.order(seat.agent(), c.copy(), mut d)
+                if w.len > 0 {
+                    wrong.push(w)
+                }
+            }
+        }
+        if wrong.len > 0 {
+            _ = seat.put(Letter { from: House, text: wrong.join("\n") })
+        }
+        if const e = went.err() {
+            d.add(Item { kind: Note, text: e.message.copy(), ok: false })
+        }
+        settle(seat, stopped, went.is_error())
+        if !seat.waiting() || stopped || went.is_error() {
+            shut(mut engine)
+        }
+        crew.report(seat.agent(), if const e = went.err() { e.message.copy() } else { d.last.copy() })
+        if stopped || went.is_error() {
+            seat.rest()
+            break
+        }
+    }
+    _ = seat.mail.close()
+}
+
+@blocking
+fn running(crew: Crew, a: Agent, pick: str): Box<any Engine> {
+    if const t = crew.trial {
+        return Box.new(Plain { brain: Box.new(Script { more: if a.lead { t.lead } else { t.led } }), at: crew.at.copy() })
+    }
+    return choice.engine(crew.settings().0, pick, crew.at)
+}
+
+@blocking
+fn one_turn(mut e: List<Box<any Engine>>, letters: [Letter], mut d: Desk): Result<void> {
+    if e.len == 0 {
+        return error("There is no model to work with.")
+    }
+    return e[0].turn(letters, mut d)
+}
+
+@blocking
+fn shut(mut e: List<Box<any Engine>>) {
+    if e.len > 0 {
+        e[0].close()
+    }
+}
+
+/// Where your shell finds programs: asked of it once.
+@blocking
+fn programs(crew: Crew): String {
+    const had = crew.settings().1.copy()
+    if had.len > 0 {
+        return had
+    }
+    const got = tools.search_path()
+    crew.inside.lock().programs = got.copy()
+    return got
+}
+
+/// Makes the agent's copy of the project when it has none yet.
+@blocking
+fn ready(crew: Crew, seat: Seat): Result<void> {
+    const a = seat.agent()
+    if a.lead || (a.dir.len > 0 && fs.is_dir(a.dir)) {
+        return
+    }
+    const p = crew.project(a.project) ?? return error("Its project isn't here any more.")
+    seat.change((mut x) => x.doing = "Making its copy of the project".copy())
+    const c = copies.make(p.dir, "{crew.at}/copies/{copies.slug(p.name)}-{p.id}", a.name)?
+    seat.change((mut x) => {
+        x.dir = c.dir.copy()
+        x.branch = c.branch.copy()
+        x.base = c.base.copy()
+    })
+    return
+}
+
+/// How the agent stands after a turn, with what it changed so far.
+@blocking
+fn settle(seat: Seat, stopped: bool, failed: bool) {
+    const a = seat.agent()
+    var plus = 0
+    var minus = 0
+    var files = 0
+    if !a.lead && a.dir.len > 0 {
+        for c in copies.changes(copy_of(a)).ok() ?? [] {
+            plus += c.plus
+            minus += c.minus
+            files += 1
+        }
+    }
+    seat.change((mut x) => {
+        x.plus = plus
+        x.minus = minus
+        x.files = files
+        if x.since_ms > 0 {
+            x.worked_ms += time.now_ms() - x.since_ms
+            x.since_ms = 0
+        }
+        x.time = team.spent(x.worked_ms)
+        x.state = if failed { State.Failed } else if stopped { State.Stopped } else if files > 0 { State.Review } else { State.Waiting }
+        x.doing = (if failed { "It couldn't go on" } else if stopped { "Stopped" } else if files > 0 { "Done, and ready for you to read" } else { "Waiting for you" }).copy()
+    })
+}
+
+test "an agent's name comes from what it was asked" {
+    assert title_of("Add CSV export to the readings table, with a button") == "Add CSV export to the" && title_of("Fix it.\nThen more") == "Fix it" && title_of("") == "Agent"
+}
