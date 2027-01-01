@@ -1,11 +1,15 @@
 // A lead and its agents at work on a small project, with a model that says what it is given to.
 import code.copies
 import code.crew.{Crew, Trial}
+import code.store
 import code.team.{Agent, Item, State}
 import file
 import fs
+import net
 import pilot.setup.{Settings}
 import pilot.subagents
+import process
+import time
 @experimental import testing
 
 /// A crew whose agents say `led`, and whose lead says `lead`, a reply after another each.
@@ -98,6 +102,142 @@ test "an agent you stop stays stopped, and goes on with your next words" {
     assert came(c, id, Waiting)
     c.remove(id)
     assert c.agent(id) == None && c.agents(project.id).len == 1
+    _ = file.remove_all(at)
+    _ = file.remove_all(p)
+}
+
+/// A model's server that is slow, as the far end of a busy service: it answers the first request with
+/// `first` (nothing at all when empty) and then keeps still until the other side hangs up, which it
+/// tells; every one after with "Back at it.", giving what it was sent on `asked`.
+@blocking
+fn slow_server(own l: net.Listener, first: str, arrived: Channel<bool>, hung: Channel<bool>, asked: Channel<String>) {
+    defer l.close()
+    for round in 0..2 {
+        const c = (l.accept_plain_blocking(20000) ?? return).with_timeout(15000)
+        var got = String.new()
+        while !got.contains("\r\n\r\n") || got.len < length_of(got) {
+            const more = c.read_blocking().ok() ?? return
+            if more.len == 0 {
+                return
+            }
+            got.push(String.from_utf8_lossy(more))
+        }
+        const head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        if round == 0 {
+            if first.len > 0 {
+                _ = c.write_blocking("{head}data: \{\"choices\":[\{\"delta\":\{\"content\":\"{first}\"\}\}]\}\n\n")
+            }
+            arrived.send(true)
+            hung.send((c.read_blocking().ok() ?? [1]).len == 0)
+        } else {
+            asked.send(got)
+            _ = c.write_blocking("{head}data: \{\"choices\":[\{\"delta\":\{\"content\":\"Back at it.\"\}\}]\}\n\ndata: [DONE]\n\n")
+            c.close()
+        }
+    }
+}
+
+/// How long a request is, head and body.
+fn length_of(got: str): i64 {
+    const at = got.find("\r\n\r\n") ?? return 1 << 40
+    for line in got[0..at].to_lower().split("\r\n") {
+        if line.starts_with("content-length:") {
+            return at + 4 + (i64.parse(line["content-length:".len..line.len].trim()).ok() ?? 0)
+        }
+    }
+    return 0
+}
+
+test "Stop ends a request to a slow model at once, before its first word and after, and it goes on" {
+    for first in ["", "I will look at the files. "] {
+        const p = copies.trial_project() ?? testing.skip("git isn't installed")
+        const at = "{p}-home"
+        const l = net.listen("127.0.0.1", 0).ok() ?? panic("no port")
+        const url = "http://127.0.0.1:{l.port}/v1"
+        const arrived = Channel<bool>.new()
+        const hung = Channel<bool>.new()
+        const asked = Channel<String>.new()
+        const words = first.copy()
+        const server = spawn(() => slow_server(l.copy(), words, arrived, hung, asked))
+        const (c, _) = Crew.open(at, Settings { file: "{at}/none.toml", provider: "local", server: url, server_kind: "omlx", api_key: "k", model: "m" })
+        const project = c.add_project(p).ok() ?? panic("no project")
+        const id = c.start(project.id, "Look around, please", Edit)
+        assert arrived.receive_timeout_blocking(15000).ok() != None
+        subagents.rest(200)
+        const began = time.now_ms()
+        c.stop(id)
+        assert came(c, id, Stopped)
+        const took = time.now_ms() - began
+        print("stopped in {took < 1000}, hung up {hung.receive_timeout_blocking(5000).ok() != None}")
+        assert took < 1000
+        assert (c.agent(id) ?? Agent {}).doing == "Stopped"
+        c.say(id, "go on")
+        assert came(c, id, Waiting)
+        const sent = (asked.receive_timeout_blocking(5000).ok() ?? None) ?? ""
+        assert sent.contains("go on") && sent.contains("The person stopped you here") && sent.contains("Look around, please")
+        server.wait()
+        _ = file.remove_all(at)
+        _ = file.remove_all(p)
+    }
+}
+
+test "a Stop pressed right after you write isn't lost, and what you write right after it is read" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    const c = opened(at, [], ["(waits)", "(waits)", "(waits)", "(waits)", "(waits)", "(waits)", "(waits)", "(waits)", "(waits)", "(waits)"])
+    const project = c.add_project(p).ok() ?? panic("no project")
+    const id = c.start(project.id, "Look around, please", Edit)
+    c.stop(id)
+    assert came(c, id, Stopped)
+    for n in 0..8 {
+        c.say(id, "go on {n}")
+        c.stop(id)
+        assert came(c, id, Stopped)
+    }
+    c.remove(id)
+    const d = opened(at, [], ["(waits)", "Back at it."])
+    const p2 = d.project(project.id) ?? panic("no project")
+    const other = d.start(p2.id, "Look around, please", Edit)
+    while (d.agent(other) ?? Agent {}).doing != "Thinking" {
+        subagents.rest(2)
+    }
+    subagents.rest(50)
+    d.stop(other)
+    d.say(other, "go on")
+    assert came(d, other, Waiting)
+    _ = file.remove_all(at)
+    _ = file.remove_all(p)
+}
+
+test "the lead hears what you asked its agent yourself, and that its work is merged" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    const c = opened(at, ["@start Digits\nIn a.txt, write the word two as the digit 2. Leave every other line of the file as it is, and don't touch other files\n@end start\n", "Digits is done: read it.", "It also changed one. You may want to reject that.", "All settled."], ["@edit a.txt\n@old\ntwo\n@new\n2\n@end edit\n", "Two is a digit now.", "@edit a.txt\n@old\none\n@new\n1\n@end edit\n", "One as well."])
+    const project = c.add_project(p).ok() ?? panic("no project")
+    const lead = project.agents[0].id
+    c.say(lead, "Make two a digit")
+    const led = lead + 1
+    assert came(c, led, Review) && came(c, lead, Waiting)
+    c.say(led, "Also change one to 1.")
+    assert came(c, led, Review) && came(c, lead, Waiting)
+    const told = store.memory(at, lead).to_json()
+    assert told.contains("The person asked Digits this themselves, so it is part of its work:") && told.contains("- Also change one to 1.")
+    assert (c.agent(led) ?? panic("no agent")).aside.len == 0
+    assert c.merge(led).is_ok()
+    assert (fs.read_text("{p}/a.txt").ok() ?? "") == "1\n2\nthree\n"
+    // The commit says what was asked in a line that fits, whole under it.
+    const o = process.command("git", ["log", "-1", "--format=%s%n--%n%b"]).cwd(p).output_blocking().ok() ?? panic("no git")
+    print(o.text().trim())
+    assert o.text().starts_with("In a.txt, write the word two as the digit 2\n--\nIn a.txt, write")
+    // What the lead warned of is settled, in its conversation and for its next turn.
+    const said = store.talk(at, lead)
+    assert said[said.len - 1].kind == Note && said[said.len - 1].text.starts_with("Digits is merged into ")
+    c.say(lead, "Anything left?")
+    assert came(c, lead, Waiting)
+    assert store.memory(at, lead).to_json().contains("The person read what Digits did and merged it.")
+    // Opened again, the project is on the branch it was on.
+    const (_, kept) = Crew.open(at, Settings { file: "{at}/none.toml" })
+    assert project.branch.len > 0 && kept[0].branch == project.branch
     _ = file.remove_all(at)
     _ = file.remove_all(p)
 }

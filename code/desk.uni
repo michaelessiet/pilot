@@ -32,6 +32,10 @@ pub interface Engine {
     fn close(mut self)
 }
 
+/// How long Claude Code and Codex have to end a turn you stopped, before they are ended themselves
+/// with all they run.
+pub const LET_END_MS = 2500
+
 /// What happens, for the window.
 pub enum News {
     /// An agent that wasn't there before.
@@ -52,6 +56,8 @@ struct Inside {
     agent: Agent
     letters: List<Letter> = []
     at_work: bool = false
+    /// You wrote to it after you stopped it, before it had come to its end: it goes on.
+    again: bool = false
     always: List<String> = []
 }
 
@@ -84,11 +90,17 @@ pub struct Seat {
     }
 
     /// Leaves a letter. True when nobody is at work on them, and the one who left it has to start.
+    /// Here and not as the work begins, a Stop from before is over: one pressed from now on, even
+    /// before the agent's thread runs, stops it.
     @blocking
     pub fn put(self, own l: Letter): bool {
         const mine = l.from == Person
         const text = l.text.copy()
-        const starts = placed(mut self.inside.lock(), l)
+        const starts = placed(mut self.inside.lock(), l, mine && self.stop.load())
+        if starts {
+            self.stop.store(false)
+            self.mail.open()
+        }
         if !starts && mine {
             // It waits for the agent to finish what it does, in sight.
             self.change((mut a) => a.queued.push(text.copy()))
@@ -115,9 +127,15 @@ pub struct Seat {
         return Some(got)
     }
 
-    /// The agent's thread ends with letters perhaps unread: they wait for the next one.
-    pub fn rest(self) {
-        self.inside.lock().at_work = false
+    /// The agent's thread ends with letters perhaps unread: they wait for the next one. True when it
+    /// goes on after all, with what you wrote since you stopped it.
+    pub fn rest(self): bool {
+        const again = rested(mut self.inside.lock())
+        if again {
+            self.stop.store(false)
+            self.mail.open()
+        }
+        return again
     }
 
     pub fn waiting(self): bool {
@@ -128,6 +146,14 @@ pub struct Seat {
         return self.inside.lock().at_work
     }
 
+    /// Something for its conversation that it didn't say or do itself.
+    @blocking
+    pub fn note(self, text: str) {
+        const x = Item { kind: Note, text: text.copy() }
+        _ = store.add(self.at, self.id, x)
+        self.news.send(News.Added(self.id, x))
+    }
+
     /// Your answer to its question.
     pub fn answer(self, a: Answer) {
         self.answers.send(a)
@@ -135,6 +161,7 @@ pub struct Seat {
 
     /// Stops what it does now. What you wrote meanwhile stays, for when it goes on.
     pub fn halt(self) {
+        self.inside.lock().again = false
         self.stop.store(true)
         self.mail.hang_up()
     }
@@ -154,9 +181,17 @@ fn changed(mut a: Agent, own how: fn(mut Agent), mut face: Agent) {
     face.queued = a.queued.copy()
 }
 
-fn placed(mut i: Inside, own l: Letter): bool {
+fn rested(mut i: Inside): bool {
+    const again = i.again
+    i.again = false
+    i.at_work = again
+    return again
+}
+
+fn placed(mut i: Inside, own l: Letter, again: bool): bool {
     i.letters.push(l)
     const starts = !i.at_work
+    i.again = i.again || (again && !starts)
     i.at_work = true
     return starts
 }
@@ -323,6 +358,9 @@ pub struct Desk {
 
     @blocking
     fn settle(mut self, l: Leave, what: str, key: str): Result<void> {
+        if self.stopped() {
+            return error("The person stopped you.")
+        }
         match l {
             Yes => return
             No(why) => return error(why.copy())

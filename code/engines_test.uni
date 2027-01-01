@@ -6,13 +6,18 @@ import code.codex
 import code.codex.{Codex}
 import code.copies
 import code.desk
-import code.desk.{Answer, Desk, Letter, News, Seat}
+import code.desk.{Answer, Desk, Engine, Letter, News, Seat}
+import code.plain.{Plain}
 import code.team.{Agent, Item}
 import file
 import fs
+import net
+import pilot.hosted.{Hosted}
+import pilot.providers
 import pilot.subagents
 import process
 @experimental import testing
+import time
 
 /// A program for the tests, in Python, which reads what it is sent line by line.
 @blocking
@@ -179,5 +184,130 @@ test "a program that ends, or one that isn't there, says so, and Stop ends one t
     })
     assert goes.turn([Letter { text: "x" }], mut d).is_ok() && !goes.wire.is_open()
     t.wait()
+    clean(p)
+}
+
+/// What the two stand-ins for Stop do once they have begun a turn: a command of their own that goes on,
+/// its number in a file, and words that never end, whatever they are told. `polite` ones stop their
+/// turn when they are asked to.
+const GOES_ON = """
+import subprocess, threading, time
+def busy(words):
+    c = subprocess.Popen(['sleep', '60'])
+    open(os.path.dirname(os.path.abspath(__file__)) + '/child', 'w').write(str(c.pid))
+    def on():
+        for i in range(2000):
+            words('w%d ' % i); time.sleep(0.01)
+    threading.Thread(target=on, daemon=True).start()
+"""
+
+const CLAUDE_ON = """
+m = read()
+out(\{'type':'control_response','response':\{'subtype':'success','request_id':m['request_id'],'response':\{\}\}\})
+read()
+busy(lambda t: out(\{'type':'stream_event','event':\{'type':'content_block_delta','delta':\{'type':'text_delta','text':t\}\}\}))
+while True:
+    m = read()
+    if POLITE and m.get('request',\{\}).get('subtype') == 'interrupt':
+        out(\{'type':'assistant','message':\{'content':[\{'type':'text','text':'LATE'\}]\}\})
+        out(\{'type':'result','subtype':'error_during_execution','is_error':True\})
+"""
+
+const CODEX_ON = """
+while True:
+    m = read()
+    k = m.get('method')
+    if k == 'initialize': out(\{'id':m['id'],'result':\{\}\})
+    elif k == 'thread/start': out(\{'id':m['id'],'result':\{'thread':\{'id':'th-1'\}\}\})
+    elif k == 'turn/start':
+        out(\{'id':m['id'],'result':\{'turn':\{'id':'u-1'\}\}\})
+        busy(lambda t: out(\{'method':'item/agentMessage/delta','params':\{'threadId':'th-1','delta':t\}\}))
+    elif k == 'turn/interrupt' and POLITE:
+        out(\{'method':'item/completed','params':\{'threadId':'th-1','item':\{'type':'agentMessage','id':'i','text':'LATE'\}\}\})
+        out(\{'method':'turn/completed','params':\{'threadId':'th-1','turn':\{'id':'u-1','status':'interrupted'\}\}\})
+"""
+
+/// Whether a process is there and not only waiting to be counted.
+@blocking
+fn runs(pid: str): bool {
+    const o = process.command("/bin/ps", ["-o", "stat=", "-p", pid]).output_blocking().ok() ?? return false
+    return o.text().trim().len > 0 && !o.text().trim().starts_with("Z")
+}
+
+test "Stop ends Claude Code and Codex in the middle of a reply, willing or not, with what they run" {
+    for which in ["claude", "codex"] {
+        for polite in [true, false] {
+            const p = copies.trial_project() ?? testing.skip("git isn't installed")
+            const news = Channel<News>.new()
+            const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }, "{p}-store", news, [])
+            var d = Desk { seat: seat.copy() }
+            const body = "POLITE = {if polite { "True" } else { "False" }}\n{GOES_ON}\n{if which == "claude" { CLAUDE_ON } else { CODEX_ON }}"
+            const path = program(p, which, body)
+            var e: Box<any Engine> = if which == "claude" { Box.new(Claude { path: path }) } else { Box.new(Codex { path: path, model: "m" }) }
+            const other = seat.copy()
+            const child = "{p}-bin/child"
+            const from = Atomic<i64>.new(0)
+            const when = from
+            const t = spawn(() => {
+                while !fs.exists(child) {
+                    subagents.rest(5)
+                }
+                subagents.rest(300)
+                when.store(time.now_ms())
+                other.halt()
+            })
+            const went = e.turn([Letter { text: "x" }], mut d)
+            const took = time.now_ms() - from.load()
+            t.wait()
+            d.done()
+            const pid = fs.read_text("{p}-bin/child").ok() ?? ""
+            assert runs(pid) || !polite
+            e.close()
+            subagents.rest(100)
+            const said = lines(news).join("|")
+            print("{which}, willing {polite}: {if polite { took < 1000 } else { took < 6000 }}, its command runs: {runs(pid)}, late words: {said.contains("LATE")}")
+            assert went.is_ok() && said.contains("w3") && !said.contains("LATE") && !runs(pid)
+            assert took < (if polite { 1000 } else { 6000 })
+            clean(p)
+        }
+    }
+}
+
+test "Stop ends a hosted model's request before its first word, and it isn't asked again" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const l = net.listen("127.0.0.1", 0).ok() ?? panic("no port")
+    const url = "http://127.0.0.1:{l.port}/v1"
+    const asked = Atomic<i64>.new(0)
+    const count = asked
+    const server = spawn(() => {
+        while const c = l.accept_plain_blocking(1500).ok() {
+            count.store(count.load() + 1)
+            // Nothing is ever said; over when the other side hangs up.
+            const on = c.with_timeout(8000)
+            while (on.read_blocking().ok() ?? []).len > 0 {}
+        }
+    })
+    const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }, "{p}-store", Channel<News>.new(), [])
+    seat.mail.open()
+    var d = Desk { seat: seat.copy() }
+    var h = Hosted.with(providers.Model { provider: "nexus", id: "auto", label: "Auto" }, url, "made-up", "off")
+    h.for_code(600000)
+    var e = Plain { brain: Box.new(h), at: "{p}-store" }
+    const other = seat.copy()
+    const from = Atomic<i64>.new(0)
+    const when = from
+    const t = spawn(() => {
+        while asked.load() == 0 {
+            subagents.rest(5)
+        }
+        subagents.rest(200)
+        when.store(time.now_ms())
+        other.halt()
+    })
+    assert e.turn([Letter { text: "x" }], mut d).is_ok()
+    const took = time.now_ms() - from.load()
+    t.wait()
+    server.wait()
+    assert took < 500 && asked.load() == 1
     clean(p)
 }
