@@ -93,6 +93,8 @@ import pilot.session
 import pilot.slash
 import pilot.steer
 import pilot.steer.{Update}
+import pilot.thinking
+import pilot.thinking.{Takes}
 import pilot.tunnel
 import pilot.update
 import pilot.watch
@@ -143,6 +145,13 @@ pub const VOICES = [
     ["bm_george", "George (British)"],
     ["bm_lewis", "Lewis (British)"],
 ]
+
+/// What a menu of levels says over them of the model called `name`: its name, and what there is
+/// to know of its thinking.
+fn thinking_words(takes: Takes, name: str): String {
+    const model = if name.len > 0 { name } else { "This model" }
+    return if takes.never() { "{model} answers without thinking" } else if !takes.off { "{model} always thinks" } else if !takes.known { "{model} may not have every level" } else { model.copy() }
+}
 
 /// What Pilot says in a voice just picked.
 const PREVIEW = "Hi, I'm Pilot. This is how I'll sound."
@@ -2216,12 +2225,12 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 }
             }
             "reasoning" => {
-                s.reasoning = llm.reasoning_level(job.value)
+                s.reasoning = thinking.level(job.value)
                 keep(s, "reasoning", setup.quoted(s.reasoning))
                 // The switch that came before it, kept in step for a Pilot that reads only that.
                 keep(s, "thinking", if s.reasoning != "off" { "true" } else { "false" })
                 changed = true
-                said = if s.reasoning == "off" { "Thinking is off: the model answers straight away." } else { "The model thinks first, at {s.reasoning} effort: slower, sometimes better." }
+                said = if s.reasoning == "off" { "Thinking is off: the model answers straight away." } else { "The model thinks first, at {thinking.title(s.reasoning).to_lower()} or the nearest it has: slower, sometimes better." }
             }
             "models" => {
                 events.send(models_note(s))
@@ -2847,7 +2856,8 @@ fn keep_picks(s: setup.Settings, provider: str) {
 /// what models there are, which costs nothing.
 @blocking
 fn tell_providers(common: Mutex<Shared>, events: Channel<Note>, ask: bool) {
-    const setup = common.lock().s.providers_setup()
+    const s = common.lock().s.copy()
+    const setup = s.providers_setup()
     var items: List<String> = []
     var models: List<String> = []
     for st in [providers.claude_status(setup), providers.codex_status(setup)] {
@@ -2855,6 +2865,8 @@ fn tell_providers(common: Mutex<Shared>, events: Channel<Note>, ask: bool) {
         if st.installed && st.signed_in {
             for m in st.models {
                 models.push("m\t{providers.model_line(m)}")
+                // Only Codex's own list says what its models take: the command worker needs it.
+                s.told.lock()["{m.provider}\t{m.id}"] = providers.takes(m).line()
             }
         }
     }
@@ -2897,12 +2909,20 @@ fn tell_models(common: Mutex<Shared>, events: Channel<Note>, quiet: bool, ask: b
     match h.models() {
         Ok(rows) => {
             var items: List<String> = []
+            var named = false
             for r in rows {
                 const mtp = match r.mtp {
                     Some(on) => if on { "on" } else { "off" }
                     None => "-"
                 }
-                items.push("{r.id}\t{if r.loaded { "1" } else { "0" }}\t{mtp}\t{r.mtp_note}\t{r.context}")
+                items.push("{r.id}\t{if r.loaded { "1" } else { "0" }}\t{mtp}\t{r.mtp_note}\t{r.context}\t{r.takes}")
+                // The command worker asks for a level the model has.
+                s.told.lock()["{providers.LOCAL}\t{r.id}"] = r.takes.copy()
+                if r.loaded && !named {
+                    // With no model picked, the server uses this one.
+                    named = true
+                    s.told.lock()["{providers.LOCAL}\t"] = if r.takes.len > 0 { r.takes.copy() } else { thinking.here(h.kind, r.id).line() }
+                }
             }
             events.send(Note { kind: "models", items: items })
         }
@@ -5566,6 +5586,7 @@ pub struct Pilot implements ui.Component {
         if on {
             self.float_raise = false
             self.calm = overlay.reduce_motion()
+            self.look_again()
         } else if self.lending || time.now_ms() < self.lent_until_ms {
             // Pilot clicked in the app: the chat asks for its keys back at once.
             if self.float_hold {
@@ -6295,6 +6316,7 @@ pub struct Pilot implements ui.Component {
             self.calm = overlay.reduce_motion()
             self.chat_raise = false
             self.last_window = "chat".copy()
+            self.look_again()
             // Settings opened from the chat (its gear) came up as the click that opened it
             // ended, which brought the chat back over it: it is raised again.
             // Only just after it opened (a window that opens in front doesn't hear that it is
@@ -7932,123 +7954,198 @@ pub struct Pilot implements ui.Component {
     /// square with the arc of Pilot at work turning round it. What is typed then goes to the
     /// command Pilot is on (`steer_send`): a send button comes beside Stop, which keeps its
     /// place, so that a click meant to stop never sends.
+    ///
+    /// In the chat window all of it is on one line, and what is after the words goes under them
+    /// in a chat too narrow for that. The floating chat always has two, the words over the
+    /// buttons: beside them all, a message had room for three words a line.
     fn composer(self, floating: bool = false): ui.View<Pilot> {
-        const working = self.stoppable() && !self.to_sub
-        const steering = self.steers() && !self.to_sub
-        const ready = self.draft.trim().len > 0 && (!working || steering)
-        const phase = self.phase
-        const beat = self.chat_beat
-        const call = self.in_call
-        const moving = !self.calm && self.chat_active
         // In the floating panel, closer to its edges, and what is sent goes with the app it is
         // over (`float_send`).
-        return Row(justify: Center, padding_x: if floating { 10 } else { 24 }, padding_y: if floating { 10 } else { 12 }, key: 80) {
+        if floating {
+            return Row(justify: Center, padding_x: 10, padding_y: 10, key: 80) {
+                Column(max_width: COLUMN, width: 0, grow: 1, gap: 2, padding_x: 6, padding_y: 6, radius: 22, background: Elevated, border: Border) {
+                    self.box_words(true)
+                    // Send and Stop go under the rest in a panel made too small for them all.
+                    Row(gap: 4, align: End, wrap: true, key: 191) {
+                        Row(gap: 4, align: End, key: 196) {
+                            self.box_adds(true)
+                            self.box_mode()
+                            self.box_thinking(true)
+                        }
+                        Row(width: 68, grow: 1, gap: 4, align: End, justify: End, key: 197) {
+                            self.box_sends(true)
+                        }
+                    }
+                }
+                    .shadow(blur: 20, y: 6, color: Rgb(0.0, 0.0, 0.0, 0.1))
+            }
+        }
+        return Row(justify: Center, padding_x: 24, padding_y: 12, key: 80) {
             // Its buttons keep to its foot as the box grows.
-            Row(max_width: COLUMN, width: 0, grow: 1, gap: 4, padding_x: 6, padding_y: 6, align: End, radius: 22, background: Elevated, border: Border) {
-                // What sits beside the box keeps to its foot as it grows, each centred on a line
-                // of the box's height, so that all of them line up with its first line: at the
-                // foot as they were, Ask and the Subagent chip sat a few points below its words.
-                Row(height: COMPOSER_LINE, align: Center, key: 78) {
-                    if floating {
-                        // In the floating chat a menu, which a window with the system's controls
-                        // shows as the system's.
-                        self.glassed(symbol: "plus", key: 9637) {
-                            MenuButton("", style: Ghost, size: Small, icon: Plus, key: 79, name: "Attach, plan first, or hand to a subagent") {
-                                MenuItem("Attach Files…", on_click: (mut me) => me.plus_do("attach"), shortcut: "cmd-o")
-                                MenuItem("Attach from Clipboard", on_click: (mut me) => me.plus_do("paste"), shortcut: "cmd-shift-v")
-                                Divider()
-                                MenuItem("Plan First", on_click: (mut me) => me.plus_do("plan"), shortcut: "cmd-shift-p", checked: self.plan_next || self.plan_first)
-                                MenuItem("Give This to a Subagent", on_click: (mut me) => me.plus_do("sub"), checked: self.to_sub && !self.to_web)
-                                MenuItem("Research in the Background", on_click: (mut me) => me.plus_do("research"), checked: self.to_sub && self.to_web)
-                            }
-                                .tooltip("Attach, plan first, or hand to a subagent")
-                        }
-                    } else {
-                        self.glassed(symbol: "plus", key: 9630) {
-                            IconButton(Plus, label: "Attach, plan first, or hand to a subagent", on_click: (mut me) => me.plus_open = !me.plus_open, size: 30, key: 79)
-                                .tooltip("Attach, plan first, or hand to a subagent")
-                        }
-                    }
+            Row(max_width: COLUMN, width: 0, grow: 1, gap: 4, padding_x: 6, padding_y: 6, align: End, justify: End, radius: 22, background: Elevated, border: Border, wrap: true) {
+                Row(width: if self.to_sub { 340 } else { 252 }, grow: 1, gap: 4, align: End, key: 192) {
+                    self.box_adds(false)
+                    self.box_mode()
+                    self.box_words(false)
                 }
-                if self.to_sub {
-                    Row(height: COMPOSER_LINE, align: Center, key: 84) {
-                        Row(gap: 5, padding_x: 8, padding_y: 3, radius: 10, background: Subtle, align: Center) {
-                            Icon(if self.to_web { Globe } else { Bot }, label: "", color: Accent, size: 12)
-                            Text(if self.to_web { "Research" } else { "Subagent" }, style: Caption, weight: Medium)
-                        }
-                    }
-                        .transition(Scale)
-                }
-                // Wraps a long message and grows with it, a line to six, then scrolls; Enter sends
-                // it and Shift-Enter starts a new line. (A text field of one line ran a long
-                // message off its left edge.)
-                // The mode, always in sight: Ask, Auto or Plan first.
-                const mode = if self.plan_first { "Plan first" } else if self.auto_on { "Auto" } else { "Ask" }
-                Row(height: COMPOSER_LINE, align: Center, key: 186) {
-                    self.glassed(title: mode, symbol: "chevron.down", round: false, key: 9631) {
-                        MenuButton(mode, style: Ghost, size: Small, key: 87) {
-                            MenuItem("Ask", on_click: (mut me) => me.pick_mode("ask"), checked: self.mode_name() == "ask")
-                            MenuItem("Auto", on_click: (mut me) => me.pick_mode("auto"), checked: self.mode_name() == "auto")
-                            MenuItem("Plan first", on_click: (mut me) => me.pick_mode("plan"), checked: self.mode_name() == "plan")
-                            Divider()
-                            MenuItem("About the Modes…", on_click: (mut me) => me.open_settings("asking"))
-                        }
-                            .tooltip(if self.plan_first { "Plan first: Pilot writes the steps, and one yes runs them all" } else if self.auto_on { "Auto: steps you plainly asked for run; payments, deleting for good, public posts and anything a page asked for still ask" } else { "Ask: Pilot asks before it sends, deletes, posts or pays" })
-                    }
-                }
-                TextArea(self.draft, on_change: (mut me, t) => me.drafting(t), label: "Message Pilot", placeholder: if self.to_sub && self.to_web { "What should Pilot find out?" } else if self.to_sub { "Describe the work for a subagent" } else if working && self.phase == Listening { "Listening…" } else if steering { if floating { "Message Pilot" } else { "Message Pilot while it works" } } else if working { "Pilot is working…" } else if floating { "Message Pilot" } else { "Message Pilot   / for commands   @ for files and channels" }, rows: 6, min_rows: 1, enter_sends: true, bordered: false, on_submit: (mut me) => if floating { me.float_send() } else { me.chat_send() }, autofocus: true, focused: floating && self.box_focus, padding_x: 6, padding_y: 7, grow: 1, key: 81)
-                const mic_on = self.in_call || self.phase == Listening
-                // While Pilot works Send comes in its place, so that nothing else moves; on a call it
-                // stays, being what ends that.
-                if mic_on || !steering || !ready {
-                    Row(height: COMPOSER_LINE, align: Center, key: 187) {
-                        self.glassed(symbol: if mic_on { "mic.fill" } else { "mic" }, tint: if mic_on { Some(ui.Color.Danger) } else { None }, key: 9632) {
-                            Pressable(on_click: (mut me) => me.talk_here(), padding: 6, radius: 15, selected: self.in_call || (self.chat_speak() == "outside_chat" && self.phase == Listening), key: 85) {
-                                Canvas("", paint: (mut p) => glyph(mut p, "mic", if call || self.phase == Listening { ui.Color.Accent } else { ui.Color.Muted }), width: 16, height: 16)
-                            }
-                                .tooltip(if self.in_call { "The microphone is on: click to end the call" } else if self.chat_speak() == "outside_chat" { "Say one command (the mic goes off after it)" } else { "Talk to Pilot" })
-                        }
-                    }
-                }
-                if ready {
-                    Row(height: COMPOSER_LINE, align: Center, key: 189) {
-                        // A button with a symbol alone had no name for a screen reader.
-                        self.glassed(symbol: "arrow.up", tint: Some(ui.Color.Primary), key: 9634) {
-                            Pressable(on_click: (mut me) => if floating { me.float_send() } else { me.chat_send() }, width: 32, height: 32, radius: 16, background: Primary, key: 83) {
-                                Row(grow: 1, justify: Center, align: Center) {
-                                    Icon(ArrowUp, label: "Send", color: Hex(ink_on(self.channel_hex())), size: 16)
-                                }
-                            }
-                                .tooltip(if steering { "Send to Pilot while it works  ↩" } else { "Send  ↩" })
-                                .transition(Scale)
-                        }
-                    }
-                }
-                Row(height: COMPOSER_LINE, align: Center, key: 188) {
-                    if working {
-                        self.glassed(symbol: "stop.fill", key: 9633) {
-                            Pressable(on_click: (mut me) => me.stop(), width: 32, height: 32, radius: 16, background: Subtle, key: 82) {
-                                Row(grow: 1, justify: Center, align: Center) {
-                                    Canvas("Stop Pilot", animated: moving, paint: (mut p) => stop_mark(mut p, phase, p.time as i64, moving), width: 32, height: 32)
-                                }
-                            }
-                                .tooltip("Stop  Esc")
-                                .transition(Scale)
-                        }
-                    } else if !ready {
-                        self.glassed(symbol: "waveform", key: 9635) {
-                            Pressable(on_click: (mut me) => me.talk(), width: 32, height: 32, radius: 16, background: Subtle, key: 86) {
-                                Row(grow: 1, justify: Center, align: Center) {
-                                    Canvas("", paint: (mut p) => glyph(mut p, "wave", ui.Color.Foreground), width: 16, height: 16)
-                                }
-                            }
-                                .tooltip(if self.in_call { "End the call" } else { "Start a call" })
-                                .transition(Scale)
-                        }
-                    }
+                Row(gap: 4, align: End, key: 193) {
+                    self.box_thinking(false)
+                    self.box_sends(false)
                 }
             }
                 .shadow(blur: 20, y: 6, color: Rgb(0.0, 0.0, 0.0, 0.1))
+        }
+    }
+
+    /// Whether the message box is Pilot's own while it works, and whether what is typed then
+    /// joins the work.
+    fn box_busy(self): (bool, bool) {
+        return (self.stoppable() && !self.to_sub, self.steers() && !self.to_sub)
+    }
+
+    /// + at the start of the box, and what the message is handed to when it isn't Pilot.
+    fn box_adds(self, floating: bool): ui.View<Pilot> {
+        return Row(gap: 4, align: End, key: 194) {
+            // What sits beside the box keeps to its foot as it grows, each centred on a line
+            // of the box's height, so that all of them line up with its first line: at the
+            // foot as they were, Ask and the Subagent chip sat a few points below its words.
+            Row(height: COMPOSER_LINE, align: Center, key: 78) {
+                if floating {
+                    // In the floating chat a menu, which a window with the system's controls
+                    // shows as the system's.
+                    self.glassed(symbol: "plus", key: 9637) {
+                        MenuButton("", style: Ghost, size: Small, icon: Plus, key: 79, name: "Attach, plan first, or hand to a subagent") {
+                            MenuItem("Attach Files…", on_click: (mut me) => me.plus_do("attach"), shortcut: "cmd-o")
+                            MenuItem("Attach from Clipboard", on_click: (mut me) => me.plus_do("paste"), shortcut: "cmd-shift-v")
+                            Divider()
+                            MenuItem("Plan First", on_click: (mut me) => me.plus_do("plan"), shortcut: "cmd-shift-p", checked: self.plan_next || self.plan_first)
+                            MenuItem("Give This to a Subagent", on_click: (mut me) => me.plus_do("sub"), checked: self.to_sub && !self.to_web)
+                            MenuItem("Research in the Background", on_click: (mut me) => me.plus_do("research"), checked: self.to_sub && self.to_web)
+                        }
+                            .tooltip("Attach, plan first, or hand to a subagent")
+                    }
+                } else {
+                    self.glassed(symbol: "plus", key: 9630) {
+                        IconButton(Plus, label: "Attach, plan first, or hand to a subagent", on_click: (mut me) => me.plus_open = !me.plus_open, size: 30, key: 79)
+                            .tooltip("Attach, plan first, or hand to a subagent")
+                    }
+                }
+            }
+            if self.to_sub {
+                Row(height: COMPOSER_LINE, align: Center, key: 84) {
+                    Row(gap: 5, padding_x: 8, padding_y: 3, radius: 10, background: Subtle, align: Center) {
+                        Icon(if self.to_web { Globe } else { Bot }, label: "", color: Accent, size: 12)
+                        Text(if self.to_web { "Research" } else { "Subagent" }, style: Caption, weight: Medium)
+                    }
+                }
+                    .transition(Scale)
+            }
+        }
+    }
+
+    /// The mode, always in sight: Ask, Auto or Plan first.
+    fn box_mode(self): ui.View<Pilot> {
+        const mode = if self.plan_first { "Plan first" } else if self.auto_on { "Auto" } else { "Ask" }
+        return Row(height: COMPOSER_LINE, align: Center, key: 186) {
+            self.glassed(title: mode, symbol: "chevron.down", round: false, key: 9631) {
+                MenuButton(mode, style: Ghost, size: Small, key: 87) {
+                    MenuItem("Ask", on_click: (mut me) => me.pick_mode("ask"), checked: self.mode_name() == "ask")
+                    MenuItem("Auto", on_click: (mut me) => me.pick_mode("auto"), checked: self.mode_name() == "auto")
+                    MenuItem("Plan first", on_click: (mut me) => me.pick_mode("plan"), checked: self.mode_name() == "plan")
+                    Divider()
+                    MenuItem("About the Modes…", on_click: (mut me) => me.open_settings("asking"))
+                }
+                    .tooltip(if self.plan_first { "Plan first: Pilot writes the steps, and one yes runs them all" } else if self.auto_on { "Auto: steps you plainly asked for run; payments, deleting for good, public posts and anything a page asked for still ask" } else { "Ask: Pilot asks before it sends, deletes, posts or pays" })
+            }
+        }
+    }
+
+    /// How much the model of this channel thinks, by what it can be asked for: its levels, a
+    /// switch, or a word that there is nothing to pick. In the floating chat the level alone.
+    fn box_thinking(self, floating: bool): ui.View<Pilot> {
+        const takes = self.takes_here()
+        const at = takes.at(self.reasoning)
+        const words = if takes.never() { "No thinking".copy() } else if !takes.picks() { "Always thinks".copy() } else if !floating { "Thinking: {thinking.title(at).to_lower()}" } else if at == "off" { "No thinking".copy() } else if at == "on" { "Thinking".copy() } else { thinking.title(at) }
+        return Row(height: COMPOSER_LINE, align: Center, key: 190) {
+            self.glassed(title: words, symbol: "chevron.down", round: false, key: 9638) {
+                MenuButton(words, style: Ghost, size: Small, name: "How much the model thinks, {words}", key: 88) {
+                    MenuItem(self.thinking_head(), disabled: true)
+                    for level in takes.offered() {
+                        const l = level.copy()
+                        MenuItem("Thinking: {thinking.title(level).to_lower()}", on_click: (mut me) => me.pick_thinking(l), checked: at == level)
+                    }
+                }
+                    .tooltip(if !takes.picks() { self.thinking_head() } else if at == "off" { "The model answers straight away: pick a level to have it think first" } else { "The model thinks before it answers: slower, sometimes better" })
+            }
+        }
+    }
+
+    /// The words. They wrap and the box grows with them, a line to six, then scrolls; Enter
+    /// sends them and Shift-Enter starts a new line. (A text field of one line ran a long
+    /// message off its left edge.)
+    fn box_words(self, floating: bool): ui.View<Pilot> {
+        const (working, steering) = self.box_busy()
+        return TextArea(self.draft, on_change: (mut me, t) => me.drafting(t), label: "Message Pilot", placeholder: if self.to_sub && self.to_web { "What should Pilot find out?" } else if self.to_sub { "Describe the work for a subagent" } else if working && self.phase == Listening { "Listening…" } else if steering { if floating { "Message Pilot" } else { "Message Pilot while it works" } } else if working { "Pilot is working…" } else if floating { "Message Pilot" } else { "Message Pilot   / for commands   @ for files and channels" }, rows: 6, min_rows: 1, enter_sends: true, bordered: false, on_submit: (mut me) => if floating { me.float_send() } else { me.chat_send() }, autofocus: true, focused: self.box_focus, on_blur: (mut me) => me.box_focus = false, padding_x: 6, padding_y: 7, grow: 1, key: 81)
+    }
+
+    /// The microphone, send, and Stop or the call.
+    fn box_sends(self, floating: bool): ui.View<Pilot> {
+        const (working, steering) = self.box_busy()
+        const ready = self.draft.trim().len > 0 && (!working || steering)
+        const phase = self.phase
+        const call = self.in_call
+        const moving = !self.calm && self.chat_active
+        return Row(gap: 4, align: End, key: 195) {
+            const mic_on = self.in_call || self.phase == Listening
+            // While Pilot works Send comes in its place, so that nothing else moves; on a call it
+            // stays, being what ends that.
+            if mic_on || !steering || !ready {
+                Row(height: COMPOSER_LINE, align: Center, key: 187) {
+                    self.glassed(symbol: if mic_on { "mic.fill" } else { "mic" }, tint: if mic_on { Some(ui.Color.Danger) } else { None }, key: 9632) {
+                        Pressable(on_click: (mut me) => me.talk_here(), padding: 6, radius: 15, selected: self.in_call || (self.chat_speak() == "outside_chat" && self.phase == Listening), key: 85) {
+                            Canvas("", paint: (mut p) => glyph(mut p, "mic", if call || self.phase == Listening { ui.Color.Accent } else { ui.Color.Muted }), width: 16, height: 16)
+                        }
+                            .tooltip(if self.in_call { "The microphone is on: click to end the call" } else if self.chat_speak() == "outside_chat" { "Say one command (the mic goes off after it)" } else { "Talk to Pilot" })
+                    }
+                }
+            }
+            if ready {
+                Row(height: COMPOSER_LINE, align: Center, key: 189) {
+                    // A button with a symbol alone had no name for a screen reader.
+                    self.glassed(symbol: "arrow.up", tint: Some(ui.Color.Primary), key: 9634) {
+                        Pressable(on_click: (mut me) => if floating { me.float_send() } else { me.chat_send() }, width: 32, height: 32, radius: 16, background: Primary, key: 83) {
+                            Row(grow: 1, justify: Center, align: Center) {
+                                Icon(ArrowUp, label: "Send", color: Hex(ink_on(self.channel_hex())), size: 16)
+                            }
+                        }
+                            .tooltip(if steering { "Send to Pilot while it works  ↩" } else { "Send  ↩" })
+                            .transition(Scale)
+                    }
+                }
+            }
+            Row(height: COMPOSER_LINE, align: Center, key: 188) {
+                if working {
+                    self.glassed(symbol: "stop.fill", key: 9633) {
+                        Pressable(on_click: (mut me) => me.stop(), width: 32, height: 32, radius: 16, background: Subtle, key: 82) {
+                            Row(grow: 1, justify: Center, align: Center) {
+                                Canvas("Stop Pilot", animated: moving, paint: (mut p) => stop_mark(mut p, phase, p.time as i64, moving), width: 32, height: 32)
+                            }
+                        }
+                            .tooltip("Stop  Esc")
+                            .transition(Scale)
+                    }
+                } else if !ready {
+                    self.glassed(symbol: "waveform", key: 9635) {
+                        Pressable(on_click: (mut me) => me.talk(), width: 32, height: 32, radius: 16, background: Subtle, key: 86) {
+                            Row(grow: 1, justify: Center, align: Center) {
+                                Canvas("", paint: (mut p) => glyph(mut p, "wave", ui.Color.Foreground), width: 16, height: 16)
+                            }
+                        }
+                            .tooltip(if self.in_call { "End the call" } else { "Start a call" })
+                            .transition(Scale)
+                    }
+                }
+            }
         }
     }
 
@@ -8844,8 +8941,15 @@ pub struct Pilot implements ui.Component {
                     self.switch(self.mtp_on(), "Predict several words at once (MTP)", "mtp", note.len > 0 || self.model_busy, 8221)
                 }
                 Divider()
-                setting_stack("Reasoning", "How much the model thinks before it plans. Each level is slower by seconds; sometimes better on hard commands.") {
-                    self.segmented(llm.reasoning_levels(), ["Off", "Low", "Medium", "High"], self.reasoning, 8222, "reasoning")
+                const takes = self.takes_of(self.app_model())
+                const name = self.app_model_label()
+                setting_stack("Reasoning", if takes.never() { "{name} answers without thinking first." } else if !takes.picks() { "{name} always thinks first, as much as it likes." } else { "How much the model thinks before it plans. Each level is slower by seconds; sometimes better on hard commands." }) {
+                    if takes.choices().len > 4 {
+                        // More than fit beside each other in a narrow window.
+                        Select(takes.choices().index_of(takes.at(self.reasoning)) ?? 0, options: takes.titles(), label: "Reasoning", on_change: (mut me, i) => me.choose("reasoning", takes.choices()[i]), width: 180, key: 8223)
+                    } else if takes.picks() {
+                        self.segmented(takes.choices(), takes.titles(), takes.at(self.reasoning), 8222, "reasoning")
+                    }
                 }
             }
             settings_section_label("How it writes")
@@ -11093,6 +11197,15 @@ pub struct Pilot implements ui.Component {
         }
     }
 
+    /// Has the server on this Mac asked again where it had no models to tell, as when it was
+    /// started after Pilot: with none known, the chat had no model's name and only guessed at
+    /// its levels of thinking, until Pilot was started again.
+    fn look_again(mut self) {
+        if self.provider == "local" && self.models.len == 0 && self.told_of("models") && !self.model_busy {
+            self.ask_model("list", "", false)
+        }
+    }
+
     fn unload(mut self) {
         const id = self.current_model()
         if id.len > 0 {
@@ -11106,13 +11219,65 @@ pub struct Pilot implements ui.Component {
         }
     }
 
-    /// Sets how much the model thinks before it plans, and keeps it.
+    /// Sets how much the model thinks before it plans, and keeps it: one level for all models,
+    /// each asked for the nearest it has. "On", for a model that is only switched, is the level
+    /// there was, or medium. It needs no server, so it is picked while one starts or loads a
+    /// model too; it is kept once that is done.
     fn set_reasoning(mut self, level: str) {
-        if level != self.reasoning && !self.model_busy {
-            const l = llm.reasoning_level(level)
+        const l = if level != "on" { thinking.level(level) } else if self.reasoning == "off" { "medium".copy() } else { self.reasoning.copy() }
+        if l != self.reasoning {
             self.reasoning = l.copy()
             self.ask_model("reasoning", l, false)
         }
+    }
+
+    /// A level picked in the chat. What Pilot is on goes on as it started, which is said.
+    fn pick_thinking(mut self, level: str) {
+        self.set_reasoning(level)
+        if self.busy() {
+            self.say_toast(self.thinking_said(level))
+        }
+        self.refocus_box()
+    }
+
+    /// What is said of a level just picked: the one the model is asked for, and from when.
+    fn thinking_said(self, wanted: str): String {
+        const at = self.takes_here().at(self.reasoning)
+        const why = if at == wanted { "" } else { ", the nearest {self.planner_label()} has" }
+        return "Thinking: {thinking.title(at).to_lower()}{why}{if self.busy() { ", from your next message" } else { "" }}"
+    }
+
+    /// What `model` ("provider\tmodel") can be asked to think: as its row says, else by its name.
+    fn takes_of(self, model: str): Takes {
+        const f = tab_fields(model)
+        const id = if f.len > 1 { f[1].copy() } else { String.new() }
+        if f[0] == "local" {
+            for row in self.models {
+                const r = fields(row)
+                if r[0] == id && r.len > 5 && r[5].len > 0 {
+                    return thinking.from_line(r[5])
+                }
+            }
+            return thinking.here(self.server_kind, id)
+        }
+        for row in self.frontier_models {
+            const m = tab_fields(row)
+            if m.len > 4 && m[0] == f[0] && m[1] == id {
+                return thinking.from_line(m[4])
+            }
+        }
+        return providers.takes(providers.Model { provider: f[0].copy(), id: id, thinks: true })
+    }
+
+    /// The model Pilot uses where a channel has none of its own, as `takes_of` names it.
+    fn app_model(self): String {
+        return if self.provider == "local" { "local\t{self.current_model()}" } else { "{self.provider}\t{self.provider_model}" }
+    }
+
+    /// What the model of the channel in use can be asked to think.
+    fn takes_here(self): Takes {
+        const own_model = self.channel_here().model
+        return self.takes_of(if own_model.len > 0 { own_model } else { self.app_model() })
     }
 
     /// Switches between the overlay and the window, and keeps the choice.
@@ -11565,13 +11730,16 @@ pub struct Pilot implements ui.Component {
                 if n.ok && self.reply.len == 0 {
                     self.reply = self.result.copy()
                 }
+                if n.ok {
+                    self.look_again()
+                }
             }
             "timing" => self.timing = n.text
             "server" => {
                 self.server_kind = n.text
                 self.server_name = if n.items.len > 0 { n.items[0].copy() } else { String.new() }
                 self.model = if n.items.len > 1 { n.items[1].copy() } else { String.new() }
-                self.reasoning = llm.reasoning_level(if n.items.len > 2 { n.items[2] } else { "" })
+                self.reasoning = thinking.level(if n.items.len > 2 { n.items[2] } else { "" })
             }
             "models" => self.models = n.items
             "providers" => {
@@ -12184,11 +12352,14 @@ pub struct Pilot implements ui.Component {
             }
             "model" => self.use_model_named(rest)
             "think" => {
-                if ["off", "low", "medium", "high"].contains(rest) {
-                    self.set_reasoning(rest)
-                    self.say_toast("Thinking: {rest}")
+                const takes = self.takes_here()
+                if !takes.picks() {
+                    self.say_trouble(self.thinking_head())
+                } else if const l = thinking.typed(rest) {
+                    self.set_reasoning(l)
+                    self.say_toast(self.thinking_said(l))
                 } else {
-                    self.say_trouble("Thinking is off, low, medium or high")
+                    self.say_trouble("Thinking is one of: {takes.choices().join(", ")}")
                 }
             }
             "copy" => {
@@ -12722,8 +12893,20 @@ pub struct Pilot implements ui.Component {
         o.set("mode", json.text(self.mode_name()))
         o.set("auto_away", json.boolean(self.auto_unattended))
         o.set("models", phone.words_json(self.model_choices()))
-        o.set("model", json.text(if self.provider == "local" { "local\t{self.current_model()}" } else { "{self.provider}\t{self.provider_model}" }))
+        o.set("model", json.text(self.app_model()))
+        // The level, and by model what each does at it and what there is to pick.
         o.set("thinking", json.text(self.reasoning))
+        var levels = json.object()
+        for row in self.model_choices() {
+            const f = tab_fields(row)
+            const takes = self.takes_of("{f[0]}\t{f[1]}")
+            var one = json.object()
+            one.set("at", json.text(takes.at(self.reasoning)))
+            one.set("levels", phone.words_json(takes.offered()))
+            one.set("note", json.text(if takes.picks() { "" } else { thinking_words(takes, if f.len > 2 { f[2] } else { f[1] }) }))
+            levels.set("{f[0]}\t{f[1]}", one)
+        }
+        o.set("levels", levels)
         var skills: List<json.Value> = []
         for c in self.commands() {
             if c.skill {
@@ -12973,10 +13156,8 @@ pub struct Pilot implements ui.Component {
                 self.set_mode(text)
             }
             "think" => {
-                if !["off", "low", "medium", "high"].contains(text) {
-                    return error("Thinking is off, low, medium or high.")
-                }
-                self.set_reasoning(text)
+                const level = thinking.typed(text) ?? return error("Pilot has no such level of thinking.")
+                self.set_reasoning(level)
             }
             "model" => {
                 const to = v.get("to").as_text() ?? ""
@@ -13692,8 +13873,10 @@ pub struct Pilot implements ui.Component {
         self.refocus_box()
     }
 
-    /// Asks for the caret in the floating chat's box: `box_focus` turning true gives it, and
-    /// typing there sets it back (`drafting`), ready for the next time.
+    /// Asks for the caret in the message box: `box_focus` turning true gives it. Typing there sets
+    /// it back (`drafting`), and so does the caret going elsewhere, ready for the next time: it
+    /// stayed true when nothing was typed between two picks from the box's menus, and the second
+    /// left the keys with the button.
     fn refocus_box(mut self) {
         self.box_focus = true
     }
@@ -13840,6 +14023,9 @@ pub struct Pilot implements ui.Component {
         const current = self.current_model()
         const label = self.planner_label()
         const local = self.provider == "local"
+        // The levels are those of the model of this channel.
+        const takes = self.takes_here()
+        const at = takes.at(self.reasoning)
         return MenuButton(if label.len > 0 { label } else { "Model".copy() }, style: Ghost, size: Small, key: 7300) {
             MenuItem("On this Mac", disabled: true)
             for i, row in self.models {
@@ -13867,14 +14053,20 @@ pub struct Pilot implements ui.Component {
                 }
             }
             Divider()
-            for level in ["off", "low", "medium", "high"] {
+            MenuItem(self.thinking_head(), disabled: true)
+            for level in takes.offered() {
                 const l = level.copy()
-                MenuItem("Thinking: {level}", on_click: (mut me) => me.set_reasoning(l), checked: self.reasoning == level)
+                MenuItem("Thinking: {thinking.title(level).to_lower()}", on_click: (mut me) => me.pick_thinking(l), checked: at == level)
             }
             Divider()
             MenuItem("Model Settings…", on_click: (mut me) => me.open_settings("model"))
             MenuItem("Providers…", on_click: (mut me) => me.open_settings("providers"))
         }
+    }
+
+    /// What the menu of the levels says of the model.
+    fn thinking_head(self): String {
+        return thinking_words(self.takes_here(), self.planner_label())
     }
 
     /// Whether a frontier provider has models to plan with (installed and signed in).
@@ -17967,6 +18159,283 @@ test "the mode is picked by the message box, Always Allow is offered and listed,
     assert t.root.allowed_rules.len == 0 && side_job(mut t, "allow_remove").value == "command\ttrash\tdelete"
 }
 
+/// A Pilot that uses DeepSeek V4.1 Flash at Together AI, at `level`, beside two more models: one
+/// that never thinks and one on this Mac.
+fn uses_deepseek(mut t: ui.Tester<Pilot>, level: str) {
+    t.root.provider = "together".copy()
+    t.root.provider_model = "deepseek-ai/DeepSeek-V4.1-Flash".copy()
+    t.root.server_kind = "omlx".copy()
+    t.root.models = ["Qwen4-35B-A3B\t0\t-\t\t32768\t".copy()]
+    t.root.frontier_models = []
+    for m in [providers.Model { provider: "together", id: "deepseek-ai/DeepSeek-V4.1-Flash", label: "DeepSeek V4.1 Flash", thinks: true }, providers.Model { provider: "openrouter", id: "acorn/oak-2", label: "Oak 2" }] {
+        t.root.frontier_models.push(providers.model_line(m))
+    }
+    t.root.reasoning = level.copy()
+}
+
+/// Gives the channel in use a model of its own ("provider\tmodel").
+fn own_model(mut t: ui.Tester<Pilot>, m: str) {
+    for i in 0..t.root.chats.len {
+        if t.root.chats[i].name == t.root.conversation {
+            t.root.chats[i].model = m.copy()
+        }
+    }
+}
+
+/// That the message box's buttons and words are between `left` and `right`, none over another.
+fn box_holds(mut t: ui.Tester<Pilot>, left: f64, right: f64) {
+    var spans: List<(f64, f64, f64)> = []
+    for k in [78, 87, 88, 85, 83, 82] {
+        if t.count(key: k) > 0 {
+            const f = t.frame_of(key: k)
+            assert f.x >= left && f.x + f.width <= right
+            spans.push((f.x, f.x + f.width, f.y + f.height / 2))
+        }
+    }
+    // None over another on its line.
+    for i, a in spans {
+        for b in spans[i + 1..spans.len] {
+            assert math.abs(a.2 - b.2) > 20 || a.1 <= b.0 + 0.5 || b.1 <= a.0 + 0.5
+        }
+    }
+    const words = t.frame_of(label: "Message Pilot")
+    assert words.x >= left && words.x + words.width <= right && words.width >= 150
+}
+
+test "how much the model thinks is picked in the message box, from the levels it has" {
+    var t = chat_tester()
+    uses_deepseek(mut t, "low")
+    t.refresh()
+    while t.root.model_jobs.try_receive() != None {}
+    t.click(text: "Thinking: low")
+    // The model's own levels: it has no medium.
+    for l in ["off", "high", "max"] {
+        assert t.count(text: "Thinking: {l}") == 1
+    }
+    assert t.count(text: "Thinking: medium") == 0
+    t.click(text: "Thinking: max")
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "reasoning", value: "max" }
+    t.refresh()
+    t.expect_text("Thinking: max")
+    assert t.root.box_focus && t.root.toast.len == 0
+    // The model's own menu is in step, and so is /think, which says so of a level it hasn't.
+    t.click(key: 7300)
+    t.click(text: "Thinking: off")
+    assert t.root.reasoning == "off"
+    assert t.root.run_slash("think", "medium") && t.root.reasoning == "medium"
+    assert t.root.toast == "Thinking: high, the nearest DeepSeek V4.1 Flash has" && !t.root.toast_trouble
+    t.refresh()
+    t.expect_text("Thinking: high")
+    _ = t.root.run_slash("think", "lots")
+    assert t.root.toast_trouble && t.root.toast == "Thinking is one of: off, low, high, max"
+    // And Settings, which offers the same.
+    t.root.open_settings("model")
+    t.refresh()
+    t.use_window("settings")
+    assert t.count(text: "Max") == 1 && t.count(text: "Medium") == 0
+    t.click(text: "Max")
+    assert t.root.reasoning == "max"
+    // Of a model with many levels, from a list.
+    t.root.frontier_models[0] = "together\tdeepseek-ai/DeepSeek-V4.1-Flash\tDeepSeek V4.1 Flash\t1\toff,minimal,low,medium,high,xhigh,max".copy()
+    t.refresh()
+    t.click(text: "Max")
+    t.click(text: "Extra high")
+    assert t.root.reasoning == "xhigh"
+}
+
+test "the box shows the level of the channel's own model, and says when there is none to pick" {
+    var t = chat_tester()
+    uses_deepseek(mut t, "medium")
+    assert t.root.takes_here().at("medium") == "high"
+    own_model(mut t, "local\tQwen4-35B-A3B")
+    t.root.set_reasoning("max")
+    t.refresh()
+    t.expect_text("Thinking: extra high")
+    // The app's model, which Settings is about, still has its own.
+    assert t.root.takes_of(t.root.app_model()).at(t.root.reasoning) == "max"
+    own_model(mut t, "openrouter\tacorn/oak-2")
+    t.refresh()
+    t.click(text: "No thinking")
+    t.expect_text("OpenRouter: Oak 2 answers without thinking")
+    t.press("escape")
+    _ = t.root.run_slash("think", "low")
+    assert t.root.toast_trouble && t.root.toast == "OpenRouter: Oak 2 answers without thinking" && t.root.reasoning == "max"
+    // One that is only switched: on is the level there was, or medium.
+    t.root.frontier_models.push("together\tm/x\tX\t1\toff,on")
+    own_model(mut t, "together\tm/x")
+    t.refresh()
+    t.click(text: "Thinking: on")
+    t.click(text: "Thinking: off")
+    assert t.root.reasoning == "off"
+    t.refresh()
+    t.click(text: "Thinking: off")
+    t.click(text: "Thinking: on")
+    assert t.root.reasoning == "medium"
+    // One that nothing is known of has the levels every model is tried with, and that is said.
+    t.root.frontier_models.push("together\tm/y\tY\t1\toff,low,medium,high?")
+    own_model(mut t, "together\tm/y")
+    t.refresh()
+    t.click(text: "Thinking: medium")
+    t.expect_text("Together AI: Y may not have every level")
+}
+
+test "a level picked while Pilot works is for the next message, and one is picked while its model loads" {
+    var t = float_tester()
+    uses_deepseek(mut t, "off")
+    t.root.start(Job { text: "open mail" })
+    t.root.got(Note { kind: "heard", text: "open mail" })
+    t.refresh()
+    t.click(text: "No thinking")
+    t.click(text: "Thinking: high")
+    assert t.root.reasoning == "high" && t.root.toast == "Thinking: high, from your next message" && t.root.busy()
+    // A server that starts, or a model that loads, takes a minute: the level waits for neither.
+    t.root.model_busy = true
+    t.refresh()
+    t.click(text: "High")
+    t.click(text: "Thinking: low")
+    assert t.root.reasoning == "low"
+    _ = t.root.run_slash("think", "max")
+    assert t.root.reasoning == "max" && !t.root.toast_trouble
+}
+
+test "after each pick from the message box's menus, what is typed goes in the box, in both chats" {
+    for floating in [true, false] {
+        var t = if floating { float_tester() } else { chat_tester() }
+        uses_deepseek(mut t, "low")
+        t.refresh()
+        const open = if floating { ["Low", "Max", "High"] } else { ["Thinking: low", "Thinking: max", "Thinking: high"] }
+        // Twice with nothing typed between, then once more: the second left the keys with the button.
+        for i, level in ["max", "high", "off"] {
+            t.click(text: open[i])
+            t.click(text: "Thinking: {level}")
+            t.refresh()
+            assert t.root.reasoning == level && t.focused_label() == "Message Pilot"
+        }
+        t.click(key: 87)
+        t.click(text: "Auto")
+        t.refresh()
+        assert t.root.mode_name() == "auto" && t.focused_label() == "Message Pilot"
+        t.type_text(label: "Message Pilot", text: "hello")
+        assert t.root.draft == "hello"
+    }
+}
+
+test "the floating chat closed and opened again asks for the keys, and what is typed goes in its box" {
+    var t = float_tester()
+    uses_deepseek(mut t, "low")
+    t.refresh()
+    for round in 0..5 {
+        // It asks for the keys until it has them (`float_on`), and its box has the caret.
+        assert t.root.float_raise && t.focused_label() == "Message Pilot"
+        t.root.float_on(true)
+        t.refresh()
+        assert !t.root.float_raise
+        if round % 2 == 1 {
+            const level = thinking.title(t.root.reasoning)
+            t.click(text: level)
+            t.press("escape")
+            t.click(text: level)
+            t.click(text: "Thinking: {if t.root.reasoning == "low" { "high" } else { "low" }}")
+            t.refresh()
+        }
+        t.enter_text("x")
+        assert t.root.draft == "x" && t.focused_label() == "Message Pilot"
+        t.root.draft = ""
+        t.root.toggle_float()
+        t.refresh()
+        assert !t.windows().contains("float")
+        t.root.toggle_float()
+        t.refresh()
+        t.use_window("float")
+    }
+}
+
+test "a model's server that was down when Pilot started is asked again for its models" {
+    var t = float_tester()
+    while t.root.model_jobs.try_receive() != None {}
+    t.root.provider = "local".copy()
+    t.root.models = []
+    t.root.got(Note { kind: "models", ok: false })
+    t.root.float_on(true)
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "list" }
+    t.root.chat_active(true)
+    assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "list" }
+    // Not while it is being started, nor once its models are known, nor for another provider's.
+    t.root.model_busy = true
+    t.root.float_on(true)
+    t.root.model_busy = false
+    t.root.got(Note { kind: "models", items: ["acorn-local\t1\t-\t\t32768\toff,low,high"] })
+    t.root.float_on(true)
+    t.root.models = []
+    t.root.provider = "together".copy()
+    t.root.float_on(true)
+    assert t.root.model_jobs.try_receive() == None
+}
+
+test "the phone page is told what each model thinks at, and what there is to pick" {
+    var t = chat_tester()
+    uses_deepseek(mut t, "medium")
+    const v = json.parse(t.root.phone_parts().get("setup") ?? "").ok() ?? json.object()
+    const levels = v.get("levels")
+    const deep = levels.get("together\tdeepseek-ai/DeepSeek-V4.1-Flash")
+    assert v.get("model").as_text() == Some("together\tdeepseek-ai/DeepSeek-V4.1-Flash".copy())
+    assert deep.get("at").as_text() == Some("high".copy()) && deep.get("levels").to_json() == "[\"off\",\"low\",\"high\",\"max\"]" && deep.get("note").as_text() == Some("".copy())
+    const oak = levels.get("openrouter\tacorn/oak-2")
+    assert oak.get("levels").len() == 0 && oak.get("note").as_text() == Some("OpenRouter: Oak 2 answers without thinking".copy())
+    assert levels.get("local\tQwen4-35B-A3B").get("at").as_text() == Some("high".copy())
+}
+
+test "the message box holds its buttons and room for the words in narrow chats, with its longest names" {
+    const dir = os.env("PILOT_SHOTS") ?? ""
+    // The floating chat, as it opens and as small as it goes: at rest, writing, and at work.
+    var f = float_tester()
+    uses_deepseek(mut f, "off")
+    f.root.set_mode("plan")
+    for w in [FLOAT_WIDTH, FLOAT_LEAST_WIDTH] {
+        f.resize(w, FLOAT_HEIGHT)
+        f.root.draft = String.new()
+        f.refresh()
+        f.settle()
+        box_holds(mut f, 10, w - 10)
+        f.root.draft = "Reply to Dana, and say the second invoice is paid".copy()
+        f.refresh()
+        f.settle()
+        box_holds(mut f, 10, w - 10)
+        if dir.len > 0 {
+            shot(mut f, dir, "thinking-float-{w as i64}")
+        }
+    }
+    f.root.draft = String.new()
+    f.root.start(Job { text: "open mail" })
+    f.root.got(Note { kind: "heard", text: "open mail" })
+    f.root.draft = "and then Slack".copy()
+    f.refresh()
+    f.settle()
+    assert f.count(key: 82) == 1 && f.count(key: 83) == 1
+    box_holds(mut f, 10, FLOAT_LEAST_WIDTH - 10)
+    // The chat window: on one line where there is room, and under the words where there isn't,
+    // with the list and the task panel beside it too.
+    var t = chat_tester()
+    uses_deepseek(mut t, "low")
+    t.root.set_mode("plan")
+    t.refresh()
+    t.settle()
+    assert t.frame_of(key: 88).y + t.frame_of(key: 88).height / 2 == t.frame_of(key: 87).y + t.frame_of(key: 87).height / 2
+    t.root.frontier_models[0] = "together\tdeepseek-ai/DeepSeek-V4.1-Flash\tDeepSeek V4.1 Flash\t1\toff,xhigh".copy()
+    for (w, panel) in [(CHAT_LEAST_WIDTH, false), (900.0, true)] {
+        t.root.panel = panel
+        t.resize(w, 600)
+        for draft in ["", "hello there"] {
+            t.root.draft = draft.copy()
+            t.refresh()
+            t.settle()
+            const words = t.frame_of(label: "Message Pilot")
+            box_holds(mut t, t.frame_of(key: 78).x, words.x + words.width + 0.5)
+        }
+        assert t.frame_of(key: 88).y > t.frame_of(key: 87).y + 20
+    }
+}
+
 test "what sits beside the message box lines up with its words" {
     var t = chat_tester()
     t.root.to_sub = true
@@ -18215,6 +18684,8 @@ test "the floating chat's buttons are Liquid Glass over the elements that take t
     for symbol in ["xmark", "arrow.up.left.and.arrow.down.right", "chevron.down", "mic", "plus", "arrow.up", "doc.on.doc", "arrow.triangle.branch"] {
         assert faces.contains(symbol.copy())
     }
+    // The mode and how much the model thinks are named on theirs.
+    assert glass.iter().any((g) => g.url.starts_with("chevron.down\tAsk\t")) && glass.iter().any((g) => g.url.starts_with("chevron.down\tNo thinking\t"))
     const close = t.frame_of(key: 9614)
     var over = false
     for g in glass {
@@ -18268,11 +18739,14 @@ test "the floating panel's mode and buttons line up with its box, and its top fi
     t.root.draft = "hello".copy()
     t.refresh()
     const box = t.frame_of(label: "Message Pilot")
-    const line = box.y + box.height / 2
-    for f in [t.frame_of(key: 79), t.frame_of(text: "Ask"), t.frame_of(key: 85), t.frame_of(key: 83)] {
+    const send = t.frame_of(key: 83)
+    const line = send.y + send.height / 2
+    for f in [t.frame_of(key: 79), t.frame_of(text: "Ask"), t.frame_of(key: 88), t.frame_of(key: 85)] {
         const c = f.y + f.height / 2
         assert c - line <= 0.5 && line - c <= 0.5
     }
+    // The words are over them, as wide as the box.
+    assert box.y + box.height <= line - 10 && box.width > 340
     // Close and expand at the top left, in place of the window's three buttons, on one line
     // with the orb and the channel.
     const orb_at = t.frame_of(key: 9611)

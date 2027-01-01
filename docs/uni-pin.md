@@ -17,11 +17,14 @@ uni-lang, rather than a dependency:
 
 ## Where it is now
 
-`uni.rev` is `a330112c` (December 30, 2026), uni-lang's `main` with its pull requests 195 to 198. Pilot's
-tests need 195: a test that can't check anything where it runs says so with `testing.skip`. With 196 and
-197, the system's error texts and the paths of temporary folders are the same on a Mac as on Linux.
+`uni.rev` is `698448b4` (December 31, 2026), uni-lang's pull request 206 on top of 198: the menu of a
+glass window's button opens above it where there is no room below, and `focused:` gives a field the keys
+back where it has `autofocus` too. The floating chat's menus and both message boxes need it.
 
-It holds what Pilot needed before: 192, which joins 150 and 153 to 191. Pilot needs 150: a job waiting
+It holds uni-lang's `main` with its pull requests 195 to 198. Pilot's tests need 195: a test that can't
+check anything where it runs says so with `testing.skip`. With 196 and 197, the system's error texts and the paths of temporary folders are the same on a Mac as on Linux.
+
+Before that, Pilot needed 192, which joins 150 and 153 to 191. Pilot needs 150: a job waiting
 for a pipe no longer keeps queued jobs from running, without which no research starts after the first
 one that opened the browser. The rest came with it: locks given back, long texts and Markdown laid out
 faster, one layout a frame. Before that came 148, the views that are swiped, 151, a chat made narrower

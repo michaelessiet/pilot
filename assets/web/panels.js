@@ -120,12 +120,24 @@ export function modeMenu() {
     { label: 'Auto', note: s.mode === 'auto' ? (s.auto_away ? 'It goes ahead with what you asked for.' : 'On your Mac only: what you send from here still asks.') : 'Can only be switched on at your Mac.', checked: setup().mode === 'auto', disabled: s.mode !== 'auto', on: set('auto') }]]);
 }
 
+/** What a level is called; `on` is a model that is only switched. */
+export const levelName = (t) => (t === 'xhigh' ? 'extra high' : t);
+
+/** What `model` does at Pilot's level, and what there is to pick for it (nothing for one that always thinks, or never). */
+export const thinkingOf = (model) => setup().levels?.[model] || { at: setup().thinking, levels: ['off', 'low', 'medium', 'high'] };
+
+function thinkingItems(model) {
+  const { at, levels, note } = thinkingOf(model);
+  if (!levels.length) return note ? [h('p', { class: 'item sheet-text' }, note)] : [];
+  return levels.map((t) => ({ label: `Thinking: ${levelName(t)}`, checked: t === at, on: () => P.act({ kind: 'think', text: t }) }));
+}
+
 export function modelMenu(chat) {
   menu('Model', () => {
     const s = setup(), own = P.chatOf(chat)?.model;
     return [own ? [h('p', { class: 'item sheet-text' }, `${P.title(chat)} uses ${modelName(own)}. Change that in the channel’s settings.`)] : [],
       models().map((m) => ({ label: m.name, checked: m.to === s.model, on: () => P.act({ kind: 'model', to: m.to }) })),
-      ['off', 'low', 'medium', 'high'].map((t) => ({ label: `Thinking ${t}`, checked: t === s.thinking, on: () => P.act({ kind: 'think', text: t }) }))];
+      thinkingItems(own || s.model)];
   });
 }
 

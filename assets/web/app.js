@@ -7,7 +7,7 @@ import { MOST, Outgoing, chip, given } from './files.js';
 import { Screen, canWatch } from './screen.js';
 import { h, icon, inkOn, markdown, plainWords } from './words.js';
 import { anySheet, closeSheets, follow, give, menu, preview, redrawSheets, swipeToReply, touching } from './more.js';
-import { chatMenu, exported, lend, memory, modeMenu, modelMenu, modelName, newChat, newSub, saved, sub, tasks, working } from './panels.js';
+import { chatMenu, exported, lend, levelName, memory, modeMenu, modelMenu, modelName, newChat, newSub, saved, sub, tasks, thinkingOf, working } from './panels.js';
 
 const app = document.getElementById('app');
 const $ = (sel, from = document) => from.querySelector(sel);
@@ -800,7 +800,11 @@ const run = (text) => { side(false); if (live().busy) { toast('Pilot is still wo
 const COMMANDS = [['new', '', 'Start a new channel', () => newChat()], ['search', '', 'Search your channels', () => { side(true); $('.find input').focus(); }],
   ['attach', '', 'Attach photos, videos or files', () => $('.box input[type=file]').click()], ['plan', 'what to do', 'Plan first: Pilot writes its steps and waits for your yes', (t) => { S.plan = true; if (t) say(t); else drawOver(); }],
   ['subagent', 'what to do', 'Hand it to a subagent, which works on its own', (t) => (t ? act({ kind: 'new_sub', chat: S.chat, text: t }).then((ok) => ok && toast('A subagent is on it')) : newSub())],
-  ['model', '', 'Use another model', () => modelMenu(S.chat)], ['think', 'off, low, medium or high', 'How much the model thinks first', async (t) => { if (await act({ kind: 'think', text: t.toLowerCase() })) toast(`Thinking: ${t}`); }],
+  ['model', '', 'Use another model', () => modelMenu(S.chat)], ['think', 'off, low, high…', 'How much the model thinks first', async (t) => {
+    const { levels, note } = thinkingOf(chatOf(S.chat)?.model || setup().model), l = t.trim().toLowerCase();
+    if (!levels.length) { toast(note, true); return; }
+    if (await act({ kind: 'think', text: l })) toast(levels.includes(l) ? `Thinking: ${levelName(l)}` : `Thinking: the nearest to ${l} the model has`);
+  }],
   ['mode', '', 'When Pilot asks first', () => modeMenu()], ['copy', '', "Copy Pilot's last reply", () => { const e = newestOwn(); if (e) copy(e.answer); }],
   ['edit', '', 'Edit your last message and send it again', () => { const e = newestOwn(); if (e) edit(e); }], ['retry', '', 'Ask the last message again', () => { const e = newestOwn(); if (e) resend(e); }],
   ['fork', '', 'Branch this channel into a new one', () => { expect(); act({ kind: 'fork', chat: S.chat, at: 0 }); }], ['pin', '', 'Pin this channel, or unpin it', () => act({ kind: 'pin', chat: S.chat, on: !chatOf(S.chat).pinned })],
