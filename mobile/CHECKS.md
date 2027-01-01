@@ -135,6 +135,8 @@ The made-up Pilot has no Pilot Code: that section says so here, and its turn on 
 
 ## 5. Update the relay (ask first)
 
+Done on 1 January 2027: skip this, unless `relay/` changed since.
+
 The relay is live on the owner's own Cloudflare account, from `main`. It has no way in for Pilot Code yet. Unless the owner already said
 yes to this in this session, ask:
 
@@ -181,7 +183,7 @@ leave out part 7.
 6. Quit Pilot Code and open it again; leave the phone asleep for ten minutes. Both times it finds its way back.
 7. Write to a made-up project's agent, and turn on aeroplane mode the moment you send. Turn it off after half a minute: the words
    arrive once, or are back in the box. Then the same on mobile data in place of Wi-Fi.
-7. In Pilot, Settings › Phone, **Remove** the phone: both sections are out at once. Add it again if it is to stay.
+8. In Pilot, Settings › Phone, **Remove** the phone: both sections are out at once. Add it again if it is to stay.
 
 ## 8. Clean up, and what to say
 
