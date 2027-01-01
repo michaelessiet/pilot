@@ -304,7 +304,7 @@ pub struct Crew {
     pub fn start(self, project: i64, task: str, mode: Mode, name: str = "", pick: str = "", led: bool = false, by: From = Person, words: str = ""): i64 {
         const title = if name.trim().len > 0 { name.trim().shorten(40).copy() } else { title_of(task) }
         const a = self.make(Agent { name: self.free_name(project, title), task: first_line(task), project: project, mode: mode.copy(), pick: pick.copy(), led: led, state: Working, doing: "Making its copy of the project" })
-        self.letter(a.id, Letter { from: if led { From.Chief } else { by.copy() }, text: task.trim().copy(), words: words.copy() })
+        self.letter(a.id, Letter { from: if led { From.Chief } else { by.copy() }, text: task.trim().copy(), yours: words.copy() })
         return a.id
     }
 
@@ -343,7 +343,7 @@ pub struct Crew {
             const its = if by == Pilot { "{text.trim()} (through Pilot, which wrote this for them)" } else { text.trim().copy() }
             s.change((mut a) => a.aside.push(its.copy()))
         }
-        self.letter(id, Letter { from: by.copy(), text: text.trim().copy(), words: words.copy() })
+        self.letter(id, Letter { from: by.copy(), text: text.trim().copy(), yours: words.copy() })
     }
 
     @blocking
@@ -527,11 +527,15 @@ pub struct Crew {
 
     /// Does one, and gives what went wrong, if anything did.
     @blocking
-    fn order(self, lead: Agent, c: Call, mut d: Desk): String {
+    fn order(self, lead: Agent, c: Call, mine: str, mut d: Desk): String {
         match c {
             Start(name, task) => {
                 if task.trim().len == 0 {
                     return "{name} wasn't started: it was given nothing to do."
+                }
+                if const other = self.given_already(lead.project, task, mine) {
+                    d.add(Item { kind: Note, text: "{name} wasn't started: {other} has that work already." })
+                    return String.new()
                 }
                 var busy = 0
                 for s in self.seats(lead.project) {
@@ -564,23 +568,54 @@ pub struct Crew {
         }
     }
 
+    /// The agent that was given this work already, when you didn't ask the lead for it yourself: one you
+    /// started, or one of the lead's that is at it.
+    @blocking
+    fn given_already(self, project: i64, task: str, mine: str): String? {
+        for s in self.seats(project) {
+            const a = s.agent()
+            if a.lead || (a.led && a.state != Working && a.state != Asking) {
+                continue
+            }
+            var work = a.aside.copy()
+            work.push(a.task.copy())
+            for x in store.talk(self.at, a.id) {
+                if x.kind == You {
+                    work.push(x.text.copy())
+                }
+            }
+            for w in work {
+                if same_work(task, w) && !same_work(mine, w) {
+                    return Some(a.name.copy())
+                }
+            }
+        }
+        return None
+    }
+
     /// How the team stands, for the lead, with what you asked its agents yourself.
     @blocking
     fn standing(self, project: i64): String {
         var out: List<String> = []
+        var theirs: List<String> = []
         var asked: List<String> = []
         for s in self.seats(project) {
             const a = s.agent()
             if !a.lead {
-                out.push("{a.name}: {team.state_word(a.state).to_lower()}{if a.led { "" } else { ", started by the person themselves: {a.task}" }}")
-                asked.push(asides(a))
+                if a.led {
+                    out.push("{a.name}: {team.state_word(a.state).to_lower()}")
+                    asked.push(asides(a))
+                } else {
+                    theirs.push("\n- {a.name}: {team.state_word(a.state).to_lower()}. Its work, given by the person: {a.task}{asides(a)}")
+                }
                 // Yours is told again when it is done; of the person's own, this is all you hear.
                 if !a.led && a.aside.len > 0 {
                     s.change((mut x) => x.aside.clear())
                 }
             }
         }
-        return if out.len == 0 { "You have no agents yet.".copy() } else { "Your team now. {out.join("; ")}.{asked.join("")}" }
+        const team = if out.len == 0 { "You have no agents yet.".copy() } else { "Your team now. {out.join("; ")}.{asked.join("")}" }
+        return if theirs.len == 0 { team } else { "{team}\nAgents of the person's own, for you to know about only. Their work is given to them already: start nobody for it, and don't repeat it or go on with it.{theirs.join("")}" }
     }
 
     /// Tells the lead that one of its agents is done with what it was given.
@@ -592,7 +627,7 @@ pub struct Crew {
         for s in self.seats(a.project) {
             if s.agent().lead {
                 const how = if a.state == Failed { "couldn't go on" } else if a.state == Stopped { "was stopped" } else if a.files > 0 { "is done, and the person can read its changes: {a.files} files, {a.plus} lines added, {a.minus} taken out" } else { "has answered, and changed nothing" }
-                const l = Letter { from: House, text: "{a.name} {how}.{asides(a)}\nWhat it said last:\n{last.shorten(3000)}" }
+                const l = Letter { from: House, text: "{a.name} {how}.{asides(a)}\nWhat it said last:\n{desk.quoted(last.shorten(3000))}" }
                 if a.aside.len > 0 {
                     if const its = self.seat(a.id) {
                         its.change((mut x) => x.aside.clear())
@@ -637,17 +672,12 @@ pub struct Crew {
         return error(if found.len > 1 { "More than one project is called {name}: {names}. Use the name with its folder." } else { "There is no project called {name}. The projects are: {if names.len > 0 { names } else { "none yet".copy() }}." })
     }
 
-    /// Does what the Orchestrator ordered, in turn, and gives what its model is to put right. What can't be
-    /// done for another reason is told to you.
+    /// Does what the Orchestrator ordered on your words `mine`, in turn. Gives what its model is to put
+    /// right, and whether all of it went as ordered. What can't be done for another reason is told to you.
     @blocking
-    fn direct(self, letters: [Letter], mut d: Desk): String {
+    fn direct(self, mine: str, mut d: Desk): (String, bool) {
         var wrong: List<String> = []
-        var mine = String.new()
-        for l in letters {
-            if l.from == Person {
-                mine.push("{l.text}\n")
-            }
-        }
+        var all_went = true
         // What it called a project it made, and which that is: 0 when it wasn't made.
         var made: List<(String, i64)> = []
         for c in d.orders.copy() {
@@ -659,9 +689,10 @@ pub struct Crew {
                     const first = made.len == 0
                     const p = self.create(name, fresh.asks_for_one(mine) && (first || fresh.speaks_of(mine, name)), mut d)
                     made.push((name.to_lower(), if const x = p { x.id } else { 0 }))
+                    all_went = all_went && p != None
                 }
-                Add(dir) => self.add_yours(dir, mut d)
-                Clone(from) => self.fetch(from, mut d)
+                Add(dir) => all_went = self.add_yours(dir, mut d) && all_went
+                Clone(from) => all_went = self.fetch(from, mut d) && all_went
                 Ask(name, text) => {
                     var id = -1
                     for m in made {
@@ -679,19 +710,19 @@ pub struct Crew {
                             continue
                         }
                     } }
-                    self.hand(p, text, mine, mut d)
+                    all_went = self.hand(p, text, mine, mut d) && all_went
                 }
                 _ => {}
             }
         }
-        return wrong.join("\n")
+        return (wrong.join("\n"), all_went && wrong.len == 0 && !d.stopped())
     }
 
     /// Hands a part of the work to a project's lead.
     @blocking
-    fn hand(self, p: Project, text: str, mine: str, mut d: Desk) {
+    fn hand(self, p: Project, text: str, mine: str, mut d: Desk): bool {
         if text.trim().len == 0 {
-            return
+            return true
         }
         for s in self.seats(p.id) {
             if !s.agent().lead {
@@ -701,14 +732,15 @@ pub struct Crew {
                 // One project's words in another is yours to say.
                 if d.ask("It wants to hand words from {other} on to {p.name}.", text) == Refuse {
                     d.add(Item { kind: Note, text: "Nothing was handed to {p.name}." })
-                    return
+                    return false
                 }
             }
             s.change((mut a) => a.given = true)
             d.add(Item { kind: Handed, text: first_line(text), more: p.name.copy(), to: s.id })
-            self.letter(s.id, Letter { from: Above, text: text.trim().copy() })
-            return
+            self.letter(s.id, Letter { from: Above, text: text.trim().copy(), yours: mine.trim().copy() })
+            return true
         }
+        return false
     }
 
     /// The other project whose own words are in `text`, when you never wrote them: not to the
@@ -719,6 +751,8 @@ pub struct Crew {
         for x in store.talk(self.at, team.OVER_ALL) {
             if x.kind == You {
                 yours.push(" {x.text}")
+            } else if x.kind == Pilot {
+                yours.push(" {x.more}")
             }
         }
         for p in all_projects(self.inside.lock()) {
@@ -755,6 +789,10 @@ pub struct Crew {
         }
         const dirs = all_projects(self.inside.lock()).iter().map((p) => p.dir.copy()).to_list()
         const would = fresh.suggested(dirs, os.home() ?? "/tmp")
+        if choice.is_trial() {
+            d.add(Item { kind: Note, text: "PILOT_CODE_PROJECTS names {had}, and there is no such folder.", ok: false })
+            return None
+        }
         const why = if had.len > 0 { "{had} isn't there any more. {team.WHERE}" } else { team.WHERE.copy() }
         if d.ask(why, would) == Refuse {
             return None
@@ -823,55 +861,56 @@ pub struct Crew {
 
     /// Adds a folder of yours, which agents then work on copies of: once you said yes to its whole path.
     @blocking
-    fn add_yours(self, dir: str, mut d: Desk) {
+    fn add_yours(self, dir: str, mut d: Desk): bool {
         const at = setup.expand(dir.trim())
         const real = if at.starts_with("/") { file.real_path(at).ok() ?? "" } else { "".copy() }
         if real.len == 0 {
             d.add(Item { kind: Note, text: "There is no folder {dir}.", ok: false })
-            return
+            return false
         }
         const why = copies.trouble(real)
         if why.len > 0 {
             d.add(Item { kind: Note, text: "{real} wasn't added. {why}", ok: false })
-            return
+            return false
         }
         const root = copies.root(real)
         if d.ask("It wants to add this folder of yours as a project. Agents work on copies of it, and what you merge goes into it.", root) == Refuse {
             d.add(Item { kind: Note, text: "{root} wasn't added." })
-            return
+            return false
         }
-        _ = self.opened(Made { dir: root.copy() }, "Added from {fresh.short(root)}", mut d)
+        return self.opened(Made { dir: root.copy() }, "Added from {fresh.short(root)}", mut d) != None
     }
 
     /// Fetches a repository into your folder for projects, once you said yes to its address.
     @blocking
-    fn fetch(self, from: str, mut d: Desk) {
+    fn fetch(self, from: str, mut d: Desk): bool {
         const trial = self.trial != None
         const url = match fresh.address(from, trial: trial) {
             Ok(u) => u
             Err(e) => {
                 d.add(Item { kind: Note, text: "{from.shorten(200)} wasn't fetched. {e.message}", ok: false })
-                return
+                return false
             }
         }
         if d.ask("It wants to fetch this repository as a project.", url) == Refuse {
             d.add(Item { kind: Note, text: "{url} wasn't fetched." })
-            return
+            return false
         }
-        const folder = self.folder(mut d) ?? return
+        const folder = self.folder(mut d) ?? return false
         const m = match fresh.free_place(folder, fresh.name_at(url)) {
             Ok(m) => m
             Err(e) => {
                 d.add(Item { kind: Note, text: e.message.copy(), ok: false })
-                return
+                return false
             }
         }
         d.doing("Fetching {m.name}")
         match tools.end_to_end(fresh.fetching(url, m.dir, trial: trial), d.seat.stop) {
-            Ok(r) if r.code == 0 => _ = self.opened(m, "Fetched into {fresh.short(m.dir)}", mut d)
+            Ok(r) if r.code == 0 => return self.opened(m, "Fetched into {fresh.short(m.dir)}", mut d) != None
             Ok(r) => d.add(Item { kind: Note, text: if r.stopped { "{url} wasn't fetched: you stopped it.".copy() } else { "{url} wasn't fetched. {tools.readable(r.out, 400)}" }, ok: false })
             Err(e) => d.add(Item { kind: Note, text: "{url} wasn't fetched: {e.message}", ok: false })
         }
+        return false
     }
 
     /// How every project stands, for the Orchestrator to answer from and to know whom to ask.
@@ -1086,6 +1125,21 @@ fn wishes(a: Agent): String {
     return if a.state == Asking { ", and needs the person's answer: {a.asks} {a.wish().0.shorten(160)}" } else { String.new() }
 }
 
+/// Whether a task is the work in `other`: nearly all the words that say what it is are in it.
+fn same_work(task: str, other: str): bool {
+    const there = " {only_words(task)} "
+    var all = 0
+    var same = 0
+    for w in only_words(other).split(" ") {
+        if w.len == 0 || LEADING_ON.contains(w) || ["it", "this", "one", "each", "way", "same", "please", "no", "not", "use", "you"].contains(w) {
+            continue
+        }
+        all += 1
+        same += if there.contains(" {w} ") { 1 } else { 0 }
+    }
+    return all >= 3 && same * 10 >= all * 8
+}
+
 /// Whether `text` has eight words in a row that `source` has too and you never wrote.
 fn shares(text: str, source: str, yours: str): bool {
     const run = 8
@@ -1138,7 +1192,7 @@ fn asides(a: Agent): String {
     if a.aside.len == 0 {
         return String.new()
     }
-    var out = "\nThe person asked {a.name} this themselves, so it is part of its work:".copy()
+    var out = "\nThe person asked {a.name} this themselves. It is part of its work, and nothing for you to start:".copy()
     for t in a.aside {
         out.push("\n- {t.replace("\n", " ").shorten(600)}")
     }
@@ -1239,9 +1293,12 @@ fn work(crew: Crew, seat: Seat) {
             a.doing = "Starting".copy()
         })
         var yours = false
+        if letters.iter().any((l) => l.from == Person || l.from == Above || l.from == Pilot) {
+            d.mine.clear()
+        }
         for l in letters {
             d.hears(l)
-            yours = yours || l.from == Person
+            yours = yours || l.from == Person || l.from == Pilot
         }
         d.orders.clear()
         d.last.clear()
@@ -1256,13 +1313,14 @@ fn work(crew: Crew, seat: Seat) {
                 runs = pick
             }
             var told: List<Letter> = []
-            for l in letters {
-                told.push(l.copy())
-            }
+            // First how things stand, so that what you ask is the last thing it reads.
             if a.lead {
                 told.push(Letter { from: House, text: crew.standing(a.project) })
             } else if a.over_all {
                 told.push(Letter { from: House, text: crew.overview() })
+            }
+            for l in letters {
+                told.push(Letter { from: l.from.copy(), text: l.text.copy(), yours: l.yours.copy() })
             }
             d.reach(crew.pool, crew.plugs_of(a))
             if !d.stopped() {
@@ -1271,7 +1329,15 @@ fn work(crew: Crew, seat: Seat) {
         }
         d.done()
         if a.over_all && went.is_ok() && !d.stopped() {
-            const wrong = crew.direct(letters, mut d)
+            const nothing = d.orders.len == 0 && d.claims()
+            if d.orders.len > 0 {
+                d.hide_words()
+            }
+            const (wrong, so) = crew.direct(d.mine.copy(), mut d)
+            d.settle_words(so)
+            if nothing {
+                d.add(Item { kind: Note, text: "Nothing was made or handed out this time." })
+            }
             if wrong.len > 0 && yours {
                 // Once: it puts right what it named wrongly, or asks you.
                 _ = seat.put(Letter { from: House, text: wrong })
@@ -1280,13 +1346,15 @@ fn work(crew: Crew, seat: Seat) {
             }
             d.orders.clear()
         }
+        // Words with no order in them, and those of a turn that was cut short before any was done.
+        d.settle_words(d.orders.len == 0)
         const stopped = d.stopped()
         // How what you stopped came to its end is no trouble.
         const trouble: String? = if stopped { None } else if const e = went.err() { Some(e.message.copy()) } else { None }
         var wrong: List<String> = []
         if !stopped && trouble == None {
             for c in d.orders.copy() {
-                const w = crew.order(seat.agent(), c.copy(), mut d)
+                const w = crew.order(seat.agent(), c.copy(), d.mine.copy(), mut d)
                 if w.len > 0 {
                     wrong.push(w)
                 }
