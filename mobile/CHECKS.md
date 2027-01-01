@@ -92,7 +92,11 @@ By hand or computer use:
    *Plan first* under **+**, then **Run This Plan**.
 7. **This phone**, the button beside *Pilot* and *Pilot Code* in the list: *Ask for Face ID* (`Features › Face ID › Enrolled` on the simulator). Away for
    over 5 minutes, it asks. The app switcher never shows the chat.
-8. **Forget** on the same sheet asks and returns to the first page.
+8. **Text size:** `xcrun simctl ui booted content_size accessibility-large`, and `large` to go back: every page grows at once, and
+   nothing is cut but the one-line names. Pictures of the chat, the list and a sheet.
+9. **VoiceOver** can't run on the simulator. Xcode's Accessibility Inspector, or a UI test, reads the same elements: each page's are
+   named, *Message* is a text field, a sheet hides what is behind it, and `app.buttons["Send"].tap()` presses it.
+10. **Forget** on the same sheet asks and returns to the first page.
 
 ## 3. Pilot Code's section, on the simulator
 

@@ -26,6 +26,16 @@ void ph_feel(int32_t kind) {
     }
 }
 
+/* VoiceOver says it when it has said what it is saying. */
+void ph_say(const char *words) {
+    @autoreleasepool {
+        if (!UIAccessibilityIsVoiceOverRunning()) return;
+        NSString *s = [NSString stringWithUTF8String:words] ?: @"";
+        NSAttributedString *say = [[[NSAttributedString alloc] initWithString:s attributes:@{UIAccessibilitySpeechAttributeQueueAnnouncement: @YES}] autorelease];
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, say);
+    }
+}
+
 void ph_stay_on(int32_t on) {
     UIApplication.sharedApplication.idleTimerDisabled = on != 0;
 }
