@@ -55,6 +55,8 @@ static int32_t on;
 /* Whether the pointer is away, or about to be; whether Pilot is still posting; whether the pointer
    has come to the spot; and whether it was just given back, with the click known to be done or not. */
 static int32_t away, using, there, given, sure;
+/* Whether the user's side has taken it from the spot to their place again meanwhile. */
+static int32_t back;
 /* Where the user had it last, where Pilot's click or drag starts, and where it leaves the pointer. */
 static double home_x, home_y, from_x, from_y, spot_x, spot_y;
 /* Where it was as it was given back, the user's own move from the spot included. */
@@ -183,14 +185,24 @@ static void settle(void) {
             return;
         }
         there = 1;
+        back = 0;
+        jumped = 0;
         there_at = at_end = now;
         times[0] = now - since;
     }
+    if (jumped > FAR) {
+        /* Back at the user's place in one jump, which no hand on a mouse does from the spot. A tablet, a
+           shared screen or a program says where the pointer is to be, not how far it is to go. It may
+           be while Pilot is still posting, and the rest of the click takes it to the spot again. */
+        back = apart(x, y, home_x, home_y) < fmin(off, off_from);
+    }
+    if (back) {
+        home_x = x;
+        home_y = y;
+    }
     if (using) return;
-    if (jumped > FAR && apart(x, y, home_x, home_y) < fmin(off, off_from)) {
-        /* Back at the user's place in one jump, which no hand on a mouse does from the spot. A tablet,
-           a shared screen or a program says where the pointer is to be, not how far it is to go: it
-           has it back already, and what it moved by isn't to be added once more. */
+    if (back || (apart(x, y, home_x, home_y) <= NEAR && apart(home_x, home_y, spot_x, spot_y) > FAR)) {
+        /* It has been given back already, and what it moved by isn't to be added once more. */
         away = 0;
         given = 1;
         given_at = now;
@@ -437,6 +449,18 @@ void pp_scroll(double x, double y, int32_t lines) {
     used(x, y);
 }
 
+/* For the tests: as if Pilot were still posting the click, or done with it. */
+void pp_posting(int32_t yes) {
+    pthread_mutex_lock(&lock);
+    using = yes;
+    pthread_mutex_unlock(&lock);
+}
+
+/* Whether the pointer is given back at all. */
+int32_t pp_gives(void) {
+    return on;
+}
+
 /* A made-up pointer at (x, y), its button held or not, from now on, `later` ms after the last; and
    whether the click posted last is `done`, as macOS counts it. */
 void pp_fake(double x, double y, int32_t held, int32_t done, double later) {
@@ -448,27 +472,4 @@ void pp_fake(double x, double y, int32_t held, int32_t done, double later) {
     fake_now += later;
     if (done && (away || given)) fake_ups = ups + ours;
     pthread_mutex_unlock(&lock);
-}
-
-/* A click posted to one program and window, which leaves the pointer alone. Not used: in a browser it
-   lands nowhere (`tests/cursor_check.uni` counts it). */
-void pp_post_click(int32_t pid, int64_t window, double x, double y) {
-#ifdef __APPLE__
-    CGEventType kinds[2] = {kCGEventLeftMouseDown, kCGEventLeftMouseUp};
-    for (int i = 0; i < 2; i++) {
-        CGEventRef e = CGEventCreateMouseEvent(NULL, kinds[i], CGPointMake(x, y), kCGMouseButtonLeft);
-        if (!e) return;
-        CGEventSetIntegerValueField(e, kCGMouseEventClickState, 1);
-        /* Which window it is for, as the window server says of a real one. */
-        CGEventSetIntegerValueField(e, kCGMouseEventWindowUnderMousePointer, window);
-        CGEventSetIntegerValueField(e, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, window);
-        CGEventPostToPid(pid, e);
-        CFRelease(e);
-    }
-#else
-    (void)pid;
-    (void)window;
-    (void)x;
-    (void)y;
-#endif
 }
