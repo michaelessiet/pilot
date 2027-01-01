@@ -33,6 +33,7 @@ import pilot.plan
 import pilot.plan.{Act, Read, Reader}
 import pilot.screen
 import pilot.sketch
+import pilot.standing
 import pilot.spots
 import pilot.spots.{Spot, Word}
 import pilot.steer
@@ -90,6 +91,8 @@ pub struct Shell {
 /// A list of 98 tabs is about 5,500: cut at 4,000, the model ran it again into a file to page
 /// through, which asked to write over that file, and gave the list in parts, the last kept.
 const OUTPUT_TOLD: i64 = 12000
+/// A look at a command line that took this much longer than asked for was the Mac sleeping.
+const SLEPT_MS: i64 = 30000
 const OUTPUT_SHOWN: i64 = 1500
 
 /// A message of the conversation with the model.
@@ -299,6 +302,9 @@ pub interface Tools {
     /// The connector whose service a command line reaches (`curl` to its domain), when one
     /// is connected: its tools are the way to it.
     fn reaches(self, command: str): String?
+    /// Lets the connectors go, and ends the programs that were started for them.
+    @blocking
+    fn close(mut self)
 }
 
 pub struct ToolFacts {
@@ -343,6 +349,9 @@ pub struct NoTools implements Tools {
     pub fn reaches(self, command: str): String? {
         return None
     }
+
+    @blocking
+    pub fn close(mut self) {}
 }
 
 /// How a command ended.
@@ -509,6 +518,16 @@ pub const SYSTEM = """
                          weekdays at 9, monday and thursday at 17:30, tomorrow at 5pm,
                          in 20 minutes, or every 30m; the command is what you will be told
                          then, in the user's words. Never for something to do now
+    agent "when" "goal"  keep an agent on a goal of the user's from now on, when they want
+                         something looked after that takes work of its own each time or for
+                         long ("keep my Downloads tidy", "look after the nightly build and fix
+                         what breaks", "work on this until it's done, also while I'm away").
+                         when wakes it: a time as for schedule, when ~/Downloads changes,
+                         when Ana writes in Slack, or now for work that starts at once and
+                         goes on until it is done. The goal is all it is told: put in what the
+                         user said of it. It can do what you can, and keeps going when Pilot
+                         was closed. For one command at a time, schedule; to only be told of
+                         news, monitor
     ask "question"       ask the user something and stop
     ignore               what you heard wasn't said to you: do nothing
     show e12 "label"     draw a box around an element on the screen, the label optional
@@ -950,6 +969,9 @@ pub struct Agent {
     pub watching: List<(String, i64)> = []
     /// What the model scheduled during the last command (`schedule`): when, and the command.
     pub scheduling: List<(String, String)> = []
+    /// What it gave always-on agents during the last command (`agent "when" "goal"`): what wakes
+    /// each, its goal, and whose words that comes from.
+    pub keeping: List<(String, String, Behalf)> = []
     /// What Pilot remembers about the user (`memory.Memory.text`), in the system message.
     memory_text: String = ""
     /// What the user corrected before, as rules (`learn.Learned.rules_text`): with the system
@@ -1106,6 +1128,19 @@ pub struct Agent {
     /// Whether every step that would ask asks until the command is over, whatever the mode: a
     /// message came in a voice that may not be the user's, or from a phone Auto isn't for.
     held_to_ask: bool = false
+    /// For an always-on agent (`standing`): a send, a payment, a delete and a public post ask each
+    /// time, whatever the mode; what it was told that came from what it read before, and whether it
+    /// read web pages for this work before Pilot was closed; and the command line or tool call you
+    /// said yes to while it wasn't at hand, which then isn't asked about again.
+    pub must_ask: bool = false
+    pub carried: String = ""
+    pub carried_web: bool = false
+    pub grant: String = ""
+    /// The command line or tool call the next question is about.
+    asks_step: String = ""
+    /// What you said no to during this command: an always-on agent goes on without it, and isn't
+    /// asked about it again.
+    refused: List<String> = []
     /// For a subagent: the user's words its task comes from, and what held for the command that
     /// handed it over.
     pub behalf: Behalf = Behalf {}
@@ -1215,6 +1250,7 @@ pub struct Agent {
         self.researching.clear()
         self.watching.clear()
         self.scheduling.clear()
+        self.keeping.clear()
         self.checked = false
         self.looks = 0
         self.closer = None
@@ -1256,7 +1292,10 @@ pub struct Agent {
         self.tab_gone = None
         self.auto_allowed.clear()
         self.check_ms.clear()
-        self.read_text.clear()
+        // What an always-on agent knows from before came from what it read then.
+        self.read_text = self.carried.copy()
+        self.refused.clear()
+        self.asks_step.clear()
         self.news.clear()
         self.taken.clear()
         self.says.clear()
@@ -2080,7 +2119,7 @@ pub struct Agent {
             // Checked as long as the model does more work between its dones (it may write done at
             // the end of each round), a few more times than the request has parts at most.
             const most_checks = if self.taken.len > 0 { 1 } else { request_parts(command).len + 2 }
-            if finished && !answered && self.part_checks < most_checks && more && self.scheduling.len == 0 && self.watching.len == 0 && needs_part_check(command) {
+            if finished && !answered && self.part_checks < most_checks && more && self.scheduling.len == 0 && self.keeping.len == 0 && self.watching.len == 0 && needs_part_check(command) {
                 finished = false
                 self.part_checks += 1
                 self.checked_at = (self.said_all.len, work_done(self.done_steps))
@@ -2108,7 +2147,7 @@ pub struct Agent {
             self.eye_click.clear()
             // Asked to click something, or to do something else, the model wrote done and nothing
             // more: nobody would know that nothing was done. Told once, with a picture.
-            if finished && !self.idle_told && !news && off.len == 0 && check.len == 0 && self.said_all.len == 0 && self.said.len == 0 && self.prose.len == 0 && words_written.len == 0 && self.done_steps.len == 0 && self.scheduling.len == 0 && self.watching.len == 0 && asks_to_act(command, self.planned) {
+            if finished && !self.idle_told && !news && off.len == 0 && check.len == 0 && self.said_all.len == 0 && self.said.len == 0 && self.prose.len == 0 && words_written.len == 0 && self.done_steps.len == 0 && self.scheduling.len == 0 && self.keeping.len == 0 && self.watching.len == 0 && asks_to_act(command, self.planned) {
                 self.idle_told = true
                 finished = false
                 self.shown_next = true
@@ -3434,6 +3473,8 @@ pub struct Agent {
         self.yes_given = false
         self.yes_unused = false
         self.meant.clear()
+        // Nor does a yes from while it wasn't at hand cover anything after your message.
+        self.grant.clear()
         self.nudged = false
         self.answer_nudged = false
         self.stalls = 0
@@ -3938,6 +3979,7 @@ pub struct Agent {
     /// Runs one action: finds its element, asks first when it is risky, does it, and checks.
     @blocking
     fn step(mut self, act: Act): Ran {
+        self.asks_step.clear()
         const fresh = !self.stale
         const read_before = self.read_ms
         const before = self.done_steps.len
@@ -4089,6 +4131,10 @@ pub struct Agent {
                 self.person.note("remembered: {fact}")
                 return Went
             }
+            // Nobody takes these from an agent that works by itself: it was told that they were done.
+            Delegate(_, _) | Research(_) | Monitor(_, _) | Schedule(_, _) if self.must_ask => {
+                return Off("an always-on agent can't hand work on or schedule it: do it yourself now, or wake yourself for it with agent.wake")
+            }
             Delegate(task, reads) => {
                 self.handed.push((task.copy(), reads, self.handing()))
                 self.person.note("handed to a subagent: {task}")
@@ -4127,6 +4173,27 @@ pub struct Agent {
                 self.person.note("scheduled: {command} ({when})")
                 return Went
             }
+            KeepAgent(when, goal) => {
+                if self.must_ask {
+                    return Off("you are an always-on agent already: do it yourself, or say that the user can make another")
+                }
+                match standing.parse_when(when, time.now_ms(), date.now_local().offset_min) {
+                    Ok(_) => {}
+                    Err(e) => return Off(e.message.copy())
+                }
+                if self.settings.dry {
+                    self.person.note("would keep an agent: {goal} ({when})")
+                    return Went
+                }
+                // It goes on by itself from then on, so words that came from a page or a mail, and
+                // not from the user, don't make one unasked.
+                if self.read_text.len > 0 && !self.ask_offering("I'm about to keep an agent at work on this from now on: “{goal}” ({if when.trim().len > 0 { when.copy() } else { "now".copy() }}). Should I?", "") {
+                    return self.wont(plan.write(act))
+                }
+                self.keeping.push((when.copy(), goal.copy(), self.handing()))
+                self.person.note("keeping an agent: {goal} ({when})")
+                return Went
+            }
             Say(text) => {
                 const told = self.take_in(text)
                 if self.spoken_early.len > 0 && told.starts_with(self.spoken_early) {
@@ -4160,7 +4227,9 @@ pub struct Agent {
                     return Went
                 }
                 self.yes_to = q.copy()
-                if self.in_auto() && match guard.question_in_auto(q) { Asks(_) => false, _ => true } {
+                // An always-on agent's steps ask by themselves, each in its own words: a yes to this one
+                // would be for whatever the next step of its kind is.
+                if self.must_ask || (self.in_auto() && match guard.question_in_auto(q) { Asks(_) => false, _ => true }) {
                     // The step it is about is judged by itself, with all that is known of it: one
                     // check, not one for the question and one for the step.
                     self.meant = q.copy()
@@ -4208,7 +4277,8 @@ pub struct Agent {
             Hold(k, ms) => {
                 self.person.note("step: {words(act, None)}")
                 if const why = guard.why(Key(k.copy()), None, self.seen) {
-                    if !self.ask_first("I'm about to {why}. Should I?", why, "app\t{self.seen.app}\t{guard.kind(why)}", "", "", guard.press_in_auto(Key(k.copy()), None, self.seen)) {
+                    const question = self.press_question(why, "", self.seen.app.copy(), self.seen.window.copy())
+                    if !self.ask_first(question, why, "app\t{self.seen.app}\t{guard.kind(why)}", "", "", guard.press_in_auto(Key(k.copy()), None, self.seen)) {
                         return self.wont(plan.write(act))
                     }
                 } else if !self.meant_is_fine(plan.write(act)) {
@@ -4239,7 +4309,15 @@ pub struct Agent {
                     Err(why) => return Off(why)
                 }
                 self.person.note("step: {words(act, a.copy())}")
-                // A drag to the Trash is told by nothing but the model's own question.
+                // A drag to the Trash is told by nothing but the model's own question, and for an
+                // always-on agent by the name of where it goes.
+                if self.must_ask && guard.is_trash(b.title) {
+                    const what = "drag “{a.title}” to the Trash"
+                    const question = self.press_question(what, "", self.seen.app.copy(), self.seen.window.copy())
+                    if !self.ask_offering(question, "") {
+                        return self.wont(plan.write(act))
+                    }
+                }
                 if !self.meant_is_fine(plan.write(act)) {
                     return self.wont(plan.write(act))
                 }
@@ -4310,7 +4388,7 @@ pub struct Agent {
             self.person.note("asked already: {risk ?? ""}")
         } else if const why = risk {
             self.meant.clear()
-            fine = self.ask_first("I'm about to {why}. Should I?", why, "app\t{s.app}\t{guard.kind(why)}", "", carried(act), guard.press_in_auto(act, node, s))
+            fine = self.ask_first(self.press_question(why, carried(act), s.app, s.window), why, "app\t{s.app}\t{guard.kind(why)}", "", carried(act), guard.press_in_auto(act, node, s))
         } else if presses(act) {
             fine = self.meant_is_fine(plan.write(act))
         }
@@ -4968,6 +5046,14 @@ pub struct Agent {
     @blocking
     fn ask_first(mut self, question: str, why: str, rule: str, command: str, words: str, judged: guard.InAuto, asks: bool = false): bool {
         const offer = if rule.len > 0 && guard.always_asks(why, command) == None { rule } else { "" }
+        // An always-on agent works while nobody is there: a send, a payment, a delete and a public
+        // post are asked about each time, in Auto too and whatever is always allowed. A press, a key
+        // or a tool call that gets here does one of them, whatever it is called, unless only its
+        // name has the word in it. (A line word for word as a page has it comes with `asks`.)
+        const does = if command.len > 0 || asks { guard.sends_pays_or_deletes(why, command) } else { match judged { Free(_) => false, _ => true } }
+        if self.must_ask && does {
+            return self.ask_offering(question, "")
+        }
         if offer.len > 0 && self.allows(offer) {
             self.let_through(why, "you always allow this")
             return true
@@ -5111,6 +5197,13 @@ pub struct Agent {
             self.held_back.clear()
             return Off(why)
         }
+        if self.must_ask {
+            if self.stopping() {
+                return End(self.cut_off())
+            }
+            // One no is for one step. Its goal goes on without it, whenever the no came.
+            return Off("the user said no to this. Don't do it another way either. Do what is left of your goal without it, then say what you left out")
+        }
         self.person.say("Okay, I won't.")
         return End(Declined(step.copy()))
     }
@@ -5119,6 +5212,25 @@ pub struct Agent {
     /// of the answer, or right after a yes, is no yes: the step waits until it has been read.
     @blocking
     fn ask_offering(mut self, question: str, rule: str): bool {
+        if self.must_ask {
+            if self.asks_step.len == 0 {
+                self.asks_step = question.copy()
+            }
+            if self.refused.contains(self.asks_step.copy()) {
+                return false
+            }
+        }
+        if self.asks_step.len > 0 {
+            if self.asks_step == self.grant && !self.has_news() {
+                // Your yes to this very step came while the agent wasn't at hand. It counts once.
+                self.grant.clear()
+                self.person.note("said yes to before: {self.asks_step}")
+                self.asked_yes = true
+                self.hand_answered()
+                return true
+            }
+            self.person.note("asks about: {self.asks_step}")
+        }
         if rule.len > 0 {
             self.person.note("always allow: {rule}")
         }
@@ -5130,14 +5242,35 @@ pub struct Agent {
         }
         self.asks_at = None
         const yes = self.person.confirm(question)
-        if yes {
+        if yes || self.must_ask {
             self.hand_answered()
         }
         if self.has_news() {
             self.unanswered = question.copy()
             return false
         }
+        if self.must_ask && !yes && !self.stopping() {
+            self.refused.push(self.asks_step.copy())
+        }
         return yes && self.taken_over != TOLD_STOP
+    }
+
+    /// The question before a press or a key. An always-on agent's may be answered hours later: it says
+    /// which window it is in and what was written there, and a yes counts for just that.
+    fn press_question(mut self, why: str, carried: str, app: str, window: str): String {
+        if !self.must_ask {
+            return "I'm about to {why}. Should I?"
+        }
+        var wrote: List<String> = []
+        for t in self.typed {
+            wrote.push(t.copy())
+        }
+        if carried.trim().len > 0 {
+            wrote.push(carried.trim().copy())
+        }
+        const words = wrote.join(" / ")
+        self.asks_step = "{why}, in {app}{if window.len > 0 { " (“{window}”)" } else { "" }}{if words.len > 0 { ", with what you wrote: {words}" } else { "" }}"
+        return "I'm about to {why}, in {app}{if window.len > 0 { " (“{window}”)" } else { "" }}. Should I?{if words.len > 0 { " I wrote: “{screen.clip(words, 400)}”" } else { "" }}"
     }
 
     /// Whether a step's words are in what this command read and not in what was asked: a page,
@@ -5274,6 +5407,7 @@ pub struct Agent {
         if const id = self.tools.reaches(c) {
             return Off("{id} is connected: use its tools (tool {id}.name \{json\}), not run")
         }
+        self.asks_step = plan.write(act)
         self.person.note("step: {words(act, None)}")
         // Stopping a screen recording this task started asks nothing: the task is ending what
         // it began, and the video is kept (`mac.run_line`). Stopping anything else asks.
@@ -5285,7 +5419,7 @@ pub struct Agent {
         // runs only after a yes, so that what it runs is what the user wants.
         // In Auto the check is told the web was read, and a line that came from a page asks.
         const judged = self.in_auto()
-        const web_read = (self.read_pages.len > 0 || self.results.len > 0) && !self.settings.dry
+        const web_read = (self.read_pages.len > 0 || self.results.len > 0 || self.carried_web) && !self.settings.dry
         if !own_stop && web_read && !judged && guard.why(act, None, self.seen) == None {
             if !self.ask_offering("I read the web for this. I'm about to run “{guard.short(c)}”. Should I?", "") {
                 return self.wont(plan.write(act))
@@ -5346,18 +5480,26 @@ pub struct Agent {
             Ok(_) => {}
             Err(e) => return Off("{plan.write(act)} didn't run: {e.message}")
         }
-        const started = time.now_ms()
+        var started = time.now_ms()
         var shown_ms = 0
         var shown_len = 0
         var for_news = false
         var r = Shell {}
         while true {
+            const asked = time.now_ms()
             r = match self.desktop.run_poll(500) {
                 Ok(p) => p
                 Err(e) => {
                     self.desktop.run_stop()
                     return Off("{plan.write(act)} didn't run: {e.message}")
                 }
+            }
+            // The clock goes on while the Mac sleeps, and the line doesn't: a build of two minutes
+            // was stopped for its fifteen when the lid had been closed over it.
+            const gap = time.now_ms() - asked - 500
+            if gap > SLEPT_MS {
+                started += gap
+                self.from_ms += gap
             }
             if r.ended {
                 break
@@ -5578,6 +5720,7 @@ pub struct Agent {
         }
         const step = "Use {facts.connector}: {guard.name_words(name[(name.find(".") ?? -1) + 1..name.len]).trim()}"
         self.person.note("step: {step}")
+        self.asks_step = plan.write(act)
         if const risk = guard.tool_risk(name, facts.title, facts.read_only, facts.destructive) {
             const why = "use {facts.connector}'s {tool_words(name)}, which {risk}"
             self.meant.clear()

@@ -147,6 +147,37 @@ What a task has made itself Pilot tells from its command lines (`mkdir`, `>`, `c
 folder as the task's own once a line it can read, or a drag, moves something of yours into it. If you or a script put
 something of yours there while the task runs, the task may delete it with the folder.
 
+## Always-on agents
+
+An [always-on agent](features.md#always-on-agents) works while you aren't there, so one rule is stricter for it than
+for Pilot itself: **before it sends, posts, pays or deletes, it asks, each time, in every mode.** There is no switch
+for that, and Auto's check isn't asked (`guard.sends_pays_or_deletes`; tests: *an always-on agent asks before every send,
+payment and delete, in Auto and whatever is always allowed…*, *an always-on agent asks before it presses what deletes or
+sends, whatever the button is called…*).
+
+- **A question waits.** After five minutes the agent rests and the question stays, also when Pilot is closed: no
+  answer is neither a yes nor a no there. A yes then counts once, for exactly the command line or tool call it
+  was about, or for that button in that window with those words written there; anything else asks again. Stop, a
+  message of yours or another goal takes back a yes it hasn't used (tests: *a question waits
+  through a quit…*, *a yes is taken back by Stop…*, *a yes that came while an always-on agent wasn't at hand…*).
+- **A no is for that step.** The agent leaves it out, doesn't ask about it again in that piece of work, and does the
+  rest of its goal.
+- **The rest follows the mode.** In Ask, every step in the table asks. In Auto, what the table has beside those
+  kinds, such as closing an app or writing over a file, goes by Auto's rules. An agent that a time, a folder or
+  news wakes counts as a scheduled task: Auto is for it only when *Auto for scheduled and phone tasks* is on.
+  One that you started and that nothing wakes counts as your own command.
+- **What it read isn't your word.** Its notes, what its command lines printed and what woke it are told to it as
+  information. They may hold a stranger's words, so in Auto a step in the table whose words come from there asks (test: *what an always-on agent read before is no word of
+  yours the next time*).
+  Once it has read a web page, in Ask every command line asks, also after a quit, and the next time if it
+  keeps notes from then.
+- **Nothing is done twice blindly.** That holds for command lines and tool calls. A click or a key that was cut off is
+  told to the model, which looks at the screen first anyway. See *It carries on* in [features.md](features.md#always-on-agents).
+
+The holes are those of the table above, and they matter more here because nobody watches: a script that is run by its
+name, or a program Pilot doesn't know, isn't seen to send or delete. What a folder's new file or a mail says can steer
+an agent that reads it. Give one a goal that you would leave to a stranger with your keyboard, and look at what it did.
+
 ## What Pilot never does
 
 - **Answer macOS.** At a permission prompt or a password prompt it stops and leaves it to you (test: *a prompt
@@ -205,6 +236,8 @@ yours. Pilot's own clicks, and giving your pointer back after them, don't count 
 hand to pause isn't done if you went to another app, or to Pilot's own window, meanwhile. A command line that hangs is stopped at its time limit: 30 seconds, or longer for one that only
 reads.
 
+An always-on agent has Stop on the Agents page, which pauses it until you resume it, and Remove.
+
 A subagent's command line that doesn't use the screen may take 15 minutes, beside your own work. It asks first just as
 Pilot's own does, and Stop, or quitting Pilot, stops it.
 
@@ -240,7 +273,7 @@ asks, and any other command line that stands word for word in what was read is c
 
 What doesn't: the text of the window in front goes to the model as it is, so a page open in your browser can
 try to steer it, and only the table above stands between that and your Mac. Don't leave Pilot in Auto, or on a
-schedule, with things you wouldn't want a stranger's web page to reach.
+schedule or an always-on agent, with things you wouldn't want a stranger's web page to reach.
 
 ## What it gets wrong without anyone's help
 
