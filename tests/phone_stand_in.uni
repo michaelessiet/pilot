@@ -1,0 +1,468 @@
+// A made-up Pilot for the phone app (mobile/) to talk to: real keys, real pairing and real messages,
+// with made-up chats, a made-up model and a made-up screen behind them, so that nobody's chats or screen
+// are in a test or a picture. It says yes for Touch ID by itself: never use it for the real thing.
+//
+//   scripts/uni run tests/phone_stand_in.uni /tmp/stand-in
+//
+// It prints `code` and the text of the pairing code, writes the code as a picture to code.png in the
+// folder, and shows a new one when a phone was added or the time ran out. After the folder:
+//
+//   --at ADDRESS   where phones reach it, when that isn't this computer alone: http://192.168.1.20:8799
+//                  for a phone on the same network. It then listens there too.
+//   --port N       8799 unless given
+//   --line         many messages on one connection, as through Pilot's tunnel
+//   --screen       this Mac's real screen in place of the made-up one, for which macOS asks
+//
+// What it answers depends on a word in the message: `long` has it write for a while, `delete` has it ask
+// first, `fail` has it not work, `wait` has it work for ten seconds.
+import date
+import fs
+@experimental import image
+import http
+import io
+import json
+import os
+import time
+import pilot.devices
+import pilot.history
+import pilot.history.{Entry, Listed}
+import pilot.phone
+import pilot.phone.{Live, Step}
+import pilot.qr
+import pilot.remote
+import pilot.remote.{Board, Call, Told}
+import pilot.seal
+import pilot.view.{Piece}
+
+struct Plan {
+    dir: String = ""
+    at: String = ""
+    port: i64 = 8799
+    line: bool = false
+    screen: bool = false
+}
+
+fn plan(args: [str]): Plan {
+    var p = Plan {}
+    var k = 1
+    while k < args.len {
+        const more = if k + 1 < args.len { args[k + 1].copy() } else { String.new() }
+        match args[k] {
+            "--at" => {
+                p.at = more
+                k += 1
+            }
+            "--port" => {
+                p.port = i64.parse(more) ?? p.port
+                k += 1
+            }
+            "--line" => p.line = true
+            "--screen" => p.screen = true
+            _ => p.dir = args[k].copy()
+        }
+        k += 1
+    }
+    return p
+}
+
+fn say(kind: str, text: str) {
+    print("{kind}\t{text}")
+    _ = io.flush()
+}
+
+// ---- The made-up chats.
+
+const LONG = """
+    Here is the weekend, hour by hour.
+
+    ## Saturday
+
+    1. **Train at 9:12.** Platforms change, so look at the board first. The seats are in coach 4, by the window.
+    2. **Lunch by the river.** The place with the blue door opens at 12:30 and takes no bookings.
+    3. **The old bridge.** Walk over the top, and come back along the water.
+
+    ## Sunday
+
+    | When | What | How long |
+    |---|---|---|
+    | 10:00 | The market | 2 hours |
+    | 13:00 | Lunch with Ana | 90 minutes |
+    | 18:40 | Train home | 3 hours |
+
+    The tickets are in `Documents/Porto`, and this opens them:
+
+    ```sh
+    open ~/Documents/Porto/tickets.pdf
+    ```
+
+    > The forecast says rain on Sunday morning, so the market first and the walk after.
+
+    Shall I put the two trains in your calendar?
+    """
+
+fn made_up(now: i64): List<(Listed, List<Entry>)> {
+    const minute: i64 = 60000
+    var out: List<(Listed, List<Entry>)> = []
+    const everything: List<Entry> = [
+        Entry { at_ms: now - 2000 * minute, said: "Remind me to water the plants on Friday", did: ["Opened Reminders", "Added “Water the plants”, Friday at 9:00"], answer: "Done. Friday at 9:00, in your Home list.", speed: "44 tok/s" },
+        Entry { at_ms: now - 180 * minute, said: "What's on my calendar today?", did: ["Opened Calendar"], answer: "Two things:\n\n- **Design review** at 11:00, with Ben and Chidi\n- **Dentist** at 16:30, 15 minutes away by bus" },
+        Entry { at_ms: now - 42 * minute, said: "Turn the meeting notes into a list of who does what", did: ["Opened Notes", "Read “Design review”", "Wrote a new note"], answer: "It's in a new note, **Who does what**:\n\n1. Ben draws the empty states by Tuesday\n2. Chidi measures how long the first start takes\n3. You ask Ana about the icons" },
+    ]
+    const trip: List<Entry> = [
+        Entry { at_ms: now - 75 * minute, said: "Find trains to Porto on Saturday morning", did: ["Searched the web", "Read 2 pages"], answer: "The 9:12 is the quickest: 2 h 50, one change. The 10:39 is direct but takes 3 h 20.", sources: ["Trains to Porto\thttps://example.com/trains"] },
+        Entry { at_ms: now - 64 * minute, said: "Plan the weekend", answer: LONG.copy(), speed: "51 tok/s" },
+    ]
+    var garden: List<Entry> = []
+    for k in 0..90 {
+        garden.push(Entry { at_ms: now - (90 - k) * 1440 * minute, said: "How are the tomatoes, day {k + 1}?", answer: "Day {k + 1}: {if k % 3 == 0 { "watered, and two new flowers on the plant by the wall. The soil is still damp a finger deep, so leave it until tomorrow." } else if k % 3 == 1 { "dry. They want water this evening." } else { "fine." }}" })
+    }
+    out.push((Listed { name: "Main", file: "main.jsonl", color: "#c8643f" }, everything))
+    out.push((Listed { name: "Trip to Porto", file: "trip.jsonl", color: "#3f7cc8", icon: "🚆", pinned: true }, trip))
+    out.push((Listed { name: "Garden", file: "garden.jsonl", color: "#4f9a5b", folder: "Home" }, garden))
+    out.push((Listed { name: "Empty", file: "empty.jsonl", color: "#8a62c9" }, []))
+    return out
+}
+
+struct Made {
+    dir: String
+    chats: List<Listed>
+    board: Mutex<Board>
+    calls: Channel<Call>
+
+    /// Writes the index and puts the chats up for the phone.
+    @blocking
+    fn tell(self) {
+        var index = json.array()
+        var list: List<json.Value> = []
+        for c in self.chats {
+            index.push(c.to_json())
+            list.push(phone.chat_json(c, c.color))
+        }
+        var o = json.object()
+        o.set("current", json.text("Main"))
+        o.set("conversations", index)
+        _ = fs.write_text("{self.dir}/conversations.json", o.to_json())
+        _ = self.board.lock().put("chats", phone.list_json(list))
+        self.calls.send(Call.News)
+    }
+
+    /// Adds a message to its chat.
+    @blocking
+    fn add(mut self, chat: str, e: Entry) {
+        for i in 0..self.chats.len {
+            if self.chats[i].name == chat {
+                const path = "{self.dir}/{self.chats[i].file}"
+                _ = fs.write_text(path, "{fs.read_text(path).ok() ?? ""}{e.to_json().to_json()}\n")
+                self.chats[i].last_ms = e.at_ms
+                self.chats[i].count += 1
+                self.chats[i].said = e.answer.replace("\n", " ").shorten(80)
+            }
+        }
+    }
+
+    fn live(self, l: Live) {
+        _ = self.board.lock().put("live", l.to_json())
+        self.calls.send(Call.News)
+    }
+}
+
+// ---- The made-up model.
+
+/// Does what the phone asked, as Pilot's window would: what there is to say comes in words, and what it
+/// does in steps.
+@blocking
+fn pretend(own m: Made, acts: Channel<Told>) {
+    var made = m
+    var ask_n = 0
+    made.tell()
+    made.live(Live { chat: "Main" })
+    while const t = acts.receive_blocking() {
+        const v = json.parse(t.text).ok() ?? json.object()
+        const kind = v.get("kind").as_text() ?? ""
+        const chat = v.get("chat").as_text() ?? "Main"
+        const text = v.get("text").as_text() ?? ""
+        say("act", "{kind}\t{chat}\t{text}")
+        if kind == "seen" {
+            for i in 0..made.chats.len {
+                if made.chats[i].name == chat {
+                    made.chats[i].read = made.chats[i].count
+                }
+            }
+            made.calls.send(Call.Did(t.at, true, "null"))
+            made.tell()
+            continue
+        }
+        if kind != "send" {
+            made.calls.send(Call.Did(t.at, kind == "stop", if kind == "stop" { "null" } else { "That question is over. Nothing was answered." }))
+            continue
+        }
+        made.calls.send(Call.Did(t.at, true, "null"))
+        var l = Live { phase: "Thinking", busy: true, chat: chat.copy(), said: text.copy(), looking: "Reading the chat" }
+        made.live(l)
+        var stopped = rest(acts, made.calls, 500)
+        const words = text.to_lower()
+        if !stopped && words.contains("delete") {
+            ask_n += 1
+            l.phase = "Working"
+            l.steps.push(Step { text: "Found 3 old screenshots on the Desktop", mark: "did" })
+            l.asking = "Delete 3 files from the Desktop? They go to the Bin."
+            l.ask_n = ask_n
+            made.live(l)
+            const yes = answered(acts, made.calls, ask_n)
+            l.asking = String.new()
+            l.steps.push(Step { text: "Delete 3 files", mark: if yes == Some(true) { "did" } else { "missed" } })
+            made.live(l)
+            stopped = yes == None
+            made.add(chat, Entry { at_ms: date.unix_ms(), said: text.copy(), did: ["Found 3 old screenshots on the Desktop"], ok: yes == Some(true), answer: if yes == Some(true) { "Done. The three screenshots are in the Bin." } else if stopped { "Stopped." } else { "I left them where they are." } })
+        } else if !stopped && words.contains("fail") {
+            made.add(chat, Entry { at_ms: date.unix_ms(), said: text.copy(), ok: false, answer: "I couldn't find a window to do that in. Open the app first, then ask again." })
+        } else if !stopped {
+            l.phase = "Working"
+            for (step, ms) in [("Open Notes", 400), ("Read “Design review”", 500)] {
+                l.steps.push(Step { text: step.copy() })
+                made.live(l)
+                stopped = stopped || rest(acts, made.calls, if words.contains("wait") { 5000 } else { ms })
+                l.steps[l.steps.len - 1].mark = "did"
+            }
+            l.phase = "Answering"
+            const full = if words.contains("long") { LONG.copy() } else { "You said: *{text}*\n\nI looked, and it's all there. Anything else?".copy() }
+            var said = 0
+            while said < full.len && !stopped {
+                said = full.ceil_char_boundary(if said + 11 < full.len { said + 11 } else { full.len })
+                l.reply = full[0..said].copy()
+                made.live(l)
+                stopped = rest(acts, made.calls, 40)
+            }
+            made.add(chat, Entry { at_ms: date.unix_ms(), said: text.copy(), did: ["Opened Notes", "Read “Design review”"], answer: if said < full.len { "{full[0..said]}\n\n*Stopped.*" } else { full }, speed: "48 tok/s" })
+        }
+        made.tell()
+        made.live(Live { phase: if stopped { "Stopped" } else { "Done" }, chat: chat, said: text.copy() })
+    }
+}
+
+/// Waits a while, answering what a phone asks meanwhile; whether it said to stop.
+@blocking
+fn rest(acts: Channel<Told>, calls: Channel<Call>, ms: i64): bool {
+    const until = time.now_ms() + ms
+    while time.now_ms() < until {
+        const t = (acts.receive_timeout_blocking(until - time.now_ms() + 1).ok() ?? None) ?? continue
+        const kind = (json.parse(t.text).ok() ?? json.object()).get("kind").as_text() ?? ""
+        say("act", kind)
+        const why = if kind == "send" { "Pilot is still working. Stop it first, or wait." } else if kind == "answer" { "That question is over. Nothing was answered." } else { "null" }
+        calls.send(Call.Did(t.at, why == "null", why.copy()))
+        if kind == "stop" {
+            return true
+        }
+    }
+    return false
+}
+
+/// The answer to question `n`: yes or no, or None when the phone said to stop.
+@blocking
+fn answered(acts: Channel<Told>, calls: Channel<Call>, n: i64): bool? {
+    while const t = acts.receive_blocking() {
+        const v = json.parse(t.text).ok() ?? json.object()
+        const kind = v.get("kind").as_text() ?? ""
+        say("act", "{kind}\t{v.get("yes").as_bool() ?? false}")
+        const right = kind == "answer" && v.get("n").as_int() == Some(n)
+        calls.send(Call.Did(t.at, right || kind == "stop", if right || kind == "stop" { "null" } else { "That question is over. Nothing was answered." }))
+        if right {
+            return v.get("yes").as_bool()
+        }
+        if kind == "stop" {
+            return None
+        }
+    }
+    return None
+}
+
+// ---- The made-up screen: tests/phone_screen.py drew it.
+
+@blocking
+fn pieces(): List<Piece> {
+    const b = fs.read_bytes("tests/phone_screen.bin").ok() ?? panic("tests/phone_screen.bin isn't here: run this from Pilot's folder")
+    var out: List<Piece> = []
+    var at = 0
+    while at + 48 <= b.len {
+        const n = seal.number_at(b, at)
+        out.push(Piece { kind: seal.number_at(b, at + 8), n: 0, at_ms: seal.number_at(b, at + 24), width: seal.number_at(b, at + 32), height: seal.number_at(b, at + 40), data: b[at + 48..at + 48 + n].copy() })
+        at += 48 + n
+    }
+    return out
+}
+
+/// Shows it from the start, over and over, while someone watches: each picture when it is due.
+@blocking
+fn show(films: Channel<Atomic<bool>>, calls: Channel<Call>) {
+    const all = pieces()
+    const round: i64 = 6000
+    while const stop = films.receive_blocking() {
+        say("screen", "watched")
+        const from = time.now_ms()
+        var n = 0
+        var turn = 0
+        while !stop.load() {
+            for p in all {
+                const wait = from + turn * round + p.at_ms - time.now_ms()
+                if wait > 0 {
+                    time.sleep_blocking(wait)
+                }
+                if stop.load() {
+                    break
+                }
+                n += 1
+                var one = p.copy()
+                one.n = n
+                one.at_ms = date.unix_ms()
+                calls.send(Call.Shown(one))
+            }
+            turn += 1
+        }
+        say("screen", "left")
+    }
+}
+
+// ---- The door, as Pilot has it.
+
+@blocking
+fn keeper(p: Plan, address: String, board: Mutex<Board>, calls: Channel<Call>, acts: Channel<Told>, films: Channel<Atomic<bool>>?) {
+    const dir = p.dir.copy()
+    const picture = "{dir}/code.png"
+    const tell = (t: Told) => {
+        if t.kind == "act" {
+            acts.send(Told { kind: t.kind.copy(), text: t.text.copy(), who: t.who.copy(), at: t.at })
+        } else if t.kind == "code" {
+            if t.text.len > 0 {
+                say("code", t.text)
+                draw(t.text, picture)
+            }
+        } else {
+            say(t.kind, if t.text.len > 0 { t.text.copy() } else { t.items.join(" ") })
+            if t.kind == "added" {
+                calls.send(Call.Add)
+            }
+        }
+    }
+    calls.send(if p.line { Call.Tunnel(address.copy()) } else { Call.Site(address.copy()) })
+    calls.send(Call.Add)
+    remote.keep_door(devices.open_door(dir, keychain: false), board, calls, tell, () => date.unix_ms(), chats: "{dir}/chats", files: "{dir}/files", screens: "{dir}/screens", made_up_owner: true, films: films)
+}
+
+/// The code as a picture, for a phone's camera.
+@blocking
+fn draw(text: str, path: str) {
+    const c = qr.code(text) ?? return
+    const scale = 10
+    const side = (c.size + 8) * scale
+    var pixels = List<u8>.filled(255, side * side * 4)
+    for y in 0..side {
+        for x in 0..side {
+            if c.at(x / scale - 4, y / scale - 4) {
+                for k in 0..3 {
+                    pixels[(y * side + x) * 4 + k] = 0
+                }
+            }
+        }
+    }
+    _ = fs.write_bytes(path, image.encode_png(image.Image { width: side, height: side, pixels: pixels }))
+}
+
+/// A new code every four minutes: each is good for five.
+async fn codes(calls: Channel<Call>) {
+    while true {
+        await time.sleep(240000)
+        calls.send(Call.Add)
+    }
+}
+
+/// A phone's line, as the tunnel end has it: each message on it is a request of its own to the door.
+async fn line(req: http.Request, ws: http.WebSocket, calls: Channel<Call>) {
+    say("line", "open from {req.header("origin") ?? "nobody"}")
+    while true {
+        match await ws.receive() {
+            Ok(Some(Binary(b))) => pass(ws.copy(), b.copy(), calls).detach()
+            _ => break
+        }
+    }
+    say("line", "closed")
+}
+
+async fn pass(ws: http.WebSocket, b: List<u8>, calls: Channel<Call>) {
+    if b.len < 5 {
+        return
+    }
+    const back = Channel<http.Response>.new()
+    calls.send(Call.Web(http.Request { method: "POST", target: "/say", body: b[4..b.len].copy() }, back))
+    var r = http.text(503, "Pilot is busy")
+    if const got = (await back.receive_timeout(38000)).ok() {
+        if const one = got {
+            r = one.copy()
+        }
+    }
+    var out = b[0..4].copy()
+    out.push((r.status >> 8) as u8)
+    out.push((r.status & 255) as u8)
+    out.extend(r.body)
+    _ = await ws.send_bytes(out)
+}
+
+async fn answer(req: http.Request, calls: Channel<Call>): http.Response {
+    const back = Channel<http.Response>.new()
+    calls.send(Call.Web(req, back))
+    if const got = (await back.receive_timeout(38000)).ok() {
+        if const one = got {
+            return one.copy()
+        }
+    }
+    return http.text(503, "Pilot is busy")
+}
+
+@blocking
+fn set_up(p: Plan, board: Mutex<Board>, calls: Channel<Call>): Made {
+    for d in ["", "/chats", "/files", "/screens"] {
+        _ = fs.create_dir("{p.dir}{d}")
+    }
+    var chats: List<Listed> = []
+    for (c, all) in made_up(date.unix_ms()) {
+        var one = c.copy()
+        var text = String.new()
+        for e in all {
+            text.push("{e.to_json().to_json()}\n")
+            one.last_ms = e.at_ms
+            one.said = e.answer.replace("\n", " ").shorten(80)
+        }
+        one.count = all.len
+        one.read = if one.name == "Trip to Porto" { all.len - 1 } else { all.len }
+        _ = fs.write_text("{p.dir}/chats/{one.file}", text)
+        chats.push(one)
+    }
+    _ = board.lock().put("here", "\"Main\"")
+    _ = board.lock().put("next", "\{\"ideas\":[],\"chat\":\"Main\"\}")
+    return Made { dir: "{p.dir}/chats", chats: chats, board: board, calls: calls }
+}
+
+async fn main(): Result<void> {
+    const p = plan(os.args())
+    if p.dir.len == 0 {
+        return error("give it a folder of its own, as in /tmp/stand-in")
+    }
+    const near = p.at.len == 0
+    const server = http.listen(p.port, config: http.Config { max_body: 1100000, max_connections: 200, handler_timeout_ms: 40000, body_timeout_ms: 120000 }, host: if near { "127.0.0.1" } else { "" })?
+    const address = if near { "http://localhost:{server.port()}".copy() } else { p.at.copy() }
+    const calls = Channel<Call>.new()
+    const acts = Channel<Told>.new()
+    const films = Channel<Atomic<bool>>.new()
+    const board = Mutex.new(Board {})
+    const first = p.copy()
+    const made = await spawn(() => set_up(first, board, calls))
+    const second = p.copy()
+    const own_films: Channel<Atomic<bool>>? = if p.screen { None } else { Some(films) }
+    spawn(() => keeper(second, address, board, calls, acts, own_films)).detach()
+    spawn(() => pretend(made.copy(), acts)).detach()
+    spawn(() => show(films, calls)).detach()
+    codes(calls).detach()
+    var r = http.Router {}
+    r.websocket_with_request("/line", (req, ws) => line(req, ws, calls))
+    r.otherwise((req) => answer(req, calls))
+    await server.serve(r)?
+}

@@ -1,0 +1,226 @@
+// How this phone is let in by Pilot on the Mac: the other end is pilot/devices.uni, which says what
+// each step is for. It is the phone page's way in (assets/web/link.js), and a Mac can't tell the two
+// apart, so an app needs nothing new of the Pilot that is there.
+//
+// What an app does in place of a browser:
+//
+//   the page's address    The app reads the code itself, with its own camera. The address in it says
+//                         only where the Mac is; no page is loaded from there, so nobody on the way
+//                         can hand this phone another one.
+//   the browser's key     Made in the phone's Secure Enclave, which does the agreeing itself and gives
+//                         the private half to nobody, this app included (keys.ios.uni).
+//   the passkey           A second key in the Enclave that signs only once Face ID, Touch ID or the
+//                         phone's passcode said whose phone it is. It answers the Mac's request as a
+//                         passkey does, and never leaves this phone, where a browser's may be copied to
+//                         the owner's other devices.
+//
+// The Mac takes a phone's word that its owner was recognized, from a page and from an app alike. What
+// keeps strangers out is the code, which shows only after Touch ID on the Mac (docs/phone.md).
+import crypto
+import encoding
+import json
+import app.keys
+import app.keys.{Keys, Proof}
+import pilot.seal
+
+/// A Mac that let this phone in.
+pub struct Mac {
+    /// This phone's name there, which nobody else knows.
+    pub id: String = ""
+    pub origin: String = ""
+    /// The Mac's public key and this phone's.
+    pub key: List<u8> = []
+    pub mine: List<u8> = []
+    pub name: String = ""
+
+    pub fn to_text(self): String {
+        var o = json.object()
+        o.set("id", json.text(self.id))
+        o.set("origin", json.text(self.origin))
+        o.set("key", b64(self.key))
+        o.set("mine", b64(self.mine))
+        o.set("name", json.text(self.name))
+        return o.to_json()
+    }
+}
+
+/// The Mac kept as `text`; None when that isn't one.
+pub fn mac_from(text: str): Mac? {
+    const v = json.parse(text).ok() ?? return None
+    const m = Mac { id: v.get("id").as_text() ?? "", origin: v.get("origin").as_text() ?? "", key: bytes_of(v, "key"), mine: bytes_of(v, "mine"), name: v.get("name").as_text() ?? "" }
+    return if m.id.len > 0 && m.origin.len > 0 && m.key.len == 65 && m.mine.len == 65 { Some(m) } else { None }
+}
+
+pub fn b64(b: [u8]): json.Value {
+    return json.text(encoding.base64url(b))
+}
+
+pub fn bytes_of(v: json.Value, key: str): List<u8> {
+    return encoding.base64_decode(v.get(key).as_text() ?? "").ok() ?? []
+}
+
+pub fn joined(parts: [[u8]]): List<u8> {
+    var out: List<u8> = []
+    for p in parts {
+        out.extend(p)
+    }
+    return out
+}
+
+pub fn plain(text: str): List<u8> {
+    return text.bytes().to_list()
+}
+
+// ---- The code on the Mac's screen.
+
+/// What the code says: where the Mac is, and the secret that lets one phone in.
+pub struct Code {
+    pub origin: String = ""
+    pub secret: List<u8> = []
+}
+
+/// What a code's text says; None for any other code.
+pub fn code_of(text: str): Code? {
+    const t = text.trim()
+    const at = t.find("/#pair=") ?? return None
+    const secret = encoding.base64_decode(t[at + 7..t.len]).ok() ?? return None
+    const origin = t[0..at].copy()
+    return if secret.len == 32 && good_origin(origin) { Some(Code { origin: origin, secret: secret }) } else { None }
+}
+
+/// The name of an address, without its port.
+pub fn host_of(origin: str): String {
+    const at = origin.find("://") ?? return String.new()
+    const rest = origin[at + 3..origin.len]
+    return if const c = rest.rfind(":") { rest[0..c].copy() } else { rest.copy() }
+}
+
+/// Whether an address may be dialled: https anywhere, and plain http only on this phone's own network,
+/// which is where a Pilot being worked on is. What is said is sealed on both.
+fn good_origin(origin: str): bool {
+    const host = host_of(origin)
+    if host.len == 0 || origin.len > 300 || !host.bytes().all((c) => (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46) {
+        return false
+    }
+    if const at = origin.rfind(":") {
+        // A port, when there is one.
+        const end = origin[at + 1..origin.len]
+        if !end.starts_with("//") && (i64.parse(end) ?? 0) < 1 {
+            return false
+        }
+    }
+    return origin.starts_with("https://") || (origin.starts_with("http://") && is_near(host))
+}
+
+/// Whether a host is this device or one on its own network.
+fn is_near(host: str): bool {
+    if host == "localhost" || host.ends_with(".local") {
+        return true
+    }
+    const p = host.split(".").map((x) => i64.parse(x) ?? -1).to_list()
+    if p.len != 4 || !p.iter().all((x) => x >= 0 && x <= 255) {
+        return false
+    }
+    return p[0] == 127 || p[0] == 10 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && p[1] >= 16 && p[1] <= 31) || (p[0] == 169 && p[1] == 254)
+}
+
+// ---- The two steps.
+
+/// A phone on its way in: what the first step sent, and what the second needs of it.
+pub struct Coming {
+    code: Code = Code {}
+    mine: List<u8> = []
+    mac: List<u8> = []
+    ask: List<u8> = []
+    id: String = ""
+
+    /// Takes the Mac's answer to the first word. False when it didn't come from who showed the code.
+    pub fn answered(mut self, a: json.Value): bool {
+        self.mac = bytes_of(a, "key")
+        self.ask = bytes_of(a, "ask")
+        self.id = a.get("device").as_text() ?? ""
+        return self.mac.len == 65 && self.id.len > 0 && crypto.equal(bytes_of(a, "mark"), crypto.hmac_sha256(pair_mark(self.code), joined([plain("mac"), self.mine, self.mac, self.ask, plain(self.id)])))
+    }
+
+    /// What the phone's owner is to confirm: this exchange and no other.
+    pub fn to_confirm(self): List<u8> {
+        return crypto.sha256(joined([plain("pilot passkey 1"), self.ask, self.mine, self.mac]))
+    }
+
+    /// The key only this exchange has, for what goes `up` and what comes `down`. Blocks while the
+    /// Enclave agrees.
+    @blocking
+    fn key(self, keys: Keys, way: str): List<u8>? {
+        const common = keys.agree(self.mac) ?? return None
+        return Some(seal.derive(joined([common, self.code.secret]), self.code.secret, "pilot pair 1 {way}", 32))
+    }
+
+    /// The second word, sealed: this phone's name, and the key its owner confirmed with.
+    @blocking
+    pub fn second(self, keys: Keys, proof: Proof, name: str): json.Value? {
+        const host = host_of(self.code.origin)
+        // The answer as a passkey gives it (Web Authentication, sections 5.8.1 and 6.1): what was asked
+        // and for which address; then that its owner was there and recognized, and the new key.
+        var client = json.object()
+        client.set("type", json.text("webauthn.create"))
+        client.set("challenge", b64(self.to_confirm()))
+        client.set("origin", json.text(self.code.origin))
+        client.set("crossOrigin", json.boolean(false))
+        const auth = joined([crypto.sha256(plain(host)), [69], List<u8>.filled(0, 20), [0, 32], crypto.sha256(proof.open), [165, 1, 2, 3, 38, 32, 1, 33, 88, 32], proof.open[1..33], [34, 88, 32], proof.open[33..65]])
+        var said = json.object()
+        said.set("name", json.text(name))
+        said.set("client", b64(plain(client.to_json())))
+        said.set("auth", b64(auth))
+        var o = json.object()
+        o.set("id", b64(pair_id(self.code)))
+        o.set("box", b64(seal.seal(self.key(keys, "up") ?? return None, 1, plain(ABOUT), plain(said.to_json()))))
+        return Some(o)
+    }
+
+    /// The Mac's yes: the Mac to keep. None when the yes isn't its.
+    @blocking
+    pub fn let_in(self, keys: Keys, a: json.Value): Mac? {
+        const box = seal.open(self.key(keys, "down") ?? return None, 1, plain(ABOUT), bytes_of(a, "box")) ?? return None
+        const yes = json.parse(String.from_utf8_lossy(box)).ok() ?? return None
+        return Some(Mac { id: self.id.copy(), origin: self.code.origin.copy(), key: self.mac.copy(), mine: self.mine.copy(), name: yes.get("mac").as_text() ?? "Mac" })
+    }
+}
+
+/// The first word to the Mac: this phone's public key, marked with the secret.
+pub fn first(code: Code, mine: [u8]): (json.Value, Coming) {
+    var o = json.object()
+    o.set("id", b64(pair_id(code)))
+    o.set("key", b64(mine))
+    o.set("mark", b64(crypto.hmac_sha256(pair_mark(code), joined([plain("phone"), mine]))))
+    return (o, Coming { code: code.copy(), mine: mine.copy() })
+}
+
+fn pair_id(code: Code): List<u8> {
+    return seal.derive(code.secret, [], "pilot pair 1 id", 16)
+}
+
+fn pair_mark(code: Code): List<u8> {
+    return seal.derive(code.secret, [], "pilot pair 1 mark", 32)
+}
+
+const ABOUT = "pilot pair 1"
+
+test "a code says where the Mac is, and only one of Pilot's does" {
+    const secret = encoding.base64url(List<u8>.filled(7, 32))
+    const c = code_of(" https://0011aabb.example.com/#pair={secret}\n") ?? panic("not read")
+    assert c.origin == "https://0011aabb.example.com" && c.secret == List<u8>.filled(7, 32)
+    for near in ["http://localhost:8799", "http://127.0.0.1:8799", "http://192.168.1.20:8799", "http://10.0.0.2", "http://172.16.3.4:80", "http://my-mac.local:8799"] {
+        assert code_of("{near}/#pair={secret}") != None
+    }
+    for bad in ["http://example.com", "http://172.32.0.1", "http://8.8.8.8", "http://127.0.0.1.example.com", "ftp://localhost", "https://", "https://a@example.com", "https://example.com/x", "https://example.com:0", "https://EXAMPLE.com", "localhost"] {
+        assert code_of("{bad}/#pair={secret}") == None
+    }
+    assert code_of("https://example.com/#pair={secret[0..40]}") == None && code_of("https://example.com/") == None && code_of("") == None
+    assert host_of("https://example.com:8443") == "example.com" && host_of("nothing") == ""
+}
+
+test "a Mac is kept as text, whole or not at all" {
+    const m = Mac { id: "ab", origin: "https://example.com", key: List<u8>.filled(1, 65), mine: List<u8>.filled(2, 65), name: "Ana’s Mac" }
+    assert mac_from(m.to_text()) == Some(m.copy())
+    assert mac_from("") == None && mac_from("\{\}") == None && mac_from(m.to_text().replace("\"id\":\"ab\"", "\"id\":\"\"")) == None
+}
