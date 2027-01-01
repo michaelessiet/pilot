@@ -17,7 +17,9 @@ uni-lang, rather than a dependency:
 
 ## Where it is now
 
-`uni.rev` is `2ec824ff` (January 1, 2027), uni-lang's `main` with its pull requests 200 to 206, 0.2.0-rc.1.
+`uni.rev` is `6be577a5` (January 1, 2027): uni-lang's `main` at `2ec824ff`, with its pull requests 200 to 206,
+0.2.0-rc.1, and its pull request 216, which goes to `main` before Pilot's change that needs it does. Pilot needs
+216 for code in colours: without it a chat with two hundred lines of it scrolled four times slower.
 Pilot needs 206: the menu of a glass window's button opens above it where there is no room below, and
 `focused:` gives a field the keys back where it has `autofocus` too. The floating chat's menus and both
 message boxes need it. With 205 a program with a window builds and opens on macOS 15 again.
