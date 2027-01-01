@@ -1,7 +1,8 @@
 // The line to Pilot Code on the Mac: the same sealed line as Pilot's (app/line.uni), from the same paired
 // phone, to a place of its own (`/code`). News comes by itself while the section is looked at (`watching`), and
-// what the section asks is said one by one (`talking`). Something done is said again when its answer is lost on
-// the way, under one name, so that it isn't done twice.
+// what the section asks is said in its order for each agent (`talking`). Something done is said again when its
+// answer is lost on the way, under one name, so that it isn't done twice; when no answer comes at all, that is
+// told apart from a no (`Lost`).
 @experimental import ui
 import crypto
 import json
@@ -17,6 +18,10 @@ pub enum Came {
     News(v: json.Value, agent: i64)
     /// What came of something asked about `agent`; for one that failed, `data` has the words it was about.
     Said(tag: String, agent: i64, ok: bool, data: json.Value, why: String)
+    /// No answer came to something that was to be done: it may have been done or not.
+    Lost(j: Job, why: String)
+    /// This phone isn't one that it knows: removed on the Mac.
+    Gone(why: String)
     /// It can't be reached: why, and whether the Mac's tunnel is there without it.
     Away(why: String, closed: bool)
 }
@@ -25,6 +30,14 @@ pub struct Job {
     pub tag: String = ""
     pub agent: i64 = 0
     pub what: json.Value = json.object()
+    /// Its name, by which the Mac knows that it is the same one again; and when it was asked for.
+    pub key: String = ""
+    pub made_ms: i64 = 0
+}
+
+/// A name for something to be done.
+pub fn name(): String {
+    return b64(crypto.random_bytes(16)).as_text() ?? ""
 }
 
 /// What is here already, for the Mac to send the rest.
@@ -39,6 +52,9 @@ pub struct Have {
     pub at: i64 = 0
 }
 
+/// How long a Stop may wait for a connection.
+const STALE_MS: i64 = 15000
+
 /// Why Pilot Code can't be reached, for a person. Pilot itself may be there all the while.
 fn why_away(e: Refusal): String {
     return match e.status {
@@ -49,31 +65,55 @@ fn why_away(e: Refusal): String {
     }
 }
 
-/// Says what the section asks for, one after another: what was written first is read first.
+/// Says what the section asks for. What is done with one agent goes in its order, and waits for no other
+/// agent's: a long merge doesn't hold up a yes.
 pub async fn talking(l: shared mut Link, jobs: Channel<Job>, out: ui.Outlet<Came>) {
+    var lanes = Map<i64, Channel<Job>>.new()
     while const j = await jobs.receive() {
-        const reads = ["code/changes", "code/older"].contains(j.what.get("do").as_text() ?? "")
-        if reads {
+        if ["code/changes", "code/older"].contains(j.what.get("do").as_text() ?? "") {
             one(l, j.copy(), out.copy()).detach()
-        } else {
-            await one(l, j.copy(), out.copy())
+            continue
         }
+        if !lanes.contains(j.agent) {
+            const its = Channel<Job>.new()
+            lanes[j.agent] = its
+            lane(l, its, out.copy()).detach()
+        }
+        lanes[j.agent].send(j.copy())
+    }
+    for _, its in lanes {
+        its.close()
+    }
+}
+
+async fn lane(l: shared mut Link, jobs: Channel<Job>, out: ui.Outlet<Came>) {
+    while const j = await jobs.receive() {
+        await one(l, j.copy(), out.copy())
     }
 }
 
 async fn one(l: shared mut Link, j: Job, out: ui.Outlet<Came>) {
     var o = j.what.copy()
-    o.set("key", b64(crypto.random_bytes(16)))
+    o.set("key", json.text(if j.key.len > 0 { j.key.copy() } else { name() }))
     var tries = 0
     while true {
+        // A Stop is for what you saw then, and not for what the agent is on once the line is back.
+        if j.tag == "stop" && tries == 0 && time.now_ms() - j.made_ms > STALE_MS {
+            out.send(Came.Said(j.tag.copy(), j.agent, false, json.object(), "There was no connection, and nothing was stopped. Press Stop again if you still want to.".copy()))
+            return
+        }
         match await line.say(l, o.copy()) {
             Ok(a) => {
                 out.send(Came.Said(j.tag.copy(), j.agent, true, a.data.copy(), "".copy()))
                 return
             }
             Err(e) => {
-                if e.kind != Kind.Away || tries >= 2 {
+                if e.kind != Kind.Away {
                     out.send(Came.Said(j.tag.copy(), j.agent, false, j.what.get("text").copy(), if e.status > 0 { why_away(e) } else { e.message.copy() }))
+                    return
+                }
+                if tries >= 2 {
+                    out.send(Came.Lost(j.copy(), why_away(e)))
                     return
                 }
             }
@@ -127,7 +167,7 @@ pub async fn watching(l: shared mut Link, have: Have, rested_ms: i64, out: ui.Ou
                 out.send(Came.News(a.data.copy(), h.agent))
             }
             Err(e) => {
-                out.send(Came.Away(why_away(e), e.status == 503))
+                out.send(if e.kind == Kind.Gone { Came.Gone(why_away(e)) } else { Came.Away(why_away(e), e.status == 503) })
                 wait = if wait == 0 { 1000 } else if wait > 7500 { 15000 } else { wait * 2 }
                 await time.sleep(wait)
             }

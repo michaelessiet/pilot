@@ -5,6 +5,7 @@
 //
 // The projects and agents are Pilot Code's own (code/team.uni), so that a state means here what it means there.
 import json
+import app.code.line
 import app.code.line.{Came, Have, Job}
 import app.phone
 import code.syntax
@@ -30,7 +31,11 @@ pub struct Talk {
     pub sent: List<String> = []
 }
 
-/// What an agent changed, as it was read. `mark` stands for exactly this: a merge names it.
+/// What this app and Pilot Code on the Mac understand of each other (`SPEAKS` in code/phone.uni).
+const SPEAKS: i64 = 1
+
+/// What an agent changed, as it was read. `mark` stands for exactly this, and `onto` is the branch it would go
+/// into: a merge names both.
 pub struct Read {
     pub agent: i64 = 0
     pub ready: bool = false
@@ -39,6 +44,9 @@ pub struct Read {
     pub long: List<i64> = []
     pub clashes: List<String> = []
     pub mark: String = ""
+    pub onto: String = ""
+    /// It is other than what was read here before, without having been closed between.
+    pub changed: bool = false
     pub tests: String = ""
     pub passed: bool = false
     pub why: String = ""
@@ -73,6 +81,18 @@ pub struct Team {
     pub trouble: String = ""
     pub trouble_n: i64 = 0
     pub jobs: Channel<Job> = Channel<Job>.new()
+    /// The Mac's Pilot Code is newer than this app, by more than can be passed over.
+    pub newer: bool = false
+    /// The agents whose question is too long to be shown here.
+    pub long: Set<i64> = Set<i64>.new()
+    /// When what needs you last changed, so that a finger on its way down doesn't meet another's card.
+    pub moved_ms: i64 = 0
+    needing: String = ""
+    /// Agents as the Mac told of them last, where they show here as what you just did will make them.
+    before: Map<i64, Agent> = Map<i64, Agent>.new()
+    /// The names of words that were sent and never answered, by whom and what: sent again, they are the same
+    /// ones to the Mac.
+    unsure: Map<String, String> = Map<String, String>.new()
 
     // ---- Where you are.
 
@@ -189,6 +209,13 @@ pub struct Team {
                 self.news(v, agent)
             }
             Said(tag, agent, ok, data, why) => self.said(tag, agent, ok, data, why)
+            Lost(j, why) => self.lost(j, why)
+            Gone(why) => {
+                // What is here isn't for whoever holds this phone now.
+                const jobs = self.jobs
+                const n = self.trouble_n
+                self = Team { jobs: jobs, trouble_n: n, why: why.copy() }
+            }
             Away(why, closed) => {
                 self.up = false
                 self.closed = closed
@@ -249,6 +276,7 @@ pub struct Team {
     }
 
     fn news(mut self, v: json.Value, agent: i64) {
+        self.newer = (v.get("speaks").as_int() ?? 0) > SPEAKS
         const b = v.get("board")
         if b.has("parts") {
             const parts = b.get("parts")
@@ -277,11 +305,32 @@ pub struct Team {
                 _ => {}
             }
             self.ready = true
+            const needing = self.asking()
+            if needing != self.needing {
+                self.needing = needing
+                self.moved_ms = time.now_ms()
+            }
         }
         const t = v.get("talk")
         if t.has("agent") {
             self.take_talk(t)
         }
+    }
+
+    /// Who needs you, in the order of the page, and for what.
+    fn asking(self): String {
+        var out = String.new()
+        if self.over.state == Asking {
+            out.push("over {self.over.question} ")
+        }
+        for p in self.projects {
+            for a in p.agents {
+                if a.state == Asking || a.state == Review {
+                    out.push("{a.id} {a.question} ")
+                }
+            }
+        }
+        return out
     }
 
     fn take_projects(mut self, v: json.Value) {
@@ -295,6 +344,11 @@ pub struct Team {
     }
 
     fn take_agent(mut self, id: i64, v: json.Value) {
+        _ = self.before.remove(id)
+        _ = self.long.remove(id)
+        if v.get("long").as_bool() ?? false {
+            _ = self.long.insert(id)
+        }
         if !v.has("name") {
             for i in 0..self.projects.len {
                 self.projects[i].agents.retain((a) => a.id != id)
@@ -340,6 +394,10 @@ pub struct Team {
             if x.kind == You && k.sent.len > 0 {
                 // What was written here came back from the Mac.
                 k.sent.retain((s) => s != x.text)
+            }
+            if x.kind == You && self.unsure.remove(unsure_key(id, x.text)) != None && self.draft(id) == x.text {
+                // It had got there after all.
+                self.drafts[id] = String.new()
             }
         }
         if k.items.len > 0 && from == k.from + k.items.len {
@@ -392,26 +450,24 @@ pub struct Team {
             }
             "changes" => {
                 if self.read.agent == agent {
+                    const had = self.read.copy()
                     self.read = if ok { read_of(data, agent) } else { Read { agent: agent, ready: true, why: why.copy() } }
+                    self.read.changed = ok && had.mark.len > 0 && (had.mark != self.read.mark || (had.changed && self.here() != Home))
                 }
                 return
             }
             _ => {}
         }
+        if ok {
+            _ = self.before.remove(agent)
+        } else {
+            self.as_it_was(agent)
+        }
         if tag == "start" || tag == "merge" || tag == "remove" {
             self.busy = ""
         }
         if !ok {
-            if tag == "say" && self.talks.contains(agent) && self.talks[agent].sent.len > 0 {
-                // What was written goes back in the box.
-                const last = self.talks[agent].sent.pop() ?? ""
-                if self.draft(agent).len == 0 {
-                    self.drafts[agent] = last
-                }
-            }
-            if tag == "start" && self.draft(-100 - agent).len == 0 {
-                self.drafts[-100 - agent] = data.as_text() ?? ""
-            }
+            self.back_in_box(tag, agent, data.as_text() ?? "")
             self.complain(why)
             if tag == "merge" {
                 self.look_at(agent)
@@ -437,6 +493,49 @@ pub struct Team {
         }
     }
 
+    /// What was written and didn't go, in its box again.
+    fn back_in_box(mut self, tag: str, agent: i64, words: str) {
+        if tag == "say" && self.talks.contains(agent) {
+            if const k = self.talks[agent].sent.iter().position((s) => s == words) {
+                _ = self.talks[agent].sent.remove(k)
+            }
+        }
+        const box = if tag == "start" { -100 - agent } else { agent }
+        if (tag == "say" || tag == "start") && self.draft(box).len == 0 {
+            self.drafts[box] = words.copy()
+        }
+    }
+
+    /// An agent shows again as the Mac told of it, when what you did there didn't come about.
+    fn as_it_was(mut self, agent: i64) {
+        const a = self.before.remove(agent) ?? return
+        if agent == team.OVER_ALL {
+            self.over = a
+        } else if const at = self.place(agent) {
+            self.projects[at.0].agents[at.1] = a
+        }
+    }
+
+    /// No answer came. What you did may have been done, and it says so; words sent again go under the same
+    /// name, so that they aren't taken twice.
+    fn lost(mut self, j: Job, why: str) {
+        self.as_it_was(j.agent)
+        if ["start", "merge", "remove"].contains(j.tag) {
+            self.busy = ""
+        }
+        const words = j.what.get("text").as_text() ?? ""
+        self.back_in_box(j.tag, j.agent, words)
+        if j.tag == "say" || j.tag == "start" {
+            self.unsure[unsure_key(if j.tag == "start" { -100 - j.agent } else { j.agent }, words)] = j.key.copy()
+            self.complain("{why} Your words are in the box again. Sending them again is safe: they aren't taken twice.")
+        } else {
+            self.complain("{why} It isn’t known yet whether that was done. Look here once the connection is back.")
+        }
+        if j.tag == "merge" {
+            self.look_at(j.agent)
+        }
+    }
+
     pub fn complain(mut self, why: str) {
         self.trouble = why.copy()
         self.trouble_n += 1
@@ -453,7 +552,12 @@ pub struct Team {
         for f in fields {
             o.set(f.0, f.1.copy())
         }
-        self.jobs.send(Job { tag: tag.copy(), agent: agent, what: o })
+        var key = line.name()
+        const words = o.get("text").as_text() ?? ""
+        if words.len > 0 {
+            key = (self.unsure.remove(unsure_key(if tag == "start" { -100 - agent } else { agent }, words)) ?? key).copy()
+        }
+        self.jobs.send(Job { tag: tag.copy(), agent: agent, what: o, key: key, made_ms: time.now_ms() })
     }
 
     fn ask(self, tag: str, what: str, agent: i64, fields: [(str, json.Value)] = []) {
@@ -540,13 +644,17 @@ pub struct Team {
         self.ask("changes", "code/changes", agent)
     }
 
-    /// Merges exactly what was read.
-    pub fn merge(mut self) {
+    /// Merges exactly what was read: the work that `mark` stands for, as you were asked about it.
+    pub fn merge(mut self, mark: str) {
         if self.busy.len > 0 || !self.read.ready || self.read.mark.len == 0 {
             return
         }
+        if mark != self.read.mark {
+            self.complain("It changed while you were asked. Nothing was merged: read it again.")
+            return
+        }
         self.busy = "merge"
-        self.act("merge", "merge", self.read.agent, [("mark", json.text(self.read.mark))])
+        self.act("merge", "merge", self.read.agent, [("mark", json.text(self.read.mark)), ("onto", json.text(self.read.onto))])
     }
 
     pub fn remove(mut self, agent: i64) {
@@ -568,6 +676,9 @@ pub struct Team {
     }
 
     fn change(mut self, agent: i64, own how: fn(mut Agent)) {
+        if !self.before.contains(agent) {
+            self.before[agent] = self.agent(agent)
+        }
         if agent == team.OVER_ALL {
             how(mut self.over)
             return
@@ -575,6 +686,10 @@ pub struct Team {
         const (i, k) = self.place(agent) ?? return
         how(mut self.projects[i].agents[k])
     }
+}
+
+fn unsure_key(box: i64, words: str): String {
+    return "{box} {words.trim()}"
 }
 
 /// An agent without what it said, and with what waits to be given to it.
@@ -648,7 +763,7 @@ fn item_of(v: json.Value): Item {
 }
 
 fn read_of(v: json.Value, agent: i64): Read {
-    var r = Read { agent: agent, ready: true, mark: v.get("mark").as_text() ?? "", tests: v.get("tests").as_text() ?? "", passed: v.get("passed").as_bool() ?? false }
+    var r = Read { agent: agent, ready: true, mark: v.get("mark").as_text() ?? "", onto: v.get("onto").as_text() ?? "", tests: v.get("tests").as_text() ?? "", passed: v.get("passed").as_bool() ?? false }
     for o in v.items_of("files") {
         const path = o.get("path").as_text() ?? ""
         const diff = o.get("diff").as_text() ?? ""
@@ -668,4 +783,103 @@ pub fn worked(a: Agent): String {
     const now = time.now_ms() - a.since_ms
     const all = a.worked_ms + if a.since_ms > 0 && now > 0 { now } else { 0 }
     return if all < 1000 { String.new() } else { team.spent(all) }
+}
+
+fn board(asks: [(i64, str, i64)]): json.Value {
+    var parts = json.object()
+    var p = json.object()
+    for (k, v) in [("name", "Tidepool"), ("branch", "main"), ("color", "#bf5636")] {
+        p.set(k, json.text(v))
+    }
+    p.set("id", json.int(1))
+    var all = json.array()
+    all.push(p)
+    parts.set("projects", all)
+    for (id, state, question) in asks {
+        var a = json.object()
+        for (k, v) in [("name", "Agent {id}"), ("state", state.copy()), ("asks", "It wants to run this."), ("wants", "git push")] {
+            a.set(k, json.text(v))
+        }
+        a.set("project", json.int(1))
+        a.set("question", json.int(question))
+        parts.set("agent {id}", a)
+    }
+    var b = json.object()
+    b.set("boot", json.text("one"))
+    b.set("n", json.int(1))
+    b.set("parts", parts)
+    var v = json.object()
+    v.set("speaks", json.int(1))
+    v.set("board", b)
+    return v
+}
+
+@blocking
+fn next(t: Team): Job {
+    return t.jobs.receive_blocking() ?? Job {}
+}
+
+test "words that no answer came to go back in the box, and sent again they are the same ones to the Mac" {
+    var t = Team {}
+    t.got(News(board([(7, "review", 0)]), 0))
+    t.drafts[7] = "Add a test"
+    t.send(7)
+    const first = next(t)
+    assert first.key.len > 10 && t.draft(7) == "" && t.talks[7].sent == ["Add a test"]
+    t.got(Lost(first.copy(), "No connection."))
+    assert t.draft(7) == "Add a test" && t.talks[7].sent.len == 0 && t.trouble.contains("taken twice")
+    t.send(7)
+    assert next(t).key == first.key
+    // The same words later are new ones.
+    t.drafts[7] = "Add a test"
+    t.send(7)
+    const third = next(t)
+    assert third.key != first.key
+    // They had got there after all: the box is empty again.
+    t.got(Lost(third, "No connection."))
+    t.take_talk(json.parse("\{\"agent\":7,\"from\":0,\"total\":1,\"items\":[\{\"k\":\"you\",\"t\":\"Add a test\"\}],\"n\":0,\"at\":0,\"words\":\"\"\}").ok() ?? json.object())
+    assert t.draft(7) == ""
+}
+
+test "what you did shows at once, and as it was when it didn't come about" {
+    var t = Team {}
+    t.got(News(board([(7, "asking", 41), (8, "asking", 42)]), 0))
+    t.answer(7, true)
+    const j = next(t)
+    assert j.what.get("question").as_int() == Some(41) && t.agent(7).state == Working && t.agent(8).state == Asking
+    t.got(Lost(j, "No connection."))
+    assert t.agent(7).state == Asking && t.agent(7).question == 41 && t.agent(7).wants == "git push"
+    t.answer(7, true)
+    _ = next(t)
+    t.got(Said("answer", 7, false, json.object(), "That question is over."))
+    assert t.agent(7).state == Asking
+    t.answer(7, true)
+    _ = next(t)
+    t.got(News(board([(7, "working", 0)]), 0))
+    // Too late to undo: the Mac has told of it since.
+    t.got(Said("answer", 7, false, json.object(), "That question is over."))
+    assert t.agent(7).state == Working
+}
+
+test "a merge is of what you were asked about, and a phone that was removed keeps nothing" {
+    var t = Team {}
+    t.got(News(board([(7, "review", 0)]), 0))
+    const moved = t.moved_ms
+    assert moved > 0
+    t.go(Changes(7))
+    _ = next(t)
+    const one = json.parse("\{\"files\":[\{\"path\":\"a.txt\",\"diff\":\"@@ -1 +1 @@\\n-a\\n+b\"\}],\"mark\":\"m1\",\"onto\":\"main\"\}").ok() ?? json.object()
+    t.got(Said("changes", 7, true, one.copy(), ""))
+    assert t.read.mark == "m1" && !t.read.changed
+    var two = one.copy()
+    two.set("mark", json.text("m2"))
+    t.got(Said("changes", 7, true, two, ""))
+    assert t.read.changed
+    t.merge("m1")
+    assert t.busy == "" && t.trouble.contains("changed while")
+    t.merge("m2")
+    const j = next(t)
+    assert t.busy == "merge" && j.what.get("mark").as_text() == Some("m2".copy()) && j.what.get("onto").as_text() == Some("main".copy())
+    t.got(Gone("This phone was removed."))
+    assert t.projects.len == 0 && t.read.files.len == 0 && !t.ready && t.why == "This phone was removed." && t.places.len == 1
 }
