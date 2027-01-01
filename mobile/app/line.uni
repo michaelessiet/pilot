@@ -3,49 +3,18 @@
 // what a message is about, so that Pilot Code's agents can come over the same line.
 //
 // A visit's keys are agreed on each time the app opens, from this phone's lasting key (`keys`), the
-// Mac's, and one each made for the occasion. Through Pilot's tunnel many messages share one connection,
-// each with a number; where there is none, each is a request of its own.
+// Mac's, and one each made for the occasion. How a sealed message gets to the Mac is `way`'s business.
 import crypto
-import http
 import json
 import time
 import app.door
 import app.door.{Code, Mac, b64, bytes_of, joined, plain}
 import app.keys.{Keys, phone_name}
+import app.way
+import app.way.{AWAY, CHANGED, Kind, Refusal, Way, refusal, size, size_at}
 import pilot.seal
 
-/// What went wrong: the Mac can't be reached, this phone was removed there, it said no, or its owner
-/// didn't confirm.
-pub enum Kind { Away, Gone, No, Unsure }
-
-pub struct Refusal {
-    pub kind: Kind = No
-    pub message: String = ""
-    pub status: i64 = 0
-}
-
-pub const AWAY = "Your Mac can’t be reached. It may be asleep or offline."
-const CLOSED = "Your Mac can’t be reached. Pilot may be closed there."
-const CHANGED = "That answer was changed on its way."
 const NOT_THE_MAC = "That isn’t your Mac. Nothing was sent. Show a new code and try again."
-
-/// How long a connection may take, and how long the Mac may take over an answer: it says within 38
-/// seconds that it is busy, if nothing else.
-const DIAL_MS: i64 = 10000
-const ANSWER_MS: i64 = 45000
-
-fn refusal(kind: Kind, why: str, status: i64 = 0): Refusal {
-    return Refusal { kind: kind, message: why.copy(), status: status }
-}
-
-/// What a refusal says: the Mac's words if there are any.
-fn refused(status: i64, why: str): Refusal {
-    const words = why.trim()
-    if status >= 500 || words.len == 0 {
-        return refusal(Away, CLOSED, status: status)
-    }
-    return refusal(if status == 403 { Gone } else { No }, words.shorten(300), status: status)
-}
 
 /// What the Mac answered: its words, and the bytes after them.
 pub struct Answer {
@@ -78,85 +47,6 @@ pub struct Sealed {
     }
 }
 
-fn size_at(b: [u8], at: i64): i64 {
-    if b.len < at + 4 {
-        return 0
-    }
-    return ((b[at] as i64) << 24) | ((b[at + 1] as i64) << 16) | ((b[at + 2] as i64) << 8) | (b[at + 3] as i64)
-}
-
-fn size(n: i64): List<u8> {
-    return [((n >> 24) & 255) as u8, ((n >> 16) & 255) as u8, ((n >> 8) & 255) as u8, (n & 255) as u8]
-}
-
-// ---- One connection for many messages.
-
-struct Wire {
-    ws: http.WebSocket
-    waits: Map<i64, Channel<Reply>> = Map<i64, Channel<Reply>>.new()
-    n: i64 = 0
-    closed: bool = false
-}
-
-struct Reply {
-    status: i64 = 0
-    body: List<u8> = []
-}
-
-/// Hands each answer to whoever waits for it, until the connection ends.
-async fn listen(w: shared mut Wire) {
-    const ws = w.ws.copy()
-    while true {
-        match await ws.receive() {
-            Ok(Some(Binary(b))) => {
-                if b.len >= 6 {
-                    if const back = w.waits.remove(size_at(b, 0)) {
-                        back.send(Reply { status: (b[4] as i64) * 256 + (b[5] as i64), body: b[6..b.len].copy() })
-                    }
-                }
-            }
-            Ok(Some(_)) => {}
-            _ => break
-        }
-    }
-    hang_up(w)
-}
-
-/// The connection is over: nobody waits for it any more.
-fn hang_up(w: shared mut Wire) {
-    w.closed = true
-    for _, back in w.waits {
-        back.close()
-    }
-    w.waits.clear()
-}
-
-fn done_waiting(w: shared mut Wire, n: i64) {
-    _ = w.waits.remove(n)
-}
-
-/// The answer to one sealed message; None when the connection ended before it came.
-async fn over(w: shared mut Wire, message: List<u8>): Reply? {
-    w.n += 1
-    const n = w.n
-    const back = Channel<Reply>.new()
-    w.waits[n] = back
-    defer done_waiting(w, n)
-    const ws = w.ws.copy()
-    if (await ws.send_bytes(joined([size(n), message]))).is_error() {
-        hang_up(w)
-        return None
-    }
-    match await back.receive_timeout(ANSWER_MS) {
-        Ok(got) => return got.copy()
-        Err(_) => {
-            // Nothing at all in that time: the line is dead and doesn't know it.
-            hang_up(w)
-            return None
-        }
-    }
-}
-
 // ---- A visit.
 
 struct Visit {
@@ -164,48 +54,19 @@ struct Visit {
     up: List<u8> = []
     down: List<u8> = []
     n: i64 = 0
-    /// Whether the Mac is reached through its tunnel, where one connection takes many messages.
-    line: bool = false
 }
 
 pub struct Link {
-    pub mac: Mac = Mac {}
-    keys: Keys = Keys {}
-    client: http.Client = http.Client {}
+    pub mac: Mac
+    keys: Keys
+    way: shared mut Way
     at: Visit? = None
     opening: bool = false
     opened: List<Channel<bool>> = []
-    /// Two connections, so that a long answer doesn't hold up the screen.
-    chat: shared mut Wire? = None
-    screen: shared mut Wire? = None
 }
 
 pub fn link(mac: Mac, keys: Keys): shared mut Link {
-    return shared mut Link { mac: mac.copy(), keys: keys.copy(), client: client() }
-}
-
-fn client(): http.Client {
-    var c = http.Client { connect_timeout_ms: DIAL_MS, tls_timeout_ms: DIAL_MS, timeout_ms: ANSWER_MS, total_timeout_ms: 60000, max_redirects: 0, max_body: 8000000 }
-    c.headers["user-agent"] = "Pilot for phones"
-    return c
-}
-
-async fn post(c: http.Client, address: String, body: List<u8>, kind: String): Result<List<u8>, Refusal> {
-    var h = Map<String, String>.new()
-    h["content-type"] = kind
-    const r = (await c.send("POST", address, h, body)).ok() ?? return Err(refusal(Away, AWAY))
-    if r.status != 200 {
-        const words = (r.header("content-type") ?? "").starts_with("text/plain")
-        return Err(refused(r.status, if words { r.text() } else { String.new() }))
-    }
-    return Ok(r.body.copy())
-}
-
-async fn ask(c: http.Client, address: String, what: json.Value): Result<json.Value, Refusal> {
-    match await post(c, address, plain(what.to_json()), "application/json".copy()) {
-        Ok(b) => return Ok(json.parse(String.from_utf8_lossy(b)).ok() ?? return Err(refusal(No, CHANGED)))
-        Err(e) => return Err(e.copy())
-    }
+    return shared mut Link { mac: mac.copy(), keys: keys.copy(), way: way.to(mac.origin) }
 }
 
 /// Opens a visit: the keys for it, from the lasting ones and a pair made for it. The Mac's word, sealed
@@ -218,7 +79,7 @@ async fn open(l: shared mut Link): Result<Visit, Refusal> {
     o.set("device", json.text(m.id))
     o.set("key", b64(m.mine))
     o.set("once", b64(once.open))
-    const a = match await ask(l.client.copy(), "{m.origin}/visit", o) {
+    const a = match await way.ask(l.way, "/visit".copy(), o) {
         Ok(v) => v.copy()
         Err(e) => return Err(e.copy())
     }
@@ -226,12 +87,12 @@ async fn open(l: shared mut Link): Result<Visit, Refusal> {
     const theirs = bytes_of(a, "once")
     const bad = refusal(No, NOT_THE_MAC)
     const w = await spawn(() => meet(m, keys, once.copy(), id.copy(), theirs.copy()))
-    var v = (w ?? return Err(bad)).copy()
+    const v = (w ?? return Err(bad)).copy()
     const word = seal.open(v.down, 0, v.id, bytes_of(a, "word")) ?? return Err(bad)
     if String.from_utf8_lossy(word) != "welcome" {
         return Err(bad)
     }
-    v.line = a.get("line").as_bool() ?? false
+    l.way.many = a.get("line").as_bool() ?? false
     return Ok(v)
 }
 
@@ -272,49 +133,6 @@ fn done_opening(l: shared mut Link) {
     l.opened.clear()
 }
 
-/// The connection for `screen` or for the rest, dialled when there is none; None when none can be had.
-async fn wire(l: shared mut Link, screen: bool): shared mut Wire? {
-    const have = if screen { l.screen.copy() } else { l.chat.copy() }
-    if const w = have {
-        if !w.closed {
-            return Some(w)
-        }
-    }
-    const origin = l.mac.origin.copy()
-    const secure = origin.starts_with("https://")
-    var h = Map<String, String>.new()
-    // The tunnel takes lines for the Mac's own address alone, and goes by what the dialler says of itself.
-    h["origin"] = origin.copy()
-    const rest = origin[if secure { 5 } else { 4 }..origin.len].copy()
-    var ws = (await http.websocket("{if secure { "wss" } else { "ws" }}{rest}/line", timeout_ms: DIAL_MS, headers: h)).ok() ?? return None
-    ws.max_message = 8000000
-    const w = shared mut Wire { ws: ws }
-    if screen {
-        l.screen = Some(w)
-    } else {
-        l.chat = Some(w)
-    }
-    listen(w).detach()
-    return Some(w)
-}
-
-async fn shut(ws: http.WebSocket) {
-    _ = await ws.copy().close()
-}
-
-/// Lets go of connections that may be dead without knowing it, as after the phone slept.
-pub async fn redial(l: shared mut Link) {
-    for w in [l.chat.copy(), l.screen.copy()] {
-        if const one = w {
-            hang_up(one)
-            shut(one.ws.copy()).detach()
-        }
-    }
-    l.chat = None
-    l.screen = None
-    l.client = client()
-}
-
 /// Says something, with bytes after it when there are any; the answer, still sealed.
 pub async fn say_sealed(l: shared mut Link, own what: json.Value, own blob: List<u8> = []): Result<Sealed, Refusal> {
     const head = plain(what.to_json())
@@ -330,22 +148,7 @@ pub async fn say_sealed(l: shared mut Link, own what: json.Value, own blob: List
         v.n += 1
         l.at = Some(v.copy())
         const sealed = joined([v.id, seal.number(v.n), seal.seal(v.up, v.n, v.id, message.copy())])
-        var got: Reply? = None
-        if v.line {
-            if const w = await wire(l, looks) {
-                got = await over(w, sealed.copy())
-                if got == None {
-                    // It may have been taken: whoever asked says it again, or not.
-                    return Err(refusal(Away, AWAY))
-                }
-            }
-        }
-        if const r = got {
-            if r.status == 200 {
-                return Ok(Sealed { key: v.down.copy(), visit: v.id.copy(), n: v.n, box: r.body.copy() })
-            }
-        }
-        const answer: Result<List<u8>, Refusal> = if const r = got { Err(refused(r.status, String.from_utf8_lossy(r.body))) } else { await post(l.client.copy(), "{l.mac.origin}/say", sealed, "application/octet-stream".copy()) }
+        const answer = await way.send(l.way, sealed, looks)
         match answer {
             Ok(b) => return Ok(Sealed { key: v.down.copy(), visit: v.id.copy(), n: v.n, box: b.copy() })
             Err(e) => {
@@ -369,6 +172,11 @@ pub async fn say(l: shared mut Link, own what: json.Value, own blob: List<u8> = 
         Ok(s) => return s.open()
         Err(e) => return Err(e.copy())
     }
+}
+
+/// Lets go of connections that may be dead without knowing it, as after the phone slept.
+pub async fn redial(l: shared mut Link) {
+    await way.redial(l.way)
 }
 
 /// A message: what it asks for, and its fields.
@@ -408,7 +216,7 @@ pub async fn act(l: shared mut Link, kind: String, fields: List<(String, json.Va
 /// Lets this phone in with the code on the Mac's screen. Its owner is asked to confirm on the way, by the
 /// system's own prompt. The Mac is kept once it said yes.
 pub async fn pair(code: Code, keys: Keys): Result<Mac, Refusal> {
-    const c = client()
+    const to = way.to(code.origin)
     const k = keys.copy()
     const first_keys = keys.copy()
     const mine = match await spawn(() => first_keys.make()) {
@@ -416,7 +224,7 @@ pub async fn pair(code: Code, keys: Keys): Result<Mac, Refusal> {
         Err(e) => return Err(refusal(No, "This phone couldn’t make a key: {e.message}."))
     }
     var (word, coming) = door.first(code, mine)
-    match await ask(c.copy(), "{code.origin}/pair/1", word) {
+    match await way.ask(to, "/pair/1".copy(), word) {
         Ok(a) => if !coming.answered(a) {
             return Err(refusal(No, NOT_THE_MAC))
         }
@@ -428,7 +236,7 @@ pub async fn pair(code: Code, keys: Keys): Result<Mac, Refusal> {
         Ok(v) => v.copy()
         Err(e) => return Err(e.copy())
     }
-    const yes = match await ask(c, "{code.origin}/pair/2", o) {
+    const yes = match await way.ask(to, "/pair/2".copy(), o) {
         Ok(a) => a.copy()
         Err(e) => return Err(e.copy())
     }
