@@ -144,7 +144,9 @@ Each step that changes something is written down before it is done (`~/.pilot/ag
 `pilot/standing.uni`). When it was cut off in the middle of one, it is told so, and the same step again is held
 back until it has looked whether it happened (tests: *after a force quit it goes on where it was, and looks before it does a step again*;
 `scripts/uni run tests/agents_check.uni` kills one for real). A time that passed while it couldn't work wakes it once, not once for each time it missed, and it
-is told how late it is. When Pilot closed three times in a row in the middle of its work, it asks you whether to go on.
+is told how late it is. Two Pilots open at once don't both do the work: the first has the agents, and the other takes over
+when it is gone (`tests/agents_check.uni --two`). A damaged list of agents is put aside and the last good one used, and
+Pilot tells you. When Pilot closed three times in a row in the middle of its work, it asks you whether to go on.
 
 **What it can't do:** work while the Mac is asleep, its lid is closed, or Pilot isn't open. No app can: macOS
 stops them all. While an agent works, Pilot keeps the Mac from falling asleep by itself if it is plugged in
@@ -157,9 +159,11 @@ answer, and a closed lid always wins. Turn on
 it is no yes and no no. Meanwhile the agent rests. Its question is on the Agents page, in the task panel, on your
 phone, and in a notification.
 
-**What it may use.** Each agent works at most 4 hours a day, and its requests cost at most $2 a day where the
-model's price is known (a guess on the high side, from the length of what is sent and the listed price; thinking that a
-provider doesn't show isn't in it). Sleep and waiting for you don't count. At a limit it
+**What it may use.** Each agent works at most 4 hours a day, and its requests cost at most $2 a day: a guess on the
+high side, from the length of what is sent and the listed price. Where Pilot knows no price (Claude, Codex and Nexus, whatever
+your plan there), it counts $3 and $15 per million tokens, so that there is always a limit. Thinking that a
+provider doesn't show isn't in it, nor is what its watch over a connected service asks, which rests while a question or a limit
+holds the agent. Sleep and waiting for you don't count. At a limit it
 stops and asks whether to go on that day; the next day it goes on by itself. Both are set on the
 Agents page. At most three agents work at once on a hosted model, one on the model on this Mac. One that rests has no thread and asks the
 model nothing: Pilot looks at the clock and the folders twice a minute, and only while there is an agent to
@@ -174,7 +178,7 @@ goes on with your words.
 
 With `history = false` nothing is kept on the disk, and an agent ends when Pilot quits.
 
-Not yet checked on a real Mac. Not there yet: an agent can't start another one, and each uses the model Pilot uses.
+Checked on a Mac with a made-up model only, and not with real sleep. Not there yet: an agent can't start another one, and each uses the model Pilot uses.
 
 ### Research in the background
 

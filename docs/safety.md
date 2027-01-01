@@ -155,19 +155,34 @@ for that, and Auto's check isn't asked (`guard.sends_pays_or_deletes`; tests: *a
 payment and delete, in Auto and whatever is always allowed…*, *an always-on agent asks before it presses what deletes or
 sends, whatever the button is called…*).
 
+- **It asks about more than Pilot does.** Pilot's own commands run while you look on, so Pilot asks where it knows that
+  a step does one of the four. For an agent it is the other way round where a step reaches an account (`strict.uni`): a
+  connected service's tool asks unless it is known to only read or to write a draft, and always when its name, its
+  server or the people in it say that it sends, pays, posts or deletes; so do programs that work on an account
+  (`vercel`, `aws`, `stripe`) unless they only read, scripts called by what they do (`./deploy.sh`), Delete where nothing
+  is being typed, Return in a window with a Send or a Delete button, and a button with no name (tests: *a command line an
+  always-on agent asks about although Pilot wouldn't…*, *a connected service's tool asks an always-on agent unless…*,
+  *keys and buttons that delete, send or say yes ask an always-on agent*).
 - **A question waits.** After five minutes the agent rests and the question stays, also when Pilot is closed: no
   answer is neither a yes nor a no there. A yes then counts once, for exactly the command line or tool call it
-  was about, or for that button in that window with those words written there; anything else asks again. Stop, a
-  message of yours or another goal takes back a yes it hasn't used (tests: *a question waits
-  through a quit…*, *a yes is taken back by Stop…*, *a yes that came while an always-on agent wasn't at hand…*).
+  was about, or for the button that sends just the words written there. A press of Delete asks again when it gets
+  there, since something else may be selected by then. Stop, a
+  message of yours or another goal takes back a yes it hasn't used, also while it works (tests: *a question waits
+  through a quit…*, *a yes is taken back by Stop…*, *a yes you took back while it worked…*, *a yes that came while an always-on agent wasn't at hand…*).
 - **A no is for that step.** The agent leaves it out and does the rest of its goal. In that piece of work it can't
   ask about it again, also after a wait or a quit: a step that is the same act, as `rm -f ./a.txt` is `rm a.txt`, is
-  turned away in code. A message of yours lifts that, since it may ask for just that step (test: *what you said no to
+  turned away in code; `rsync` without the `--delete` you said no to is another one. A message of yours lifts that, since it may ask for just that step (test: *what you said no to
   isn't asked about again in that work…*).
 - **The rest follows the mode.** In Ask, every step in the table asks. In Auto, what the table has beside those
   kinds, such as closing an app or writing over a file, goes by Auto's rules. An agent that a time, a folder or
   news wakes counts as a scheduled task: Auto is for it only when *Auto for scheduled and phone tasks* is on.
-  One that you started and that nothing wakes counts as your own command.
+  One that you started and that nothing wakes counts as your own command. A plan you approved covers the command it was
+  for, not what an agent made in it does later.
+- **Stop, Pause and Remove end what it is at**, also as it is just starting or while it waits for your answer (test: *Stop
+  or Remove before an always-on agent took its first order holds…*).
+- **What it writes down stays yours.** Its log (`~/.pilot/agents/ID/log.jsonl`) and the list of agents can be read by
+  your account only, and keys, tokens and passwords are left out of the log as well as they can be told. A step that
+  changes something isn't done when it can't be written down first, as on a full disk.
 - **What it read isn't your word.** Its notes, what its command lines printed and what woke it are told to it as
   information. They may hold a stranger's words, so in Auto a step in the table whose words come from there asks (test: *what an always-on agent read before is no word of
   yours the next time*).
@@ -176,8 +191,8 @@ sends, whatever the button is called…*).
 - **Nothing is done twice blindly.** That holds for command lines and tool calls. A click or a key that was cut off is
   told to the model, which looks at the screen first anyway. See *It carries on* in [features.md](features.md#always-on-agents).
 
-The holes are those of the table above, and they matter more here because nobody watches: a script that is run by its
-name, or a program Pilot doesn't know, isn't seen to send or delete. What a folder's new file or a mail says can steer
+Holes are left, and they matter more here because nobody watches: a script or a program whose name doesn't say what it
+does, a click on a picture of a button, a tool whose server says that it only reads when it doesn't. What a folder's new file or a mail says can steer
 an agent that reads it. Give one a goal that you would leave to a stranger with your keyboard, and look at what it did.
 
 ## What Pilot never does

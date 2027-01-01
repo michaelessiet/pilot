@@ -31,6 +31,7 @@ import pilot.guard
 import pilot.history
 import pilot.plan
 import pilot.plan.{Act}
+import pilot.strict
 import pilot.screen.{Node, Screen}
 import pilot.steer
 
@@ -58,6 +59,8 @@ const WAITS: [i64; 6] = [15, 60, 120, 300, 900, 1800]
 /// The most of its notes that is kept, files of a folder that are compared, and lines of its log it
 /// is told.
 const NOTES_MOST: i64 = 4000
+/// The most of why it is to start that is kept, in characters: what comes while a question waits adds up.
+const DUE_MOST: i64 = 2000
 const FILES_MOST: i64 = 2000
 const TOLD_LINES: i64 = 40
 /// A log longer than this is begun again with its end.
@@ -361,6 +364,8 @@ pub struct Keeps {
     pub worked_ms: i64 = 0
     pub spent: i64 = 0
     pub more: i64 = 0
+    /// Whether it is being stopped only to start on another goal.
+    pub anew: bool = false
 
     pub fn to_json(self): json.Value {
         var o = json.object()
@@ -465,7 +470,8 @@ pub struct Keeps {
                 changed = true
             } else if w.kind == "folder" {
                 // While it works, what changes may be its own doing, and isn't whole yet either.
-                if at_work {
+                // What comes while its question waits is told together once it is answered.
+                if at_work || self.held() {
                     continue
                 }
                 const now_there = listing(w.what) ?? continue
@@ -517,7 +523,12 @@ pub struct Keeps {
 
     /// Has it start work at the next look, for `why`; beside what it is to start for already.
     pub fn wake(mut self, why: str) {
-        self.due = if self.due.len == 0 { why.copy() } else if self.due.contains(why) { self.due.copy() } else { "{self.due}; {why}" }
+        const one = if why.len > DUE_MOST { "{why[0..floor_char(why, DUE_MOST)]}…" } else { why.copy() }
+        if self.due.len == 0 {
+            self.due = one
+        } else if !self.due.contains(one) && self.due.len < DUE_MOST {
+            self.due = "{self.due}; {one}"
+        }
     }
 
     /// What a stretch of work that ended leaves: whether it rests, goes on, waits for the model or
@@ -541,6 +552,13 @@ pub struct Keeps {
             self.answered = String.new()
             self.granted = String.new()
             self.denied = String.new()
+        }
+        if self.anew {
+            // Stopped by another goal, which it starts on, whatever it was at just then.
+            self.anew = false
+            self.take_back()
+            self.wake("the user changed your goal")
+            return Ended { state: "resting" }
         }
         match how {
             "stopped" => {
@@ -817,6 +835,12 @@ pub struct Log {
         _ = fs.create_dir("{home}/agents")
         _ = fs.create_dir(dir)
         const path = "{dir}/log.jsonl"
+        // What it did is for your eyes, not for other people's on this Mac.
+        if !fs.exists(path) {
+            _ = file.write_text(path, "", 0o600)
+        }
+        _ = file.set_mode("{home}/agents", 0o700)
+        _ = file.set_mode(path, 0o600)
         if const i = file.info(path).ok() {
             if i.size > LOG_MOST {
                 const text = fs.read_text(path).ok() ?? ""
@@ -828,16 +852,17 @@ pub struct Log {
     }
 
     /// Adds a line: what `kind` of thing, and its words.
+    /// False when it can't be written, as on a full disk. Keys and passwords aren't kept.
     @blocking
-    pub fn add(self, kind: str, text: str) {
+    pub fn add(self, kind: str, text: str): bool {
         if self.path.len == 0 {
-            return
+            return true
         }
         var o = json.object()
         o.set("at", json.int(history.now()))
         o.set("kind", json.text(kind))
-        o.set("text", json.text(text))
-        _ = fs.append_text(self.path, "{o.to_json()}\n")
+        o.set("text", json.text(hide(text)))
+        return fs.append_text(self.path, "{o.to_json()}\n").is_ok()
     }
 
     /// The work it is in: everything since it last came to an end of its own (`rest`). A line that
@@ -923,10 +948,70 @@ fn floor_char(text: str, at: i64): i64 {
 /// off as it writes.
 @blocking
 pub fn keep_text(path: str, text: str) {
-    if fs.write_text("{path}.new", text).is_ok() {
-        _ = fs.rename("{path}.new", path)
+    if whole(path, text).is_error() {
+        _ = fs.remove("{path}.new")
     }
 }
+
+@blocking
+fn whole(path: str, text: str): Result<void> {
+    const f = file.open_with("{path}.new", file.Options { write: true, create: true, truncate: true, mode: 0o600 })?
+    f.write(text)?
+    // On the disk before it takes the old one's place: the Mac may lose its power.
+    f.sync()?
+    f.close()
+    return fs.rename("{path}.new", path)
+}
+
+/// What comes before a secret in a command line, a header or a tool's arguments.
+const BEFORE_SECRETS = ["bearer ", "basic ", "token ", "token=", "token: ", "token\": \"", "token\":\"", "apikey=", "api_key=", "api-key=", "api-key: ", "api_key\":\"", "api_key\": \"", "access_key=", "password=", "password ", "password\":\"", "password\": \"", "passwd=", "secret=", "secret\":\"", "secret\": \"", "signature=", "key="]
+/// How well-known keys begin.
+const KEYS_BEGIN = ["sk-", "sk_live_", "rk_live_", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xapp-", "akia", "aiza", "eyj", "tgp_", "npm_", "hf_"]
+
+/// `text` with the keys, tokens and passwords in it left out, as well as they can be told.
+pub fn hide(text: str): String {
+    var out = text.copy()
+    for (marks, least) in [(listed(BEFORE_SECRETS), 6), (listed(KEYS_BEGIN), 16)] {
+        for m in marks {
+            var from = 0
+            while from < out.len {
+                const at = out[from..out.len].to_lower().find(m) ?? break
+                const begin = from + at
+                const start = if least == 6 { begin + m.len } else { begin }
+                from = begin + m.len
+                // In the middle of a word it is only letters.
+                if least != 6 && begin > 0 && is_word(out[begin - 1]) {
+                    continue
+                }
+                var end = start
+                while end < out.len && !" \t\n\"'\\&;,)\}".bytes().to_list().contains(out[end]) {
+                    end += 1
+                }
+                // "the password changed" has none.
+                const plain = m.ends_with(" ") && end - start < 20 && !out[start..end].bytes().to_list().iter().any((b) => b >= 48 && b <= 57)
+                if end - start >= least && !plain && !out[start..end].starts_with("$") && !out[start..end].starts_with("•") {
+                    out = "{out[0..start]}•••{out[end..out.len]}"
+                    from = start + "•••".len
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn listed(words: [str]): List<String> {
+    var out: List<String> = []
+    for w in words {
+        out.push(w.copy())
+    }
+    return out
+}
+
+fn is_word(b: u8): bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+const UNLOGGED = "what an agent does is written down before it is done, and that isn't possible now: the disk may be full. Nothing was done"
 
 /// What keeps a step from being done twice, shared by the agent's hands and its tools.
 struct Care {
@@ -957,7 +1042,7 @@ pub struct Ledger {
     pub fn holds(self, step: str): String? {
         for k in 0..self.care.lock().before.len {
             const b = self.care.lock().before[k].copy()
-            if b.step != step {
+            if b.step != hide(step) {
                 continue
             }
             if self.care.lock().read {
@@ -994,7 +1079,9 @@ pub struct Written implements Desktop {
 
     @blocking
     pub fn act(mut self, act: Act, node: Node?): Result<void> {
-        self.ledger.log.add("doing", agent.words(act, node))
+        if !self.ledger.log.add("doing", agent.words(act, node)) {
+            return error(UNLOGGED.copy())
+        }
         const r = self.inner.act(act, node)
         self.ledger.log.add(if r.is_ok() { "did" } else { "failed" }, "")
         return r
@@ -1012,13 +1099,15 @@ pub struct Written implements Desktop {
 
     @blocking
     pub fn run_start(mut self, command: str): Result<void> {
-        self.line = !guard.reads_only(command)
+        self.line = !guard.reads_only(command) || strict.line(command) != None
         if self.line {
             if const why = self.ledger.holds(plan.write(Act.Run(command.copy()))) {
                 self.ledger.log.add("held back", command)
                 return error(why)
             }
-            self.ledger.log.add("doing", plan.write(Act.Run(command.copy())))
+            if !self.ledger.log.add("doing", plan.write(Act.Run(command.copy()))) {
+                return error(UNLOGGED.copy())
+            }
             self.used.lock().beat(time.now_ms(), history.now())
         }
         const r = self.inner.run_start(command)
@@ -1133,7 +1222,9 @@ pub struct Kit implements Tools {
             self.ledger.log.add("held back", step)
             return error(why)
         }
-        self.ledger.log.add("doing", step)
+        if !self.ledger.log.add("doing", step) {
+            return error(UNLOGGED.copy())
+        }
         const r = self.inner.call(name, args)
         self.ledger.log.add(if const a = r.ok() { if a.failed { "failed" } else { "did" } } else { "failed" }, "")
         return r
@@ -1193,6 +1284,10 @@ pub struct Allowed {
     pub read: f64 = 0.0
     pub written: f64 = 0.0
 }
+
+/// What a provider's model is taken to cost where its price isn't known, in dollars a million tokens:
+/// more than most do, so that the limit holds for every model that isn't this Mac's.
+pub const GUESSED: (f64, f64) = (3.0, 15.0)
 
 /// What an agent used today, shared by its model, its checks and its questions.
 pub struct Used {
@@ -1499,6 +1594,46 @@ test "an agent is woken once by a time that passed several times, and told how l
     // A single day is over once it came.
     var once = Keeps { wakes: [Wake { kind: "time", what: "once 2026-12-24 10:00", since_ms: now }] }
     assert !once.look(now, 60) && once.look(now + HOUR, 60) && once.wakes.len == 0 && once.due.len > 0
+}
+
+test "an agent's log keeps no keys, is for your eyes, and says when it can't be written" {
+    for (line, kept) in [
+        ("run \"curl -H 'Authorization: Bearer abc.DEF123' https://a.example/x\"", "run \"curl -H 'Authorization: Bearer •••' https://a.example/x\""),
+        ("mysql --password=hunter22 -e 'select 1'", "mysql --password=••• -e 'select 1'"),
+        ("tool a.b \{\"token\":\"abcdefgh\",\"q\":\"x\"\}", "tool a.b \{\"token\":\"•••\",\"q\":\"x\"\}"),
+        ("export K=sk-proj-abcdefghijklmnop1234", "export K=•••"),
+        ("the password changed, and risk-free tokens are basic things", "the password changed, and risk-free tokens are basic things"),
+        ("curl -H \"Authorization: Bearer $TOKEN\" u", "curl -H \"Authorization: Bearer $TOKEN\" u"),
+    ] {
+        assert hide(line) == kept
+    }
+    const home = file.temp_dir("pilot-agent-log-") ?? panic("no temporary folder")
+    const l = Log.open(home, 3)
+    assert l.add("doing", "x") && (file.info(l.path)?.mode & 0o777) == 0o600 && (file.info("{home}/agents")?.mode & 0o777) == 0o700
+    assert !(Log { path: "{home}/not/there.jsonl" }).add("doing", "x")
+    _ = file.remove_all(home)
+}
+
+test "what comes while a question waits is told together, and stays short; another goal starts it anew" {
+    const dir = file.temp_dir("pilot-agent-folder-") ?? panic("no temporary folder")
+    var k = Keeps { wakes: [Wake { kind: "folder", what: dir.copy() }] }
+    _ = k.look(1000, 0)
+    k.needs = "step"
+    for i in 0..5 {
+        _ = fs.write_text("{dir}/{i}.txt", "x")
+        assert !k.look(2000 + i, 0) && k.due.len == 0
+    }
+    k.needs = ""
+    _ = k.look(3000, 0)
+    assert k.look(4000, 0) && k.due.contains("0.txt") && k.due.contains("4.txt")
+    for i in 0..200 {
+        k.wake("there is news: letter {i} about something long enough to add up")
+    }
+    assert k.due.len < 2 * DUE_MOST
+    k.anew = true
+    assert k.ended("parked", "", false, 5000).state == "queued" && !k.held() && !k.paused && !k.anew
+    assert k.ended("stopped", "", false, 5000).state == "stopped" && k.paused
+    _ = file.remove_all(dir)
 }
 
 test "only power keeps the Mac awake for an agent" {

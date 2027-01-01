@@ -347,12 +347,16 @@ pub struct Board {
     pub path: String = ""
     pub subs: List<Sub> = []
     next_id: i64 = 1
+    /// What to tell you of a file that was damaged.
+    pub lost: String = ""
+    /// Whether another Pilot that is open looks after them: here they are only shown.
+    pub theirs: bool = false
 
     @blocking
     pub fn open(path: str): Board {
         var b = Board { path: path.copy() }
         if path.len > 0 {
-            if const text = fs.read_text(path).ok() {
+            if const text = readable(path, mut b.lost) {
                 if const v = json.parse(text).ok() {
                     var cut = false
                     for item in v.items_of("subagents") {
@@ -387,7 +391,7 @@ pub struct Board {
 
     @blocking
     pub fn save(self) {
-        if self.path.len == 0 {
+        if self.path.len == 0 || self.theirs {
             return
         }
         var list = json.array()
@@ -485,7 +489,16 @@ pub struct Board {
             "said" => if !s.reply.ends_with(ev.text) {
                 s.reply = ev.text.copy()
             }
-            "update" => s.added.push(history.Added { at_ms: ev.n, text: ev.text.copy(), state: "waiting" })
+            "update" => {
+                s.added.push(history.Added { at_ms: ev.n, text: ev.text.copy(), state: "waiting" })
+                if const k = s.keeps {
+                    // Your words may take a yes back: it doesn't come again with its next stretch.
+                    var mine = k.copy()
+                    mine.take_back()
+                    s.keeps = Some(mine)
+                    keep = true
+                }
+            }
             "read" => {
                 var first = true
                 for k in 0..s.added.len {
@@ -624,6 +637,18 @@ pub struct Board {
             s.asking = String.new()
             s.state = if k.due.len > 0 { "queued" } else if k.finished { "done" } else { "resting" }
         })
+    }
+
+    /// A chat has another name now.
+    pub fn renamed(mut self, from: str, to: str): bool {
+        var some = false
+        for i in 0..self.subs.len {
+            if self.subs[i].chat == from {
+                self.subs[i].chat = to.copy()
+                some = true
+            }
+        }
+        return some
     }
 
     /// Whether the model lets agent `id` wait. True when that changed.
@@ -1320,6 +1345,8 @@ fn begin(mut a: Agent, s: Sub, k: Keeps, its: Kept, order: Order) {
     const n = s.entries.len
     a.earlier = standing.context(s.task, s.chat, k, why, s.entries[if n > 5 { n - 5 } else { 0 }..n], past, its.offset_min)
     a.must_ask = true
+    // The plan you said yes to was for that command, not for all it does from then on.
+    a.approved = String.new()
     // Words of yours may be just that: then it is asked about again.
     a.denied = if order.theirs { [] } else { past.refused.copy() }
     if k.denied.len > 0 && !order.theirs && !a.denied.contains(k.denied.copy()) {
@@ -1334,13 +1361,32 @@ fn begin(mut a: Agent, s: Sub, k: Keeps, its: Kept, order: Order) {
     // A yes counts for one time: not for a step that was begun already.
     var begun = false
     for b in past.before {
-        begun = begun || b.step == k.granted
+        begun = begun || b.step == standing.hide(k.granted)
     }
     // And not after words of yours that may take it back.
     begun = begun || order.theirs
     a.grant = if begun { String.new() } else { k.granted.copy() }
     // Nobody gave it this just now, when something else than you woke it.
     a.away = order.away || (!order.theirs && k.wakes.len > 0)
+}
+
+/// The file of the subagents at `path` as it can be read. One that is damaged is put aside, and the
+/// copy of when Pilot last started is taken: it was read as empty, and every agent was gone. `lost` is
+/// what to tell you then.
+@blocking
+fn readable(path: str, mut lost: String): String? {
+    const text = fs.read_text(path).ok() ?? return fs.read_text("{path}.bak").ok()
+    if (json.parse(text).ok() ?? json.object()).has("subagents") {
+        standing.keep_text("{path}.bak", text)
+        return text
+    }
+    _ = fs.rename(path, "{path}.broken")
+    var old = fs.read_text("{path}.bak").ok()
+    if !(json.parse(old ?? "").ok() ?? json.object()).has("subagents") {
+        old = None
+    }
+    lost = if old != None { "The list of your agents was damaged. They are as they were when Pilot last started." } else { "The list of your agents was damaged and can't be read. It is kept as subagents.json.broken in Pilot's folder." }.copy()
+    return old
 }
 
 /// What an always-on agent's stretch of work leaves, told to the board and kept in its own copy.
@@ -1356,10 +1402,11 @@ fn taken(mut k: Keeps, its: Kept, web: bool): String {
 
 /// A subagent at work: each command in `inbox` (the task first, then what you write to it)
 /// is run by its agent, with its conversation before the screen, and what came of it is sent
-/// to the board. What is written while it works goes in its `mail` and joins that task; what the
+/// to the board. `off` is an end to an always-on agent's thread, Stop or Remove, whenever it
+/// comes: also while the thread was being made, or between two orders. What is written while it works goes in its `mail` and joins that task; what the
 /// task ended without reading is its next command. It ends when the inbox closes.
 @blocking
-pub fn run(mut a: Agent, own sub: Sub, inbox: Channel<Order>, mail: steer.Mail, events: Channel<SubEvent>, turns: Turns, stop: Atomic<bool>, said: Mutex<String>, replies: Mutex<List<Update>>, kept: Kept? = None) {
+pub fn run(mut a: Agent, own sub: Sub, inbox: Channel<Order>, mail: steer.Mail, events: Channel<SubEvent>, turns: Turns, stop: Atomic<bool>, said: Mutex<String>, replies: Mutex<List<Update>>, kept: Kept? = None, off: Atomic<bool> = Atomic.new(false)) {
     var mine = sub.copy()
     var left: List<Update> = []
     while true {
@@ -1372,6 +1419,11 @@ pub fn run(mut a: Agent, own sub: Sub, inbox: Channel<Order>, mail: steer.Mail, 
         a.away = order.away
         a.talk = talk_with(mine)
         stop.store(false)
+        if off.load() {
+            stop.store(true)
+            events.send(SubEvent { id: mine.id, kind: "done", text: "stopped", how: "stopped" })
+            continue
+        }
         mail.open()
         replies.lock().clear()
         said.lock() = String.new()
@@ -1922,7 +1974,7 @@ test "whose words a subagent works from is kept with it" {
 /// An always-on agent's stretch of work on the made-up Mac, as the window's worker runs it, for
 /// `why`, with what it is to say; the board takes in what happens. `answer` is given to its question.
 @blocking
-fn work(mut b: Board, id: i64, home: str, plans: List<String>, ran: Mutex<List<String>>, why: str = "its time came", heard: Mutex<List<String>> = Mutex.new([]), answer: bool? = None, allowed: standing.Allowed = standing.Allowed {}, times: i64 = 1, slow: bool = false, theirs: bool = false): String {
+fn work(mut b: Board, id: i64, home: str, plans: List<String>, ran: Mutex<List<String>>, why: str = "its time came", heard: Mutex<List<String>> = Mutex.new([]), answer: bool? = None, allowed: standing.Allowed = standing.Allowed {}, times: i64 = 1, slow: bool = false, theirs: bool = false, off: bool = false): String {
     const events = Channel<SubEvent>.new()
     const answers = Channel<Answer>.new()
     const inbox = Channel<Order>.new()
@@ -1953,7 +2005,7 @@ fn work(mut b: Board, id: i64, home: str, plans: List<String>, ran: Mutex<List<S
             all.lock().push(ev.copy())
         }
     })
-    run(mut a, sub.copy(), inbox, mail, events, t, stop, said, replies, kept: Some(its.copy()))
+    run(mut a, sub.copy(), inbox, mail, events, t, stop, said, replies, kept: Some(its.copy()), off: Atomic.new(off))
     events.close()
     board.wait()
     var how = "cut off".copy()
@@ -2092,6 +2144,55 @@ test "a yes is taken back by Stop, by your words and with another goal; a no lea
     _ = b.change(id, (mut s, mut k) => k = Keeps {})
     const how = work(mut b, id, home, ["run \"rm old.txt\"\nrun \"make\"\n", "run \"rm old.txt\"\n", "run \"make\"\nsay \"Made, and the old file is still there.\"\ndone\n"], ran, answer: Some(false))
     assert how == "" && ran.lock().copy() == ["make"]
+    _ = file.remove_all(home)
+}
+
+test "a yes you took back while it worked isn't there for its next try" {
+    const home = file.temp_dir("pilot-kept-") ?? panic("no temporary folder")
+    const ran: Mutex<List<String>> = Mutex.new([])
+    var b = Board.open("{home}/subagents.json")
+    const id = b.add("Site", "Publish the site", false, 1000, keeps: Some(Keeps { granted: "run \"git push\"", answered: "yes to “Push?”" })).id
+    // You write to it while it works, and the model then fails.
+    _ = b.apply(SubEvent { id: id, kind: "working", text: "Publish the site" }, 2000)
+    assert b.apply(SubEvent { id: id, kind: "update", text: "don't push it after all", n: 7 }, 2000)
+    _ = b.apply(SubEvent { id: id, kind: "done", how: "model", text: "the model didn't answer: no connection" }, 3000)
+    assert (b.get(id)?.keeps ?? panic("gone")).granted == ""
+    assert work(mut b, id, home, ["run \"git push\"\ndone\n"], ran) == "parked" && ran.lock().len == 0
+    _ = file.remove_all(home)
+}
+
+test "Stop or Remove before an always-on agent took its first order holds, and a plan's yes isn't for what it does later" {
+    const home = file.temp_dir("pilot-kept-") ?? panic("no temporary folder")
+    const ran: Mutex<List<String>> = Mutex.new([])
+    var b = Board.open("{home}/subagents.json")
+    const id = b.add("Site", "Tidy up", false, 1000, behalf: Behalf { words: "tidy up", plan: "1. Close Preview" }, keeps: Some(Keeps {})).id
+    assert work(mut b, id, home, ["run \"make\"\ndone\n"], ran, off: true) == "stopped" && ran.lock().len == 0
+    assert (b.get(id) ?? panic("gone")).state == "stopped" && (b.get(id)?.keeps ?? panic("gone")).paused
+    // In Ask, closing an app asks, whatever plan it was made in.
+    _ = b.change(id, (mut s, mut k) => k = Keeps {})
+    assert work(mut b, id, home, ["run \"killall Preview\"\ndone\n"], ran) == "parked" && ran.lock().len == 0
+    _ = file.remove_all(home)
+}
+
+test "a damaged list of agents is put aside, and the last good one taken; a renamed chat keeps its agents" {
+    const home = file.temp_dir("pilot-kept-") ?? panic("no temporary folder")
+    const path = "{home}/subagents.json"
+    var b = Board.open(path)
+    const id = b.add("Site", "Tidy up", false, 1000, keeps: Some(Keeps {})).id
+    assert b.renamed("Site", "Blog") && !b.renamed("Site", "Blog") && b.get(id)?.chat == Some("Blog")
+    b.save()
+    assert (file.info(path)?.mode & 0o777) == 0o600
+    assert Board.open(path).lost == ""
+    const whole = fs.read_text(path)?
+    _ = fs.write_text(path, whole[0..whole.len / 2])
+    const c = Board.open(path)
+    assert c.subs.len == 1 && c.lost.contains("damaged") && fs.exists("{path}.broken")
+    // With no good one, nothing is written over it.
+    for p in [path.copy(), "{path}.bak"] {
+        _ = fs.write_text(p, "\{\"subagents\": [")
+    }
+    const d = Board.open(path)
+    assert d.subs.len == 0 && d.lost.contains("subagents.json.broken") && fs.exists("{path}.broken")
     _ = file.remove_all(home)
 }
 

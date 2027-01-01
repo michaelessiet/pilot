@@ -1111,7 +1111,12 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             // A subagent's result, kept in the chat it works for.
             if s.history {
                 if const e = history.entry_from(job.text) {
-                    past.add_to(job.value, e)
+                    if e.agent && !past.finds(job.value) {
+                        // The chat of an always-on agent is gone; what it found isn't.
+                        past.add_to(history.MAIN, e)
+                    } else {
+                        past.add_to(job.value, e)
+                    }
                     events.send(conversation_note(past))
                     events.send(history_note(past))
                     events.send(tasks_note(past))
@@ -1203,6 +1208,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                     log.line(log_file, "conversation", "renamed {job.value} to {named}")
                     // Its scheduled tasks post in it under its new name.
                     crew.side.send(Job { action: "auto_renamed", value: job.value.copy(), text: named.copy() })
+                    crew.board.send(SubEvent { kind: "renamed", chat: job.value.copy(), text: named.copy() })
                 }
             } else if job.action == "paint" {
                 past.paint(job.value, job.text)
@@ -8485,7 +8491,7 @@ pub struct Pilot implements ui.Component {
                         Select(nearest(HOURS, self.agent_hours), options: limit_labels(HOURS, "", " h"), label: "How long an agent may work in a day", on_change: (mut me, i) => me.set_number("agent_hours", HOURS[i]), width: 130, key: 8771)
                     }
                     Divider()
-                    setting_row("At most this much a day", "What each one's requests may cost in a day, where the model's price is known. Pilot counts on the high side. The model on this Mac costs nothing.") {
+                    setting_row("At most this much a day", "What each one's requests may cost in a day. Pilot counts on the high side, and takes a model whose price it doesn't know for $3 and $15 per million tokens. The model on this Mac costs nothing.") {
                         Select(nearest(DOLLARS, self.agent_dollars), options: limit_labels(DOLLARS, "$", ""), label: "What an agent may cost in a day", on_change: (mut me, i) => me.set_number("agent_dollars", DOLLARS[i]), width: 130, key: 8772)
                     }
                     Divider()
@@ -16656,6 +16662,8 @@ struct Run {
     told: Answer? = None
     /// Since when it has waited for the model's next word (`standing.Meter`).
     waits: Atomic<i64> = Atomic.new(0)
+    /// Set once by Stop and Remove, for an always-on agent, whose thread then does nothing more.
+    off: Atomic<bool> = Atomic.new(false)
 }
 
 /// What a subagent works on: this Mac.
@@ -16801,12 +16809,21 @@ fn rest_watches(board: Board, crew: Crew, mut looking: Map<i64, bool>) {
         if k.wakes.len == 0 || k.wakes[0].kind != "news" {
             continue
         }
-        const on = !k.paused && !k.finished
+        // Nor while a question or a limit holds it: each look asks the model something.
+        const on = !k.paused && !k.finished && k.needs.len == 0 && !board.theirs
         if looking.get(s.id) != Some(on) {
             looking[s.id] = on
             crew.watching.send(Job { action: "watch_rest", at: s.id, on: on })
         }
     }
+}
+
+/// Ends an always-on agent's thread, whatever it is at, and for good: one that was just being made took
+/// its first order after Stop, and did it.
+fn end_run(r: Run) {
+    r.off.store(true)
+    r.stop.store(true)
+    r.mail.hang_up()
 }
 
 /// What happens to an always-on agent beside its work: made, changed, woken, paused, answered or
@@ -16835,8 +16852,21 @@ fn kept_event(mut board: Board, ev: SubEvent, crew: Crew, events: Channel<Note>,
     for r in runs {
         running = running || r.id == ev.id
     }
-    match ev.kind {
-        "edit" => keep_agent(mut board, ev, crew, events)
+    // Pause while it works or waits for your answer is a stop: it went on with a yes.
+    const kind = if ev.kind == "pause" && !ev.ok && (running || s.state == "asking") { "stop".copy() } else { ev.kind.copy() }
+    match kind {
+        "edit" => {
+            keep_agent(mut board, ev, crew, events)
+            if running {
+                // It was on the old goal: it ends there, and starts on this one.
+                _ = board.change(ev.id, (mut s, mut k) => k.anew = true)
+                for r in runs {
+                    if r.id == ev.id {
+                        end_run(r)
+                    }
+                }
+            }
+        }
         "wake" => {
             const why = ev.text.copy()
             _ = board.change(ev.id, (mut s, mut k) => {
@@ -16873,7 +16903,13 @@ fn kept_event(mut board: Board, ev: SubEvent, crew: Crew, events: Channel<Note>,
         }
         "stop" => {
             if running {
-                return false
+                _ = board.change(ev.id, (mut s, mut k) => k.anew = false)
+                for r in runs {
+                    if r.id == ev.id {
+                        end_run(r)
+                    }
+                }
+                return true
             }
             _ = board.change(ev.id, (mut s, mut k) => {
                 k.paused = true
@@ -16895,12 +16931,39 @@ fn kept_event(mut board: Board, ev: SubEvent, crew: Crew, events: Channel<Note>,
     return true
 }
 
+/// Takes the always-on agents kept at `path` for this Pilot; none while another one that is open has
+/// them. It is given back when Pilot ends, however it ends.
+@blocking
+fn watch_over(path: str): List<file.File> {
+    if path.len == 0 {
+        return []
+    }
+    _ = fs.create_dir("{pilot_home()}/agents")
+    match file.open_with("{pilot_home()}/agents/open.lock", file.Options { write: true, create: true, mode: 0o600 }) {
+        Ok(f) => {
+            if f.try_lock().ok() ?? false {
+                return [f]
+            }
+            f.close()
+        }
+        Err(_) => {}
+    }
+    return []
+}
+
 /// The subagents: started when the model or the window hands one work, told what you write
 /// to them, and kept with what they did. A result goes back to the chat it works for.
 @blocking
 fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs: Channel<Job>, to: str) {
     const s0 = common.lock().s.copy()
-    var board = Board.open(if s0.history { "{pilot_home()}/subagents.json" } else { "" })
+    const path = if s0.history { "{pilot_home()}/subagents.json" } else { "" }
+    // Two Pilots open at once would each do all of it.
+    var mine = watch_over(path)
+    var board = Board.open(path)
+    board.theirs = mine.len == 0 && path.len > 0
+    if board.lost.len > 0 {
+        events.send(Note { kind: "side_note", text: board.lost.copy(), ok: false })
+    }
     tell_subagents(board, crew, events)
     var runs: List<Run> = []
     var threads: List<Task<void>> = []
@@ -16910,11 +16973,14 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
     var holding: process.Child? = None
     var slept_ms: i64 = 0
     var looking: Map<i64, bool> = Map<i64, bool> {}
+    var busy = false
     while true {
         rest_watches(board, crew, mut looking)
-        // At once when the last one is over or asks you something.
-        if holding != None && !kept_busy(board, runs) {
-            hold_awake(mut holding, false)
+        // At once as the first one starts to work, and when the last one is over or asks you something;
+        // in between, whether there is power is looked at with the rest.
+        if busy != kept_busy(board, runs) {
+            busy = !busy
+            hold_awake(mut holding, busy && common.lock().s.agents_awake && on_power())
         }
         const has_kept = board.has_kept()
         const now = time.now_ms()
@@ -16931,6 +16997,17 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
         }
         if has_kept && time.now_ms() >= look_at {
             look_at = time.now_ms() + standing.LOOK_MS
+            if board.theirs {
+                if runs.len == 0 {
+                    mine = watch_over(path)
+                }
+                if mine.len == 0 {
+                    continue
+                }
+                // The other one was quit.
+                board = Board.open(path)
+                tell_subagents(board, crew, events)
+            }
             const s = common.lock().s.copy()
             const most = if providers.remote(s.provider) { standing.MOST_HOSTED } else { standing.MOST_LOCAL }
             const (due, seen) = board.wakes(history.now(), date.now_local().offset_min, kept_at_work(board, runs), most)
@@ -16954,6 +17031,20 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
             }
         }
         const ev = came ?? continue
+        if ev.kind == "renamed" {
+            if board.renamed(ev.chat, ev.text) {
+                board.save()
+                tell_subagents(board, crew, events)
+            }
+            continue
+        }
+        if board.theirs && (ev.kind.starts_with("keep") || board.get(ev.id)?.keeps != None) {
+            // News comes to the other one too.
+            if ev.kind != "wake" || ev.text.len == 0 {
+                events.send(Note { kind: "side_note", text: "Another Pilot that is open looks after your agents. Quit one of the two first.", ok: false })
+            }
+            continue
+        }
         if kept_event(mut board, ev, crew, events, runs) {
             board.save()
             tell_subagents(board, crew, events)
@@ -17021,6 +17112,9 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                 var i = 0
                 while i < runs.len {
                     if runs[i].id == ev.id {
+                        if const s = board.get(ev.id) {
+                            runs[i].off.store(s.keeps != None)
+                        }
                         runs[i].stop.store(true)
                         runs[i].inbox.close()
                         _ = runs.remove(i)
@@ -17094,6 +17188,9 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
         tell_subagents(board, crew, events)
     }
     hold_awake(mut holding, false)
+    for f in mine {
+        _ = f.unlock()
+    }
     for r in runs {
         r.stop.store(true)
         r.inbox.close()
@@ -17223,8 +17320,9 @@ fn start_run(common: Mutex<Shared>, crew: Crew, sub: Sub, mut threads: List<Task
     const mail = steer.Mail {}
     const its = mail.copy()
     const waits = Atomic<i64>.new(0)
-    threads.push(spawn(() => run_sub(s.copy(), c.copy(), mine.copy(), inbox, its, answers, stop, waits)))
-    return Run { id: sub.id, mail: mail, inbox: inbox, answers: answers, stop: stop, waits: waits }
+    const off = Atomic.new(false)
+    threads.push(spawn(() => run_sub(s.copy(), c.copy(), mine.copy(), inbox, its, answers, stop, waits, off)))
+    return Run { id: sub.id, mail: mail, inbox: inbox, answers: answers, stop: stop, waits: waits, off: off }
 }
 
 /// The least room a research's reply has, in tokens: its answer, a list with prices, is longer than
@@ -17243,7 +17341,7 @@ fn auto_as_pilot(mut a: agent.Agent, s: setup.Settings, crew: Crew) {
 /// A subagent's thread: its agent reads and acts through the screen's turns, and asks the model
 /// after Pilot.
 @blocking
-fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Order>, mail: steer.Mail, answers: Channel<Answer>, stop: Atomic<bool>, waits: Atomic<i64>) {
+fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Order>, mail: steer.Mail, answers: Channel<Answer>, stop: Atomic<bool>, waits: Atomic<i64>, off: Atomic<bool>) {
     const said = Mutex.new(String.new())
     const replies: Mutex<List<Update>> = Mutex.new([])
     var its = s.copy()
@@ -17292,7 +17390,7 @@ fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Ord
     }
     a.settings.use_macros = false
     a.settings.beside_run_ms = subagents.LINE_MS
-    subagents.run(mut a, sub.copy(), inbox, mail, crew.board, crew.turns.copy(), stop, said, replies, kept: mine)
+    subagents.run(mut a, sub.copy(), inbox, mail, crew.board, crew.turns.copy(), stop, said, replies, kept: mine, off: off)
     a.tools.close()
 }
 
@@ -23507,6 +23605,9 @@ test "an always-on agent is made, works, rests, is woken, paused and removed by 
     then = until_agent(events, 1, (x) => x.state == "resting" && x.entries.len == 2)
     assert standing.woken_words(then.entries[1].from) == "There is news at Post: a letter"
     assert crew.kept.lock().contains("“Read my letters” (Every 2 hours): Next ")
+    // A chat's new name is its agents' too.
+    board.send(SubEvent { kind: "renamed", chat: "Post", text: "Letters" })
+    assert until_agent(events, 1, (x) => x.chat == "Letters").chat == "Letters"
     // Paused, news leaves it alone.
     board.send(SubEvent { id: 1, kind: "pause", ok: false })
     board.send(SubEvent { id: 1, kind: "wake", text: "there is news at Post: another" })
