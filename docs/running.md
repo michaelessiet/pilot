@@ -67,6 +67,7 @@ them on from its Settings › Permissions.
 | `scripts/uni run . --click-check 4` | Asks your model to click four things in each of eight made-up windows, and counts the hits and the time: the way it was, and the way it is. Nothing on your screen is looked at or clicked. A model paid for by use is asked only with `--paid` |
 | `scripts/uni run . --auto-check` | How often Auto would ask you: your model judges the steps of 37 everyday requests and 15 risky ones, as it does in a task. Nothing on your screen is used, nothing is sent, and only made-up files in a temporary folder are touched. A model paid for by use is asked only with `--paid` |
 | `scripts/uni run . --page-check` | With `tests/pages/dashboard.html` in front in a browser: asks for eleven clicks on it, and counts those that the page itself says were right |
+| `MallocLargeCache=0 scripts/uni run . --leak-check` | Runs a command with pictures of the screen, opens the task panel and changes chats, 20 times (or as many as you say), and fails when Pilot's memory doesn't come back near where it began. The Mac, the model and the chats are made up, so nothing of yours is read or changed. About a minute; runs on Linux too. On a Mac it still fails: it ended 19 and 21 MB up where 15 is allowed, and why isn't known yet |
 | `scripts/uni run . --voice-check command.wav` | Plays a recording to the voice and says what it heard |
 
 Start with `--dry-run`. It is the safest way to see what a model makes of your screen.

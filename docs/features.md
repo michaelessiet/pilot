@@ -35,7 +35,8 @@ opens it. Typed and spoken commands go to the same chats.
 - **Pictures of the screen** are taken only when the Mac already lets Pilot record the screen
   (Privacy & Security, Screen & System Audio Recording); Pilot never asks for it here. They
   are small (640 pixels wide), kept in `~/.pilot/screens` for the newest 40 commands, and
-  off with `history = false`.
+  off with `history = false`. The window holds only those that show in the panel, at the size
+  it shows them, and lets them go five seconds after they don't.
 - **Memory:** the page shows what Pilot remembers about you in every chat, each with a button
   to forget it. Say or type "remember that my standup is at 9:30", "forget that…" or "what do
   you remember about me?"; the model also keeps what you tell it about yourself
