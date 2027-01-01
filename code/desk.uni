@@ -1,0 +1,429 @@
+// Where an agent works: what it is, the letters that wait for it, and its line to the window. A
+// `Seat` is shared by the window's thread and the agent's own; the agent's side is a `Desk`, which
+// whatever runs it (`code/plain.uni`, `code/claude.uni`, `code/codex.uni`) writes what it says and does to,
+// and asks you through. What is written here is kept on disk first, then shown.
+import code.leave
+import code.leave.{Leave}
+import code.store
+import code.team
+import code.team.{Agent, Item, Kind, Mode, State}
+import code.tools
+import code.tools.{Call}
+import pilot.guard
+import pilot.steer
+import pilot.subagents
+import time
+
+/// Who words for an agent come from. They are never told as yours when they aren't.
+pub enum From { Person, Chief, House }
+
+pub struct Letter {
+    pub from: From = Person
+    pub text: String = ""
+}
+
+/// What happens, for the window.
+pub enum News {
+    /// What an agent is now, without its conversation.
+    Face(agent: Agent)
+    /// One more thing in an agent's conversation.
+    Added(agent: i64, item: Item)
+    /// More of what it is saying; `Added` comes with all of it when it is said.
+    Words(agent: i64, text: String)
+    /// A command you said may always run in a project.
+    Always(project: i64, key: String)
+}
+
+pub enum Answer { Allow, Always, Refuse }
+
+struct Inside {
+    agent: Agent
+    letters: List<Letter> = []
+    at_work: bool = false
+    always: List<String> = []
+}
+
+/// An agent's place, shared: copies are the same one.
+pub struct Seat {
+    pub id: i64 = 0
+    at: String = ""
+    news: Channel<News> = Channel<News>.new()
+    inside: Mutex<Inside> = Mutex.new(Inside { agent: Agent {} })
+    answers: Channel<Answer> = Channel<Answer>.new()
+    pub stop: Atomic<bool> = Atomic<bool>.new(false)
+    /// Ends the reply being written when you stop it.
+    pub mail: steer.Mail = steer.Mail {}
+
+    pub fn of(a: Agent, at: str, news: Channel<News>, always: [String]): Seat {
+        return Seat { id: a.id, at: at.copy(), news: news, inside: Mutex.new(Inside { agent: a.face(), always: always.copy() }) }
+    }
+
+    pub fn agent(self): Agent {
+        return self.inside.lock().agent.face()
+    }
+
+    /// Changes what the agent is, keeps it, and says so.
+    @blocking
+    pub fn change(self, own how: fn(mut Agent)) {
+        var face = Agent {}
+        changed(mut self.inside.lock().agent, how, mut face)
+        _ = store.keep(self.at, face)
+        self.news.send(News.Face(face))
+    }
+
+    /// Leaves a letter. True when nobody is at work on them, and the one who left it has to start.
+    @blocking
+    pub fn put(self, own l: Letter): bool {
+        const mine = l.from == Person
+        const text = l.text.copy()
+        const starts = placed(mut self.inside.lock(), l)
+        if !starts && mine {
+            // It waits for the agent to finish what it does, in sight.
+            self.change((mut a) => a.queued.push(text.copy()))
+        }
+        return starts
+    }
+
+    /// The letters so far. None when there are none: the agent's thread is then over, and the next
+    /// letter starts another.
+    @blocking
+    pub fn take(self, ends: bool = true): List<Letter>? {
+        const got = taken(mut self.inside.lock(), ends)
+        if got.len == 0 {
+            return None
+        }
+        if self.inside.lock().agent.queued.len > 0 {
+            self.change((mut a) => a.queued.clear())
+        }
+        return Some(got)
+    }
+
+    pub fn waiting(self): bool {
+        return self.inside.lock().letters.len > 0
+    }
+
+    pub fn at_work(self): bool {
+        return self.inside.lock().at_work
+    }
+
+    /// Your answer to its question.
+    pub fn answer(self, a: Answer) {
+        self.answers.send(a)
+    }
+
+    /// Stops what it does now. What you wrote meanwhile stays, for when it goes on.
+    pub fn halt(self) {
+        self.stop.store(true)
+        self.mail.hang_up()
+    }
+
+    pub fn allow(self, key: str) {
+        self.inside.lock().always.push(key.copy())
+    }
+
+    fn always(self): List<String> {
+        return self.inside.lock().always.copy()
+    }
+}
+
+fn changed(mut a: Agent, own how: fn(mut Agent), mut face: Agent) {
+    how(mut a)
+    face = a.face()
+    face.queued = a.queued.copy()
+}
+
+fn placed(mut i: Inside, own l: Letter): bool {
+    i.letters.push(l)
+    const starts = !i.at_work
+    i.at_work = true
+    return starts
+}
+
+fn taken(mut i: Inside, ends: bool): List<Letter> {
+    const got = i.letters.copy()
+    i.letters.clear()
+    if got.len == 0 && ends {
+        i.at_work = false
+    }
+    return got
+}
+
+/// The agent's side of its seat, for one stretch of work.
+pub struct Desk {
+    pub seat: Seat
+    /// Where your shell finds programs.
+    pub programs: String = ""
+    /// What is being said, not yet whole, and files read since it last did something else.
+    saying: String = ""
+    reads: List<String> = []
+    /// A lead's orders for the team, for after its turn.
+    pub orders: List<Call> = []
+    /// The last thing it said whole.
+    pub last: String = ""
+    /// Whether it changed anything in this stretch, and the last command that tests or builds.
+    pub changed: bool = false
+
+    pub fn agent(self): Agent {
+        return self.seat.agent()
+    }
+
+    pub fn stopped(self): bool {
+        return self.seat.stop.load()
+    }
+
+    /// More of what it says.
+    @blocking
+    pub fn words(mut self, piece: str) {
+        if self.saying.len == 0 && piece.trim().len == 0 {
+            return
+        }
+        if self.saying.len == 0 {
+            self.read_done()
+        }
+        self.saying.push(piece)
+        self.seat.news.send(News.Words(self.seat.id, piece.copy()))
+    }
+
+    /// What it says is whole.
+    @blocking
+    pub fn said(mut self) {
+        const text = without_empty_fences(self.saying)
+        const had = self.saying.len > 0
+        self.saying.clear()
+        if text.len > 0 {
+            self.last = text.copy()
+            self.add(Item { kind: Said, text: text })
+        } else if had {
+            self.seat.news.send(News.Words(self.seat.id, String.new()))
+        }
+    }
+
+    @blocking
+    pub fn add(mut self, own x: Item) {
+        if x.kind != Step {
+            self.read_done()
+        }
+        _ = store.add(self.seat.at, self.seat.id, x)
+        self.seat.news.send(News.Added(self.seat.id, x))
+    }
+
+    /// It read something: told with what it reads next, as one line.
+    @blocking
+    pub fn read(mut self, what: str) {
+        self.said()
+        if !self.reads.contains(what.copy()) {
+            self.reads.push(what.copy())
+        }
+        self.doing("Reading {short_place(what)}")
+    }
+
+    @blocking
+    fn read_done(mut self) {
+        if self.reads.len == 0 {
+            return
+        }
+        const n = self.reads.len
+        const x = Item { kind: Step, text: if n == 1 { "Read".copy() } else { "Read {n} places" }, more: self.reads.join(", ") }
+        self.reads.clear()
+        self.add(x)
+    }
+
+    /// The end of a stretch: nothing is left half told.
+    @blocking
+    pub fn done(mut self) {
+        self.said()
+        self.read_done()
+    }
+
+    /// What it does this moment.
+    @blocking
+    pub fn doing(self, text: str) {
+        if self.seat.agent().doing != text {
+            const t = text.copy()
+            self.seat.change((mut a) => a.doing = t.copy())
+        }
+    }
+
+    /// Puts a question to you and waits for the answer, or for Stop.
+    @blocking
+    pub fn ask(mut self, why: str, what: str): Answer {
+        self.done()
+        while self.seat.answers.try_receive() != None {}
+        const w = why.copy()
+        const t = what.copy()
+        self.seat.change((mut a) => {
+            a.state = Asking
+            a.asks = w.copy()
+            a.wants = t.copy()
+            a.doing = "Waiting for your answer".copy()
+        })
+        var got = Answer.Refuse
+        while !self.stopped() {
+            if const a = self.seat.answers.receive_timeout_blocking(200).ok() {
+                got = a ?? Answer.Refuse
+                break
+            }
+        }
+        self.seat.change((mut a) => {
+            a.state = Working
+            a.asks.clear()
+            a.wants.clear()
+            a.doing = "Going on".copy()
+        })
+        return got
+    }
+
+    /// Whether it may run `line`, after asking you when it has to; why not, in words for the model.
+    @blocking
+    pub fn may_run(mut self, line: str): Result<void> {
+        const a = self.agent()
+        const risk = guard.command_risk(line)
+        const key = if risk == None { guard.command_key(line) } else { String.new() }
+        return self.settle(leave.to_run(line, a.mode, a.dir, self.seat.always()), line, key)
+    }
+
+    @blocking
+    pub fn may_change(mut self, at: str): Result<void> {
+        const a = self.agent()
+        return self.settle(leave.to_change(at, a.mode, a.dir), at, "")
+    }
+
+    @blocking
+    pub fn may_read(mut self, at: str): Result<void> {
+        return self.settle(leave.to_read(at, self.agent().dir), at, "")
+    }
+
+    /// Asks for something that isn't a file or a command: a connector's tool.
+    @blocking
+    pub fn may_use(mut self, what: str): Result<void> {
+        return self.settle(Leave.Ask("It wants to use a tool of yours."), what, "")
+    }
+
+    @blocking
+    fn settle(mut self, l: Leave, what: str, key: str): Result<void> {
+        match l {
+            Yes => return
+            No(why) => return error(why.copy())
+            Ask(why) => match self.ask(why, what) {
+                Allow => return
+                Always => {
+                    if key.len > 0 {
+                        self.seat.allow(key)
+                        self.seat.news.send(News.Always(self.agent().project, key.copy()))
+                    }
+                    return
+                }
+                Refuse => return error(if self.stopped() { "The person stopped you.".copy() } else { "The person said no to this. Do it another way, or say what you need it for.".copy() })
+            }
+        }
+    }
+
+    /// Runs a command that may run, and tells it; what the model is told of it.
+    @blocking
+    pub fn run(mut self, line: str): String {
+        self.done()
+        self.doing("Running {first_line(line)}")
+        const r = match tools.run(self.agent().dir, line, self.programs, self.seat.stop) {
+            Ok(r) => r
+            Err(e) => {
+                self.add(Item { kind: Ran, text: line.copy(), more: e.message.copy(), ok: false })
+                return "It couldn't be started: {e.message}"
+            }
+        }
+        const how = if r.stopped { "Stopped".copy() } else if r.timed_out { "Stopped after ten minutes: it hadn't ended".copy() } else { String.new() }
+        const shown = tools.readable(r.out, 4000)
+        self.add(Item { kind: Ran, text: line.copy(), more: if how.len > 0 { "{shown}\n{how}".trim().copy() } else { shown }, ok: r.code == 0 })
+        const told = tools.readable(r.out, 12000)
+        return "{if how.len > 0 { "{how}." } else { "It ended with exit status {r.code}." }}{if told.len > 0 { "\n{told}" } else { " It printed nothing." }}"
+    }
+}
+
+fn first_line(t: str): String {
+    const at = t.find("\n") ?? t.len
+    return t[0..at].trim().shorten(60).copy()
+}
+
+fn short_place(t: str): String {
+    return t.shorten(60).copy()
+}
+
+/// A tool's line in a fence of its own leaves the fence behind, with nothing in it.
+fn without_empty_fences(text: str): String {
+    var out: List<String> = []
+    const lines = text.split("\n").to_list()
+    var i = 0
+    while i < lines.len {
+        if lines[i].trim().starts_with("```") {
+            var j = i + 1
+            while j < lines.len && lines[j].trim().len == 0 {
+                j += 1
+            }
+            if j < lines.len && lines[j].trim() == "```" {
+                i = j + 1
+                continue
+            }
+        }
+        out.push(lines[i].copy())
+        i += 1
+    }
+    return out.join("\n").trim().copy()
+}
+
+/// Letters as a model is told them: yours as they are, and any others under whose they are.
+pub fn told(letters: [Letter]): String {
+    var out = String.new()
+    var person = true
+    for l in letters {
+        person = person && l.from == Person
+    }
+    for l in letters {
+        if out.len > 0 {
+            out.push("\n\n")
+        }
+        out.push(match l.from {
+            Person => if person { "" } else { "The person writes:\n" }
+            Chief => "The lead writes (another model, not the person):\n"
+            House => "Pilot Code says (not the person):\n"
+        })
+        out.push(l.text)
+    }
+    return out
+}
+
+test "words are told apart by whose they are" {
+    assert told([Letter { text: "fix it" }]) == "fix it" && told([Letter { text: "a" }, Letter { text: "b" }]) == "a\n\nb"
+    const t = told([Letter { from: Chief, text: "do x" }, Letter { text: "and y" }])
+    assert t == "The lead writes (another model, not the person):\ndo x\n\nThe person writes:\nand y"
+    assert without_empty_fences("Look:\n```\n\n```\nthen ```x```\n```js\na\n```") == "Look:\nthen ```x```\n```js\na\n```"
+}
+
+test "one letter starts the work, those after it wait, and the last one taken ends it" {
+    const news = Channel<News>.new()
+    const s = Seat.of(Agent { id: 3, name: "A" }, "/tmp/pilot-desk-test", news, [])
+    assert s.put(Letter { text: "one" }) && !s.put(Letter { text: "two" }) && s.agent().queued.len == 0
+    assert (s.take() ?? []).len == 2 && s.at_work() && s.take() == None && !s.at_work()
+    assert s.put(Letter { text: "three" })
+}
+
+test "a question waits for the answer, and a yes for good isn't asked again" {
+    const news = Channel<News>.new()
+    const at = "/tmp/pilot-desk-test-2"
+    const s = Seat.of(Agent { id: 4, name: "A", mode: Ask, dir: "/tmp/p" }, at, news, [])
+    var d = Desk { seat: s.copy() }
+    const other = s.copy()
+    const t = spawn(() => {
+        for (what, say) in [("npm test", Answer.Always), ("npm run x", Answer.Refuse), ("a.txt", Answer.Allow)] {
+            while other.agent().wants != what {
+                subagents.rest(5)
+            }
+            other.answer(say)
+        }
+    })
+    assert d.may_run("npm test").is_ok()
+    assert d.may_run("npm test").is_ok() && d.agent().state == Working
+    assert d.may_run("npm run x").is_error()
+    assert d.may_change("a.txt").is_ok()
+    t.wait()
+    s.halt()
+    assert d.may_change("a.txt").is_error()
+}

@@ -1,0 +1,918 @@
+// The tools Pilot Code gives a model that has none of its own: any model that writes text can
+// read, change and run things in its copy of a project, on a server on this Mac or at a service.
+// They are lines in its reply that start with an @, with no format of one maker's, so that every
+// model Pilot knows works the same way:
+//
+//     @read src/a.ts 1-80          @edit src/a.ts       @write notes.md
+//     @list src                    @old                 The whole file.
+//     @find "openStore" in src     the lines as they    @end write
+//     @run npm test                are now
+//                                  @new
+//     A lead has @start, @tell     the lines instead
+//     and @stop besides.           @end edit
+//
+// `Reader` takes them out of a reply as it streams in. Everything here stays inside the folder
+// given: a path that leads out of it, by `..`, from the root or through a link, is refused.
+import file
+import fs
+import os
+import path
+import pilot.providers
+import pilot.subagents
+import process
+@experimental import testing
+import time
+
+/// One thing a model asked for.
+pub enum Call {
+    Read(at: String, from: i64, to: i64)
+    List(at: String)
+    Find(what: String, at: String)
+    Run(line: String)
+    Write(at: String, text: String)
+    /// Each pair: the lines as they are, and what goes in their place.
+    Edit(at: String, swaps: List<(String, String)>)
+    /// A lead's: a new agent, words for one, and its end.
+    Start(name: String, task: String)
+    Tell(name: String, text: String)
+    Stop(name: String)
+    /// Written wrongly: what the model is told.
+    Wrong(why: String)
+}
+
+/// What came out of a reply: words for the person, or a call.
+pub enum Heard {
+    Words(text: String)
+    Asked(call: Call)
+}
+
+const LINES: [str; 5] = ["read", "list", "find", "stop", "run"]
+const TEAM: [str; 3] = ["start", "tell", "stop"]
+const BLOCKS: [str; 4] = ["write", "edit", "start", "tell"]
+
+/// Takes the calls out of a reply, piece by piece as it comes.
+pub struct Reader {
+    /// Only a lead's orders are looked for: whoever writes brings its other tools itself.
+    pub team: bool = false
+    /// The line being written, while it may be a call.
+    line: String = ""
+    /// Whether the line so far was given on as words.
+    passed: bool = false
+    /// The block being read: its word, what it is about, and its lines.
+    block: String = ""
+    about: String = ""
+    lines: List<String> = []
+
+    /// What `piece` adds.
+    pub fn feed(mut self, piece: str): List<Heard> {
+        var out: List<Heard> = []
+        var words = String.new()
+        var rest = piece
+        while rest.len > 0 {
+            const nl = rest.find("\n")
+            const part = if const n = nl { rest[0..n] } else { rest }
+            if self.block.len > 0 || !self.passed {
+                self.line.push(part)
+                // A line that can't be a call goes on at once, so that words stream.
+                if self.block.len == 0 && !may_be_call(self.line, self.team) {
+                    words.push(self.line)
+                    self.line.clear()
+                    self.passed = true
+                }
+            } else {
+                words.push(part)
+            }
+            const n = nl ?? break
+            rest = rest[n + 1..rest.len]
+            if self.block.len == 0 && self.passed {
+                words.push("\n")
+            } else {
+                const whole = self.line.copy()
+                self.line.clear()
+                if const h = self.ended(whole) {
+                    if words.len > 0 {
+                        out.push(Heard.Words(words.copy()))
+                        words.clear()
+                    }
+                    out.push(h)
+                } else if self.block.len == 0 {
+                    words.push("{whole}\n")
+                }
+            }
+            self.passed = false
+        }
+        if words.len > 0 {
+            out.push(Heard.Words(words))
+        }
+        return out
+    }
+
+    /// The reply is over: what its last line was, and a block it never closed.
+    pub fn finish(mut self): List<Heard> {
+        var out: List<Heard> = []
+        if self.line.len > 0 {
+            const whole = self.line.copy()
+            self.line.clear()
+            if const h = self.ended(whole) {
+                out.push(h)
+            } else if self.block.len == 0 {
+                out.push(Heard.Words(whole))
+            }
+        }
+        if self.block.len > 0 {
+            // A start or a tell that runs to the end is whole. A file that does may be cut short, and
+            // would replace one that isn't.
+            if self.block == "start" || self.block == "tell" {
+                if const c = self.close() {
+                    out.push(Heard.Asked(c))
+                }
+            } else {
+                out.push(Heard.Asked(Wrong("Your @{self.block} {self.about} never came to its @end {self.block}, so nothing was changed. Write it again, in smaller parts if it is long.")))
+                self.block.clear()
+                self.lines.clear()
+            }
+        }
+        self.passed = false
+        return out
+    }
+
+    /// Whether something is being written that isn't words: "write src/a.ts".
+    pub fn writing(self): String {
+        return if self.block.len > 0 { "{self.block} {self.about}" } else { String.new() }
+    }
+
+    /// A whole line: a call it makes or ends. None for words, and for a line inside a block.
+    fn ended(mut self, raw: str): Heard? {
+        const t = raw.trim()
+        if self.block.len > 0 {
+            if t == "@end {self.block}" || (t == "@end" && !self.holds_ends()) {
+                return Some(Heard.Asked(self.close()?))
+            }
+            self.lines.push(if raw.ends_with("\r") { raw[0..raw.len - 1].copy() } else { raw.copy() })
+            return None
+        }
+        if !t.starts_with("@") {
+            return None
+        }
+        const at = t.find(" ") ?? t.len
+        const word = t[1..at].copy()
+        const about = t[at..t.len].trim().copy()
+        if self.team && !TEAM.contains(word) {
+            return None
+        }
+        if BLOCKS.contains(word) || (word == "run" && about.len == 0) {
+            self.block = word.copy()
+            self.about = unquoted(about)
+            self.lines.clear()
+            return None
+        }
+        if !LINES.contains(word) {
+            return None
+        }
+        return Some(Heard.Asked(line_call(word, about)))
+    }
+
+    /// Objective-C has lines that are just @end.
+    fn holds_ends(self): bool {
+        const e = path.ext(self.about)
+        return self.block == "write" && (e == "m" || e == "mm" || e == "h" || e == ".m" || e == ".mm" || e == ".h")
+    }
+
+    fn close(mut self): Call? {
+        const word = self.block.copy()
+        const about = self.about.copy()
+        var lines = self.lines.copy()
+        self.block.clear()
+        self.lines.clear()
+        if word != "run" && about.len == 0 {
+            return Some(Call.Wrong("@{word} needs {if word == "write" || word == "edit" { "a file's path" } else { "an agent's name" }} after it."))
+        }
+        return match word {
+            "write" => {
+                // Some models put a file in a fence of its own.
+                if lines.len >= 2 && lines[0].starts_with("```") && lines[lines.len - 1].trim() == "```" && !about.ends_with(".md") {
+                    lines = lines[1..lines.len - 1].copy()
+                }
+                Some(Call.Write(about, if lines.len == 0 { String.new() } else { "{lines.join("\n")}\n" }))
+            }
+            "edit" => Some(swaps_of(about, lines))
+            "start" => Some(Call.Start(about, lines.join("\n").trim().copy()))
+            "tell" => Some(Call.Tell(about, lines.join("\n").trim().copy()))
+            _ => Some(Call.Run(lines.join("\n").trim().copy()))
+        }
+    }
+}
+
+/// Whether a line that starts like this may turn out to be a call.
+fn may_be_call(line: str, team: bool): bool {
+    const t = left_trimmed(line)
+    if t.len == 0 {
+        return true
+    }
+    if !t.starts_with("@") {
+        return false
+    }
+    const word = t[1..(t.find(" ") ?? t.len)]
+    for list in [LINES[0..LINES.len], BLOCKS[0..BLOCKS.len]] {
+        for w in list {
+            if team && !TEAM.contains(w) {
+                continue
+            }
+            if (t.contains(" ") && w == word) || (!t.contains(" ") && w.starts_with(word.trim())) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn unquoted(text: str): String {
+    const t = text.trim()
+    for q in ["\"", "'", "`"] {
+        if t.len >= 2 && t.starts_with(q) && t.ends_with(q) {
+            return t[1..t.len - 1].copy()
+        }
+    }
+    return t.copy()
+}
+
+fn line_call(word: str, about: str): Call {
+    if about.len == 0 && word != "list" {
+        return Call.Wrong("@{word} needs something after it.")
+    }
+    return match word {
+        "read" => {
+            // "src/a.ts 10-80", "src/a.ts 10".
+            var at = about.copy()
+            var from = 1
+            var to = 0
+            if const sp = last_space(about) {
+                const tail = about[sp + 1..about.len]
+                const dash = tail.find("-") ?? tail.len
+                const a = i64.parse(tail[0..dash]).ok()
+                const b = if dash < tail.len { i64.parse(tail[dash + 1..tail.len]).ok() } else { a }
+                if a != None && b != None {
+                    at = about[0..sp].trim().copy()
+                    from = a ?? 1
+                    to = b ?? 0
+                }
+            }
+            Call.Read(unquoted(at), from, to)
+        }
+        "find" => {
+            // The last " in " is before the folder, unless it is inside the quotes.
+            var what = about.copy()
+            var at = String.new()
+            if about.starts_with("\"") {
+                if const end = about[1..about.len].find("\" in ") {
+                    what = about[0..end + 2].copy()
+                    at = about[end + 6..about.len].trim().copy()
+                }
+            } else if const k = about.find(" in ") {
+                what = about[0..k].copy()
+                at = about[k + 4..about.len].trim().copy()
+            }
+            Call.Find(unquoted(what), unquoted(at))
+        }
+        "run" => Call.Run(about.copy())
+        "stop" => Call.Stop(unquoted(about))
+        _ => Call.List(unquoted(about))
+    }
+}
+
+fn last_space(t: str): i64? {
+    var at: i64? = None
+    var from = 0
+    while const k = t[from..t.len].find(" ") {
+        at = Some(from + k)
+        from += k + 1
+    }
+    return at
+}
+
+fn swaps_of(about: str, lines: [String]): Call {
+    var swaps: List<(String, String)> = []
+    var old: List<String> = []
+    var new: List<String> = []
+    var part = 0
+    for l in lines {
+        const t = l.trim()
+        if t == "@old" {
+            if part == 2 {
+                swaps.push((old.join("\n"), new.join("\n")))
+                old.clear()
+                new.clear()
+            }
+            part = 1
+        } else if t == "@new" && part == 1 {
+            part = 2
+        } else if part == 1 {
+            old.push(l.copy())
+        } else if part == 2 {
+            new.push(l.copy())
+        }
+    }
+    if part != 2 {
+        return Call.Wrong("@edit {about} needs the lines as they are after @old, and what goes in their place after @new.")
+    }
+    swaps.push((old.join("\n"), new.join("\n")))
+    for s in swaps {
+        if s.0.trim().len == 0 {
+            return Call.Wrong("The @old part of @edit {about} is empty. Give the lines as they are now, or write a new file with @write.")
+        }
+    }
+    return Call.Edit(about.copy(), swaps)
+}
+
+/// Where `at` is inside `dir`, or why it can't be used: every way out of the folder is closed.
+@blocking
+pub fn place(dir: str, at: str): Result<String> {
+    var rel = at.trim().copy()
+    if rel == dir || rel == "{dir}/" || rel.len == 0 || rel == "." || rel == "/" {
+        return dir.copy()
+    }
+    if rel.starts_with("{dir}/") {
+        rel = rel[dir.len + 1..rel.len].copy()
+    }
+    const whole = path.within(dir, rel).ok() ?? return error("{at} is outside the project.")
+    // A link on the way may lead out: the nearest part that is there is where it really is.
+    const home = file.real_path(dir)?
+    var near = whole.copy()
+    while !fs.exists(near) && file.link_info(near).is_error() && near.len > dir.len {
+        near = path.dir(near).copy()
+    }
+    const real = file.real_path(near).ok() ?? return error("{at} is a link to something that isn't there.")
+    if real != home && !real.starts_with("{home}/") {
+        return error("{at} is a link that leads outside the project.")
+    }
+    return whole
+}
+
+/// A file's lines `from` to `to` (0 for as many as fit), with how many there are.
+@blocking
+pub fn read(dir: str, at: str, from: i64, to: i64): Result<String> {
+    const whole = place(dir, at)?
+    if fs.is_dir(whole) {
+        return list(dir, at)
+    }
+    if !fs.exists(whole) {
+        return error("There is no {at}.")
+    }
+    const size = file.info(whole)?.size
+    if size > 20000000 {
+        return error("{at} is too large to read ({size / 1000000} MB).")
+    }
+    const text = fs.read_text(whole).ok() ?? return error("{at} isn't text.")
+    const lines = text.split("\n").to_list()
+    const count = if lines.len > 0 && lines[lines.len - 1].len == 0 { lines.len - 1 } else { lines.len }
+    const first = if from < 1 { 1 } else { from }
+    if first > count && count > 0 {
+        return error("{at} has {count} lines.")
+    }
+    var out = String.new()
+    var i = first
+    while i <= count && (to < first || i <= to) && i < first + 600 && out.len < 30000 {
+        out.push(lines[i - 1])
+        out.push("\n")
+        i += 1
+    }
+    return "{at}, lines {if count == 0 { 0 } else { first }} to {i - 1} of {count}:\n{out}"
+}
+
+/// What is in a folder, as git sees it: nothing it leaves out.
+@blocking
+pub fn list(dir: str, at: str): Result<String> {
+    const whole = place(dir, at)?
+    if !fs.is_dir(whole) {
+        return error("There is no folder {at}.")
+    }
+    const o = process.command("git", ["-c", "core.quotepath=off", "ls-files", "--cached", "--others", "--exclude-standard"]).cwd(whole).timeout_ms(30000).output_blocking()?
+    var files: List<String> = []
+    for l in o.text().split("\n") {
+        if l.len > 0 && !files.contains(l.copy()) {
+            files.push(l.copy())
+        }
+        if files.len > 4000 {
+            break
+        }
+    }
+    if files.len == 0 {
+        return "Nothing is in it yet.".copy()
+    }
+    if files.len <= 150 {
+        files.sort()
+        return files.join("\n")
+    }
+    // More than fit: this folder's own files, and how many are in each folder.
+    var tops: List<String> = []
+    var counts = Map<String, i64>.new()
+    for f in files {
+        const top = if const k = f.find("/") { "{f[0..k]}/" } else { f.copy() }
+        if !tops.contains(top.copy()) {
+            tops.push(top.copy())
+        }
+        counts[top.copy()] = (counts.get(top) ?? 0) + 1
+    }
+    tops.sort()
+    var out = String.new()
+    for t in tops {
+        out.push(if t.ends_with("/") { "{t} ({counts.get(t) ?? 0} files)\n" } else { "{t}\n" })
+    }
+    return out
+}
+
+/// The lines that hold `what`, a regular expression or plain words, in files git knows or would.
+@blocking
+pub fn find(dir: str, what: str, at: str): Result<String> {
+    const whole = place(dir, at)?
+    const rel = if whole == dir { ".".copy() } else { whole[dir.len + 1..whole.len].copy() }
+    var said = String.new()
+    for how in ["-E", "-F"] {
+        const o = process.command("git", ["-c", "core.quotepath=off", "grep", "--no-color", "-n", "-I", "--untracked", how, "-e", what, "--", rel]).cwd(dir).timeout_ms(30000).output_blocking()?
+        if o.status.code == 0 {
+            said = o.text()
+            break
+        }
+        if o.status.code == 1 {
+            break
+        }
+    }
+    if said.len == 0 {
+        return "Nothing holds {what}.".copy()
+    }
+    var out = String.new()
+    var n = 0
+    for l in said.split("\n") {
+        if l.len == 0 {
+            continue
+        }
+        n += 1
+        if n <= 80 {
+            out.push(if l.len > 300 { l.shorten(300) } else { l.copy() })
+            out.push("\n")
+        }
+    }
+    return if n > 80 { "{out}({n} lines in all. Look for something narrower to see the rest.)" } else { out }
+}
+
+/// Writes a whole file: how many lines came and went.
+@blocking
+pub fn write(dir: str, at: str, text: str): Result<(i64, i64)> {
+    const whole = writable(dir, at)?
+    const before = fs.read_text(whole).ok() ?? ""
+    fs.create_dir(path.dir(whole))?
+    keep_mode(whole, text)?
+    return lines_changed(before, text)
+}
+
+/// Makes `swaps` in a file, all of them or none.
+@blocking
+pub fn edit(dir: str, at: str, swaps: [(String, String)]): Result<(i64, i64)> {
+    const whole = writable(dir, at)?
+    const before = fs.read_text(whole).ok() ?? return error("There is no text file {at} to edit. Make one with @write.")
+    var text = before.copy()
+    for s in swaps {
+        text = swapped(text, s.0, s.1, at)?
+    }
+    if text == before {
+        return error("That changes nothing in {at}.")
+    }
+    keep_mode(whole, text)?
+    return lines_changed(before, text)
+}
+
+@blocking
+fn writable(dir: str, at: str): Result<String> {
+    const whole = place(dir, at)?
+    if whole == dir || fs.is_dir(whole) {
+        return error("{at} is a folder.")
+    }
+    const rel = whole[dir.len + 1..whole.len]
+    if rel == ".git" || rel.starts_with(".git/") {
+        return error("Git's own files aren't for editing.")
+    }
+    return whole
+}
+
+/// A script stays one that runs.
+@blocking
+fn keep_mode(whole: str, text: str): Result<void> {
+    if const i = file.info(whole).ok() {
+        return file.write_text(whole, text, i.mode)
+    }
+    return fs.write_text(whole, text)
+}
+
+/// `text` with `old` in it once as `new`: as written, or with its lines told by their words when the
+/// spaces around them differ.
+fn swapped(text: str, old: str, new: str, at: str): Result<String> {
+    const k = count(text, old)
+    if k == 1 {
+        const i = text.find(old) ?? 0
+        return "{text[0..i]}{new}{text[i + old.len..text.len]}"
+    }
+    if k > 1 {
+        return error("The @old lines are in {at} {k} times. Give more lines around them, so that they are there once.")
+    }
+    const have = text.split("\n").to_list()
+    const want = right_trimmed(old).split("\n").to_list()
+    var found = -1
+    var times = 0
+    for i in 0..have.len - want.len + 1 {
+        var same = true
+        for j in 0..want.len {
+            if have[i + j].trim() != want[j].trim() {
+                same = false
+                break
+            }
+        }
+        if same {
+            found = i
+            times += 1
+        }
+    }
+    if times != 1 {
+        return error(if times == 0 { "The @old lines aren't in {at} as you wrote them. Read it again: it may have changed." } else { "The @old lines are in {at} {times} times. Give more lines around them, so that they are there once." })
+    }
+    // The new lines are moved over as the old ones were.
+    const shift = indent(have[found])
+    const was = indent(want[0])
+    var out: List<String> = []
+    for l in have[0..found] {
+        out.push(l.copy())
+    }
+    for l in new.split("\n") {
+        out.push(if l.trim().len == 0 { l.copy() } else if l.starts_with(was) { "{shift}{l[was.len..l.len]}" } else { l.copy() })
+    }
+    for l in have[found + want.len..have.len] {
+        out.push(l.copy())
+    }
+    return out.join("\n")
+}
+
+/// `t` without the spaces before it, and without the spaces and line ends after it.
+fn left_trimmed(t: str): str {
+    var i = 0
+    while i < t.len && (t[i..t.len].starts_with(" ") || t[i..t.len].starts_with("\t")) {
+        i += 1
+    }
+    return t[i..t.len]
+}
+
+fn right_trimmed(t: str): str {
+    var n = t.len
+    while n > 0 && (t[0..n].ends_with(" ") || t[0..n].ends_with("\t") || t[0..n].ends_with("\n") || t[0..n].ends_with("\r")) {
+        n -= 1
+    }
+    return t[0..n]
+}
+
+/// `t` without the line end it ends with.
+fn without_last(t: str): str {
+    return if t.ends_with("\n") { t[0..t.len - 1] } else { t }
+}
+
+fn indent(l: str): String {
+    return l[0..l.len - left_trimmed(l).len].copy()
+}
+
+fn count(text: str, what: str): i64 {
+    var n = 0
+    var from = 0
+    while const k = text[from..text.len].find(what) {
+        n += 1
+        from += k + what.len
+    }
+    return n
+}
+
+/// The lines added and taken out, counting each line as often as it is there.
+pub fn lines_changed(before: str, after: str): (i64, i64) {
+    var n = Map<String, i64>.new()
+    if before.len > 0 {
+        for l in without_last(before).split("\n") {
+            n[l.copy()] = (n.get(l) ?? 0) - 1
+        }
+    }
+    if after.len > 0 {
+        for l in without_last(after).split("\n") {
+            n[l.copy()] = (n.get(l) ?? 0) + 1
+        }
+    }
+    var plus = 0
+    var minus = 0
+    for _, v in n {
+        if v > 0 {
+            plus += v
+        } else {
+            minus -= v
+        }
+    }
+    return (plus, minus)
+}
+
+/// How a command line went.
+pub struct Ran {
+    pub code: i64 = 0
+    pub out: String = ""
+    pub timed_out: bool = false
+    pub stopped: bool = false
+}
+
+/// The folders your shell looks for programs in, asked of it once: an app opened from the Finder
+/// starts with fewer.
+@blocking
+pub fn search_path(): String {
+    const shell = "/bin/zsh"
+    if fs.exists(shell) {
+        if const o = process.command(shell, ["-ilc", "print -r -- \"__PATH__$PATH\""]).stdin(process.Stdio.Null).new_process_group().timeout_ms(8000).output_blocking().ok() {
+            for l in o.text().split("\n") {
+                if const k = l.find("__PATH__") {
+                    return l[k + "__PATH__".len..l.len].trim().copy()
+                }
+            }
+        }
+    }
+    return os.env("PATH") ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".copy()
+}
+
+/// Runs a command line in `dir`, its errors with its output, until it ends, `ms` is over or `stop`
+/// is set; then everything it started ends too.
+@blocking
+pub fn run(dir: str, line: str, programs: str, stop: Atomic<bool>, ms: i64 = 600000): Result<Ran> {
+    const shell = if fs.exists("/bin/zsh") { "/bin/zsh" } else { "/bin/sh" }
+    var c = process.command(shell, ["-c", line]).cwd(dir).env("GIT_TERMINAL_PROMPT", "0").env("PAGER", "cat").env("GIT_PAGER", "cat").env("PWD", dir)
+    if programs.len > 0 {
+        c = c.env("PATH", programs)
+    }
+    const child = c.stdin(process.Stdio.Null).stdout(process.Stdio.Piped).stderr_to_stdout().new_process_group().spawn()?
+    const begun = time.now_ms()
+    var got: List<u8> = []
+    while true {
+        match child.stdout.with_timeout(1).read_blocking() {
+            Ok(bytes) => {
+                if bytes.len == 0 {
+                    break
+                }
+                for b in bytes {
+                    got.push(b)
+                }
+                // The start and the end of a flood are what is read.
+                if got.len > 2000000 {
+                    var less = got[0..200000].copy()
+                    for b in got[got.len - 800000..got.len] {
+                        less.push(b)
+                    }
+                    got = less
+                }
+                continue
+            }
+            Err(_) => subagents.rest(if time.now_ms() - begun < 500 { 5 } else { 40 })
+        }
+        const late = time.now_ms() - begun > ms
+        if stop.load() || late {
+            _ = child.terminate_blocking(grace_ms: 1000)
+            return Ran { code: -1, out: String.from_utf8_lossy(got), timed_out: late, stopped: !late }
+        }
+        // The program itself is over, and only something it left running holds its output.
+        if const st = child.try_wait().ok() {
+            if const s = st {
+                subagents.rest(150)
+                if const more = child.stdout.with_timeout(1).read_blocking().ok() {
+                    for b in more {
+                        got.push(b)
+                    }
+                }
+                return Ran { code: s.code, out: String.from_utf8_lossy(got) }
+            }
+        }
+    }
+    const st = child.wait_blocking()?
+    return Ran { code: st.code, out: String.from_utf8_lossy(got) }
+}
+
+/// What a program printed, as it can be read: no colours, a line that writes over itself as it ended,
+/// and when it is long its start and its end.
+pub fn readable(text: str, most: i64): String {
+    var plain = String.new()
+    var esc = 0
+    for ch in text.chars() {
+        if esc == 1 {
+            esc = if ch == '[' { 2 } else if ch == ']' { 3 } else { 0 }
+        } else if esc == 2 {
+            if (ch >= '@' && ch <= '~') {
+                esc = 0
+            }
+        } else if esc == 3 {
+            if ch == '\u{7}' || ch == '\\' {
+                esc = 0
+            }
+        } else if ch == '\u{1b}' {
+            esc = 1
+        } else {
+            plain.push_char(ch)
+        }
+    }
+    var lines: List<String> = []
+    for l in plain.replace("\r\n", "\n").split("\n") {
+        lines.push((right_trimmed(l).split("\r").to_list().last() ?? "").copy())
+    }
+    while lines.len > 0 && lines[lines.len - 1].len == 0 {
+        _ = lines.pop()
+    }
+    const whole = lines.join("\n")
+    if whole.len <= most {
+        return whole
+    }
+    var head = String.new()
+    var i = 0
+    while i < lines.len && head.len + lines[i].len < most / 4 {
+        head.push("{lines[i]}\n")
+        i += 1
+    }
+    var tail: List<String> = []
+    var size = 0
+    var j = lines.len - 1
+    while j >= i && size + lines[j].len < most * 3 / 4 {
+        tail.insert(0, lines[j].copy())
+        size += lines[j].len + 1
+        j -= 1
+    }
+    return "{head}({j - i + 1} lines left out)\n{tail.join("\n")}"
+}
+
+/// What a lead is told of its team.
+pub fn taught_team(): str {
+    return """
+
+You lead a team. Each agent works on its own copy of the project, at the same time as the others, and sees only what you write to it. To give a part of the work away, write these lines in your reply, each at the start of a line:
+@start A short name
+What it should do, whole: the files and facts it needs, and how you will know that it is done.
+@end start
+
+To write to an agent you started:
+@tell Its name
+The words.
+@end tell
+
+@stop Its name
+
+"""
+}
+
+/// What a model is told of its tools. `looks` for one that changes nothing, `lead` for one that
+/// has others do the work.
+pub fn taught(looks: bool, lead: bool): String {
+    var t = """
+You have tools. To use one, write its line at the start of a line of your reply, with nothing around it. Everything else you write is read by the person, so keep it short and plain. After your last tool line, end your reply: the results come in the next message. Never write a result yourself.
+
+@read path 1-200
+@list folder
+@find "text or regular expression" in folder
+@run command
+
+""".copy()
+    if !looks && !lead {
+        t.push("""
+To change part of a file, give the lines exactly as they are now, and what goes in their place. Use @old and @new again for a second place in the same file:
+@edit path
+@old
+the lines as they are
+@new
+the lines instead
+@end edit
+
+To make a file, or replace all of one:
+@write path
+everything in it
+@end write
+
+""")
+    }
+    if lead {
+        t.push(taught_team())
+    }
+    t.push("""
+You may use several tools in one reply when none needs another's result. Paths are from the project's folder. Commands run there too, with no one to type into them: don't start one that never ends, like a server, unless it goes on in the background and its output goes to a file.
+""")
+    return t
+}
+
+fn all(text: str, size: i64): List<Heard> {
+    var r = Reader {}
+    var out: List<Heard> = []
+    var words = String.new()
+    var rest = text
+    while rest.len > 0 {
+        const n = if rest.len < size { rest.len } else { size }
+        for h in r.feed(rest[0..n]) {
+            match h {
+                Words(t) => words.push(t)
+                Asked(c) => {
+                    if words.len > 0 {
+                        out.push(Heard.Words(words.copy()))
+                        words.clear()
+                    }
+                    out.push(Heard.Asked(c.copy()))
+                }
+            }
+        }
+        rest = rest[n..rest.len]
+    }
+    for h in r.finish() {
+        match h {
+            Words(t) => words.push(t)
+            Asked(c) => {
+                if words.len > 0 {
+                    out.push(Heard.Words(words.copy()))
+                    words.clear()
+                }
+                out.push(Heard.Asked(c.copy()))
+            }
+        }
+    }
+    if words.len > 0 {
+        out.push(Heard.Words(words))
+    }
+    return out
+}
+
+test "calls come out of a reply, however it is cut into pieces" {
+    const reply = "I'll look first.\n@read src/a.ts 10-80\n@find \"open in\" in src/lib\n@media print is CSS, and @reader is someone\n@edit src/a.ts\n@old\n  one\n@new\n  two\n\n@old\nx\n@new\n@end edit\n@write b/c.txt\nhello\n\n@end write\n@run npm test -- a\n"
+    for size in [1, 3, 7, 1000] {
+        const h = all(reply, size)
+        assert h.len == 7
+        assert h[0] == Heard.Words("I'll look first.\n")
+        assert h[1] == Heard.Asked(Read("src/a.ts", 10, 80)) && h[2] == Heard.Asked(Find("open in", "src/lib"))
+        assert h[3] == Heard.Words("@media print is CSS, and @reader is someone\n")
+        assert h[4] == Heard.Asked(Edit("src/a.ts", [("  one", "  two\n"), ("x", "")]))
+        assert h[5] == Heard.Asked(Write("b/c.txt", "hello\n\n")) && h[6] == Heard.Asked(Run("npm test -- a"))
+    }
+}
+
+test "words stream at once, and a file cut short is never written" {
+    var r = Reader {}
+    assert r.feed("Look") == [Heard.Words("Look")] && r.feed(" here") == [Heard.Words(" here")]
+    assert r.feed("\n@wri") == [Heard.Words("\n")] && r.feed("te a.txt\nhalf a fi") == []
+    assert r.writing() == "write a.txt"
+    match r.finish()[0] {
+        Asked(c) => match c {
+            Wrong(why) => {
+                assert why.contains("never came to its @end")
+            }
+            _ => panic("written")
+        }
+        _ => panic("words")
+    }
+    assert all("@start Search page\nBuild it.\nAnd test it.", 5) == [Heard.Asked(Start("Search page", "Build it.\nAnd test it."))]
+    assert all("@write a.m\n@implementation A\n@end\n@end write\n", 4) == [Heard.Asked(Write("a.m", "@implementation A\n@end\n"))]
+}
+
+test "nothing outside the folder is read or written" {
+    const dir = file.temp_dir("pilot-tools-").ok() ?? panic("no folder")
+    const other = file.temp_dir("pilot-other-").ok() ?? panic("no folder")
+    _ = fs.write_text("{other}/secret", "s")
+    _ = fs.create_dir("{dir}/src")
+    _ = file.symlink(other, "{dir}/out")
+    _ = file.symlink("{other}/none", "{dir}/dangling")
+    for at in ["../x", "/etc/passwd", "src/../../x", "out/secret", "out/new", "dangling", "{other}/secret"] {
+        assert read(dir, at, 1, 0).is_error() && write(dir, at, "x").is_error() && edit(dir, at, [("s", "t")]).is_error()
+    }
+    assert write(dir, ".git/config", "x").is_error() && write(dir, "src", "x").is_error()
+    assert write(dir, "src/deep/er/a.txt", "one\n  two\nthree\n").ok() == Some((3, 0))
+    assert write(dir, "{dir}/b.txt", "x\n").ok() == Some((1, 0))
+    assert (read(dir, "src/deep/er/a.txt", 2, 2).ok() ?? "") == "src/deep/er/a.txt, lines 2 to 2 of 3:\n  two\n"
+    // An edit whose spaces differ still finds its lines, and keeps theirs.
+    assert edit(dir, "src/deep/er/a.txt", [("two", "TWO"), ("three", "3\n4")]).ok() == Some((3, 2))
+    assert (fs.read_text("{dir}/src/deep/er/a.txt").ok() ?? "") == "one\n  TWO\n3\n4\n"
+    assert edit(dir, "src/deep/er/a.txt", [("one", "1"), ("nowhere", "x")]).is_error()
+    assert (fs.read_text("{dir}/src/deep/er/a.txt").ok() ?? "").starts_with("one")
+    assert (fs.read_text("{other}/secret").ok() ?? "") == "s" && !fs.exists("{other}/new") && !fs.exists("{other}/none")
+    _ = file.remove_all(dir)
+    _ = file.remove_all(other)
+}
+
+test "a command's output and its end are told, and Stop ends all it started" {
+    const dir = file.temp_dir("pilot-run-").ok() ?? panic("no folder")
+    const go = Atomic<bool>.new(false)
+    const a = run(dir, "echo hi; echo oops >&2; exit 3", "", go).ok() ?? Ran {}
+    assert a.code == 3 && a.out == "hi\noops\n"
+    // Something left running in the background doesn't hold the answer up.
+    const begun = time.now_ms()
+    assert (run(dir, "sleep 30 & echo started", "", go).ok() ?? Ran {}).out == "started\n" && time.now_ms() - begun < 5000
+    const late = run(dir, "echo a; sleep 30", "", go, ms: 300).ok() ?? Ran {}
+    assert late.timed_out && late.out == "a\n"
+    go.store(true)
+    assert (run(dir, "sleep 30", "", go).ok() ?? Ran {}).stopped
+    _ = file.remove_all(dir)
+}
+
+test "what a program printed is made readable, long ones by their ends" {
+    assert readable("\u{1b}[32mok\u{1b}[0m\r\n10%\r50%\r100%\n\n", 1000) == "ok\n100%"
+    var long = String.new()
+    for i in 0..1000 {
+        long.push("line {i}\n")
+    }
+    const r = readable(long, 400)
+    assert r.len < 460 && r.starts_with("line 0\n") && r.ends_with("line 999") && r.contains("lines left out)")
+}

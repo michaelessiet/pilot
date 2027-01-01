@@ -1,0 +1,389 @@
+// An agent on Claude Code: the user's own Claude Code, with their account, its tools and the settings,
+// skills and connectors they gave it, in the agent's copy of the project. Pilot Code starts it with
+// `-p` and JSON both ways, as Claude's own Agent SDK does, and is asked there before each tool that
+// needs a yes (`can_use_tool`): what runs by itself and what asks you is then the same for every agent,
+// whatever its model (`code/leave.uni`). The conversation is kept by Claude Code and gone on with by its
+// id, so nothing is sent again after a restart.
+import code.desk
+import code.desk.{Desk, Letter, News, Seat}
+import code.plain
+import code.team.{Agent, Item, Mode}
+import code.tools
+import code.tools.{Heard, Reader}
+import code.wire
+import code.wire.{Wire}
+import file
+import fs
+import json
+import pilot.frontier
+import pilot.providers
+import process
+@experimental import testing
+import time
+
+/// A tool it is using, until its result comes.
+struct Use {
+    id: String
+    name: String
+    input: json.Value
+}
+
+pub struct Claude {
+    pub path: String = "claude"
+    pub env: Map<String, String> = Map<String, String>.new()
+    pub model: String = "opus"
+    pub effort: String = ""
+    pub wire: Wire = Wire {}
+    uses: List<Use> = []
+    asks: i64 = 0
+    /// The mode it was started for: another needs it started again.
+    mode: Mode = Edit
+
+    /// The arguments it is started with.
+    pub fn args(self, a: Agent): List<String> {
+        var words = plain.who(a)
+        if a.lead {
+            words.push("\n{tools.taught_team()}")
+        }
+        // `default` asks for whatever isn't allowed already, and the asking comes here.
+        var out: List<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", "default", "--model", self.model.copy(), "--append-system-prompt", words]
+        var none = "AskUserQuestion,EnterWorktree,ExitWorktree,EnterPlanMode,ExitPlanMode".copy()
+        if a.mode == Look || a.lead {
+            none.push(",Edit,Write,MultiEdit,NotebookEdit,Bash")
+        }
+        if a.lead {
+            // Its helpers are the team's agents, in sight.
+            none.push(",Task,Agent")
+        }
+        out.push("--disallowedTools")
+        out.push(none)
+        if self.effort.len > 0 {
+            out.push("--effort")
+            out.push(self.effort.copy())
+        }
+        if a.session.len > 0 && a.session_of == providers.CLAUDE {
+            out.push("--resume")
+            out.push(a.session.copy())
+        }
+        return out
+    }
+
+    @blocking
+    pub fn turn(mut self, letters: [Letter], mut d: Desk): Result<void> {
+        const a = d.agent()
+        if self.wire.is_open() && self.mode != a.mode {
+            self.wire.close()
+        }
+        if !self.wire.is_open() {
+            d.doing("Starting Claude Code")
+            self.mode = a.mode.copy()
+            self.wire = Wire.open(self.path, self.args(a), self.env, a.dir, d.programs)?
+            var hello = json.object()
+            hello.set("subtype", json.text("initialize"))
+            self.request(hello)?
+        }
+        self.say(desk.told(letters))?
+        d.doing("Thinking")
+        var r = Reader { team: a.lead }
+        var streamed = false
+        var stopping = 0
+        while true {
+            if d.stopped() && stopping == 0 {
+                stopping = time.now_ms()
+                var i = json.object()
+                i.set("subtype", json.text("interrupt"))
+                _ = self.request(i)
+            }
+            if stopping > 0 && time.now_ms() - stopping > 4000 {
+                self.wire.close()
+                return
+            }
+            // What you write while it works goes to it at once: it reads it between two steps.
+            if stopping == 0 {
+                if const more = d.seat.take(ends: false) {
+                    for l in more {
+                        if l.from == Person {
+                            d.add(Item { kind: You, text: l.text.copy() })
+                        }
+                    }
+                    self.say(desk.told(more))?
+                }
+            }
+            const m = match self.wire.read(100) {
+                Ok(m) => (m ?? continue).copy()
+                Err(e) => return error("Claude Code stopped: {e.message}{frontier.hint(e.message, "claude auth login")}")
+            }
+            const kind = m.get("type").as_text() ?? ""
+            const inner = m.get("parent_tool_use_id").as_text() != None
+            if kind == "system" && m.get("subtype").as_text() == Some("init") {
+                if const id = m.get("session_id").as_text() {
+                    if d.agent().session != id {
+                        d.seat.change((mut x) => {
+                            x.session = id.copy()
+                            x.session_of = providers.CLAUDE.copy()
+                        })
+                    }
+                }
+            } else if kind == "stream_event" && !inner {
+                const e = m.get("event")
+                const what = e.get("type").as_text() ?? ""
+                if what == "content_block_delta" {
+                    const t = e.get("delta").get("text").as_text() ?? ""
+                    if t.len > 0 && e.get("delta").get("type").as_text() == Some("text_delta") {
+                        streamed = true
+                        for h in r.feed(t) {
+                            hear(h, mut d)
+                        }
+                    }
+                } else if what == "content_block_stop" {
+                    for h in r.finish() {
+                        hear(h, mut d)
+                    }
+                    d.said()
+                } else if what == "message_start" {
+                    streamed = false
+                }
+            } else if kind == "assistant" {
+                for b in m.get("message").items_of("content") {
+                    const what = b.get("type").as_text() ?? ""
+                    if what == "text" && !streamed && !inner {
+                        for h in r.feed(b.get("text").as_text() ?? "") {
+                            hear(h, mut d)
+                        }
+                        for h in r.finish() {
+                            hear(h, mut d)
+                        }
+                        d.said()
+                    } else if what == "tool_use" && !inner {
+                        const u = Use { id: b.get("id").as_text() ?? "", name: b.get("name").as_text() ?? "", input: b.get("input") }
+                        begun(u, mut d)
+                        self.uses.push(u)
+                    }
+                }
+            } else if kind == "user" && !inner {
+                for b in m.get("message").items_of("content") {
+                    if b.get("type").as_text() == Some("tool_result") {
+                        self.result(b, mut d)
+                    }
+                }
+            } else if kind == "control_request" {
+                self.asked(m, mut d)?
+            } else if kind == "result" {
+                self.uses.clear()
+                if stopping > 0 {
+                    return
+                }
+                if m.get("is_error").as_bool() ?? false {
+                    const why = m.get("result").as_text() ?? (m.get("subtype").as_text() ?? "an error")
+                    return error("Claude Code: {why}{frontier.hint(why, "claude auth login")}")
+                }
+                // Something written as it ended is the next turn's.
+                return
+            }
+        }
+        return
+    }
+
+    @blocking
+    pub fn close(mut self) {
+        self.wire.close()
+    }
+
+    @blocking
+    fn say(self, text: str): Result<void> {
+        var content = json.array()
+        content.push(wire.object([("type", "text"), ("text", text)]))
+        var msg = json.object()
+        msg.set("role", json.text("user"))
+        msg.set("content", content)
+        var line = json.object()
+        line.set("type", json.text("user"))
+        line.set("message", msg)
+        line.set("parent_tool_use_id", json.Value.Null)
+        return self.wire.write(line)
+    }
+
+    @blocking
+    fn request(mut self, own what: json.Value): Result<void> {
+        self.asks += 1
+        var m = wire.object([("type", "control_request"), ("request_id", "pilot-{self.asks}")])
+        m.set("request", what)
+        return self.wire.write(m)
+    }
+
+    /// Claude Code asks whether it may use a tool.
+    @blocking
+    fn asked(mut self, m: json.Value, mut d: Desk): Result<void> {
+        const q = m.get("request")
+        var body = json.object()
+        body.set("request_id", m.get("request_id"))
+        if q.get("subtype").as_text() != Some("can_use_tool") {
+            body.set("subtype", json.text("error"))
+            body.set("error", json.text("Pilot Code doesn't do this"))
+        } else {
+            const input = q.get("input")
+            const may = allowed(q.get("tool_name").as_text() ?? "", input, mut d)
+            var say = json.object()
+            match may {
+                Ok(_) => {
+                    say.set("behavior", json.text("allow"))
+                    say.set("updatedInput", input.copy())
+                }
+                Err(e) => {
+                    say.set("behavior", json.text("deny"))
+                    say.set("message", json.text(e.message))
+                }
+            }
+            body.set("subtype", json.text("success"))
+            body.set("response", say)
+        }
+        var out = json.object()
+        out.set("type", json.text("control_response"))
+        out.set("response", body)
+        return self.wire.write(out)
+    }
+
+    /// What a tool gave, told as what the agent did.
+    @blocking
+    fn result(mut self, b: json.Value, mut d: Desk) {
+        const id = b.get("tool_use_id").as_text() ?? ""
+        for i in 0..self.uses.len {
+            if self.uses[i].id == id {
+                const u = self.uses.remove(i)
+                const ok = !(b.get("is_error").as_bool() ?? false)
+                ended(u, ok, text_of(b.get("content")), mut d)
+                d.doing("Thinking about it")
+                return
+            }
+        }
+    }
+}
+
+@blocking
+fn hear(h: Heard, mut d: Desk) {
+    match h {
+        Words(t) => d.words(t)
+        Asked(c) => d.orders.push(c.copy())
+    }
+}
+
+fn text_of(v: json.Value): String {
+    if const t = v.as_text() {
+        return t
+    }
+    var out = String.new()
+    for b in v.items() {
+        out.push(b.get("text").as_text() ?? "")
+    }
+    return out
+}
+
+/// A path as the project has it.
+fn here(at: str, dir: str): String {
+    return if at.starts_with("{dir}/") { at[dir.len + 1..at.len].copy() } else { at.copy() }
+}
+
+fn path_in(input: json.Value): String {
+    return input.get("file_path").as_text() ?? (input.get("notebook_path").as_text() ?? (input.get("path").as_text() ?? ""))
+}
+
+/// Whether it may use the tool, after asking you when it has to.
+@blocking
+pub fn allowed(name: str, input: json.Value, mut d: Desk): Result<void> {
+    const dir = d.agent().dir
+    if name == "Bash" {
+        return d.may_run(input.get("command").as_text() ?? "")
+    }
+    if ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(name) {
+        return d.may_change(here(path_in(input), dir))
+    }
+    if ["Read", "Glob", "Grep", "LS"].contains(name) {
+        return d.may_read(here(path_in(input), dir))
+    }
+    if ["Task", "Agent", "TodoWrite", "Skill", "BashOutput", "TaskOutput", "KillShell", "TaskStop", "ToolSearch"].contains(name) || name.starts_with("Task") {
+        return
+    }
+    if name == "WebSearch" || name == "WebFetch" {
+        const a = d.agent()
+        if a.mode == Edit || a.mode == Auto {
+            return
+        }
+        return d.may_use("{name} {input.get("url").as_text() ?? (input.get("query").as_text() ?? "")}")
+    }
+    return d.may_use("{name.replace("mcp__", "").replace("__", ": ")} {input.to_json().shorten(300)}")
+}
+
+/// It began to use a tool.
+@blocking
+fn begun(u: Use, mut d: Desk) {
+    const dir = d.agent().dir
+    const at = here(path_in(u.input), dir)
+    match u.name {
+        "Bash" => d.doing("Running {(u.input.get("description").as_text() ?? (u.input.get("command").as_text() ?? "")).shorten(60)}")
+        "Edit" | "MultiEdit" | "NotebookEdit" => d.doing("Editing {at}")
+        "Write" => d.doing("Writing {at}")
+        "Read" => d.read(at)
+        "Grep" => d.read("“{u.input.get("pattern").as_text() ?? ""}”")
+        "Glob" => d.read(u.input.get("pattern").as_text() ?? "files")
+        "TodoWrite" => {
+            const all = u.input.items_of("todos")
+            var done = 0
+            var now = String.new()
+            for t in all {
+                const s = t.get("status").as_text() ?? ""
+                if s == "completed" {
+                    done += 1
+                } else if s == "in_progress" {
+                    now = t.get("activeForm").as_text() ?? (t.get("content").as_text() ?? "")
+                }
+            }
+            const n = all.len
+            d.seat.change((mut a) => {
+                a.step = done
+                a.steps = n
+            })
+            if now.len > 0 {
+                d.doing(now)
+            }
+        }
+        "Task" | "Agent" => d.doing(u.input.get("description").as_text() ?? "Working with a helper")
+        "WebSearch" => d.read("the web for “{u.input.get("query").as_text() ?? ""}”")
+        "WebFetch" => d.read(u.input.get("url").as_text() ?? "a page")
+        _ => d.doing("Using {u.name.replace("mcp__", "").replace("__", ": ")}")
+    }
+}
+
+/// It is done with a tool.
+@blocking
+fn ended(u: Use, ok: bool, said: str, mut d: Desk) {
+    const dir = d.agent().dir
+    const at = here(path_in(u.input), dir)
+    match u.name {
+        "Bash" => d.add(Item { kind: Ran, text: u.input.get("command").as_text() ?? "", more: tools.readable(said, 4000), ok: ok })
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+            if !ok {
+                return
+            }
+            d.changed = true
+            var plus = 0
+            var minus = 0
+            if u.name == "Write" {
+                plus = tools.lines_changed("", u.input.get("content").as_text() ?? "").0
+            } else if u.name == "MultiEdit" {
+                for e in u.input.items_of("edits") {
+                    const n = tools.lines_changed(e.get("old_string").as_text() ?? "", e.get("new_string").as_text() ?? "")
+                    plus += n.0
+                    minus += n.1
+                }
+            } else {
+                const n = tools.lines_changed(u.input.get("old_string").as_text() ?? "", u.input.get("new_string").as_text() ?? (u.input.get("new_source").as_text() ?? ""))
+                plus = n.0
+                minus = n.1
+            }
+            d.add(Item { kind: Edited, text: at, plus: plus, minus: minus })
+        }
+        "Read" | "Grep" | "Glob" | "TodoWrite" | "WebSearch" | "WebFetch" | "LS" => {}
+        "Task" | "Agent" => d.add(Item { kind: Step, text: "Had a helper", more: u.input.get("description").as_text() ?? "", ok: ok })
+        _ => d.add(Item { kind: Step, text: "Used", more: u.name.replace("mcp__", "").replace("__", ": "), ok: ok })
+    }
+}
