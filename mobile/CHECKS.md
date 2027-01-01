@@ -60,8 +60,8 @@ cd $P/mobile && ./uni devices --ios             # choose a simulator by its whol
 SIMCTL_CHILD_UNI_UI_FPS=1 ./uni run:ios --release --device "iPhone 17 Pro" main.uni --pair "LINK" --measure --tour
 ```
 
-`--tour` adds the phone, types, sends, reads and shows the screen by itself, in about a minute. `native/*.m` meet a compiler
-here for the first time: expect small fixes.
+`--tour` adds the phone, types, sends, reads and shows the screen by itself, in about a minute. `native/phone_pick.m` and the
+changes in `phone_feel.m` and `phone_keys.m` meet a compiler here for the first time: expect small fixes.
 
 Lines to read: `BENCH fps= p99_ms=` (frames drawn while something moves), `PHONE memory mb=`, `PHONE screen fps= late_ms=
 kbps=` (`late_ms` is how old a picture is when shown), `PHONE way ms=` (to the Mac and back).
@@ -74,12 +74,25 @@ By hand or computer use:
 
 1. **Typing**, hardware keyboard off: `teh weather is niec` gets corrected, and predictions show. Delete, move the caret by a
    tap and by holding space, write five lines. Send, then type again: no letters of the sent message come back. Compose a
-   Japanese word. uni has no Paste menu, loupe or selection handles yet.
+   Japanese word. Press Send: the keyboard stays up, and the box is empty at once.
+   **Paste and selection:** hold on a word for the loupe and the menu, drag both handles, Cut, Paste, Select All. The menu sits by
+   the words, above the keyboard. In an answer the same with Copy, with the keyboard down. The caret blinks.
 2. **Chat:** scroll Garden to its oldest and back with the arrow. A half-written message waits in its chat. Words that make the
    made-up Pilot act: `long` writes, `delete` asks, `fail` fails, `wait` works ten seconds (press Stop).
 3. **Away:** home for 30 seconds and back, with news within 2 seconds. Stop and restart the made-up Pilot with the same folder:
    not reachable, then found.
-4. **Forget**, at the foot of the list, asks and returns to the first page.
+   Press **Try Again** while it is stopped: nothing changes. Start it, press again: it is there at once. Without pressing, within
+   about 5 seconds. Switch the Mac's Wi-Fi off and on: it is found again by itself.
+4. **While Pilot works** (`wait`): write another message. Send shows beside Stop, which keeps its place; the message says
+   *Delivered*, then *Read*.
+5. **Photos and files:** **+**, *Photos and videos*, two pictures and a video (`xcrun simctl addmedia booted FILE…`), then *Files*.
+   Small pictures and how far each is show over the box. Take one off. Swipe the system's page away: nothing is added. Send,
+   then press a picture in the message: it opens large, and Done returns to the chat at its place.
+6. **Under an answer:** copy, reply, the steps, and **…** with every item of its sheet; *Share the reply* opens the system's page.
+   *Plan first* under **+**, then **Run This Plan**.
+7. **This phone**, the button beside *Pilot* and *Pilot Code* in the list: *Ask for Face ID* (`Features › Face ID › Enrolled` on the simulator). Away for
+   over 5 minutes, it asks. The app switcher never shows the chat.
+8. **Forget** on the same sheet asks and returns to the first page.
 
 ## 3. Pilot Code's section, on the simulator
 

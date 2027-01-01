@@ -14,6 +14,8 @@ build=$!
 (cd "$here" && "$uni" build tests/whole.uni -o "$tmp/whole") > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
 wait "$build" || { cat "$tmp/stand-in.log"; exit 1; }
 port=8811
+cp "$here/../assets/icon.png" "$tmp/shed.png"
+export PILOT_PICK="$tmp/shed.png"
 for what in talk whole; do
     for how in "" --line; do
         dir="$tmp/mac-$what$how"

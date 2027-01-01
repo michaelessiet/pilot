@@ -17,7 +17,7 @@ It's let in and speaks as [the phone page](../docs/phone.md) does, through Pilot
 cd mobile
 sh tests/check.sh                       # the whole app by touch against a made-up Pilot, on this computer
 sh tests/gap.sh                         # how soon it finds a Pilot again that went away
-python3 tests/picture.py /tmp/pages && ./uni run tests/pages.uni /tmp/pages      # a picture of every page
+python3 tests/picture.py /tmp/pages && ./uni run tests/pages.uni /tmp/pages      # a picture of every page (PILOT_PICK=assets/icon.png in front for one with a file)
 (cd .. && scripts/uni run tests/code_for_phone.uni) > /tmp/pages/team.json && ./uni run tests/code_pages.uni /tmp/pages   # Pilot Code's pages
 ./uni run:ios --release                 # on a simulator or an iPhone, on a Mac with Xcode: it asks which
 ```
@@ -38,6 +38,8 @@ It sends a message to the chat that is open, so give it the made-up Pilot.
 |---|---|
 | `app/app.uni` | The window, the pages before the phone is let in, and the sections. Another section is a case of `Section` |
 | `app/chat.uni`, `app/talk.uni` | The Pilot section: what it draws, and what it knows |
+| `app/composer.uni` | The box at the foot of a chat, with the files and the message that go with what is written |
+| `app/files.uni`, `app/thumb.uni`, `app/pick*.uni` | Files to the Mac and from it in pieces, small pictures of them, and the system's pages to choose and look |
 | `app/code/page.uni`, `app/code/state.uni`, `app/code/line.uni` | The Pilot Code section: what it draws, what it knows, and its own line to the Mac |
 | `code/*.uni`, `pilot/work.uni` | Links to Pilot Code's own looks, diffs, code colours and names for things, so that both draw alike |
 | `app/screen.uni`, `app/video.uni`, `app/decode*.uni` | The Mac's screen: the panel, the asking and the order, the decoder |
@@ -50,7 +52,7 @@ It sends a message to the chat that is open, so give it the made-up Pilot.
 | `app/door.uni`, `app/keys*.uni` | The code, the pairing's proofs, and this phone's own keys |
 | `app/feed.uni` | What the Mac sends, read |
 | `app/look.uni`, `app/parts.uni`, `app/drawer.uni` | Colours and drawings, buttons, the list from the left |
-| `native/*.m` | The Secure Enclave, VideoToolbox, the camera, and a tap in the hand |
+| `native/*.m` | The Secure Enclave, VideoToolbox, the camera, a tap in the hand, and the system's pages for photos and files |
 
 A file named `x.ios.uni` stands in for `x.uni` on an iPhone. The others are what a computer has in its place,
 so that everything but the native code runs and is tested on one. Android would add `x.android.uni`.

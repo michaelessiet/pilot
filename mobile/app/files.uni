@@ -1,0 +1,222 @@
+// Files on their way to the Mac with a message, a piece at a time, and those of messages brought back from it.
+// Every piece is a sealed message like any other. A piece whose answer was lost is asked about, not sent again:
+// the Mac says how much of the file it has, and the phone goes on from there.
+@experimental import ui
+import crypto
+import encoding
+import file
+import json
+import time
+import app.line
+import app.line.{Link, ask_for}
+import app.way.{Kind}
+
+const PIECE: i64 = 700000
+/// As pilot/inbox.uni has it.
+pub const LARGEST: i64 = 500000000
+pub const MOST: i64 = 12
+
+pub struct Outgoing {
+    pub id: String = ""
+    pub name: String = ""
+    pub path: String = ""
+    pub size: i64 = 0
+    /// How much of it the Mac has, and why it couldn't be sent.
+    pub got: i64 = 0
+    pub why: String = ""
+    pub whole: bool = false
+}
+
+/// How a file goes.
+pub struct Went {
+    pub id: String
+    pub got: i64 = 0
+    pub whole: bool = false
+    pub why: String = ""
+}
+
+pub fn name_of(path: str): String {
+    return path[(path.rfind("/") ?? -1) + 1..path.len].copy()
+}
+
+/// `image`, `video` or `file`, by its name.
+pub fn kind_of(name: str): str {
+    const end = name[(name.rfind(".") ?? name.len - 1) + 1..name.len].to_lower()
+    return if ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tiff"].contains(end) { "image" } else if ["mov", "mp4", "m4v", "webm", "mkv", "avi"].contains(end) { "video" } else { "file" }
+}
+
+pub fn size_words(n: i64): String {
+    return if n < 1000 { "{n} B" } else if n < 1000000 { "{(n + 500) / 1000} KB" } else if n < 1000000000 { "{n as f64 / 1000000:.1} MB" } else { "{n as f64 / 1000000000:.1} GB" }
+}
+
+/// A file of the phone's, to be sent.
+@blocking
+pub fn outgoing(path: str): Outgoing {
+    var o = Outgoing { id: encoding.hex(crypto.random_bytes(16)), name: name_of(path), path: path.copy() }
+    match file.info(path) {
+        Ok(i) => o.size = i.size
+        Err(_) => o.why = "This file couldn’t be read. Choose it again."
+    }
+    if o.size > LARGEST {
+        o.why = "It is {size_words(o.size)}. The most is {size_words(LARGEST)}."
+    }
+    return o
+}
+
+@blocking
+fn piece(path: str, at: i64): Result<List<u8>> {
+    const f = file.open(path)?
+    _ = f.seek(at)?
+    var out: List<u8> = []
+    while out.len < PIECE {
+        const b = f.read(PIECE - out.len)?
+        if b.len == 0 {
+            break
+        }
+        out.extend(b)
+    }
+    return out
+}
+
+/// Sends a file from where the Mac has it.
+pub async fn send(l: shared mut Link, o: Outgoing, out: ui.Outlet<Went>) {
+    var got = o.got
+    var tries: i64 = 0
+    while true {
+        const path = o.path.copy()
+        const at = got
+        const b = match await spawn(() => piece(path, at)) {
+            Ok(x) => x.copy()
+            Err(_) => {
+                out.send(Went { id: o.id.copy(), got: got, why: "This file couldn’t be read. Choose it again." })
+                return
+            }
+        }
+        const what = ask_for("put", [("id", json.text(o.id)), ("name", json.text(o.name)), ("size", json.int(o.size)), ("at", json.int(got))])
+        match await line.say(l, what, b) {
+            Ok(a) => {
+                got = a.data.as_int() ?? got
+                tries = 0
+                out.send(Went { id: o.id.copy(), got: got, whole: got >= o.size })
+                if got >= o.size {
+                    return
+                }
+            }
+            Err(e) => {
+                tries += 1
+                if e.kind != Kind.Away || tries > 20 {
+                    out.send(Went { id: o.id.copy(), got: got, why: e.message.copy() })
+                    return
+                }
+                await line.rest(l, if tries > 5 { 5000 } else { tries * 700 })
+            }
+        }
+    }
+}
+
+/// A file of a message, by which message of which chat it is and its number there.
+pub struct Place {
+    pub chat: String = ""
+    pub at_ms: i64 = 0
+    pub k: i64 = 0
+    pub name: String = ""
+    /// A picture of the Mac’s screen kept of the message, in place of a file of it.
+    pub shot: bool = false
+
+    pub fn key(self): String {
+        return "{if self.shot { "shot" } else { "" }}{self.chat}/{self.at_ms}/{self.k}"
+    }
+
+    fn ask(self, more: [(str, json.Value)]): json.Value {
+        var o = ask_for("file", more)
+        o.set("chat", json.text(self.chat))
+        o.set("at", json.int(self.at_ms))
+        o.set("k", json.int(self.k))
+        return o
+    }
+}
+
+/// A file brought here: where it lies now, or why not.
+pub struct Brought {
+    pub key: String
+    pub path: String = ""
+    pub why: String = ""
+    /// How much of it is here, from 0 to 1.
+    pub part: f64 = 0
+}
+
+/// Brings a file from the Mac into `dir`, whole.
+pub async fn bring(l: shared mut Link, p: Place, dir: String, out: ui.Outlet<Brought>) {
+    const to = "{dir}/{crypto.random_bytes(6).iter().map((b) => "{b % 10}").to_list().join("")}-{p.name.replace("/", "-")}"
+    if p.shot {
+        // All of it in one answer.
+        const b = await small(l, shot_of(p.at_ms, p.k, large: true))
+        const path = to.copy()
+        const held = b.copy()
+        const ok = b.len > 0 && !(await spawn(() => put(path, held))).is_error()
+        out.send(if ok { Brought { key: p.key(), path: to, part: 1 } } else { Brought { key: p.key(), why: "That picture couldn’t be brought here." } })
+        return
+    }
+    var got: i64 = 0
+    var size: i64 = 1
+    var tries: i64 = 0
+    while got < size {
+        match await line.say(l, p.ask([("from", json.int(got))])) {
+            Ok(a) => {
+                size = a.data.get("size").as_int() ?? 0
+                if a.bytes.len == 0 && size > 0 {
+                    out.send(Brought { key: p.key(), why: "It changed on the Mac while it was read." })
+                    return
+                }
+                const b = a.bytes.copy()
+                const path = to.copy()
+                if (await spawn(() => put(path, b))).is_error() {
+                    out.send(Brought { key: p.key(), why: "There is no room for it on this phone." })
+                    return
+                }
+                got += a.bytes.len
+                tries = 0
+                out.send(Brought { key: p.key(), part: if size > 0 { got as f64 / size as f64 } else { 1.0 } })
+            }
+            Err(e) => {
+                tries += 1
+                if e.kind != Kind.Away || tries > 5 {
+                    out.send(Brought { key: p.key(), why: e.message.copy() })
+                    return
+                }
+                await time.sleep(600 * tries)
+            }
+        }
+    }
+    out.send(Brought { key: p.key(), path: to, part: 1 })
+}
+
+@blocking
+fn put(path: str, b: [u8]): Result<void> {
+    const f = file.append(path)?
+    f.write_bytes(b)?
+    f.close()
+    return
+}
+
+/// A small picture of a file, or a picture of the Mac's screen kept of a message, as the bytes of a JPEG or a PNG;
+/// nothing when there is none.
+pub async fn small(l: shared mut Link, what: json.Value): List<u8> {
+    return match await line.say(l, what) {
+        Ok(a) => a.bytes.copy()
+        Err(_) => []
+    }
+}
+
+pub fn small_of(p: Place): json.Value {
+    return p.ask([("small", json.boolean(true))])
+}
+
+pub fn shot_of(at_ms: i64, k: i64, large: bool = false): json.Value {
+    return ask_for("shot", [("at", json.int(at_ms)), ("k", json.int(k)), ("large", json.boolean(large))])
+}
+
+test "files are told apart by their names, and sizes said in short" {
+    assert kind_of("a.HEIC") == "image" && kind_of("b.mov") == "video" && kind_of("notes") == "file" && kind_of("x.tar.gz") == "file"
+    assert size_words(900) == "900 B" && size_words(1500) == "2 KB" && size_words(2500000) == "2.5 MB" && name_of("/a/b c.png") == "b c.png"
+}
