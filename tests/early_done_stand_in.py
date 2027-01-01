@@ -5,7 +5,10 @@ every part of a request. On this computer only, with no key and no cost.
     python3 -I tests/early_done_stand_in.py          listens on 127.0.0.1:9914
 
 In a test copy's settings.toml:   server_kind = "openai"   server = "http://127.0.0.1:9914/v1"   model = "early"
-Then:   scripts/uni run . --once "open the chat page in Safari and ask Sam if we're gaming today. Don't send it, just draft it"
+Then:   scripts/uni run . --once "open the chat page in Safari and ask Sam if we're gaming today. Don't send it just draft it"
+Before Pilot checked such a request, that ended after one call, with "Opening…". With a comma, "don't send it, just draft
+it" has three parts, which Pilot checked even then: after each draft it asked again, and this model, which answers every
+check with the draft, typed it five times. Both take two calls now, and leave the draft in Sam's box once.
 The model opens the page, says "Opening…" and writes done, as a real one did. Told that a part isn't done, it writes the
 message. Asked for a new tab, it presses the key and writes done. Each call is printed with its number, and so is anything
 that is sent on the page. A real model can be tried on the same page: give Pilot its address instead.

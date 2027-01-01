@@ -27,6 +27,9 @@ machine: good for comparing two versions, not as a benchmark.
   "Opening…" and wrote done, as it plans from the screen before the chat is there. Pilot now holds the parts of a request
   against the steps that were done (`pilot/finish.uni`) and has the model go on with what no step shows. Looking at the
   steps, and not asking the model each time, keeps "open a new tab" at one model call.
+- **A check can be taken for an order.** Asked whether every part was done, a literal model wrote the message again: on a
+  Mac, one draft stood there five times. A message that the steps show is typed isn't asked about now, and the same text
+  isn't typed into the same place again after a check.
 - **A command that printed something and exited 1 may have worked.** `du` does this when it can't read one folder.
 - **Reading takes time.** Commands that only read have a longer limit than ones that change things, and one that is stopped
   keeps what it printed.
