@@ -6,7 +6,8 @@ part of Pilot's releases. It has a second section for Pilot Code, which it reach
 
 It's let in and speaks as [the phone page](../docs/phone.md) does, through Pilot's tunnel or on your own network.
 
-**State:** tried on Linux against a made-up Pilot and a real Pilot Code with written replies, as a whole and page by page. Not yet run on an iPhone.
+**State:** tried on Linux against a made-up Pilot and a real Pilot Code with written replies, as a whole and page by page. Not yet run on an iPhone:
+[CHECKS.md](CHECKS.md) is the run for that.
 
 ## Try it
 
