@@ -13,7 +13,7 @@ The model opens the page, says "Opening…" and writes done, as a real one did. 
 message. Asked for a new tab, it presses the key and writes done. Each call is printed with its number, and so is anything
 that is sent on the page. A real model can be tried on the same page: give Pilot its address instead.
 """
-import json, sys, time
+import json, re, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9914
@@ -57,7 +57,14 @@ class H(BaseHTTPRequestHandler):
         last = json.loads(raw)["messages"][-1]["content"]
         text = last if isinstance(last, str) else " ".join(p.get("text", "") for p in last)
         calls += 1
-        plan, why = (WRITES, "a part isn't done: writes it") if "Not finished yet" in text else ('key cmd+t\ndone\n', "a new tab") if "new tab" in text else (OPENS, "opens the page, and done")
+        # Only what Pilot says and what was asked: the rest of the message is the screen, which may say anything.
+        asked = (re.findall(r"^Command: (.*)|^The user's command now: “(.*?)”", text, re.M) or [("", "")])[-1]
+        if text.startswith("Not finished yet"):
+            plan, why = WRITES, "a part isn't done: writes it"
+        elif "new tab" in "".join(asked):
+            plan, why = "key cmd+t\ndone\n", "a new tab"
+        else:
+            plan, why = OPENS, "opens the page, and done"
         print(f"{time.strftime('%H:%M:%S')} call {calls}: {why}", flush=True)
         parts = [{"choices": [{"index": 0, "delta": {"content": plan}, "finish_reason": None}]}, {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
         self.give("text/event-stream", "".join(f"data: {json.dumps(p)}\n\n" for p in parts).encode() + b"data: [DONE]\n\n")
