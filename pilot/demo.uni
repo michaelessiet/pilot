@@ -879,6 +879,113 @@ test "a request in parts isn't over at the first done: the model checks each par
     }
 }
 
+fn answer_of(o: agent.Outcome): String {
+    return match o {
+        Finished(t) => t.copy()
+        _ => "not finished".copy()
+    }
+}
+
+/// What a model wrote for a request of two parts: the opening, a few words, and done.
+const ONLY_OPENED = "key cmd+t\nurl \"https://web.chat.example\"\nexpect \"uni-lang\"\nsay \"Opening…\"\ndone\n"
+
+const ASK_SAM = "open chat in my personal window and ask Sam if we're gaming today because I'll be out tomorrow"
+const WRITES_TO_SAM = "click \"Code\"\ntype \"Hey Sam, are we gaming today? I'll be out tomorrow.\"\n"
+
+test "opening something and then asking somebody isn't over once it is open" {
+    // However the model ends its first round: after a say, a look for what opened, a wait, or in
+    // words alone once it is open.
+    for ends in ["{ONLY_OPENED}", "open \"Safari\"\nwait 1\ndone\n", "run \"open -a Chat\"\nsay \"Opening chat…\"\ndone\n", "key cmd+t\nurl \"https://web.chat.example\"\n|I've opened chat.\n"] {
+        for more in ["", ". Don't send the message just draft it"] {
+            const first = ends.split("|").map((p) => p.copy()).to_list()
+            var plans = first.copy()
+            plans.push("{WRITES_TO_SAM}{if more.len == 0 { "key return\n" } else { "" }}say \"It's written to Sam.\"\ndone\n")
+            plans.push("say \"never asked\"\ndone\n".copy())
+            var (a, heard) = page_agent([])
+            a.brain = Box.new(Script { plans: plans, heard: heard })
+            assert answer_of(a.run("{ASK_SAM}{more}")) == "It's written to Sam."
+            const told = heard.lock().copy()
+            // Asked once more, told which part, and not again once it is done.
+            assert told.len == first.len + 1 && told[first.len].starts_with("Not finished yet: before you finish") && told[first.len].contains("1. ask Sam if we're gaming today")
+            assert told[first.len].contains("left unsent: don't send it") == (more.len > 0)
+            assert a.did.iter().any((d) => d.contains("are we gaming today")) && a.did.iter().any((d) => d.starts_with("Press") && d != "Press ⌘T") == (more.len == 0)
+        }
+    }
+}
+
+test "asked to finish a request, Pilot asks before it sends as it always does" {
+    // Told only to draft it, a model that goes to send it all the same waits for a yes, and a no ends it.
+    var a = Agent { desktop: Box.new(Desk { app: "Finder" }), brain: Box.new(Script { plans: ["open \"Mail\"\nsay \"Opening…\"\ndone\n", "type \"Message\" \"Friday works for me too.\"\nclick \"Send\"\ndone\n"] }), person: Box.new(Listener { notes: false }) }
+    a.settings.follow_up_ms = -1
+    a.settings.settle_ms = 0
+    assert declined(a.run("open mail and reply to Ana that Friday works. Don't send it, just draft it"))
+}
+
+test "a model that goes on stopping early is asked a few times at most, and Pilot doesn't call it done" {
+    // Nothing more was done after the first check: over, and the user is told what isn't done.
+    var (a, heard) = page_agent([ONLY_OPENED, "done\n", "say \"never asked\"\ndone\n"])
+    const said = answer_of(a.run(ASK_SAM))
+    assert heard.lock().len == 2 && said.starts_with("I stopped before this part, so it isn't done: ask Sam if we're gaming today")
+    // In more parts, they are listed, and what shows nowhere is named.
+    var (e, eheard) = page_agent([ONLY_OPENED, "{WRITES_TO_SAM}done\n", "done\n"])
+    assert finished(e.run("open chat, ask Sam if we're gaming today, don't send it, just draft it"))
+    const told = eheard.lock().copy()
+    assert told.len == 3 && told[1].contains("check the request part by part") && told[1].contains("None of your steps shows this done: ask Sam if we're gaming today. They want it written and left unsent")
+    // Nor is it done because the model says so.
+    var (f, fheard) = page_agent([ONLY_OPENED, "say \"I asked Sam.\"\ndone\n", "say \"never asked\"\ndone\n"])
+    assert answer_of(f.run(ASK_SAM)).starts_with("I stopped before this part") && fheard.lock().len == 2
+    // Something more each time, and never the message: one check more than it has parts.
+    var (b, bheard) = page_agent([ONLY_OPENED, "click \"Code\"\ndone\n", "click \"Issues\"\ndone\n", "click \"Back\"\ndone\n", "click \"Code\"\ndone\n"])
+    _ = b.run(ASK_SAM)
+    assert bheard.lock().len == 3
+    // Why it can't be, or a question, is an answer.
+    for (answer, rounds) in [("It wants you to scan a code to sign in.", 2), ("Which Sam do you mean?", 2)] {
+        var (c, cheard) = page_agent([ONLY_OPENED, "say \"{answer}\"\ndone\n", "say \"never asked\"\ndone\n"])
+        assert answer_of(c.run(ASK_SAM)) == "Opening…\n\n{answer}" && cheard.lock().len == rounds
+    }
+}
+
+test "a plain command, and one whose steps did all of it, end at the first done" {
+    for (command, plan) in [
+        ("open a new tab", "key cmd+t\ndone\n"),
+        ("open github.com in a new tab", "key cmd+t\nurl \"https://github.com\"\nsay \"Opening…\"\ndone\n"),
+        ("make a new note", "key cmd+n\ndone\n"),
+        ("go to the next window", "key cmd+`\ndone\n"),
+        ("make a new tab", "key cmd+t\ndone\n"),
+        ("press escape", "key escape\ndone\n"),
+        ("select all the text", "key cmd+a\ndone\n"),
+        ("check my email", "open \"Mail\"\ndone\n"),
+        ("join my meeting", "url \"https://meet.example/abc-defg\"\ndone\n"),
+        ("switch to the mail window and make it bigger", "open \"Mail\"\nkey ctrl+cmd+f\ndone\n"),
+        ("open safari and show me uni-lang", "open \"Safari\"\ndone\n"),
+        ("open chat and ask Sam if he's in", "open \"Mail\"\nkey cmd+k\ntype \"Sam\"\nkey return\ntype \"Are you in?\"\nkey return\ndone\n"),
+        ("open safari and search for kites", "open \"Safari\"\nkey cmd+l\ntype \"kites\"\nkey return\ndone\n"),
+        ("open the page and click Code", "click \"Code\"\ndone\n"),
+        ("what's 2 and 2", "say \"Four.\"\ndone\n"),
+        ("write a poem about opening chat and asking Sam to play", "The sea comes in, the sea goes out, and nobody asks it why.\n"),
+    ] {
+        var (a, heard) = page_agent([plan, "say \"never asked\"\ndone\n"])
+        assert finished(a.run(command)) && heard.lock().len == 1
+    }
+}
+
+test "a run that ended too early is no way to do the command again" {
+    // One kept by an older Pilot isn't replayed: the model does the command, and its steps are
+    // what is done again.
+    const command = "open mail and ask Sam about lunch"
+    var (a, heard) = skilled("Finder", ["open \"Mail\"\nclick \"Message\"\ntype \"Lunch on Friday, Sam?\"\nkey return\ndone\n"])
+    assert a.apps.keep_skill("Finder", command, [appskills.Step { line: "open \"Mail\"", app: "Finder" }], false, 1)
+    assert finished(a.run(command)) && heard.lock().len == 1 && a.did.len == 4
+    assert finished(a.run(command)) && heard.lock().len == 1 && a.did.len == 4
+    // Nor is one kept now: as a skill, as saved steps or as a way.
+    for skills in [true, false] {
+        var (b, _) = skilled("Finder", ["open \"Mail\"\nwindow \"Lunch\"\nexpect \"Lunch\"\ndone\n", "done\n"])
+        b.settings.app_skills = skills
+        assert finished(b.run(command)) && b.worked.len == 0
+        assert b.apps.find("Finder", command) == None && b.macros.get(command) == None
+    }
+}
+
 test "an answer that starts with Done is said, not dropped" {
     // As a local model wrote it: the command, then the answer led by "Done —", twice.
     var (a, heard) = page_agent(["run \"echo 4\"\n", "Done — invoice-march.txt is in the archive, and 4 files are left.\n", "Done — again.\ndone\n"])
