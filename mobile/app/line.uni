@@ -1,0 +1,265 @@
+// What this phone and the Pilot on the Mac say to each other, sealed: the same messages as the phone
+// page's (assets/web/link.js), which pilot/devices.uni and pilot/remote.uni answer. Nothing here knows
+// what a message is about, so that Pilot Code's agents can come over the same line.
+//
+// A visit's keys are agreed on each time the app opens, from this phone's lasting key (`keys`), the
+// Mac's, and one each made for the occasion. How a sealed message gets to the Mac is `way`'s business.
+import crypto
+import json
+import time
+import app.door
+import app.door.{Code, Mac, b64, bytes_of, joined, plain}
+import app.keys.{Keys, phone_name}
+import app.way
+import app.way.{AWAY, CHANGED, Kind, Refusal, Way, refusal, size, size_at}
+import pilot.seal
+
+const NOT_THE_MAC = "That isn’t your Mac. Nothing was sent. Show a new code and try again."
+
+/// What the Mac answered: its words, and the bytes after them.
+pub struct Answer {
+    pub data: json.Value = json.object()
+    pub bytes: List<u8> = []
+}
+
+/// An answer still sealed, with what opens it: the live screen's are opened by the thread that decodes
+/// them, not the one that draws.
+pub struct Sealed {
+    key: List<u8> = []
+    visit: List<u8> = []
+    n: i64 = 0
+    box: List<u8> = []
+
+    pub fn open(self): Result<Answer, Refusal> {
+        if self.box.len < 28 || seal.number_at(self.box, 0) != self.n {
+            return Err(refusal(No, CHANGED))
+        }
+        const data = seal.open(self.key, self.n, self.visit, self.box[8..self.box.len].copy()) ?? return Err(refusal(No, CHANGED))
+        const len = size_at(data, 0)
+        if data.len < 4 + len {
+            return Err(refusal(No, CHANGED))
+        }
+        const said = json.parse(String.from_utf8_lossy(data[4..4 + len])).ok() ?? return Err(refusal(No, CHANGED))
+        if said.get("status").as_text() != Some("ok".copy()) {
+            return Err(refusal(No, said.get("data").as_text() ?? "That didn’t work."))
+        }
+        return Ok(Answer { data: said.get("data").copy(), bytes: data[4 + len..data.len].copy() })
+    }
+}
+
+// ---- A visit.
+
+struct Visit {
+    id: List<u8> = []
+    up: List<u8> = []
+    down: List<u8> = []
+    n: i64 = 0
+}
+
+pub struct Link {
+    pub mac: Mac
+    keys: Keys
+    way: shared mut Way
+    at: Visit? = None
+    opening: bool = false
+    opened: List<Channel<bool>> = []
+}
+
+/// The phone's own line to a Mac that let it in. `under` is the path of another app there that takes the same
+/// phone, as `/code`: two lines may be open at once, each with a visit of its own.
+pub fn link(mac: Mac, keys: Keys, under: str = ""): shared mut Link {
+    return shared mut Link { mac: mac.copy(), keys: keys.copy(), way: way.to(mac.origin, under) }
+}
+
+/// Opens a visit: the keys for it, from the lasting ones and a pair made for it. The Mac's word, sealed
+/// with them, shows that it is the Mac.
+async fn open(l: shared mut Link): Result<Visit, Refusal> {
+    const m = l.mac.copy()
+    const keys = l.keys.copy()
+    const once = seal.pair()
+    var o = json.object()
+    o.set("device", json.text(m.id))
+    o.set("key", b64(m.mine))
+    o.set("once", b64(once.open))
+    const a = match await way.ask(l.way, "/visit".copy(), o) {
+        Ok(v) => v.copy()
+        Err(e) => return Err(e.copy())
+    }
+    const id = bytes_of(a, "visit")
+    const theirs = bytes_of(a, "once")
+    const bad = refusal(No, NOT_THE_MAC)
+    const w = await spawn(() => meet(m, keys, once.copy(), id.copy(), theirs.copy()))
+    const v = (w ?? return Err(bad)).copy()
+    const word = seal.open(v.down, 0, v.id, bytes_of(a, "word")) ?? return Err(bad)
+    if String.from_utf8_lossy(word) != "welcome" {
+        return Err(bad)
+    }
+    l.way.many = a.get("line").as_bool() ?? false
+    return Ok(v)
+}
+
+@blocking
+fn meet(m: Mac, keys: Keys, once: seal.Pair, id: List<u8>, theirs: List<u8>): Visit? {
+    if id.len != 16 {
+        return None
+    }
+    const agreed = joined([seal.agree(once.secret, theirs) ?? return None, keys.agree(theirs) ?? return None, seal.agree(once.secret, m.key) ?? return None, keys.agree(m.key) ?? return None])
+    const salt = crypto.sha256(joined([plain(m.id), id, m.mine, m.key, once.open, theirs]))
+    return Some(Visit { id: id.copy(), up: seal.derive(agreed, salt, "pilot web 1 up", 32), down: seal.derive(agreed, salt, "pilot web 1 down", 32) })
+}
+
+/// Makes sure there is a visit; several that ask at once share one.
+async fn visit(l: shared mut Link): Result<void, Refusal> {
+    while l.at == None {
+        if l.opening {
+            const wait = Channel<bool>.new()
+            l.opened.push(wait)
+            _ = await wait.receive()
+            continue
+        }
+        l.opening = true
+        defer done_opening(l)
+        match await open(l) {
+            Ok(v) => l.at = Some(v.copy())
+            Err(e) => return Err(e.copy())
+        }
+    }
+    return
+}
+
+fn done_opening(l: shared mut Link) {
+    l.opening = false
+    for w in l.opened {
+        w.close()
+    }
+    l.opened.clear()
+}
+
+/// Says something, with bytes after it when there are any; the answer, still sealed.
+pub async fn say_sealed(l: shared mut Link, own what: json.Value, own blob: List<u8> = []): Result<Sealed, Refusal> {
+    const head = plain(what.to_json())
+    const message = joined([size(head.len), head, blob])
+    const looks = what.get("do").as_text() == Some("look".copy())
+    var tries = 0
+    while true {
+        match await visit(l) {
+            Ok(_) => {}
+            Err(e) => return Err(e.copy())
+        }
+        var v = l.at.copy() ?? continue
+        v.n += 1
+        l.at = Some(v.copy())
+        const sealed = joined([v.id, seal.number(v.n), seal.seal(v.up, v.n, v.id, message.copy())])
+        const answer = await way.send(l.way, sealed, looks)
+        match answer {
+            Ok(b) => return Ok(Sealed { key: v.down.copy(), visit: v.id.copy(), n: v.n, box: b.copy() })
+            Err(e) => {
+                // The visit is over (the phone slept, Pilot started again): a new one. The Mac took nothing
+                // of a message it answers so.
+                if e.status != 401 || tries >= 2 {
+                    return Err(e.copy())
+                }
+                tries += 1
+                if (l.at ?? Visit {}).id == v.id {
+                    l.at = None
+                }
+            }
+        }
+    }
+}
+
+/// Says something and opens the answer.
+pub async fn say(l: shared mut Link, own what: json.Value, own blob: List<u8> = []): Result<Answer, Refusal> {
+    match await say_sealed(l, what, blob) {
+        Ok(s) => return s.open()
+        Err(e) => return Err(e.copy())
+    }
+}
+
+/// Lets go of connections that may be dead without knowing it, as after the phone slept.
+pub async fn redial(l: shared mut Link) {
+    await way.redial(l.way)
+}
+
+/// A message: what it asks for, and its fields.
+pub fn ask_for(what: str, fields: [(str, json.Value)] = []): json.Value {
+    var o = json.object()
+    o.set("do", json.text(what))
+    for f in fields {
+        o.set(f.0, f.1.copy())
+    }
+    return o
+}
+
+/// Has Pilot do something, as its window would. It has a name, so that saying it again when the answer
+/// was lost on the way doesn't do it twice.
+pub async fn act(l: shared mut Link, kind: String, fields: List<(String, json.Value)>): Result<json.Value, Refusal> {
+    var o = ask_for("act", [("kind", json.text(kind)), ("key", b64(crypto.random_bytes(16)))])
+    for f in fields {
+        o.set(f.0, f.1.copy())
+    }
+    var tries = 0
+    while true {
+        match await say(l, o.copy()) {
+            Ok(a) => return Ok(a.data.copy())
+            Err(e) => {
+                if e.kind != Away || tries >= 2 {
+                    return Err(e.copy())
+                }
+            }
+        }
+        tries += 1
+        await time.sleep(800 * tries)
+    }
+}
+
+// ---- Being let in.
+
+/// Lets this phone in with the code on the Mac's screen. Its owner is asked to confirm on the way, by the
+/// system's own prompt. The Mac is kept once it said yes.
+pub async fn pair(code: Code, keys: Keys): Result<Mac, Refusal> {
+    const to = way.to(code.origin)
+    const k = keys.copy()
+    const first_keys = keys.copy()
+    const mine = match await spawn(() => first_keys.make()) {
+        Ok(b) => b.copy()
+        Err(e) => return Err(refusal(No, "This phone couldn’t make a key: {e.message}."))
+    }
+    var (word, coming) = door.first(code, mine)
+    match await way.ask(to, "/pair/1".copy(), word) {
+        Ok(a) => if !coming.answered(a) {
+            return Err(refusal(No, NOT_THE_MAC))
+        }
+        Err(e) => return Err(e.copy())
+    }
+    const half = coming.copy()
+    const second = await spawn(() => confirmed(half, k))
+    const o = match second {
+        Ok(v) => v.copy()
+        Err(e) => return Err(e.copy())
+    }
+    const yes = match await way.ask(to, "/pair/2".copy(), o) {
+        Ok(a) => a.copy()
+        Err(e) => return Err(e.copy())
+    }
+    const last = coming.copy()
+    const last_keys = keys.copy()
+    const mac = await spawn(() => keep(last, last_keys, yes))
+    return Ok((mac ?? return Err(refusal(No, CHANGED))).copy())
+}
+
+@blocking
+fn confirmed(coming: door.Coming, keys: Keys): Result<json.Value, Refusal> {
+    match keys.confirm(coming.to_confirm(), "Add this phone to Pilot on your Mac") {
+        Ok(p) => return Ok(coming.second(keys, p, phone_name()) ?? return Err(refusal(No, NOT_THE_MAC)))
+        Err(Refused) => return Err(refusal(Unsure, "Not confirmed. Try again when you are ready."))
+        Err(Nothing) => return Err(refusal(No, "This phone has no passcode, and Pilot needs one. Set one in Settings, then scan the code again."))
+        Err(Broken(why)) => return Err(refusal(No, "This phone couldn’t confirm that it’s you: {why}."))
+    }
+}
+
+@blocking
+fn keep(coming: door.Coming, keys: Keys, yes: json.Value): Mac? {
+    const mac = coming.let_in(keys, yes) ?? return None
+    return if keys.keep(mac.to_text()).is_ok() { Some(mac) } else { None }
+}
