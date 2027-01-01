@@ -1,10 +1,12 @@
 /* Small things of the phone's own, for app/phone.ios.uni: a tap in the hand, keeping the screen on while the
-   Mac's is watched, opening a link, and how much memory the app takes. Main thread only. Written without
-   ARC. */
+   Mac's is watched, opening a link, how much memory the app takes, and whether it has another network. Main
+   thread only, but for ph_networks. Written without ARC. */
 
 #import <Foundation/Foundation.h>
+#import <Network/Network.h>
 #import <UIKit/UIKit.h>
 #include <mach/mach.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -57,4 +59,27 @@ int64_t ph_memory(void) {
     task_vm_info_data_t info;
     mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) == KERN_SUCCESS ? (int64_t)info.phys_footprint : 0;
+}
+
+/* How many times there was a network again, or another one: Wi-Fi, the phone's own, a cable or a VPN. What was
+   connected before is dead then, often without a word. */
+int64_t ph_networks(void) {
+    static _Atomic int64_t turns;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        nw_path_monitor_t m = nw_path_monitor_create();
+        __block int was = -1;
+        nw_path_monitor_set_queue(m, dispatch_queue_create("pilot.networks", DISPATCH_QUEUE_SERIAL));
+        nw_path_monitor_set_update_handler(m, ^(nw_path_t p) {
+            int now = nw_path_get_status(p) == nw_path_status_satisfied ? 1 : 0;
+            if (now) {
+                nw_interface_type_t kinds[] = {nw_interface_type_wifi, nw_interface_type_cellular, nw_interface_type_wired, nw_interface_type_other};
+                for (int i = 0; i < 4; i++) if (nw_path_uses_interface_type(p, kinds[i])) now |= 2 << i;
+            }
+            if (now && was >= 0 && now != was) atomic_fetch_add(&turns, 1);
+            was = now;
+        });
+        nw_path_monitor_start(m);
+    });
+    return atomic_load(&turns);
 }

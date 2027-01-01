@@ -16,6 +16,7 @@ It's let in and speaks as [the phone page](../docs/phone.md) does, through Pilot
 ```sh
 cd mobile
 sh tests/check.sh                       # the whole app by touch against a made-up Pilot, on this computer
+sh tests/gap.sh                         # how soon it finds a Pilot again that went away
 python3 tests/picture.py /tmp/pages && ./uni run tests/pages.uni /tmp/pages      # a picture of every page
 (cd .. && scripts/uni run tests/code_for_phone.uni) > /tmp/pages/team.json && ./uni run tests/code_pages.uni /tmp/pages   # Pilot Code's pages
 ./uni run:ios --release                 # on a simulator or an iPhone, on a Mac with Xcode: it asks which
