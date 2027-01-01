@@ -36,6 +36,18 @@ Within half a minute Pilot says *Ready at…*. Press **Add a Phone**.
 
 At a `workers.dev` address it takes one Mac, the first in `MACS`. `npx wrangler@4 delete` takes all of it away again.
 
+## Update it
+
+When `relay.js` changes, in this folder:
+
+```sh
+npx wrangler@4 deploy
+```
+
+The address, the code in `MACS` and the phones you added stay as they are. Pilot and Pilot Code connect again by themselves.
+Pilot Code on a phone needs the one of January 2027 or later: it has a place of its own there, under `/code/`, beside
+Pilot's and with the same name.
+
 ## What it costs
 
 Cloudflare counts requests, not how much is sent. Twenty messages through the tunnel count as one request, and watching the
