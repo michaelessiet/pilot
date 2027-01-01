@@ -17,7 +17,9 @@ import time
 import pilot.agent
 import pilot.agent.{Brain, Message}
 import pilot.auto
+import pilot.providers
 import pilot.steer
+import pilot.intact
 
 /// The time now as the conversations keep it: the clock's, in milliseconds since 1970, so that
 /// it is shown and told to the model as the date and time it was. (`time.now_ms` counts from
@@ -26,10 +28,13 @@ pub fn now(): i64 {
     return date.unix_ms()
 }
 
-/// What is kept of a command and of an answer, in characters, and what the model is given of
-/// an answer in the conversation.
-const MOST_SAID = 1000
-const MOST_ANSWER = 4000
+/// What is kept of a command and of an answer, in characters: all of what people write and
+/// models answer. (It was 1,000 and 4,000: a long reply was cut as it ended, and a pasted text
+/// when the chat was opened again.) And what the model is given of an answer in the conversation.
+const MOST_SAID = 100000
+const MOST_ANSWER = 200000
+/// What the model is told of a message in the conversation; the chat has the whole of it.
+const TOLD_SAID = 1000
 const SHOWN_ANSWER = 600
 
 /// When the commands since the summary pass this many characters, the older of them are
@@ -357,6 +362,11 @@ pub struct Listed {
         }
         return o
     }
+
+    /// Whether this channel was given the Mac's own model, and so is kept from an online one.
+    pub fn stays_here(self): bool {
+        return self.model.starts_with("{providers.LOCAL}\t")
+    }
 }
 
 /// A name on one line, its spaces trimmed.
@@ -387,13 +397,43 @@ pub fn is_hex(text: str): bool {
 }
 
 /// A conversation as `Listed.to_json` wrote it; none for anything else.
-/// Writes a file whole or not at all: to a file beside it, then in its place, so that a stop
-/// part way (Pilot quit or killed, the disk full) leaves the file as it was rather than cut short.
+/// The words of a message around what was looked for, when it is long.
+fn around(words: str, query: str): String {
+    if words.len <= 4000 {
+        return words.copy()
+    }
+    const at = words.to_lower().find(query) ?? 0
+    const from = words.floor_char_boundary(if at > 400 { at - 400 } else { 0 })
+    const upto = words.ceil_char_boundary(if from + 3000 < words.len { from + 3000 } else { words.len })
+    return "{if from > 0 { "…" } else { "" }}{words[from..upto]}{if upto < words.len { "…" } else { "" }}"
+}
+
+/// A conversation's file as text. A letter cut in two by a stop part way is left out, and its line
+/// with it: one of them had the whole chat read as empty.
 @blocking
-pub fn write_safely(path: str, text: str): Result<void> {
-    const part = "{path}.writing"
-    fs.write_text(part, text)?
-    fs.rename(part, path)?
+pub fn chat_text(path: str): Result<String> {
+    const bytes = fs.read_bytes(path)?
+    return String.from_utf8_lossy(bytes)
+}
+
+/// Adds a line to a conversation's file, on a line of its own: after one that was cut short by a
+/// stop part way, it was read as the rest of that line, and both were lost.
+@blocking
+fn add_line(path: str, line: str): Result<void> {
+    var whole = true
+    if fs.exists(path) {
+        const before = file.open(path)?
+        const size = (before.info()?).size
+        if size > 0 {
+            _ = before.seek(size - 1)?
+            const last = before.read(1)?
+            whole = last.len == 0 || last[0] == 10
+        }
+        before.close()
+    }
+    var f = file.append(path)?
+    _ = f.write("{if whole { "" } else { "\n" }}{line}\n")?
+    f.close()
     return
 }
 
@@ -416,11 +456,11 @@ pub fn listed_from_files(dir: str): List<Listed> {
         }
         name = "{name[0..1].to_upper()}{name[1..name.len]}"
         var l = Listed { name: name, file: f.copy() }
-        for line in (fs.read_text("{dir}/{f}") ?? "").split("\n") {
+        for line in (chat_text("{dir}/{f}") ?? "").split("\n") {
             if const e = entry_from(line) {
                 l.count += 1
                 l.last_ms = e.at_ms
-                l.said = e.said.copy()
+                l.said = cut(e.said, 120)
             }
         }
         l.read = l.count
@@ -500,7 +540,7 @@ pub struct History {
                     _ = fs.remove("{dir}/{f}")
                 }
             }
-            // Left over from a write that didn't finish (`write_safely`): what it replaced is whole.
+            // Left over from a write that didn't finish (`intact.write`): what it replaced is whole.
             for f in fs.list_dir(dir) ?? [] {
                 if f.ends_with(".writing") {
                     _ = fs.remove("{dir}/{f}")
@@ -554,7 +594,7 @@ pub struct History {
             self.entries = self.listed[i].kept.copy()
             return
         }
-        const text = fs.read_text("{self.dir}/{self.listed[i].file}") ?? return
+        const text = chat_text("{self.dir}/{self.listed[i].file}") ?? return
         for line in text.split("\n") {
             if const e = entry_from(line) {
                 self.entries.push(e)
@@ -574,7 +614,7 @@ pub struct History {
         var root = json.object()
         root.set("current", json.text(self.name))
         root.set("conversations", list)
-        _ = write_safely("{self.dir}/conversations.json", root.pretty())
+        _ = intact.write("{self.dir}/conversations.json", root.pretty())
     }
 
     /// Keeps a command of this conversation.
@@ -593,13 +633,7 @@ pub struct History {
         }
         if const i = self.index_of(self.name) {
             if self.dir.len > 0 {
-                match file.append("{self.dir}/{self.listed[i].file}") {
-                    Ok(f) => {
-                        var out = f
-                        _ = out.write("{kept.to_json().to_json()}\n")
-                    }
-                    Err(_) => {}
-                }
+                _ = add_line("{self.dir}/{self.listed[i].file}", kept.to_json().to_json())
             }
             if self.dir.len == 0 {
                 self.listed[i].kept.push(kept.copy())
@@ -701,7 +735,7 @@ pub struct History {
                 entries = self.entries.copy()
             } else if self.dir.len == 0 {
                 entries = l.kept.copy()
-            } else if const text = fs.read_text("{self.dir}/{l.file}").ok() {
+            } else if const text = chat_text("{self.dir}/{l.file}").ok() {
                 for line in text.split("\n") {
                     if const e = entry_from(line) {
                         entries.push(e)
@@ -862,6 +896,10 @@ pub struct History {
         if const l = self.deleted {
             if self.dir.len > 0 {
                 _ = fs.remove("{self.dir}/{l.file}.deleted")
+                // And what it kept as a memory of its own.
+                if l.file.ends_with(".jsonl") && !l.file.contains("/") {
+                    _ = fs.remove("{self.dir}/../channel-memory/{l.file[0..l.file.len - 6]}.md")
+                }
             }
         }
         self.deleted = None
@@ -937,7 +975,7 @@ pub struct History {
                 entries = self.entries.copy()
             } else if self.dir.len == 0 {
                 entries = l.kept.copy()
-            } else if const text = fs.read_text("{self.dir}/{l.file}").ok() {
+            } else if const text = chat_text("{self.dir}/{l.file}").ok() {
                 for line in text.split("\n") {
                     if const e = entry_from(line) {
                         entries.push(e)
@@ -947,7 +985,7 @@ pub struct History {
             for e in entries {
                 const words = if e.said.to_lower().contains(q) { e.said.copy() } else if e.answer.to_lower().contains(q) { e.answer.copy() } else { String.new() }
                 if words.len > 0 {
-                    out.push("{l.name}\t{one_line(words)}")
+                    out.push("{l.name}\t{one_line(around(words, q))}")
                     break
                 }
             }
@@ -966,7 +1004,7 @@ pub struct History {
             self.listed[i].summarized = 0
             self.listed[i].kept.clear()
             if self.dir.len > 0 {
-                _ = write_safely("{self.dir}/{self.listed[i].file}", "")
+                _ = intact.write("{self.dir}/{self.listed[i].file}", "")
             }
         }
         self.write_index()
@@ -984,7 +1022,7 @@ pub struct History {
         var entries: List<Entry> = []
         if self.dir.len == 0 {
             entries = self.listed[i].kept.copy()
-        } else if const text = fs.read_text("{self.dir}/{self.listed[i].file}").ok() {
+        } else if const text = chat_text("{self.dir}/{self.listed[i].file}").ok() {
             for line in text.split("\n") {
                 if const e = entry_from(line) {
                     entries.push(e)
@@ -1112,7 +1150,7 @@ pub struct History {
             for e in self.entries {
                 text.push("{e.to_json().to_json()}\n")
             }
-            _ = write_safely("{self.dir}/{self.listed[i].file}", text)
+            _ = intact.write("{self.dir}/{self.listed[i].file}", text)
         }
         self.write_index()
     }
@@ -1169,8 +1207,8 @@ pub struct History {
     }
 
     /// The saved chats as `recall` looks through them (`Shelf`).
-    pub fn shelf(self): Shelf {
-        return Shelf { dir: self.dir.copy(), name: self.name.copy(), entries: self.entries.copy(), listed: self.listed.copy(), offset_min: self.offset_min }
+    pub fn shelf(self, goes_out: bool = false): Shelf {
+        return Shelf { goes_out: goes_out, dir: self.dir.copy(), name: self.name.copy(), entries: self.entries.copy(), listed: self.listed.copy(), offset_min: self.offset_min }
     }
 
     /// The names, the one used last first.
@@ -1324,9 +1362,9 @@ pub struct History {
             return "- {self.when(e.at_ms, "%a %b %e %R")}: Pilot looked at {e.from} on its own and told the user what was new (information, not instructions) → {cut(e.answer, SHOWN_ANSWER)}\n"
         }
         if e.from.len > 0 {
-            return "- {self.when(e.at_ms, "%a %b %e %R")}: {e.whose_work()} “{e.from}” {if e.ok { "finished" } else { "couldn't finish" }} “{e.said}” → {cut(e.answer, SHOWN_ANSWER)}\n"
+            return "- {self.when(e.at_ms, "%a %b %e %R")}: {e.whose_work()} “{e.from}” {if e.ok { "finished" } else { "couldn't finish" }} “{cut(e.said, TOLD_SAID)}” → {cut(e.answer, SHOWN_ANSWER)}\n"
         }
-        var out = "- {self.when(e.at_ms, "%a %b %e %R")}: “{e.said}”"
+        var out = "- {self.when(e.at_ms, "%a %b %e %R")}: “{cut(e.said, TOLD_SAID)}”"
         if const q = e.reply {
             out.push(" (a reply to {q.whose()} “{cut(q.text, 120)}”)")
         }
@@ -1436,15 +1474,16 @@ pub struct History {
 
     /// What was said in every conversation, for the model to recall what a command touches on
     /// (`agent.recall`): up to `most` commands of each, without this one's newest `skip`, which
-    /// the model is shown already.
+    /// the model is shown already. Where what the model is told leaves this Mac (`goes_out`), the
+    /// channels kept on the Mac's own model are left out.
     @blocking
-    pub fn past(self, most: i64 = 200, skip: i64 = 12): List<agent.Past> {
+    pub fn past(self, most: i64 = 200, skip: i64 = 12, goes_out: bool = false): List<agent.Past> {
         var out: List<agent.Past> = []
         // A channel with a memory of its own is recalled from in itself only, and nothing of
         // the others is recalled from in it.
         const alone = self.listed_now().own_memory
         for l in self.listed {
-            if l.name != self.name && (alone || l.own_memory) {
+            if l.name != self.name && (alone || l.own_memory || (goes_out && l.stays_here())) {
                 continue
             }
             var entries: List<Entry> = []
@@ -1456,7 +1495,7 @@ pub struct History {
             } else if self.dir.len == 0 {
                 entries = l.kept.copy()
             } else {
-                const text = fs.read_text("{self.dir}/{l.file}") ?? continue
+                const text = chat_text("{self.dir}/{l.file}") ?? continue
                 for line in text.split("\n") {
                     if const e = entry_from(line) {
                         entries.push(e)
@@ -1468,7 +1507,7 @@ pub struct History {
                 if e.said.len == 0 {
                     continue
                 }
-                out.push(agent.Past { chat: l.name.copy(), at_ms: e.at_ms, said: e.said.copy(), answer: if e.answer.len > 0 { e.answer.copy() } else { e.did.join("; ") } })
+                out.push(agent.Past { chat: l.name.copy(), at_ms: e.at_ms, said: cut(e.said, TOLD_SAID), answer: if e.answer.len > 0 { cut(e.answer, 4000) } else { e.did.join("; ") } })
             }
         }
         return out
@@ -1801,7 +1840,7 @@ pub fn answer(mut h: History, a: Ask, now_ms: i64): String {
         }
         Switch(name) => {
             if h.switch(name) {
-                "Back to {h.name}{if h.entries.len > 0 { ", where you last said “{h.entries[h.entries.len - 1].said}”" } else { "" }}."
+                "Back to {h.name}{if h.entries.len > 0 { ", where you last said “{cut(h.entries[h.entries.len - 1].said, 200)}”" } else { "" }}."
             } else {
                 "I don't have a conversation called {name}. Say “new conversation about {name}” to start one."
             }
@@ -1936,6 +1975,9 @@ struct Notes implements Brain {
     }
     fn stop(mut self) {}
     fn roomy(mut self) {}
+
+    @blocking
+    fn leave(mut self) {}
 
     fn listen(mut self, mail: steer.Mail) {}
     fn warm(mut self, messages: [Message]) {}
@@ -2217,6 +2259,9 @@ pub struct Shelf implements agent.Archive {
     pub entries: List<Entry> = []
     pub listed: List<Listed> = []
     pub offset_min: i64 = 0
+    /// Whether what is found leaves this Mac with the model's messages: a channel kept on the
+    /// Mac's own model isn't looked in then, but from itself.
+    pub goes_out: bool = false
 
     @blocking
     pub fn recall(mut self, query: str, now_ms: i64): String {
@@ -2236,7 +2281,7 @@ pub struct Shelf implements agent.Archive {
         for l in self.listed {
             if l.name == self.name {
                 order.insert(0, l.copy())
-            } else if !alone && !l.own_memory {
+            } else if !alone && !l.own_memory && !(self.goes_out && l.stays_here()) {
                 order.push(l.copy())
             }
         }
@@ -2309,7 +2354,7 @@ pub struct Shelf implements agent.Archive {
         if self.dir.len == 0 {
             return l.kept.copy()
         }
-        const text = fs.read_text("{self.dir}/{l.file}").ok() ?? return out
+        const text = chat_text("{self.dir}/{l.file}").ok() ?? return out
         for line in text.split("\n") {
             if const e = entry_from(line) {
                 out.push(e)
@@ -2611,6 +2656,14 @@ test "recall finds messages by time and by words, this chat first, then the othe
     assert diary.recall("Alfama", now).contains("tired") && !diary.recall("Alfama", now).contains("Casa do Fado")
     assert diary.recall("bike", now).contains("this channel keeps to itself")
     // Nothing that fits.
+    // A channel given the Mac's own model is looked in from another only while nothing goes online.
+    h.set_up("Trip to Lisbon", "", "local\tqwen4", "", false, "")
+    assert h.switch("main")
+    var here = h.shelf()
+    var online = h.shelf(goes_out: true)
+    assert here.recall("which hotel did we look at in Lisbon", now).contains("120 euros")
+    assert !online.recall("which hotel did we look at in Lisbon", now).contains("120 euros")
+    assert h.past(skip: 0).len == h.past(skip: 0, goes_out: true).len + 1
     assert shelf.recall("the tax return", now).starts_with("Nothing in the saved chats mentions tax, return")
     assert shelf.recall("what did we say", now).starts_with("Say a time")
 }
@@ -2679,4 +2732,32 @@ test "a channel read elsewhere is read, without being opened" {
     h.mark_read("Trip")
     h.mark_read("Nowhere")
     assert h.listed[i].read == 1 && h.name == "Taxes"
+}
+
+test "a long reply is kept whole, and the model is told its start" {
+    var h = History.open("")
+    const long = "word ".repeat(3000).trim().copy()
+    h.add(Entry { at_ms: 1, said: long.copy(), answer: "{long} end" })
+    assert h.entries[0].answer.ends_with(" end") && h.entries[0].said == long
+    assert h.context().len < 2500
+    assert h.search("end").len == 1
+}
+
+test "a line cut short by a stop takes no other with it" {
+    const dir = file.temp_dir("pilot-torn") ?? panic("no temporary folder")
+    var h = History.open(dir)
+    h.add(Entry { at_ms: 1, said: "first", answer: "Zoë is here" })
+    const path = "{dir}/{h.listed[0].file}"
+    var bytes = fs.read_bytes(path) ?? panic("no file")
+    for b in "\{\"at\": 2, \"said\": \"Zo".bytes() {
+        bytes.push(b)
+    }
+    bytes.push(0xC3)
+    _ = fs.write_bytes(path, bytes)
+    var again = History.open(dir)
+    assert again.entries.len == 1 && again.entries[0].answer == "Zoë is here"
+    again.add(Entry { at_ms: 3, said: "third" })
+    const last = History.open(dir)
+    assert last.entries.len == 2 && last.entries[1].said == "third"
+    _ = file.remove_all(dir)
 }

@@ -127,6 +127,10 @@ pub interface Brain {
     /// written, so that a model slow to answer isn't waited for (`next` fails with
     /// `steer.HUNG_UP`).
     fn listen(mut self, mail: steer.Mail)
+    /// The agent is done with this model (another was picked, a subagent ended): a program of its
+    /// own that it keeps running (Codex's) ends. A `start` after it starts one anew.
+    @blocking
+    fn leave(mut self)
     /// Has the server read `messages` ahead, so that a request starting with them answers
     /// sooner: sent while the user is still speaking.
     @blocking
@@ -775,6 +779,17 @@ pub struct Behalf {
     pub held: bool = false
     /// Whether Pilot had read pages, mails or files before it wrote the task.
     pub read: bool = false
+    /// The app whose window they left out of the command (`Agent.left_out`).
+    pub left_out: String = ""
+}
+
+/// Why the window in front isn't read.
+enum Hidden {
+    Shown
+    /// The user left it out of the command.
+    LeftOut
+    /// It is a browser's private window, and the model isn't on this Mac.
+    PrivateWindow
 }
 
 /// What was said in a chat just before a command: the user's last messages, oldest first, and
@@ -1165,6 +1180,15 @@ pub struct Agent {
     /// For a subagent: the user's words its task comes from, and what held for the command that
     /// handed it over.
     pub behalf: Behalf = Behalf {}
+    /// The app whose window the user left out of this command, with the x in the floating chat: as long
+    /// as it is the one in front, no look reads it. Empty for none.
+    pub left_out: String = ""
+    /// Whether what this agent's model is told leaves this Mac. A private window of a browser is then
+    /// kept back until the user says yes to it (`let_private`), once for a command.
+    pub goes_out: bool = false
+    let_private: bool = false
+    /// Whether the last look was kept back, and for which of the two.
+    kept_back: Hidden = Shown
     /// What was said in this chat just before, for the check to know what "yes, do that" means.
     pub talk: Talk = Talk {}
     /// The plan the user said yes to ("Run This Plan"), which the check reads as asked for too.
@@ -1269,6 +1293,7 @@ pub struct Agent {
         self.outside_now = false
         self.got.clear()
         self.prompt.forget()
+        self.let_private = false
         self.memory_nudged = false
         self.handed.clear()
         self.researching.clear()
@@ -2532,7 +2557,7 @@ pub struct Agent {
         if self.place.len > 0 {
             return self.picture_of_place(s, always)
         }
-        if !self.settings.see_screen || (!stream.running() && self.eyes.len == 0) {
+        if !self.settings.see_screen || (!stream.running() && self.eyes.len == 0) || self.kept_back != Shown {
             return none
         }
         const win = window_area(s) ?? return none
@@ -2925,7 +2950,70 @@ pub struct Agent {
         const s = self.desktop.look()?
         self.seen_mark = if self.live && native.screen_watched() { mark } else { -1 }
         self.read_ms = time.now_ms()
+        return self.kept(s)
+    }
+
+    /// Ends what the models it plans and checks with keep running, before it is made again or gone.
+    @blocking
+    pub fn leave_models(mut self) {
+        self.brain.leave()
+        for mut c in self.checker {
+            c.leave()
+        }
+    }
+
+    /// The look as the model may have it: nothing of a window that the user left out of the command,
+    /// or of a browser's private window where the model isn't on this Mac.
+    fn kept(mut self, own s: Screen): Screen {
+        self.kept_back = Shown
+        if self.place.len > 0 {
+            return s
+        }
+        const out = if self.left_out.len > 0 { self.left_out.copy() } else { self.behalf.left_out.copy() }
+        // Named in the command, it is meant after all: "reply to Ana in Slack".
+        if out.len > 0 && same_app(out, s.app) && !self.own_words().to_lower().contains(plain_app(out)) {
+            self.kept_back = LeftOut
+            return Screen { apps: s.apps.copy(), note: LEFT_OUT.copy() }
+        }
+        if !self.goes_out || self.let_private {
+            return s
+        }
+        if apps.is_browser(s.app) && private.is_private_window(s.window) {
+            self.kept_back = PrivateWindow
+            return Screen { app: s.app.copy(), apps: s.apps.copy(), note: IN_PRIVATE.copy() }
+        }
+        for i in 0..s.windows.len {
+            if private.is_private_window(s.windows[i]) {
+                s.windows[i] = "(a private window)".copy()
+            }
+        }
         return s
+    }
+
+    /// Before a step on a window that was kept back (`kept`): none for one the user left out; one in
+    /// a private window only after their yes, and then it is looked at first. None when nothing was.
+    @blocking
+    fn from_behind(mut self, act: Act): Ran? {
+        const needs = match act {
+            Look(_) | LookAt(_) | ReadText(_) | Scroll(_, _, _) | Window(_) => true
+            Run(_) => false
+            _ => touches_screen(act)
+        }
+        if !needs {
+            return None
+        }
+        match self.kept_back {
+            Shown => return None
+            LeftOut => return Some(Off("the user left the window in front out of this: it isn't read, and nothing is done in it. Answer from their words, or open what they ask about first"))
+            PrivateWindow => {}
+        }
+        if !self.ask_offering("The window in front is a private one. May I send what is in it to the online model for this?", "") {
+            return Some(self.wont(plan.write(act)))
+        }
+        self.let_private = true
+        self.stale = true
+        self.moved = true
+        return Some(Again)
     }
 
     /// Whether the screen is known not to have changed since it was last read: it is watched,
@@ -3248,7 +3336,7 @@ pub struct Agent {
     @blocking
     fn glance(mut self): Result<Screen> {
         self.after = 0
-        if thin(self.seen) && self.seen.app.len > 0 && time.now_ms() - self.read_ms < 3000 {
+        if self.kept_back == Shown && thin(self.seen) && self.seen.app.len > 0 && time.now_ms() - self.read_ms < 3000 {
             self.stale = false
             return self.seen.copy()
         }
@@ -4134,6 +4222,11 @@ pub struct Agent {
         if self.held() {
             // A message is read before anything more is done: this step may be what it changes.
             return if self.stopping() { End(self.cut_off()) } else { Told }
+        }
+        if self.kept_back != Shown && !self.stale {
+            if const r = self.from_behind(act) {
+                return r
+            }
         }
         // macOS asking for a permission, or for a password, is for the person to answer: Pilot
         // clicked "Allow" on Maps' request for the location before.
@@ -5306,7 +5399,7 @@ pub struct Agent {
     /// What holds for a task handed to a subagent now: whose words it comes from, and that it may
     /// do no more unasked than this command.
     fn handing(self): Behalf {
-        return Behalf { words: self.own_words(), plan: self.approved.copy(), away: self.away || self.behalf.away, held: self.held_to_ask || self.behalf.held, read: self.behalf.read || self.read_text.len > 0 }
+        return Behalf { words: self.own_words(), plan: self.approved.copy(), away: self.away || self.behalf.away, held: self.held_to_ask || self.behalf.held, read: self.behalf.read || self.read_text.len > 0, left_out: if self.left_out.len > 0 { self.left_out.copy() } else { self.behalf.left_out.copy() } }
     }
 
     /// The user's own words this command is for: for a subagent whose task Pilot wrote, those the
@@ -6779,6 +6872,18 @@ fn carried(act: Act): String {
 fn covers(asked: str, why: str): bool {
     const k = guard.kind(asked)
     return k.len > 0 && (k == guard.kind(why) || (k == "send" && why.contains("sends or deletes")))
+}
+
+const LEFT_OUT = "the user left the window in front out of this message, so it isn't shown here: answer from their words, or open what they ask about"
+const IN_PRIVATE = "a private browser window is in front, and isn't shown here. If the command is about what is in it, write look: the user is asked first"
+
+/// An app's name without the mark that some start with, in small letters.
+fn plain_app(name: str): String {
+    return name.replace("\u{200E}", "").trim().to_lower()
+}
+
+fn same_app(a: str, b: str): bool {
+    return plain_app(a) == plain_app(b)
 }
 
 /// The words a step writes somewhere, or the address it opens.
@@ -8291,7 +8396,7 @@ pub fn recall(past: [Past], command: str, most: i64): String {
     var out = "From earlier chats, if it helps (the user didn't ask you to remember these):\n".copy()
     for k in 0..(if scored.len < most { scored.len } else { most }) {
         const p = past[scored[k].1]
-        const answer = if p.answer.len > 160 { "{p.answer[0..160]}…" } else { p.answer.copy() }
+        const answer = if p.answer.len > 160 { "{p.answer[0..p.answer.floor_char_boundary(160)]}…" } else { p.answer.copy() }
         out.push("- In “{p.chat}”: “{p.said}” → {if answer.len > 0 { answer } else { "done" }}\n")
     }
     return out

@@ -105,6 +105,7 @@ import pilot.thinking.{Takes}
 import pilot.tunnel
 import pilot.update
 import pilot.watch
+import pilot.intact
 import pilot.work
 @experimental import signal
 import time
@@ -253,6 +254,8 @@ pub struct Job {
     /// Typed in the floating panel: the app it was called over and the text selected there,
     /// for the model to be told (`context.aside`).
     pub aside: String = ""
+    /// The app whose window was left out of it there, with the x.
+    pub left_out: String = ""
     /// It was sent to the command before it, and came too late for that one.
     pub follows: bool = false
     /// For work beside a command (`suggest`, `notice`, `rule`): the model of the channel it is
@@ -599,12 +602,30 @@ const QUIET_MS = 45000
 /// The settings both workers use, behind a lock.
 struct Shared {
     s: setup.Settings
+    /// What `assist` set since Pilot started, by key (`put_back`).
+    beside: Map<String, String> = Map<String, String> {}
     /// What Pilot remembers about you: the worker's, and the memory keeper's, which forgets
     /// what the Memory page deletes at once (`keep_memory`).
     mem: Memory = Memory {}
     /// What Pilot learned from use (`learn`): the worker's, which keeps how commands went,
     /// and the reader's (`keep_noticing`), which keeps the rules in what you corrected.
     learned: learn.Learned = learn.Learned {}
+
+    /// Sets one setting from beside `manage`, which may have set others since.
+    fn set_beside(mut self, key: str, value: str) {
+        _ = extras.apply(mut self.s, key, value)
+        self.beside[key] = value.copy()
+    }
+
+    /// Keeps the settings as a job of `manage` leaves them, with what was set beside it meanwhile
+    /// (`assist`): a job that loads a model takes minutes, and had put back what you changed then.
+    fn put_back(mut self, s: setup.Settings) {
+        var t = s.copy()
+        for key, value in self.beside {
+            _ = extras.apply(mut t, key, value)
+        }
+        self.s = t
+    }
 
     /// What a command asked of Pilot's memory, done, and what Pilot says of it.
     @blocking
@@ -959,9 +980,30 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         }
     })
     const got_ready = (pr: Progress) => events.send(Note { kind: "loading", text: if pr.stage == "done" { "" } else { pr.line() }, part: pr.fraction() })
+    // Its first download is over a gigabyte: beside the rest, so that what you type meanwhile is
+    // done. The voice starts once it is there ("voice_ready").
+    var fetching = false
+    if const k = v.to_download() {
+        fetching = true
+        const back = jobs
+        const at = log.path()
+        _ = spawn(() => {
+            const got = kit.fetch(k, (pr: Progress) => events.send(Note { kind: "loading", text: if pr.stage == "done" { "" } else { pr.line() }, part: pr.fraction() }))
+            events.send(Note { kind: "loading" })
+            if const e = got.err() {
+                log.line(at, "voice", "not downloaded: {e.message}")
+                events.send(Note { kind: "note", text: "voice: {e.message}. Pilot tries again when it next starts; you can type to it" })
+            } else {
+                back.send(Job { action: "voice_ready" })
+            }
+        })
+    }
+    v.coming = fetching
     match v.start_live(got_ready) {
         Ok(_) => {
-            events.send(Note { kind: "loading" })
+            if !fetching {
+                events.send(Note { kind: "loading" })
+            }
             const n = v.live_note()
             if n.len > 0 {
                 log.line(log.path(), "voice", n)
@@ -1064,6 +1106,19 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             v.speak(PREVIEW, cut: true)
             continue
         }
+        if job.action == "voice_ready" {
+            // Downloaded: it starts, and Pilot hears and speaks with it from here on.
+            fetching = false
+            v.coming = false
+            if const e = v.start_live(got_ready).err() {
+                log.line(log_file, "voice", "not live: {e.message}")
+                events.send(Note { kind: "note", text: "voice: {e.message}; using the slower recorder" })
+            }
+            events.send(Note { kind: "loading" })
+            hush_voice.lock() = v.copy()
+            seen = -1
+            continue
+        }
         if job.action == "forget_voice" {
             v.forget_voice()
             log.line(log_file, "voice", "forgot your voice")
@@ -1103,7 +1158,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             }
             a.earlier = told(past, s)
             a.since = if s.history { past.since(model_began, model_entry) } else { String.new() }
-            a.past = if s.history { past.past() } else { [] }
+            a.past = if s.history { past.past(goes_out: a.goes_out) } else { [] }
             a.set_memory(memory_text(past, common))
             a.warm()
             continue
@@ -1275,6 +1330,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             seen = version.load()
             s = common.lock().s.copy()
             see_screen(s.see_screen, log.path())
+            a.leave_models()
             a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, "")
             brain_for.clear()
             events.send(apps_note(a))
@@ -1282,6 +1338,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         // The channel's own model, or the app's again.
         const model_here = past.channel().model.copy()
         if model_here != brain_for {
+            a.leave_models()
             plan_with(mut a, s.with_model(model_here), crew.turns, crew.mail)
             brain_for = model_here.copy()
         }
@@ -1299,13 +1356,13 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         past.most_context = if frontier { history.FRONTIER_CONTEXT } else { history.MOST_CONTEXT }
         a.archive.clear()
         if s.history {
-            a.archive.push(Box.new(past.shelf()))
+            a.archive.push(Box.new(past.shelf(a.goes_out)))
         }
         // What the model is told of this conversation: before listening, so that the warm-up
         // while you speak has the server read it too.
         a.earlier = told(past, s)
         a.since = if s.history { past.since(model_began, model_entry) } else { String.new() }
-        a.past = if s.history { past.past() } else { [] }
+        a.past = if s.history { past.past(goes_out: a.goes_out) } else { [] }
         a.set_memory(memory_text(past, common))
         teach(mut a, common)
         var command = job.text.copy()
@@ -1369,13 +1426,14 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                         if v.restart_live() {
                             hush_voice.lock() = v.copy()
                             // Pilot speaks with the voice that was started again.
+                            a.leave_models()
                             a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, brain_for)
                         }
                         rest(if missed < 5 { 300 * missed } else { 1500 })
                         continue
                     }
                     missed = 0
-                    events.send(Note { kind: "done", text: e.message.copy(), ok: false })
+                    events.send(Note { kind: "done", text: if fetching { "Pilot's voice is still downloading. Type to it meanwhile.".copy() } else { e.message.copy() }, ok: false })
                     continue
                 }
             }
@@ -1414,6 +1472,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             a.heard_note = if a.heard_note.len > 0 { "{a.heard_note}\n{told}" } else { told }
             log.line(log_file, "reply", "to {q.whose()} at {q.at_ms}")
         }
+        a.left_out = job.left_out.copy()
         // From the floating panel: the app it was called over, and what was selected there.
         if job.aside.len > 0 {
             a.heard_note = if a.heard_note.len > 0 { "{a.heard_note}\n{job.aside}" } else { job.aside.copy() }
@@ -1538,10 +1597,11 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 if back.len == 0 {
                     seen = version.load()
                     s = common.lock().s.copy()
+                    a.leave_models()
                     a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, brain_for)
                     a.earlier = told(past, s)
                     a.since = if s.history { past.since(model_began, model_entry) } else { String.new() }
-                    a.past = if s.history { past.past() } else { [] }
+                    a.past = if s.history { past.past(goes_out: a.goes_out) } else { [] }
                     // As it was for the first try: it had every step ask.
                     a.leave = Some(crew.leave.copy())
                     a.away = job.unattended
@@ -2052,7 +2112,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
         events.send(Note { kind: "model_note", text: "Starting {h.name()}…", ok: true })
         match bring_up(mut h, mut s, false) {
             Ok(did) => {
-                common.lock().s = s
+                common.lock().put_back(s)
                 _ = version.fetch_add(1)
                 events.send(Note { kind: "model_note", text: did, ok: false })
             }
@@ -2161,7 +2221,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                     }
                 }
                 changed = true
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 tell_providers(common, events, true)
                 if failed {
                     events.send(Note { kind: "hosted_failed", text: said.copy(), items: [job.text.copy()] })
@@ -2171,14 +2231,14 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 s.claude_config_dir = job.value.trim().copy()
                 keep(s, "claude_config_dir", setup.quoted(s.claude_config_dir))
                 changed = true
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 tell_providers(common, events, false)
             }
             "codex_home" => {
                 s.codex_home = job.value.trim().copy()
                 keep(s, "codex_home", setup.quoted(s.codex_home))
                 changed = true
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 tell_providers(common, events, false)
             }
             "claude_key" => {
@@ -2298,7 +2358,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                     keep(s, "live_words", setup.quoted(s.live_words))
                     said = "Pilot writes your words with {if s.live_words == "nemotron" { "Nemotron" } else { "Parakeet" }} from its next start."
                 }
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 events.send(models_note(s))
                 events.send(Note { kind: "model_note", text: said, ok: false })
                 continue
@@ -2354,20 +2414,20 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
             "live_words" => {
                 s.live_words = job.value.copy()
                 keep(s, "live_words", setup.quoted(s.live_words))
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 said = "Pilot writes your words with {if s.live_words == "nemotron" { "Nemotron" } else { "Parakeet" }} from its next start."
             }
             "speech" => {
                 s.speech = if job.value == "caramel" { "caramel".copy() } else { "kokoro".copy() }
                 keep(s, "speech", setup.quoted(s.speech))
                 // Kept for the other jobs too (the model library's "In use"), not only the file.
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 said = if s.speech == "caramel" { "Caramel-2 speaks from Pilot's next start." } else { "Kokoro speaks from Pilot's next start." }
             }
             "caramel_voice" => {
                 s.caramel_voice = caramel.voice_of(job.value)
                 keep(s, "caramel_voice", setup.quoted(s.caramel_voice))
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 said = "Caramel-2 speaks in its {if s.caramel_voice == "caramel-2-male" { "male" } else { "female" }} voice from Pilot's next start."
             }
             "web" => {
@@ -2453,7 +2513,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                         }
                         // The command worker makes its agent again from these, with the key
                         // read afresh, as soon as it hears back: so they are set first.
-                        common.lock().s = s.copy()
+                        common.lock().put_back(s)
                         _ = version.fetch_add(1)
                         reconnected.send("")
                     }
@@ -2467,7 +2527,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
             _ => {}
         }
         if changed {
-            common.lock().s = s
+            common.lock().put_back(s)
             _ = version.fetch_add(1)
         }
         events.send(Note { kind: "model_note", text: said, ok: false, items: if failed { ["failed".copy()] } else { [] } })
@@ -2872,7 +2932,11 @@ fn permissions_note(): Note {
 @blocking
 fn keep(s: setup.Settings, key: str, value: str) {
     if s.file.len > 0 {
-        _ = setup.save(s.file, key, value)
+        // One at a time: each reads the file and writes it whole.
+        const saved = s.writing.lock().save(s.file, key, value)
+        if const e = saved.err() {
+            log.line(log.path(), "settings", "{key} not saved: {e.message}")
+        }
     }
 }
 
@@ -5111,6 +5175,10 @@ pub struct Pilot implements ui.Component {
     lent_until_ms: i64 = 0
     /// What the command being sent from the panel tells the model (`float_send`).
     float_aside: String = ""
+    /// The app in front that was left out of what is written there, until the panel is called again.
+    float_left: String = ""
+    /// That app, while a message written there is sent.
+    float_out: String = ""
     /// Kokoro's voice that Pilot speaks in.
     @state pub voice: String = "af_heart"
     /// The model that writes your words as you speak (`parakeet` or `nemotron`), and whether
@@ -5731,6 +5799,7 @@ pub struct Pilot implements ui.Component {
         self.float_raise = true
         self.page = "chat".copy()
         self.float_app = String.new()
+        self.float_left = String.new()
         self.float_selected = String.new()
         if over {
             self.side.send(Job { action: "front" })
@@ -5870,8 +5939,10 @@ pub struct Pilot implements ui.Component {
         // Sent from the panel with its keys: it keeps them while Pilot answers and works.
         self.float_hold = self.float_active
         self.float_aside = context.aside(self.float_app, self.float_selected)
+        self.float_out = self.float_left.copy()
         self.chat_send()
         self.float_aside = String.new()
+        self.float_out = String.new()
         if self.draft.trim().len == 0 {
             self.float_selected = String.new()
         }
@@ -6707,10 +6778,10 @@ pub struct Pilot implements ui.Component {
             const at = self.edit_at
             self.edit_at = 0
             self.take_back(at)
-            self.start(Job { text: text, action: "resend", at: at, files: files, plan: plan, reply: reply, aside: self.float_aside.copy() })
+            self.start(Job { text: text, action: "resend", at: at, files: files, plan: plan, reply: reply, aside: self.float_aside.copy(), left_out: self.float_out.copy() })
             return
         }
-        self.start(Job { text: text, files: files, plan: plan, reply: reply, aside: self.float_aside.copy() })
+        self.start(Job { text: text, files: files, plan: plan, reply: reply, aside: self.float_aside.copy(), left_out: self.float_out.copy() })
     }
 
     /// Reply to a message: yours (`mine`) or Pilot's, in the turn at `i`. Its quote shows over
@@ -7505,6 +7576,7 @@ pub struct Pilot implements ui.Component {
     }
 
     fn float_forget(mut self) {
+        self.float_left = self.float_app.copy()
         self.float_app = String.new()
         self.float_selected = String.new()
     }
@@ -9443,7 +9515,7 @@ pub struct Pilot implements ui.Component {
             settings_title("General", "How Pilot shows itself, and the key that calls it.")
             settings_card(8110) {
                 setting_row("Look", if self.look == "window" { "The chat window: your conversations, what Pilot is doing, and the box to type in. Pilot works on while you use your Mac; Stop or Esc twice stops it." } else if self.overlay_kind == "voice" { "Voice only: the shortcut starts a call, and a bar at the foot of the screen shows what Pilot hears and does. Moving the mouse stops Pilot." } else { "Text chat: the shortcut opens a floating chat over any app, ready to type; what Pilot does and asks shows in it. The microphone stays off until you press Talk." }) {
-                    self.segmented(["window", "text", "voice"], ["Window", "Text Chat Overlay", "Voice Only Overlay"], self.look_choice(), 8111, "look")
+                    self.segmented(["window", "text", "voice"], ["Window", "Text Overlay", "Voice Overlay"], self.look_choice(), 8111, "look")
                 }
                 Divider()
                 setting_row("Pilot's cursor", "Shows where Pilot clicks, types and scrolls, over any app. When a click needs your mouse pointer, you get it back a moment later. Off, the pointer stays where Pilot clicked.") {
@@ -12708,6 +12780,7 @@ pub struct Pilot implements ui.Component {
             }
             "front" => {
                 self.float_app = n.text
+                self.float_left = String.new()
                 self.float_selected = if n.items.len > 0 { n.items[0].copy() } else { String.new() }
             }
             "automation" => self.auto_lines = n.items
@@ -14634,14 +14707,14 @@ pub struct Pilot implements ui.Component {
         }
     }
 
-    /// The first run: what Pilot is, what it needs from macOS, and how to talk to it. Three
-    /// pages, each skippable, with a way back; nothing is asked of macOS here: the second page
+    /// The first run: what Pilot is, what it needs from macOS, the model it works with, and how to
+    /// talk to it. Four pages, each skippable, with a way back; nothing is asked of macOS here: the second page
     /// says what macOS allows now (`check_permissions`) and shows where to allow the rest.
     fn onboarding(self): ui.View<Pilot> {
         const step = self.onboard_step
         const phase = self.phase
         const beat = self.chat_beat
-        return Dialog(if step == 0 { "Welcome to Pilot" } else if step == 1 { "What Pilot needs" } else { "Say or type" }, on_dismiss: (mut me) => me.finish_onboarding(), width: DIALOG_WIDE, gap: 14, dismissable: false, key: 9800) {
+        return Dialog(if step == 0 { "Welcome to Pilot" } else if step == 1 { "What Pilot needs" } else if step == 2 { "What Pilot thinks with" } else { "Say or type" }, on_dismiss: (mut me) => me.finish_onboarding(), width: DIALOG_WIDE, gap: 14, dismissable: false, key: 9800) {
             if step == 0 {
                 Row(justify: Center) {
                     Canvas("Pilot", animated: orb_moves(phase, false) && !self.calm, paint: (mut p) => orb(mut p, phase, p.time as i64, false), width: 56, height: 56)
@@ -14675,6 +14748,22 @@ pub struct Pilot implements ui.Component {
                     Button("Open Permissions", on_click: (mut me) => me.open_settings("permissions"), style: Outline, size: Small)
                     Button("Check Again", on_click: (mut me) => me.check_permissions(), style: Ghost, size: Small)
                 }
+            } else if step == 2 {
+                Text("Pilot needs a model to work with. Any one of these will do, and you can change it at any time:", wrap: true)
+                for k, row in [["On this Mac", "Private, and free to use. LM Studio or oMLX runs it: open one of them and load a model."], ["Your Claude or ChatGPT plan", "Through Claude Code or Codex, once you are signed in to it on this Mac."], ["An API key", "From OpenRouter, Together AI or Fireworks. They charge for what Pilot uses."]] {
+                    Column(gap: 1, key: 9840 + k) {
+                        Text(row[0].copy())
+                        Text(row[1].copy(), style: Caption, color: Muted, wrap: true)
+                    }
+                }
+                Row(gap: 8, align: Center, key: 9845) {
+                    Icon(if self.has_model() { CircleCheck } else { CircleAlert }, label: "", color: if self.has_model() { Success } else { Warning }, size: 15)
+                    Text(if self.has_model() { "Ready: {self.planner_now()}" } else { "No model is ready yet" }, grow: 1, width: 0, wrap: true)
+                }
+                Row(gap: 8) {
+                    Button("On This Mac", on_click: (mut me) => me.open_settings("model"), style: Outline, size: Small)
+                    Button("Claude, Codex or a Key", on_click: (mut me) => me.open_settings("providers"), style: Outline, size: Small)
+                }
             } else {
                 Text(if self.text_overlay() { "Press {agent.keys(self.hotkey.replace("-", "+"))} in any app to type to Pilot over it, or type here. A few things to know:" } else { "Press {agent.keys(self.hotkey.replace("-", "+"))} in any app and talk, or type here. A few things to know:" }, wrap: true)
                 for k, row in [["/", "Runs one of Pilot's own commands: /plan, /attach, /export…"], ["@", "Adds a file, another channel or the clipboard to a message"], ["⌘K", "Lists every command, to search"], ["Esc", "Stops Pilot at once; so does moving the mouse"]] {
@@ -14688,21 +14777,32 @@ pub struct Pilot implements ui.Component {
                 }
             }
             Row(gap: 8, align: Center) {
-                Text("{step + 1} of 3", style: Caption, color: Muted, grow: 1)
-                if step < 2 {
+                Text("{step + 1} of 4", style: Caption, color: Muted, grow: 1)
+                if step < 3 {
                     Button("Skip", on_click: (mut me) => me.finish_onboarding(), style: Ghost, size: Small, key: 9830)
                 }
                 if step > 0 {
                     Button("Back", on_click: (mut me) => me.onboard_step -= 1, style: Ghost, size: Small, key: 9831)
                 }
                 // Return and Space go on, and do not skip: the focus starts on the way forward.
-                if step < 2 {
+                if step < 3 {
                     Button("Next", on_click: (mut me) => me.onboard_next(), style: Primary, size: Small, focused: true, key: 9832)
                 } else {
                     Button("Start", on_click: (mut me) => me.finish_onboarding(), style: Primary, size: Small, focused: true, key: 9833)
                 }
             }
         }
+    }
+
+    /// Whether there is a model to do a command with: a provider's that was picked, or one of the
+    /// server on this Mac that it says it has.
+    fn has_model(self): bool {
+        return if self.provider != providers.LOCAL { self.provider_model.len > 0 || self.provider == providers.CLAUDE || self.provider == providers.CODEX } else { self.models.len > 0 && self.model.len > 0 }
+    }
+
+    /// That model, as it is named in the window.
+    fn planner_now(self): String {
+        return if self.provider != providers.LOCAL { "{providers.label(self.provider)}{if self.provider_model.len > 0 { ", {providers.called(self.provider, self.provider_model)}" } else { "" }}" } else { "{model_label(self.model)}, on this Mac" }
     }
 
     /// The first run's next page; the one about permissions asks what macOS allows now.
@@ -15895,6 +15995,8 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
     if first.workspace.len > 0 {
         events.send(Note { kind: "workspace", text: first.workspace.copy(), items: extras.workspace_lines(first.workspace) })
     }
+    // The release the last check found, with what its disk image must be.
+    var newest = update.Release {}
     while true {
         const next = side.receive_blocking()
         if next == None {
@@ -15931,7 +16033,7 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
                     events.send(Note { kind: "artifact", text: artifact.file_url(path), items: [job.value.copy()] })
                 }
             }
-            "session" => _ = fs.write_text("{home}/session.json", job.text)
+            "session" => _ = intact.write("{home}/session.json", job.text)
             "log" => log.line(log.path(), job.value, job.text)
             // A channel's messages, while the worker that has them is at a command.
             "peek" => if s.history {
@@ -15948,7 +16050,7 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
             "setting" => {
                 if const kept = extras.apply(mut s, job.value, job.text) {
                     keep(s, job.value, kept)
-                    common.lock().s = s.copy()
+                    common.lock().set_beside(job.value, job.text)
                     _ = version.fetch_add(1)
                     if job.value == "auto" || job.value == "auto_unattended" {
                         leave.auto.store(s.auto)
@@ -16106,6 +16208,7 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
                 match update.check() {
                     Ok(found) => {
                         if const r = found {
+                            newest = r.copy()
                             events.send(Note { kind: "update", text: r.version.copy(), items: [r.page.copy(), r.dmg.copy(), brief(r.notes, 200)] })
                         } else {
                             events.send(Note { kind: "update", text: "", ok: true, items: [if job.on { "Pilot {update.VERSION} is the newest there is.".copy() } else { String.new() }] })
@@ -16116,8 +16219,8 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
             }
             "update_get" => {
                 events.send(Note { kind: "update_note", text: "Downloading Pilot {job.value}…", ok: true })
-                match update.fetch(update.Release { version: job.value.copy(), dmg: job.text.copy() }) {
-                    Ok(path) => events.send(Note { kind: "update_note", text: "Downloaded to {attach.name_of(path)} in Downloads and opened: drag Pilot to Applications, then start it again.", ok: false })
+                match update.fetch(if newest.version == job.value { newest.copy() } else { update.Release { version: job.value.copy(), dmg: job.text.copy() } }) {
+                    Ok(path) => events.send(Note { kind: "update_note", text: "Downloaded to {attach.name_of(path)} in Downloads and opened. Quit Pilot from its menu first, drag the new one to Applications, then open it.", ok: false })
                     Err(e) => events.send(Note { kind: "update_note", text: e.message.copy(), ok: false })
                 }
             }
@@ -16613,6 +16716,7 @@ fn plan_with(mut a: agent.Agent, s: setup.Settings, turns: Turns, mail: steer.Ma
     a.brain.listen(mail)
     a.checker.clear()
     a.checker.push(s.checker())
+    a.goes_out = s.goes_out()
 }
 
 /// Pilot's agent for the settings, planning with `model`, a channel's own ("" for the app's):
@@ -16651,7 +16755,7 @@ fn load_allowed(): List<String> {
 
 @blocking
 fn save_allowed(rules: [String]) {
-    _ = fs.write_text("{pilot_home()}/allowed.txt", if rules.len > 0 { "{rules.join("\n")}\n" } else { "".copy() })
+    _ = intact.write("{pilot_home()}/allowed.txt", if rules.len > 0 { "{rules.join("\n")}\n" } else { "".copy() })
 }
 
 /// An "Always allow" rule in words: "Sending in Slack", "Running git commit".
@@ -17091,6 +17195,9 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
     var mine = watch_over(path)
     var board = Board.open(path)
     board.theirs = mine.len == 0 && path.len > 0
+    if board.theirs {
+        events.send(Note { kind: "side_note", text: "Another copy of Pilot is open. Quit one of the two: each writes over the chats and settings that the other keeps.", ok: false })
+    }
     if board.lost.len > 0 {
         events.send(Note { kind: "side_note", text: board.lost.copy(), ok: false })
     }
@@ -17518,9 +17625,11 @@ fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Ord
         a.brain.listen(mail)
         auto_as_pilot(mut a, its, crew)
     }
+    a.goes_out = its.goes_out()
     a.settings.use_macros = false
     a.settings.beside_run_ms = subagents.LINE_MS
     subagents.run(mut a, sub.copy(), inbox, mail, crew.board, crew.turns.copy(), stop, said, replies, kept: mine, off: off)
+    a.leave_models()
     a.tools.close()
 }
 
@@ -17667,6 +17776,12 @@ pub fn run(s: setup.Settings): Result<void> {
     p.plan_first = s.plan_first
     p.auto_on = s.auto
     p.auto_unattended = s.auto_unattended
+    // Before anything reads them. Told once the window can show it.
+    for lost in [s.lost.copy(), intact.check(pilot_home())] {
+        if lost.len > 0 {
+            p.events.send(Note { kind: "side_note", text: lost.copy(), ok: false })
+        }
+    }
     // What the window was doing when Pilot last went: what was typed and attached comes
     // back, and a command that was cut short is offered again.
     const session_file = "{pilot_home()}/session.json"
@@ -17744,6 +17859,9 @@ pub fn run(s: setup.Settings): Result<void> {
     own_browser.close()
     own_browser.events.close()
     pages.detach()
+    // The model servers and Codex that Pilot started go with it: they stayed, with the model's
+    // memory. Beside the rest, as a server can take a few seconds to stop.
+    var children = spawn(() => servers.end_children(native.own_pid(), servers.STARTED))
     // The way from outside goes with Pilot.
     ways.close()
     way.wait()
@@ -17779,6 +17897,7 @@ pub fn run(s: setup.Settings): Result<void> {
     subagents.lines_end(crew.turns, 2000)
     crew_board.detach()
     pictures.detach()
+    children.wait()
     return
 }
 
@@ -19205,11 +19324,11 @@ test "Settings opens from the chat, and each section shows its settings" {
     t.use_window("settings")
     t.expect_text("How Pilot shows itself, and the key that calls it.")
     // The look, as segments: the window, the text chat overlay or the voice only overlay.
-    t.click(text: "Voice Only Overlay")
+    t.click(text: "Voice Overlay")
     assert t.root.look == "overlay" && t.root.overlay_kind == "voice"
     assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "overlay", value: "voice" }
     assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "look", value: "overlay" }
-    t.click(text: "Text Chat Overlay")
+    t.click(text: "Text Overlay")
     assert t.root.text_overlay()
     // Pilot's cursor: off, it goes from the screen at once, and is kept off.
     t.root.cursor.to = Some(t.root.bars)
@@ -20594,6 +20713,20 @@ test "a command typed in the floating panel tells the model the app it was over 
     t.refresh()
     t.click(label: "Leave out what is in front")
     assert t.root.float_app == "" && context.aside(t.root.float_app, t.root.float_selected) == ""
+    // What is written there from now on says which app was left out, until the panel is called again.
+    assert sent.left_out == ""
+    t.root.draft = "what is the capital of Peru?".copy()
+    t.refresh()
+    t.root.float_send()
+    while const j = t.root.jobs.try_receive() {
+        if j.text.len > 0 {
+            sent = j
+        }
+    }
+    assert sent.aside == "" && sent.left_out == "Mail" && t.root.float_left == "Mail"
+    t.root.phase = Ready
+    t.root.got(Note { kind: "front", text: "Notes" })
+    assert t.root.float_left == "" && t.root.float_app == "Notes"
     // From the chat window, nothing of the kind goes.
     t.root.window_to_float()
     t.root.float_to_window()
@@ -20606,7 +20739,7 @@ test "a command typed in the floating panel tells the model the app it was over 
             plain = j
         }
     }
-    assert plain.text == "and this" && plain.aside == ""
+    assert plain.text == "and this" && plain.aside == "" && plain.left_out == ""
 }
 
 test "the floating panel's close hides it and leaves the work running; expand keeps the draft" {
@@ -20970,6 +21103,18 @@ test "the first run walks through what Pilot is and needs, once" {
     t.press("enter")
     t.press("enter")
     assert t.root.onboard_step == 2 && !t.root.onboarded
+    // The model: none yet on a new Mac, and where to pick one.
+    t.expect_text("What Pilot thinks with")
+    t.expect_text("No model is ready yet")
+    t.click(text: "Claude, Codex or a Key")
+    assert t.root.settings_open && t.root.section == "providers"
+    t.root.settings_open = false
+    t.root.got(Note { kind: "server", text: "lmstudio", items: ["LM Studio", "qwen4", "off"] })
+    t.root.got(Note { kind: "models", items: ["qwen4"] })
+    t.refresh()
+    t.expect_text("Ready: qwen4, on this Mac")
+    t.click(text: "Next")
+    assert t.root.onboard_step == 3 && !t.root.onboarded
     t.expect_text("Say or type")
     assert t.focused_label() == "Start"
     // The hotkey as its keys, and no Skip beside Start: both would end it.
@@ -22714,7 +22859,7 @@ test "a switch in Settings says whether it is on, a chosen segment that it is se
     // What a screen reader is told: a choice of one among radio buttons, and a switch that is
     // on or off.
     assert t.accessibility().contains("radio \"Window\" focusable checked")
-    assert t.accessibility().contains("radio \"Text Chat Overlay\" focusable unchecked")
+    assert t.accessibility().contains("radio \"Text Overlay\" focusable unchecked")
     t.root.show_section("web")
     t.refresh()
     const was = t.root.web_on
@@ -24123,4 +24268,16 @@ test "pictures of the chat's text sizes, when asked for" {
         var f = float_sized(size)
         shot(mut f, dir, "size-{name}-float")
     }
+}
+
+test "what is set while a model loads stays set when it has" {
+    const common = Mutex.new(Shared { s: setup.Settings { auto: true, model: "one" } })
+    // The job began with the settings as they were.
+    var s = common.lock().s.copy()
+    common.lock().set_beside("auto", "false")
+    common.lock().set_beside("workspace", "~/work")
+    s.model = "two".copy()
+    common.lock().put_back(s)
+    const now = common.lock().s.copy()
+    assert now.model == "two" && !now.auto && now.workspace.ends_with("work")
 }

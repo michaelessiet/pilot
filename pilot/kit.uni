@@ -160,6 +160,56 @@ pub struct Progress {
     }
 }
 
+/// Downloads `url` to `part`, going on from what an earlier try left there. `tell` is given the
+/// bytes there are about four times a second, and stops it by answering false ("cancelled").
+/// With `size` the file must come to exactly that. A connection that says nothing for a minute
+/// is given up, and what came is kept for the next try: with no limit it waited for ever, and
+/// each try began at the first byte.
+@blocking
+pub fn get(url: str, part: str, size: i64, tell: fn(i64): bool): Result<void> {
+    const had = bytes_in(part)
+    if size > 0 && had == size {
+        return
+    }
+    if size > 0 && had > size {
+        _ = fs.remove(part)
+    }
+    var cmd = process.command("curl", ["-L", "--fail", "-sS", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60", "-C", "-", "-o", part, url])
+    cmd = cmd.stdin(process.Stdio.Null)
+    cmd = cmd.stdout(process.Stdio.Null)
+    cmd = cmd.stderr(process.Stdio.Null)
+    var child = cmd.spawn()?
+    while (child.try_wait()?) == None {
+        if !tell(bytes_in(part)) {
+            _ = child.terminate_blocking(grace_ms: 500)
+            return error("cancelled")
+        }
+        time.sleep_blocking(250)
+    }
+    const status = child.wait_blocking()?
+    const now = bytes_in(part)
+    if !status.is_success() {
+        // What was left of an earlier try can't be gone on from: the next starts anew.
+        if had > 0 && now <= had {
+            _ = fs.remove(part)
+        }
+        return error(if now > 0 { "the connection was lost; it goes on from there next time" } else { "the connection was lost" })
+    }
+    if size > 0 && now != size {
+        _ = fs.remove(part)
+        return error("what came isn't the size it should be")
+    }
+    return
+}
+
+@blocking
+fn bytes_in(path: str): i64 {
+    return match file.info(path) {
+        Ok(i) => i.size
+        Err(_) => 0
+    }
+}
+
 /// Downloads what is missing, telling `report` how it goes about four times a second.
 @blocking
 pub fn fetch(kit: Kit, report: fn(Progress)): Result<void> {
@@ -176,22 +226,14 @@ pub fn fetch(kit: Kit, report: fn(Progress)): Result<void> {
     for p in todo {
         const dest = if p.archive { "{kit.dir}/{last_part(p.url)}" } else { p.path.copy() }
         const part = "{dest}.download"
-        var cmd = process.command("curl", ["-L", "--fail", "-sS", "--retry", "3", "-o", part, p.url])
-        cmd = cmd.stdout(process.Stdio.Null)
-        cmd = cmd.stderr(process.Stdio.Piped)
-        var child = cmd.spawn()?
-        while (child.try_wait()?) == None {
-            const got = match file.info(part) {
-                Ok(i) => i.size,
-                Err(_) => 0,
-            }
-            report(Progress { name: p.name.copy(), done: before + got, total: total })
-            time.sleep_blocking(250)
-        }
-        const status = child.wait_blocking()?
-        if !status.is_success() {
-            _ = fs.remove(part)
-            return error("couldn't download {p.name} from {p.url}")
+        const from_here = before
+        const name = p.name.copy()
+        const got = get(p.url, part, 0, (n) => {
+            report(Progress { name: name.copy(), done: from_here + n, total: total })
+            return true
+        })
+        if const e = got.err() {
+            return error("couldn't download {p.name}: {e.message}")
         }
         before = before + p.size
         if p.archive {
@@ -257,4 +299,19 @@ test "progress reads as a line" {
     const p = Progress { name: "Kokoro (Pilot's voice)", done: 412000000, total: 1544000000 }
     assert p.line() == "Downloading Kokoro (Pilot's voice): 412 of 1544 MB (26%)"
     assert Progress { stage: "done" }.line() == "The voice models are ready"
+}
+
+test "a download goes on from where it stopped, and one of the wrong size isn't kept" {
+    const dir = file.temp_dir("pilot-get") ?? panic("no temporary folder")
+    const whole = "0123456789".repeat(1000)
+    _ = fs.write_text("{dir}/there", whole)
+    const url = "file://{dir}/there"
+    _ = fs.write_text("{dir}/part", whole[0..4000])
+    assert get(url, "{dir}/part", 10000, (n) => true).is_ok()
+    assert (fs.read_text("{dir}/part") ?? "") == whole
+    // There already: nothing is fetched, and nothing lost.
+    assert get(url, "{dir}/part", 10000, (n) => true).is_ok()
+    assert !get(url, "{dir}/other", 9999, (n) => true).is_ok() && !fs.exists("{dir}/other")
+    assert !get("file://{dir}/nowhere", "{dir}/none", 0, (n) => true).is_ok()
+    _ = file.remove_all(dir)
 }

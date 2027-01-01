@@ -35,6 +35,8 @@ import pilot.thinking.{Takes}
 import pilot.voice
 import pilot.voice.{Voice}
 import pilot.web
+import pilot.intact
+import pilot.attach
 
 pub const EXAMPLE = """
     # Pilot's settings. Every line is optional, and Pilot's menu changes the server, the model,
@@ -203,6 +205,33 @@ pub const EXAMPLE = """
     searxng_url = ""
     """
 
+/// Whether an address is of a server on this Mac.
+pub fn on_this_mac(url: str): bool {
+    const at = url.trim().to_lower()
+    const rest = if const i = at.find("://") { at[i + 3..at.len] } else { at[0..at.len] }
+    const host = rest[0..(rest.find("/") ?? rest.len)]
+    if host.contains("@") {
+        return false
+    }
+    for h in ["localhost", "127.0.0.1", "[::1]"] {
+        if host == h || host.starts_with("{h}:") {
+            return true
+        }
+    }
+    return false
+}
+
+test "a server on this Mac is told from one elsewhere" {
+    for u in ["http://127.0.0.1:1234/v1", "http://localhost:8000", "http://[::1]:80/v1", "localhost"] {
+        assert on_this_mac(u)
+    }
+    for u in ["http://192.168.1.4:1234/v1", "https://api.example.com/v1", "http://localhost.example.com/v1", "http://127.0.0.1@example.com/"] {
+        assert !on_this_mac(u)
+    }
+    assert !Settings {}.goes_out()
+    assert Settings { provider: "together".copy() }.goes_out()
+}
+
 /// The tunnel end Pilot comes with (`relay/`), for the phone page: `https://*.` and its domain.
 /// Empty until there is one; `remote_relay` names another.
 pub const TUNNEL = ""
@@ -215,6 +244,8 @@ pub struct Settings {
     /// What the servers and Codex said each model takes of that (`thinking.Takes.line`), by
     /// "provider\tmodel". Not in the file; copies share it.
     pub told: Mutex<Map<String, String>> = Mutex.new(Map<String, String> {})
+    /// Held while a setting is written to the file, by whichever worker does; copies share it.
+    pub writing: Mutex<Writer> = Mutex.new(Writer {})
     pub mlx_python: String = ""
     pub pilot_mtp: bool = false
     /// Where the model that plans comes from (`providers`): `local` or one of
@@ -341,6 +372,8 @@ pub struct Settings {
     pub agents_awake: bool = true
     /// Where they came from, or `""` when there was no file.
     pub file: String = ""
+    /// What to tell you when that file couldn't be read: nothing when it could.
+    pub lost: String = ""
 
     /// Whether there is background research: the web is on, and so is it, on a Mac.
     pub fn researches(self): bool {
@@ -368,6 +401,12 @@ pub struct Settings {
     /// Whether a frontier or hosted model plans, rather than the model on this Mac.
     pub fn frontier(self): bool {
         return providers.remote(self.provider)
+    }
+
+    /// Whether what the model is told leaves this Mac: to a provider, or to a model server on
+    /// another computer.
+    pub fn goes_out(self): bool {
+        return self.frontier() || !on_this_mac(self.server)
     }
 
     /// Adds a model to those picked at a hosted provider, or takes it out; whether that changed
@@ -567,6 +606,11 @@ pub struct Settings {
 @blocking
 pub fn keep_private(dirs: [String]) {
     for d in dirs {
+        // Made here if it is missing: the first start left it open to the other accounts until
+        // the second.
+        if !fs.is_dir(d) {
+            _ = fs.create_dir(d)
+        }
         if fs.is_dir(d) {
             _ = process.run_blocking("/bin/chmod", ["700", d.copy()])
         }
@@ -632,7 +676,46 @@ pub fn load(): Result<Settings> {
         // A first start: the setup is shown.
         return Settings { onboarded: false, file: file.copy() }
     }
-    return read(file)
+    return load_from(file)
+}
+
+/// The settings in `file`, which is there. One with a mistake in it (a quote left out by hand, a
+/// write that was cut) is kept beside it, and the lines that can be read are gone on with: Pilot
+/// didn't start before, and said so only to a terminal.
+@blocking
+pub fn load_from(file: str): Result<Settings> {
+    const first = read(file)
+    if first.is_ok() {
+        return first
+    }
+    const bytes = fs.read_bytes(file)?
+    const aside = intact.put_aside(file)
+    intact.write(file, mended(String.from_utf8_lossy(bytes)))?
+    var s = read(file)?
+    s.lost = "Your settings file had a mistake in it. Pilot goes on with the lines that it could read; have a look at Settings. The file as it was is kept as {attach.name_of(aside)}.".copy()
+    return s
+}
+
+/// The lines of a settings file that can be read, each by itself: a key that is there twice, and a
+/// line that isn't TOML, are left out.
+fn mended(text: str): String {
+    var out: List<String> = []
+    var keys: List<String> = []
+    for line in text.lines() {
+        if line.contains("\u{FFFD}") || toml.parse(line).is_error() || line.trim().starts_with("[") {
+            continue
+        }
+        const t = line.trim()
+        if t.len > 0 && !t.starts_with("#") {
+            const key = t[0..(t.find("=") ?? t.len)].trim().copy()
+            if keys.contains(key.copy()) {
+                continue
+            }
+            keys.push(key)
+        }
+        out.push(line.copy())
+    }
+    return "{out.join("\n")}\n"
 }
 
 /// The settings in `file`, which is there.
@@ -859,8 +942,12 @@ pub fn presets_dir(): String {
 @blocking
 pub fn save(file: str, key: str, value: str): Result<void> {
     const old = if fs.exists(file) { fs.read_text(file)? } else { EXAMPLE.copy() }
-    fs.write_text(file, set_line(old, key, value))?
-    return
+    const text = set_line(old, key, value)
+    // A value that would leave a file that can't be read isn't written.
+    if toml.parse(text).is_error() && toml.parse(old).is_ok() {
+        return error("{key} can't be kept as {value}")
+    }
+    return intact.write(file, text)
 }
 
 /// `text` with `key = value` in place of the line that sets `key`, or added at the end.
@@ -882,9 +969,17 @@ pub fn set_line(text: str, key: str, value: str): String {
     return "{out.join("\n")}\n"
 }
 
+/// Writes settings, one at a time (`Settings.writing`).
+pub struct Writer {
+    @blocking
+    pub fn save(mut self, file: str, key: str, value: str): Result<void> {
+        return save(file, key, value)
+    }
+}
+
 /// A text as a TOML string.
 pub fn quoted(text: str): String {
-    return "\"{text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    return "\"{text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\""
 }
 
 fn text(t: toml.Value, key: str): String? {
@@ -1101,10 +1196,27 @@ test "Pilot's folders and its voice's files are this user's alone" {
     keep_private([dir.copy(), "{dir}/missing".copy()])
     // 0700: read, write and enter for the user, nothing for anyone else.
     assert (file.info(dir) ?? panic("no folder")).mode == 448
+    assert (file.info("{dir}/missing") ?? panic("not made")).mode == 448
     const v = Settings {}.voice()
     // In the system's folder for temporary files, which on a Mac is this user's own.
     assert v.file == "{file.temp_root()}/pilot-command.wav" && v.reply_file == "{file.temp_root()}/pilot-reply.wav"
     assert os.TARGET != "macos" || (!v.file.starts_with("/tmp/") && !v.reply_file.starts_with("/tmp/"))
+    _ = file.remove_all(dir)
+}
+
+test "a settings file with a mistake in it is kept, and the lines that can be read are gone on with" {
+    const dir = file.temp_dir("pilot-settings-broken") ?? panic("no temporary folder")
+    const path = "{dir}/settings.toml"
+    _ = fs.write_text(path, "# mine\nmodel = \"qwen\"\nlook = \"window\nauto = true\nauto = false\nspeak = false\n")
+    const s = load_from(path) ?? panic("not read")
+    assert s.model == "qwen" && s.auto && !s.speak && s.lost.contains("settings.toml.damaged-")
+    const again = load_from(path) ?? panic("not read again")
+    assert again.lost == "" && again.model == "qwen"
+    // Nothing that can't be read back is written.
+    assert save(path, "model", quoted("a\nb\t\"c\"")).is_ok()
+    assert (load_from(path) ?? panic("not read")).model == "a\nb\t\"c\""
+    assert !save(path, "model", "\"open").is_ok()
+    assert (load_from(path) ?? panic("not read")).lost == ""
     _ = file.remove_all(dir)
 }
 

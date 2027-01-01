@@ -19,7 +19,8 @@ goes ahead with what you asked, and stops for a yes before a step that would:
 | **Delete or destroy** | Delete, Remove, Erase, Trash, Discard; ⌘Delete, and Finder’s ⌘⌥Delete and ⌘⇧⌥Delete; `rm`, `trash`, `dd`, `kill` and others; `find -delete`; `crontab -r`, `defaults delete`; `git clean`, `git reset --hard`, `git stash drop`; `docker rm`; `drop table`; the same in Python, Perl, Ruby or Node code that is in the line; writing over a file that exists with `>`, `tee`, `mv`, `cp` or `curl -o` |
 | **Post publicly** | Post, Publish, Submit, Deploy; `git push`; `gh pr create` and the like; `npm publish`; `curl` that sends data, or an address with what a command prints in it |
 | **Pay** | Pay, Buy, Order, Checkout, Transfer, Book, Reserve |
-| **Can't tell** | A line that runs code which isn't in it to be read: `curl … \| sh`, `… \| base64 -d \| sh`, `eval "$(curl …)"` |
+| **Read a secret** | A file that holds passwords or keys (`~/.ssh`, `.env`, `~/.netrc`, a browser's saved logins), or `security find-generic-password -w` and the like; a button that shows or copies a password, and ⌘C in a password field |
+| **Can't tell** | A line that runs code which isn't in it to be read: `curl … \| sh`, `… \| base64 -d \| sh`, `eval "$(curl …)"`; a script the same line, or an earlier step, downloaded |
 
 Button words are known in English, and the common ones in Spanish, French, German, Portuguese, Italian, Dutch,
 Chinese, Japanese and Korean.
@@ -56,9 +57,24 @@ hole: an icon that nothing names, and that the model takes for something harmles
 A connector's tool is judged by what its server says of it (read-only, destructive) and by its name
 (`send_message` asks, `search` doesn't).
 
+**In a terminal**, what Pilot types is a command line, and is judged as one it runs itself: as the line stands when its Return
+comes, also when it was written in several steps, and refused where the other would be (`sudo`). Return on a line that Pilot
+didn't write asks ([`pilot/terminal.uni`](../pilot/terminal.uni); test: *a command line typed into a terminal is asked about,
+and refused, as one Pilot runs*). A drag to the Trash asks as Move to Trash does, and ⇧⌘D in Mail as Send does.
+
+**Passwords and keys** ([`pilot/private.uni`](../pilot/private.uni)): a yes lets the model see the one you were asked about.
+Without it, what looks like a key, a token or a password is taken out of what a command printed before the model is told it,
+and out of Pilot's log, and stands there as `‹left out›`, which is never typed or run. What is on the clipboard and marked as
+secret, as password managers mark it, isn't pasted or read without a yes (tests: *a saved password is read out only after a
+yes…*, *keys are taken out of a text, and nothing else is*). Keys are known by their shape and by the names beside them, so a
+password with neither gets through.
+
+**Pilot's own settings** aren't the model's to change: a line that writes to Pilot's settings, schedules or connectors is
+refused. You change them in Settings.
+
 A yes covers that step. A line that does two kinds of thing (`trash a && mail …`) is asked about as both, and a
 yes to one doesn't cover the other. If the model asked in its own words first, your yes also covers the next step of the
-same kind, so you aren't asked twice (test: *a yes to the model's question covers a command of the same kind
+same kind, for a command line only when the question named what it is about, so you aren't asked twice (test: *a yes to the model's question covers a command of the same kind
 only*; test: *a yes to the model's question covers the press after it, and only one of its kind*). No answer is a no.
 
 **Always Allow** on a question makes Pilot stop asking about that app or command. It isn't offered for a
@@ -273,8 +289,10 @@ Checked against `pilot/guard.uni` as it is in this commit:
   files with `find … -exec mv` run without a question.
 - **This Mac's own addresses.** `curl` that posts to `localhost` doesn't ask (a `DELETE` does), though a program
   listening there may pass it on.
-- **An address with something private typed into it.** `https://site/?q=$(cat key)` asks. The same address with
-  the key already written out doesn't, in `curl`, in `open` or in the browser.
+- **An address with something private typed into it.** `https://site/?q=$(cat key)` asks, and so does an address that
+  carries words that were read from a page, a mail, a file or a tool. One that carries them in other words doesn't.
+- **A terminal Pilot doesn't know.** It knows the common ones by name, and the terminal in VS Code and its like. In another,
+  a typed line isn't read as a command.
 - **Buttons with other names.** A Send button drawn as an icon with no name, called "OK", or in a language not
   listed above isn't recognized. Return sends only in the chat apps and chat pages listed in `guard.uni`; a page
   is known by its window's title and its message box, so a chat that names itself differently isn't one.
@@ -286,11 +304,27 @@ Anything Pilot reads can hold instructions written by someone else: a web page, 
 message. What helps: pages, command output and tool answers are handed to the model as information; in Ask,
 once a command has searched the web or fetched a page, every command line needs a yes (test: *after reading the
 web, a command line runs only after a yes*); in Auto, a step in the table whose words came from what was read
-asks, and any other command line that stands word for word in what was read is checked against what you asked.
+asks, and any other command line that stands word for word in what was read is checked against what you asked. In every
+mode, a command line, a schedule, a fact to remember or an address to open asks when its words come from what a tool, a page,
+a mail or a file said, in this command or an earlier one of the conversation, and not from you (tests: *what a connector
+answers can't have a command line run…*, *a command from what was read earlier asks a command later too…*).
 
 What doesn't: the text of the window in front goes to the model as it is, so a page open in your browser can
 try to steer it, and only the table above stands between that and your Mac. Don't leave Pilot in Auto, or on a
 schedule or an always-on agent, with things you wouldn't want a stranger's web page to reach.
+
+## What is kept back from a model that isn't on your Mac
+
+- **The window you left out.** With the x beside an app's name in the floating chat, that window isn't read for what you
+  write there, by any model, and nothing is done in it, until you open the chat again or name the app (test: *a window the user
+  left out isn't read, and nothing is done in it*).
+- **A private window.** When your browser's private window is in front, an online model is told only that one is there. If
+  your command is about it, Pilot asks first, once for that command (test: *a private window goes to an online model only after a
+  yes*). It is known by the title that macOS gives it. Chrome, Edge, Brave and Firefox say there that a window is private;
+  a browser that doesn't is read like any other.
+- **A channel on your Mac's own model.** A channel that you gave a model on this Mac isn't searched or recalled from for
+  an online model in another channel (test: *recall finds messages by time and by words…*). What Pilot remembers about you
+  is shared by all channels, unless the channel keeps a memory of its own.
 
 ## What it gets wrong without anyone's help
 

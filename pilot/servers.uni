@@ -18,6 +18,7 @@
 //   mlx-lm and mlx-vlm: the one set as `mlx_python`, else ~/.pilot/mlx-venv's, else the one
 //   inside oMLX.app.
 @experimental import assets
+import file
 import fs
 import http
 import json
@@ -25,6 +26,7 @@ import os
 import process
 import time
 import pilot.agent
+import pilot.native
 import pilot.thinking
 
 pub struct Row {
@@ -441,6 +443,61 @@ pub struct Server {
     }
 }
 
+/// What marks the programs Pilot starts and that go on by themselves, in their command lines:
+/// its own model server, Splash, Codex, and Claude while it answers.
+/// A download that is part way goes on from there the next time.
+pub const STARTED = ["pilot_mlx_server.py", "splash", "app-server", "stream-json", "--speed-limit"]
+
+/// Ends the programs that `parent` started, by what is in their command lines: asked first, and
+/// killed when they are still there after `grace_ms`. Another app's are left alone, as is a server
+/// that was running before Pilot.
+@blocking
+pub fn end_children(parent: i64, words: [str], grace_ms: i64 = 3000) {
+    var theirs = children_of(parent, words)
+    for pid in theirs {
+        // To the group each was started in; to it alone when it has none.
+        if (process.run_blocking("/bin/kill", ["-TERM", "--", "-{pid}"]).ok() ?? 1) != 0 {
+            _ = process.command("/bin/kill", ["-TERM", "{pid}"]).output_blocking()
+        }
+    }
+    const until = time.now_ms() + grace_ms
+    while theirs.len > 0 && time.now_ms() < until {
+        time.sleep_blocking(100)
+        theirs = children_of(parent, words)
+    }
+    for pid in theirs {
+        _ = process.command("/bin/kill", ["-KILL", "--", "-{pid}"]).output_blocking()
+        _ = process.command("/bin/kill", ["-KILL", "{pid}"]).output_blocking()
+    }
+}
+
+/// The processes that `parent` started and that have one of `words` in their command lines.
+@blocking
+fn children_of(parent: i64, words: [str]): List<i64> {
+    var out: List<i64> = []
+    const o = process.command("ps", ["-axo", "pid=,ppid=,stat=,command="]).timeout_ms(5000).output_blocking().ok() ?? return out
+    for line in o.text().lines() {
+        var f: List<String> = []
+        for w in line.split(" ") {
+            if w.len > 0 {
+                f.push(w.copy())
+            }
+        }
+        if f.len < 4 || i64.parse(f[1]).ok() != Some(parent) || f[2].starts_with("Z") {
+            continue
+        }
+        for w in words {
+            if line.contains(w) {
+                if const pid = i64.parse(f[0]).ok() {
+                    out.push(pid)
+                }
+                break
+            }
+        }
+    }
+    return out
+}
+
 fn take_child(mut slot: Slot): process.Child? {
     const c = slot.child.copy()
     slot.child = None
@@ -638,4 +695,22 @@ test "LM Studio says how much each model can be asked to think" {
     assert with(",\"reasoning\":\{\"allowed_options\":[\"low\",\"medium\",\"high\"]\}") == "low,medium,high"
     assert with(",\"reasoning\":\{\"allowed_options\":[\"on\"]\}") == "on"
     assert with("") == "off" && takes_of(json.object()) == ""
+}
+
+test "what Pilot started is ended with it, and nothing else" {
+    const dir = file.temp_dir("pilot-children") ?? panic("no temporary folder")
+    const ours = "{dir}/pilot_mlx_server.py"
+    const other = "{dir}/something-else"
+    for p in [ours.copy(), other.copy()] {
+        _ = fs.write_text(p, "trap '' HUP\nwhile true; do sleep 1; done\n")
+    }
+    const a = process.command("/bin/sh", [ours]).new_process_group().spawn() ?? panic("didn't start")
+    const b = process.command("/bin/sh", [other]).new_process_group().spawn() ?? panic("didn't start")
+    const me = native.own_pid()
+    assert children_of(me, [ours]).len == 1 && children_of(me + 1, [ours]).len == 0
+    end_children(me, [ours])
+    assert children_of(me, [ours]).len == 0 && children_of(me, [other]).len == 1
+    _ = a.wait_blocking()
+    _ = b.terminate_blocking(grace_ms: 200)
+    _ = file.remove_all(dir)
 }
