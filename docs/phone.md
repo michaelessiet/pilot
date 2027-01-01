@@ -128,11 +128,13 @@ added in Pilot, with Touch ID.
 
 From the phone you can write to an agent, a project's lead or the Orchestrator; start, stop and remove an agent; choose
 whether it looks only, asks first or edits freely; answer its questions; read its changes; send them back with a word; and
-merge them. An answer names the question you saw, and a merge the changes you read: if either has moved on, nothing happens
-and it says so. These are taps on your phone alone. No agent, and not Pilot either, has a way to them.
+merge them. An answer names the question you saw, and a merge the changes you read and the branch they go into: if any of
+them has moved on, nothing happens and it says so. What you ask for is done once, also when a bad connection makes the phone
+ask again or Pilot Code is closed and opened meanwhile. These are taps on your phone alone. No agent, and not Pilot either,
+has a way to them. The project's conversation says which phone a merge came from.
 
 Not from a phone: switching Auto on, *Always*, adding a project by its folder, models, keys and connections. A diff over 80
-KB is read on the Mac.
+KB is read on the Mac, and so is a question over 12,000 letters, which the phone can only refuse.
 
 ## What it can't promise
 
