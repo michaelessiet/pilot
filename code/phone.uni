@@ -25,7 +25,6 @@ import code.sample
 import code.store
 import code.team
 import code.team.{Agent, Changed, Item, Mode, State}
-import crypto
 import encoding
 import file
 import fs
@@ -51,13 +50,26 @@ import toml
 const SOME: i64 = 40
 const MOST_TALK: i64 = 300000
 const MOST_OUT: i64 = 6000
-/// The most of all diffs, and of one: what is longer is read on the Mac.
+/// The most of all diffs as they are sent, and of one: what is longer is read on the Mac. With the rest of an
+/// answer it stays under a million bytes, which the tunnel carries in one piece.
 const MOST_DIFFS: i64 = 700000
 const MOST_DIFF: i64 = 80000
 /// How long something done may take before the phone is told to look again. Less than the tunnel waits.
 const ACT_MS: i64 = 35000
 /// Conversations held ready.
 const MOST_OPEN_TALKS: i64 = 6
+/// The newest merged agents of each project that a phone is told of: a board of all there ever were would
+/// grow for good.
+const MOST_DONE: i64 = 20
+/// The most of a question, and of each thing that waits to be given to an agent. A longer question is
+/// answered on the Mac, where all of it can be read.
+const MOST_WANTS: i64 = 12000
+const MOST_QUEUED: i64 = 2000
+/// What this and the app understand of each other. It goes up when an older app would show or do something
+/// wrong with what it is sent; the app then says that it needs an update.
+pub const SPEAKS: i64 = 1
+/// The things done that are remembered, so that none is done again when its answer was lost.
+const MOST_ASKED: i64 = 200
 
 // ---- What the phone is shown.
 
@@ -95,7 +107,14 @@ pub struct Feed {
                 o.set(k, json.text(v))
             }
             projects.push(o)
-            for a in crew.agents(p.id) {
+            const all = crew.agents(p.id)
+            var old = all.iter().filter((a) => a.state == Done && !a.lead).map((a) => a.merged_ms).to_list()
+            old.sort_by((a, b) => a > b)
+            const since = if old.len > MOST_DONE { old[MOST_DONE - 1] } else { 0 }
+            for a in all {
+                if a.state == Done && !a.lead && a.merged_ms < since {
+                    continue
+                }
                 _ = now.insert(a.id)
                 self.face(a)
                 if a.lead {
@@ -278,10 +297,18 @@ struct Seen {
     at: i64
 }
 
+fn too_long(a: Agent): bool {
+    return a.wants.len > MOST_WANTS || a.asks.len > MOST_WANTS
+}
+
 fn agent_json(a: Agent): String {
     var o = json.object()
-    for (k, v) in [("name", a.name.copy()), ("task", a.task.copy()), ("doing", a.doing.copy()), ("model", a.model.copy()), ("branch", a.branch.copy()), ("asks", a.asks.copy()), ("wants", a.wants.copy())] {
+    for (k, v) in [("name", a.name.copy()), ("task", a.task.shorten(600)), ("doing", a.doing.shorten(600)), ("model", a.model.copy()), ("branch", a.branch.copy()), ("asks", a.asks.shorten(MOST_WANTS)), ("wants", a.wants.shorten(MOST_WANTS))] {
         o.set(k, json.text(v))
+    }
+    if too_long(a) {
+        // Never a yes to something of which only a part was seen.
+        o.set("long", json.boolean(true))
     }
     for (k, n) in [("id", a.id), ("project", a.project), ("plus", a.plus), ("minus", a.minus), ("files", a.files), ("step", a.step), ("steps", a.steps), ("worked_ms", a.worked_ms), ("since_ms", a.since_ms), ("question", a.question)] {
         o.set(k, json.int(n))
@@ -293,7 +320,7 @@ fn agent_json(a: Agent): String {
     o.set("given", json.boolean(a.given))
     var q = json.array()
     for t in a.queued {
-        q.push(json.text(t))
+        q.push(json.text(t.shorten(MOST_QUEUED)))
     }
     o.set("queued", q)
     return o.to_json()
@@ -337,7 +364,6 @@ fn ending(text: str, n: i64): str {
     }
     return text[from..text.len]
 }
-
 
 // ---- Where phones come in.
 
@@ -466,6 +492,7 @@ struct Keeper {
         if !self.opened {
             self.door = devices.guest_door(self.dir, keychain: self.keychain)
             self.door.mac = page.mac_name()
+            self.recall()
             self.opened = true
         }
     }
@@ -565,10 +592,45 @@ struct Keeper {
         if board == None && talk == None {
             return None
         }
-        return Some("\{\"board\":{board ?? "null".copy()},\"talk\":{talk ?? "null".copy()}\}")
+        return Some("\{\"speaks\":{SPEAKS},\"board\":{board ?? "null".copy()},\"talk\":{talk ?? "null".copy()}\}")
     }
 
     // ---- What you do on the phone.
+
+    /// What was asked before Pilot Code was opened this time, from its file.
+    @blocking
+    fn recall(mut self) {
+        for line in (fs.read_text(self.asked_file()).ok() ?? "").split("\n") {
+            const v = json.parse(line).ok() ?? continue
+            const who = v.get("who").as_text() ?? continue
+            self.tickets += 1
+            self.asked.push(Asked { who: who, ticket: self.tickets, over: true, ok: v.get("ok").as_bool() ?? false, text: v.get("text").as_text() ?? json.text(CUT).to_json() })
+        }
+    }
+
+    fn asked_file(self): String {
+        return "{self.crew.at}/phone-asked.jsonl"
+    }
+
+    /// Keeps what was asked and what came of it, before it is done and after: asked again once Pilot Code was
+    /// closed and opened, it isn't done twice.
+    @blocking
+    fn remember(self) {
+        var out = String.new()
+        for a in self.asked {
+            var o = json.object()
+            o.set("who", json.text(a.who))
+            if a.over {
+                o.set("ok", json.boolean(a.ok))
+                o.set("text", json.text(a.text))
+            }
+            out.push("{o.to_json()}\n")
+        }
+        const part = "{self.asked_file()}.new"
+        if fs.write_text(part, out).is_ok() {
+            _ = fs.rename(part, self.asked_file())
+        }
+    }
 
     @blocking
     fn act(mut self, v: json.Value, m: Opened, back: Channel<http.Response>, now: i64) {
@@ -587,29 +649,33 @@ struct Keeper {
         self.tickets += 1
         const ticket = self.tickets
         self.asked.push(Asked { who: who, ticket: ticket })
-        while self.asked.len > 60 {
+        while self.asked.len > MOST_ASKED {
             _ = self.asked.remove(0)
         }
+        self.remember()
         self.waiting.push(Waiting { m: m.copy(), back: back, ticket: ticket, until_ms: now + ACT_MS })
         const kind = v.get("kind").as_text() ?? ""
         const phones = self.phones.copy()
         const crew = self.crew.copy()
+        const from = self.door.find(m.device) ?? -1
+        const name = if from >= 0 { self.door.devices[from].name.copy() } else { "your phone".copy() }
         if ["merge", "remove"].contains(kind) {
             const what = v.copy()
             spawn(() => {
-                const got = does(crew, what)
+                const got = does(crew, what, name)
                 phones.sync(crew)
                 done(phones.calls, ticket, got)
             }).detach()
             return
         }
         // The rest is quick, and is done in the order it was asked.
-        match does(crew, v) {
+        match does(crew, v, name) {
             Ok(text) => self.did(ticket, true, text)
             Err(e) => self.did(ticket, false, e.message)
         }
     }
 
+    @blocking
     fn did(mut self, ticket: i64, ok: bool, text: str) {
         const data = if ok { text.copy() } else { json.text(text).to_json() }
         for i in 0..self.asked.len {
@@ -619,6 +685,7 @@ struct Keeper {
                 self.asked[i].text = data.copy()
             }
         }
+        self.remember()
         var left: List<Waiting> = []
         for w in self.waiting {
             if w.ticket == ticket {
@@ -692,7 +759,7 @@ struct Keeper {
 }
 
 const GONE = "Pilot Code didn't answer. Look at the agent before you try again."
-
+const CUT = "Pilot Code was closed while it did this. Look at the agent before you try again."
 
 /// Answers phones until the program ends.
 @blocking
@@ -750,6 +817,8 @@ fn done(calls: Channel<Call>, ticket: i64, got: Result<String>) {
 @blocking
 fn changes(crew: Crew, id: i64): Result<String> {
     const a = crew.agent(id) ?? return error("That agent isn't there any more.")
+    // First what stands for all of it: when it changes while it is read, the merge is refused.
+    const mark = if a.works() && a.dir.len > 0 && a.state != Done { crew.mark(id)? } else { String.new() }
     const all = crew.changes(id)?
     const clashes = crew.clashes(id)?
     var files = json.array()
@@ -761,11 +830,13 @@ fn changes(crew: Crew, id: i64): Result<String> {
         }
         o.set("plus", json.int(c.plus))
         o.set("minus", json.int(c.minus))
-        if c.diff.len <= MOST_DIFF && c.diff.len <= left {
-            left -= c.diff.len
-            o.set("diff", json.text(c.diff))
-        } else {
+        const diff = json.text(c.diff)
+        const size = diff.to_json().len
+        if (c.diff.len == 0 && c.plus + c.minus > 0) || c.diff.len > MOST_DIFF || size > left {
             o.set("long", json.boolean(true))
+        } else {
+            left -= size
+            o.set("diff", diff)
         }
         files.push(o)
     }
@@ -776,7 +847,8 @@ fn changes(crew: Crew, id: i64): Result<String> {
         clash.push(json.text(c))
     }
     o.set("clashes", clash)
-    o.set("mark", json.text(mark_of(all)))
+    o.set("mark", json.text(mark))
+    o.set("onto", json.text(crew.see_branch(a.project)))
     // How the last tests it ran went, as the Mac says it.
     for x in store.talk(crew.at, id) {
         if x.kind == Ran && x.text.contains("test") && x.text.len < 60 {
@@ -787,17 +859,9 @@ fn changes(crew: Crew, id: i64): Result<String> {
     return o.to_json()
 }
 
-fn mark_of(all: [Changed]): String {
-    var text = String.new()
-    for c in all {
-        text.push("{c.state} {c.path} {c.plus} {c.minus} {c.diff.len}\n{c.diff}\n")
-    }
-    return encoding.hex(crypto.sha256(text.bytes().to_list())[0..16])
-}
-
-/// Does what you tapped on the phone; its answer, as JSON.
+/// Does what you tapped on the phone called `from`; its answer, as JSON.
 @blocking
-fn does(crew: Crew, v: json.Value): Result<String> {
+fn does(crew: Crew, v: json.Value, from: str): Result<String> {
     const id = v.get("id").as_int() ?? 0
     const text = (v.get("text").as_text() ?? "").trim().copy()
     const nothing = "null".copy()
@@ -825,6 +889,10 @@ fn does(crew: Crew, v: json.Value): Result<String> {
             return nothing
         }
         "answer" => {
+            const a = crew.agent(id) ?? return error("That agent isn't there any more.")
+            if v.get("yes").as_bool() == Some(true) && too_long(a) {
+                return error("This question is too long to be read on a phone. Answer it on your Mac.")
+            }
             _ = door.answer_of(crew, v)?
             return nothing
         }
@@ -835,10 +903,15 @@ fn does(crew: Crew, v: json.Value): Result<String> {
         }
         "merge" => {
             const a = crew.agent(id) ?? return error("That agent isn't there any more.")
-            if v.get("mark").as_text() != Some(mark_of(crew.changes(id)?)) {
-                return error("{a.name} changed something since you read this. Nothing was merged: read it again.")
+            const mark = v.get("mark").as_text() ?? ""
+            if a.state == Done {
+                // Merged on the Mac meanwhile, or by this very tap with its answer lost.
+                return "\{\"clashes\":[]\}".copy()
             }
-            const m = crew.merge(id)?
+            if mark.len == 0 {
+                return error("Read its changes first.")
+            }
+            const m = crew.merge(id, from: from, mark: mark, onto: v.get("onto").as_text() ?? "")?
             var o = json.object()
             var clash = json.array()
             for c in m.clashes {

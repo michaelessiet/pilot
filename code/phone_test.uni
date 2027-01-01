@@ -18,6 +18,7 @@ import pilot.remote.{Call}
 import pilot.seal
 import pilot.setup.{Settings}
 import pilot.subagents
+import process
 @experimental import testing
 import time
 
@@ -122,6 +123,12 @@ fn far(led: [str]): (Far, Crew, String) {
     }
     c.trial = Some(Trial { lead: Channel<String>.new(), led: to_led })
     _ = c.add_project(p).ok() ?? panic("no project")
+    return (Far { dir: p, phones: opened(c, at), me: me }, c, at)
+}
+
+/// The way in for phones, at a tunnel that is up.
+@blocking
+fn opened(c: Crew, at: str): Phones {
     const phones = Phones.open(c, at, keychain: false)
     const its = phones.copy()
     const crew = c.copy()
@@ -132,7 +139,7 @@ fn far(led: [str]): (Far, Crew, String) {
     }).detach()
     phones.calls.send(Call.Site("key"))
     phones.calls.send(Call.Tunnel(SITE.copy()))
-    return (Far { dir: p, phones: phones, me: me }, c, at)
+    return phones
 }
 
 @blocking
@@ -192,7 +199,7 @@ test "from a phone: start an agent, answer it, read its changes and merge just t
         subagents.rest(20)
     }
     const (stale, why) = f.act("\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\"")
-    assert !stale && (why.as_text() ?? "").contains("read it again") && (fs.read_text("{f.dir}/a.txt").ok() ?? "") == "one\ntwo\nthree\n"
+    assert !stale && (why.as_text() ?? "").contains("read it again") && !f.act("\"kind\":\"merge\",\"id\":{id}").0 && (fs.read_text("{f.dir}/a.txt").ok() ?? "") == "one\ntwo\nthree\n"
     const again = f.say("\{\"do\":\"code/changes\",\"agent\":{id}\}").get("data").get("mark").as_text() ?? ""
     assert f.act("\"kind\":\"merge\",\"id\":{id},\"mark\":\"{again}\"").0
     assert (fs.read_text("{f.dir}/a.txt").ok() ?? "") == "1\n2\nthree\n" && f.shows(id, "done")
@@ -235,5 +242,99 @@ test "a phone removed in Pilot is out at once, in the middle of a visit, and its
     c.stop(id)
     // Coming here wrote nothing to Pilot's list.
     assert !(fs.read_text("{at}/devices.json").ok() ?? "").contains(f.me.id)
+    gone(f, at)
+}
+
+/// Starts an agent that changes one word, and waits until it is ready to be read.
+@blocking
+fn ready(mut f: Far, c: Crew): i64 {
+    const id = f.act("\"kind\":\"start\",\"project\":1,\"text\":\"Make two a digit\"").1.as_int() ?? 0
+    assert f.shows(id, "review")
+    return id
+}
+
+const TWO = "@edit a.txt\n@old\ntwo\n@new\n2\n@end edit\n"
+
+@blocking
+fn git(dir: str, args: [str]): String {
+    var all: List<str> = ["-C", dir]
+    all.extend(args)
+    const o = process.command("git", all).output_blocking().ok() ?? return String.new()
+    return o.text().trim().copy()
+}
+
+test "one merge, however often and from wherever it is asked, and only onto the branch you saw" {
+    var (f, c, at) = far([TWO, "Done."])
+    assert f.visit() == 200
+    const id = ready(mut f, c)
+    const ch = f.say("\{\"do\":\"code/changes\",\"agent\":{id}\}").get("data").copy()
+    const mark = ch.get("mark").as_text() ?? ""
+    assert ch.get("onto").as_text() == Some("main".copy()) && mark.len > 0
+    // The project went to another branch on the Mac.
+    _ = git(f.dir, ["checkout", "-q", "-b", "release"])
+    const (ok, why) = f.act("\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\",\"onto\":\"main\"")
+    assert !ok && (why.as_text() ?? "").contains("release")
+    _ = git(f.dir, ["checkout", "-q", "main"])
+    const before = i64.parse(git(f.dir, ["rev-list", "--count", "HEAD"])) ?? 0
+    // Three at once: two from the phone under names of their own, one from the window.
+    const (n, one) = f.start("\{\"do\":\"code/act\",\"key\":\"x\",\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\",\"onto\":\"main\"\}")
+    const (m, two) = f.start("\{\"do\":\"code/act\",\"key\":\"y\",\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\",\"onto\":\"main\"\}")
+    const crew = c.copy()
+    const window = spawn(() => crew.merge(id).is_ok())
+    _ = f.end(n, one)
+    _ = f.end(m, two)
+    _ = window.wait()
+    assert (i64.parse(git(f.dir, ["rev-list", "--count", "HEAD"])) ?? 0) == before + 1 && git(f.dir, ["status", "--porcelain"]) == ""
+    assert f.shows(id, "done") && f.act("\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\"").0
+    // A phone that can't find out what came of a merge is told that it is done, and the lead's page says by whom.
+    gone(f, at)
+}
+
+test "Pilot Code closed and opened again: nothing is done twice, and an old yes meets no new question" {
+    var (f, c, at) = far(["@run git push\n"])
+    assert f.visit() == 200
+    const same = "\{\"do\":\"code/act\",\"key\":\"one\",\"kind\":\"start\",\"project\":1,\"text\":\"Publish it\"\}"
+    const id = f.say(same).get("data").as_int() ?? 0
+    assert f.shows(id, "asking")
+    const q = f.card(id).get("question").as_int() ?? 0
+    f.phones.calls.close()
+    c.stop(id)
+    for _ in 0..200 {
+        if !c.busy(id) {
+            break
+        }
+        subagents.rest(20)
+    }
+    // It went away while it did something: what came of that isn't in its file.
+    const kept = fs.read_text("{at}/code/phone-asked.jsonl").ok() ?? ""
+    _ = fs.write_text("{at}/code/phone-asked.jsonl", "{kept}\{\"who\":\"{f.me.id} half\"\}\n")
+    const led = Channel<String>.new()
+    led.send("@run git push --force\n")
+    var (d, _) = Crew.open("{at}/code", Settings { file: "{at}/none.toml", provider: "local", model: "m" })
+    d.trial = Some(Trial { lead: Channel<String>.new(), led: led })
+    f.phones = opened(d, at)
+    assert f.visit() == 200
+    assert f.say(same).get("data").as_int() == Some(id) && d.agents(1).len == 2
+    const half = f.say("\{\"do\":\"code/act\",\"key\":\"half\",\"kind\":\"start\",\"project\":1,\"text\":\"Again\"\}")
+    assert half.get("status").as_text() == Some("error".copy()) && (half.get("data").as_text() ?? "").contains("closed while") && d.agents(1).len == 2
+    assert f.act("\"kind\":\"say\",\"id\":{id},\"text\":\"Go on\"").0 && f.shows(id, "asking")
+    const now = f.card(id).get("question").as_int() ?? 0
+    assert now > q && !f.act("\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":true").0
+    assert (d.agent(id) ?? Agent {}).state == Asking
+    d.stop(id)
+    gone(f, at)
+}
+
+test "a question too long for a phone isn't answered there" {
+    var (f, c, at) = far(["@run echo {"x".repeat(20000)} && git push\n"])
+    assert f.visit() == 200
+    const id = c.start(1, "Publish", Ask)
+    assert f.shows(id, "asking")
+    const a = f.card(id)
+    assert a.get("long").as_bool() == Some(true) && (a.get("wants").as_text() ?? "").len < 13000
+    const q = a.get("question").as_int() ?? 0
+    assert !f.act("\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":true").0 && (c.agent(id) ?? Agent {}).state == Asking
+    assert f.act("\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":false").0
+    c.stop(id)
     gone(f, at)
 }
