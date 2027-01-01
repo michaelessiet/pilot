@@ -25,6 +25,7 @@ import pilot.closing
 import pilot.context
 import pilot.cursor.{Pointer}
 import pilot.drawing
+import pilot.finish
 import pilot.guard
 import pilot.learn
 import pilot.macros.{Macros}
@@ -828,6 +829,8 @@ pub struct Agent {
     /// What had been said and done (`work_done`) at the last check: saying an answer again isn't
     /// more done, only steps that aren't `say` are.
     checked_at: (i64, i64) = (0, 0)
+    /// How many of `done_steps` there were then: what they typed isn't typed again (`typed_again`).
+    checked_steps: i64 = 0
     /// A reply of words cut at its length limit, up to its last whole line: the rest the model
     /// writes next is joined to it (`whole_answer`). A list of 98 tabs came back as its last
     /// part alone.
@@ -1316,7 +1319,7 @@ pub struct Agent {
                 // The command still settles on the screen as it would have (`plan_and_act`).
                 self.stale = true
                 self.began_app = front.copy()
-                if const found = self.apps.find(front, heard) {
+                if const found = self.apps.find(front, heard, (f) => does_all(f, heard)) {
                     self.person.note("skill: {found.app}: “{appskills.shown_intent(found.skill.intent)}”, {found.skill.steps.len} steps")
                     match self.replay_skill(found) {
                         Ok(outcome) => {
@@ -1355,7 +1358,7 @@ pub struct Agent {
                 }
             }
         } else if self.settings.use_macros {
-            if const steps = self.macros.get(heard) {
+            if const steps = self.saved_steps(heard) {
                 self.person.note("replaying {steps.len} saved steps")
                 match self.replay(steps) {
                     Some(outcome) => return outcome
@@ -1376,7 +1379,9 @@ pub struct Agent {
         match outcome {
             // One the user wrote to went by more than the command's words: said again, those
             // alone don't mean these steps.
-            Finished(_) => if self.taken.len == 0 {
+            // Nor is one kept that left a part undone (`finish`): "open chat and ask Sam" kept as a
+            // skill after the opening alone was replayed as all of it.
+            Finished(_) => if self.taken.len == 0 && finish.left(heard, self.done_steps, self.said_so_far(), true).len == 0 {
                 if self.settings.app_skills {
                     self.keep_app_skill(heard)
                 }
@@ -1393,6 +1398,13 @@ pub struct Agent {
         }
         self.last_ms = time.now_ms()
         return outcome
+    }
+
+    /// The steps saved for a command (`macros`), unless they leave a part of it undone: an older
+    /// Pilot kept those of a run that ended too early (`finish`).
+    fn saved_steps(self, heard: str): List<String>? {
+        const steps = self.macros.get(heard) ?? return None
+        return if finish.left(heard, steps, "", true).len == 0 { Some(steps) } else { None }
     }
 
     /// Runs saved steps; `None` when one does not fit and the model should be asked instead.
@@ -1612,6 +1624,7 @@ pub struct Agent {
         self.said_all.clear()
         self.read_told.clear()
         self.checked_at = (0, 0)
+        self.checked_steps = 0
         self.answer_head.clear()
         self.rest_nudged = false
         self.local_read.clear()
@@ -1651,7 +1664,7 @@ pub struct Agent {
             note = join_notes(note, "Plan mode: write every step you would take for this, in order, then done. Nothing is done yet: the user reads the plan first and approves it. If it only needs an answer in words, just say it.")
         }
         // How a command like this one went well before, when one did.
-        const way = if self.settings.learn && !self.plan_only { learn.hint(self.ways, said) } else { String.new() }
+        const way = if self.settings.learn && !self.plan_only { learn.hint(self.ways.iter().filter((w) => finish.left(w.command, w.steps, "said", true).len == 0).map((w) => w.copy()).to_list(), said) } else { String.new() }
         self.guided = way.len > 0
         // What Pilot found out about the app in front before (`appskills`).
         const app_told = if self.settings.app_skills && !self.plan_only { self.apps.told(s.app) } else { String.new() }
@@ -2009,7 +2022,17 @@ pub struct Agent {
             }
             // Only words, no action: that is the reply. Said whole, and the task ends: nothing
             // is done again.
-            if steps_read == 0 && words_written.len > 0 && off.len == 0 && !again && !dropped && !was_cut && !self.plan_only {
+            //
+            // Unless they leave a part of the request undone, which they may say is done: "I've
+            // opened chat." Then they are as good as done, and it is checked.
+            const in_words = steps_read == 0 && words_written.len > 0 && off.len == 0 && !again && !dropped && !was_cut && !self.plan_only
+            const as_done = in_words && !news && self.part_checks == 0 && self.leaves_undone(command, plan.answer_text(written))
+            if as_done {
+                finished = true
+                words_written.clear()
+                self.person.writing(self.said)
+            }
+            if in_words && !as_done {
                 const answer = whole_answer(self.answer_head, plan.answer_text(written))
                 // After the check of its parts, "All of it is done." is for Pilot.
                 const told = if self.part_checks > 0 && self.said.len > 0 && says_done(answer) { String.new() } else { self.take_in(answer) }
@@ -2079,13 +2102,26 @@ pub struct Agent {
             // A command scheduled or watched for later is checked when it runs, not now.
             // Checked as long as the model does more work between its dones (it may write done at
             // the end of each round), a few more times than the request has parts at most.
-            const most_checks = if self.taken.len > 0 { 1 } else { request_parts(command).len + 2 }
-            if finished && !answered && self.part_checks < most_checks && more && self.scheduling.len == 0 && self.watching.len == 0 && needs_part_check(command) {
+            // A request whose steps show nothing of a part of it ("open chat and ask Sam", with
+            // the chat opened) is checked too, and told which: one whose steps do isn't asked
+            // about, so that it ends as soon as before.
+            const in_parts = needs_part_check(command) && !(self.taken.len == 0 && finish.settled(command, self.done_steps))
+            const undone = if finished && !answered && off.len == 0 { self.parts_left(command) } else { [] }
+            const most_checks = if self.taken.len > 0 { 1 } else if in_parts { request_parts(command).len + 2 } else { finish.parts(command).len + 1 }
+            if finished && !answered && self.part_checks < most_checks && more && self.scheduling.len == 0 && self.watching.len == 0 && (in_parts || undone.len > 0) {
                 finished = false
                 self.part_checks += 1
                 self.checked_at = (self.said_all.len, work_done(self.done_steps))
-                const so_far = if self.said_all.len > 0 { self.said_all.copy() } else { self.said.copy() }
-                check = if self.taken.len > 0 { steer.last_check(command, self.taken, cut(so_far.trim(), 1500)) } else { part_check(command, so_far) }
+                self.checked_steps = self.done_steps.len
+                check = if self.taken.len > 0 { steer.last_check(command, self.taken, cut(self.said_so_far().trim(), 1500)) } else if in_parts { part_check(command, self.said_so_far(), undone) } else { finish.check(command, undone) }
+                self.person.note("not done yet: {if undone.len > 0 { undone.join("; ") } else { "its parts are checked" }}")
+            } else if finished && undone.len > 0 && self.part_checks > 0 && self.taken.len == 0 && finish.only_opened(self.done_steps) && finish.owns_up(command, undone, self.said) {
+                // Asked, and it wrote done again with nothing done: the user is told so, rather
+                // than that it is done. Also where it says it wrote to somebody and typed nothing.
+                const told = finish.unfinished(undone)
+                self.person.say(told)
+                self.said = told.copy()
+                self.said_all = join_lines(self.said_all, told)
             }
             // A research's answer that stops at a heading with nothing under it (a list of kettles
             // ended at "€20–€30"): asked once for the rest, which is joined to it.
@@ -2277,6 +2313,41 @@ pub struct Agent {
             self.numbered.clear()
         }
         return Failed(self.stopped("unreachable"))
+    }
+
+    /// All that was said in this command.
+    fn said_so_far(self): String {
+        return if self.said_all.len > 0 { self.said_all.copy() } else { self.said.copy() }
+    }
+
+    /// Whether what the model wrote last was written with the screen as its steps left it: after its
+    /// first round, or with no step done yet.
+    fn has_seen(self): bool {
+        return self.rounds - self.looks > 1 || work_done(self.done_steps) == 0
+    }
+
+    /// The parts of the command that its steps show nothing of (`finish.left`), when the model
+    /// writes done. None where Auto held a step back, which the model then leaves out, where it was
+    /// told already that nothing was done (`yes_nudged`), or where the work was handed on or put
+    /// off.
+    fn parts_left(self, command: str): List<String> {
+        if self.plan_only || self.place.len > 0 || self.yes_nudged || self.held_steps.len > 0 || self.scheduling.len + self.watching.len + self.handed.len + self.researching.len > 0 || finish.stays(self.said, self.has_seen()) {
+            return []
+        }
+        // Done with nothing done or said is told of by itself (`idle_told`).
+        if self.done_steps.len == 0 && self.said_so_far().len == 0 {
+            return []
+        }
+        return finish.left(command, self.done_steps, self.said_so_far(), self.part_checks > 0)
+    }
+
+    /// Whether a reply that is only words, `answer`, ends the command with a part of it undone, after
+    /// nothing but opening things.
+    fn leaves_undone(self, command: str, answer: str): bool {
+        if work_done(self.done_steps) == 0 || !finish.only_opened(self.done_steps) || self.parts_left(command).len == 0 || finish.stays(answer, self.has_seen()) {
+            return false
+        }
+        return finish.left(command, self.done_steps, join_lines(self.said_so_far(), answer), false).len > 0
     }
 
     /// Why a long task should stop now, if it should: it stopped getting anywhere, went wrong
@@ -2738,7 +2809,7 @@ pub struct Agent {
         if heard.len == 0 || self.quick_for(heard) != None || bare(heard) == bare(self.speculated) {
             return
         }
-        if self.settings.use_macros && self.macros.get(heard) != None {
+        if self.settings.use_macros && self.saved_steps(heard) != None {
             return
         }
         const now = time.now_ms()
@@ -4294,6 +4365,15 @@ pub struct Agent {
                     const r = self.words_at(target, f.x + f.w / 2, f.y + f.h / 2) ?? return Off("“{target}” wasn't found in the text on the screen: scroll to it if it is further down")
                     node = Some(Node { role: "text", title: target.copy(), frame: r })
                 }
+            }
+        }
+        // Asked to check what is left, a small model wrote the message it had typed once more, and it
+        // stood there twice, or would have been sent twice.
+        if self.checked_steps > 0 && self.taken.len == 0 {
+            if const text = finish.typed_again(saved(act, node), self.done_steps[0..self.checked_steps]) {
+                self.person.note("not typed again: “{cut(text, 80)}”")
+                self.ran.push("“{cut(text, 200)}” was typed there before, so it wasn't typed again. To change it, select it first (key cmd+a).\n")
+                return Went
             }
         }
         // For a window that shows each step as it is done, in plain words.
@@ -6926,6 +7006,13 @@ const TELLING_FIRST = ["explain", "compare", "describe", "summarize", "summarise
 /// Words that start more of the same: how long, in what form, about what.
 const MORE_OF_IT = ["a", "an", "the", "one", "two", "three", "four", "five", "with", "without", "in", "as", "using", "like", "for", "but", "including", "under", "about", "no", "not", "each", "both", "or", "at", "of", "from", "because", "if", "i", "im", "its", "it", "my", "they", "that", "this", "than", "so", "keep", "add", "include", "use", "make"]
 
+/// Whether a skill does all that a command asks for (`finish`): one kept from a run that ended too
+/// early doesn't, and the model does the command. One that answers leaves that to the model.
+fn does_all(found: appskills.Found, command: str): bool {
+    const steps = found.skill.steps.iter().map((st) => appskills.fill(st.line, found.values)).to_list()
+    return finish.left(command, steps, if found.skill.answers { "said" } else { "" }, true).len == 0
+}
+
 /// Whether every part of a request asks for words alone: the first asks for something told or
 /// written, and the others do too or say how. Anything else in it ("then open Notes") may be
 /// something to do.
@@ -7086,12 +7173,18 @@ fn work_done(steps: [String]): i64 {
 }
 
 /// What the model is told when it writes done on a request checked part by part.
-pub fn part_check(command: str, said: str): String {
+pub fn part_check(command: str, said: str, undone: [String] = []): String {
     var out = "before you finish, check the request part by part: “{command.trim()}”. Its parts:".copy()
     for i, p in request_parts(command) {
         out.push("\n{i + 1}. {p}")
     }
     out.push("\nSo far you have said: {if said.trim().len > 0 { "“{cut(said.trim(), 1500)}”" } else { "nothing" }}. Each part has to be done, and each part that asks for something to be told (a summary, a list, an answer) has to be answered in what you say. If a part isn't done or answered, do it now, in the order asked, and say its answer as soon as you have it. What you said stays in front of the user, and what you say now is added under it: say only what is missing, never the same again, not in better words or another form either. If every part is done and answered, write done alone and say nothing more")
+    if undone.len > 0 {
+        out.push(". None of your steps shows this done: {undone.join("; ")}")
+    }
+    if finish.only_drafts(command) {
+        out.push(". They want it written and left unsent: don't send it")
+    }
     return out
 }
 

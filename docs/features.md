@@ -632,6 +632,9 @@ off. When it's on, it takes the place of saved commands.
   becomes the skill. A question is never answered from memory: the steps run (a command line,
   say), then the model answers from what they print. A follow-up whose words lean on the one
   before ("open the second one") isn't kept or replayed.
+- **Only what was finished.** A command is kept only when its steps did every part of it
+  (`pilot/finish.uni`): "open chat and ask Sam" isn't kept after the opening alone, and a skill kept that
+  way by an older Pilot is passed over.
 - **Rules.** When a step failed and another worked after it, the app keeps
   "Click “Search” didn't work (nothing on the screen says "Search"); Type “uni” in Address did.",
   and the model is told it with the map.

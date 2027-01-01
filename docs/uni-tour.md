@@ -177,6 +177,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | **The agent** | |
 | [`agent.uni`](../pilot/agent.uni) | The loop: plan, run, check, plan again; what is asked; saved commands |
 | [`closing.uni`](../pilot/closing.uni) | One tab asked for is one tab closed |
+| [`finish.uni`](../pilot/finish.uni) | Which parts of a request no step shows, when the model writes done |
 | [`plan.uni`](../pilot/plan.uni), [`guard.uni`](../pilot/guard.uni), [`shell.uni`](../pilot/shell.uni) | The plan language; what needs a yes; how a command line is split |
 | [`screen.uni`](../pilot/screen.uni), [`mac.uni`](../pilot/mac.uni), [`front.uni`](../pilot/front.uni) | The outline the model reads; this Mac; which app to read |
 | [`stream.uni`](../pilot/stream.uni), [`look.uni`](../pilot/look.uni), [`overlay.uni`](../pilot/overlay.uni) | Pictures of the screen, and what changed since the last; pictures; what is drawn over it |
