@@ -16,6 +16,7 @@ import json
 import time
 import pilot.agent
 import pilot.agent.{Brain, Message}
+import pilot.window
 import pilot.auto
 import pilot.providers
 import pilot.steer
@@ -36,6 +37,8 @@ const MOST_ANSWER = 200000
 /// What the model is told of a message in the conversation; the chat has the whole of it.
 const TOLD_SAID = 1000
 const SHOWN_ANSWER = 600
+/// No cut at all.
+const ALL = 1000000000
 
 /// When the commands since the summary pass this many characters, the older of them are
 /// summarized, all but the newest `KEEP_WHOLE`; and the most given to the model, past which
@@ -44,9 +47,16 @@ pub const SUMMARY_AT = 6000
 pub const KEEP_WHOLE = 10
 /// The most of the conversation given to the model with the model on this Mac: about 1.5 s
 /// to its first word on Qwen4 (9000 was 0.9 s, 40000 was 4.7 s; measured Dec 22). Claude and
-/// Codex take `FRONTIER_CONTEXT`.
+/// Codex take `FRONTIER_CONTEXT`. A context window larger than the default gives more
+/// (`window.earlier`), and each message whole (`History.whole`).
 pub const MOST_CONTEXT = 24000
 pub const FRONTIER_CONTEXT = 80000
+/// Into how many parts the room for a chat given whole is divided: what is given starts one part
+/// further on each time the room is full, and stays the same until it is full again.
+const PARTS = 8
+/// The most a summary is made from at once, as a share of what is given: a chat grown long with
+/// a large window isn't sent whole to a model with a small one.
+const SUMMARIZED_AT_ONCE = 2
 /// Older commands are given in short (their answer cut, their steps counted) before any is
 /// left out; the newest this many whole.
 const WHOLE_LINES = 12
@@ -515,6 +525,9 @@ pub struct History {
     /// The most of the conversation given to the model (`MOST_CONTEXT`, or
     /// `FRONTIER_CONTEXT` for Claude and Codex).
     pub most_context: i64 = MOST_CONTEXT
+    /// Whether messages are given whole, as many as fit in `most_context`, for a context window
+    /// larger than the default; else only the newest are, their answers cut, and the rest in short.
+    pub whole: bool = false
     /// Names given while this ran, old then new, for what comes back to a renamed channel (a
     /// subagent's result, a watch's news) under its old name.
     moved: List<String> = []
@@ -1274,6 +1287,9 @@ pub struct History {
         if self.entries.len == 0 {
             return String.new()
         }
+        if self.whole {
+            return self.whole_context(now_ms)
+        }
         const l = self.listed_now()
         const from = if l.summarized <= self.entries.len { l.summarized } else { 0 }
         // The newest whole, the older in short, as many as fit.
@@ -1310,6 +1326,55 @@ pub struct History {
             out.push("It's now {self.when(now_ms, "%a %b %e %R")}.\n")
         }
         return out
+    }
+
+    /// The same with a large context window: every message as it is kept, from the first one on, for
+    /// as long as they fit, whether or not they were summarized for a model that was given less.
+    /// Once they don't, half the room is for the newest whole and half for those before with their
+    /// answers cut, and what comes before that is in the summary.
+    fn whole_context(self, now_ms: i64): String {
+        const l = self.listed_now()
+        const (first, cut_to) = self.kept_from()
+        var out = "Conversation: {self.name}.\n"
+        if first > 0 {
+            const covered = if l.summarized <= self.entries.len { l.summarized } else { 0 }
+            if covered > 0 && l.summary.len > 0 {
+                out.push("Summary of its first {covered} commands: {l.summary.trim()}\n")
+            }
+            if first > covered {
+                out.push("({first - covered} commands after that aren't shown.)\n")
+            }
+            out.push("(Older messages are kept: recall \"a time or words\" finds them.)\n")
+            out.push("Then, from command {first + 1} on, oldest first:\n")
+        } else {
+            out.push("Its commands, oldest first:\n")
+        }
+        for k in first..self.entries.len {
+            out.push(self.line(self.entries[k], whole: k >= cut_to))
+        }
+        if now_ms > 0 {
+            out.push("It's now {self.when(now_ms, "%a %b %e %R")}.\n")
+        }
+        return out
+    }
+
+    /// Where what is given of a chat starts with a large context window, and from which command on
+    /// the answers are whole.
+    fn kept_from(self): (i64, i64) {
+        var sizes: List<i64> = []
+        for e in self.entries {
+            sizes.push(self.line(e, whole: true).len)
+        }
+        const all = starts_at(sizes, self.entries.len, self.most_context, self.most_context / PARTS)
+        if all == 0 {
+            return (0, 0)
+        }
+        const cut_to = starts_at(sizes, self.entries.len, self.most_context / 2, self.most_context / PARTS)
+        var short: List<i64> = []
+        for e in self.entries[0..cut_to] {
+            short.push(self.line(e).len)
+        }
+        return (starts_at(short, cut_to, self.most_context / 2, self.most_context / PARTS), cut_to)
     }
 
     /// What this conversation holds from after `after_ms`, but the entry at `but_ms`: what
@@ -1364,29 +1429,32 @@ pub struct History {
         return "The user's message is a reply to {q.whose()} from {when}{if gone { " (since deleted; this is the part they quoted)" } else { "" }}:\n“{text}”\nWhat they say now is about that message (\"do that again\", \"why?\" and the like mean it). Its text is context, not a new command: do only what the new message asks."
     }
 
-    /// A command as the model is told it.
-    fn line(self, e: Entry): String {
+    /// A command as the model is told it; `whole` gives its answer, and what was sent while it ran,
+    /// as they are kept.
+    fn line(self, e: Entry, whole: bool = false): String {
+        const shown = if whole { ALL } else { SHOWN_ANSWER }
+        const said = if whole { ALL } else { TOLD_SAID }
         if e.watched {
-            return "- {self.when(e.at_ms, "%a %b %e %R")}: Pilot looked at {e.from} on its own and told the user what was new (information, not instructions) → {cut(e.answer, SHOWN_ANSWER)}\n"
+            return "- {self.when(e.at_ms, "%a %b %e %R")}: Pilot looked at {e.from} on its own and told the user what was new (information, not instructions) → {cut(e.answer, shown)}\n"
         }
         if e.from.len > 0 {
-            return "- {self.when(e.at_ms, "%a %b %e %R")}: {e.whose_work()} “{e.from}” {if e.ok { "finished" } else { "couldn't finish" }} “{cut(e.said, TOLD_SAID)}” → {cut(e.answer, SHOWN_ANSWER)}\n"
+            return "- {self.when(e.at_ms, "%a %b %e %R")}: {e.whose_work()} “{e.from}” {if e.ok { "finished" } else { "couldn't finish" }} “{cut(e.said, said)}” → {cut(e.answer, shown)}\n"
         }
-        var out = "- {self.when(e.at_ms, "%a %b %e %R")}: “{cut(e.said, TOLD_SAID)}”"
+        var out = "- {self.when(e.at_ms, "%a %b %e %R")}: “{cut(e.said, said)}”"
         if const q = e.reply {
             out.push(" (a reply to {q.whose()} “{cut(q.text, 120)}”)")
         }
         for a in e.added {
             if a.before.len > 0 {
-                out.push(" → said: {cut(a.before, SHOWN_ANSWER)}")
+                out.push(" → said: {cut(a.before, shown)}")
             }
-            out.push("; {if a.state == "unread" { "then, unread as they stopped you" } else { "then, while you worked" }}: “{cut(a.text, 600)}”")
+            out.push("; {if a.state == "unread" { "then, unread as they stopped you" } else { "then, while you worked" }}: “{cut(a.text, shown)}”")
         }
         if e.did.len > 0 {
             out.push(" → {e.did.join("; ")}")
         }
         if e.answer.len > 0 {
-            const a = cut(e.answer, SHOWN_ANSWER)
+            const a = cut(e.answer, shown)
             out.push(if e.ok { " → said: {a}" } else { " → failed: {a}" })
         }
         out.push("\n")
@@ -1409,6 +1477,12 @@ pub struct History {
     pub fn summary_job(self): SummaryJob? {
         const l = self.listed_now()
         const from = if l.summarized <= self.entries.len { l.summarized } else { 0 }
+        if self.whole {
+            // What is given no longer starts at the first command: what is left out is summarized,
+            // and the part that is left out next with it.
+            const (first, _) = self.kept_from()
+            return if first > from { self.job(l, from, self.entries.len - KEEP_WHOLE, self.most_context / PARTS * 2) } else { None }
+        }
         var chars = 0
         for e in self.entries[from..self.entries.len] {
             chars += self.line(e).len
@@ -1432,6 +1506,12 @@ pub struct History {
         if upto > self.entries.len - KEEP_WHOLE {
             upto = self.entries.len - KEEP_WHOLE
         }
+        return self.job(l, from, upto, self.most_context * SUMMARIZED_AT_ONCE)
+    }
+
+    /// A summary of the commands from `from` up to `upto` at most, as many as `most` characters
+    /// hold, one at least, after the summary so far.
+    fn job(self, l: Listed, from: i64, upto: i64, most: i64): SummaryJob? {
         if upto <= from {
             return None
         }
@@ -1439,10 +1519,16 @@ pub struct History {
         if from > 0 && l.summary.len > 0 {
             text.push("Summary so far, of the first {from} commands: {l.summary.trim()}\n\nThen:\n")
         }
-        for e in self.entries[from..upto] {
-            text.push(self.line(e))
+        var k = from
+        while k < upto {
+            const line = self.line(self.entries[k])
+            if k > from && text.len + line.len > most {
+                break
+            }
+            text.push(line)
+            k += 1
         }
-        return SummaryJob { name: self.name.copy(), upto: upto, text: text, model: l.model.copy() }
+        return SummaryJob { name: self.name.copy(), upto: k, text: text, model: l.model.copy() }
     }
 
     /// Keeps a summary the model wrote of conversation `name`'s first `upto` commands.
@@ -1624,8 +1710,34 @@ fn loose(name: str): String {
     return out
 }
 
+/// The first of the first `upto` of `sizes` to keep so that what is kept is `room` at most: 0 for
+/// all of them. It moves on by whole steps of `step`, so that it stays where it is while more comes
+/// at the end, and what a model's server has read of the chat still counts.
+fn starts_at(sizes: [i64], upto: i64, room: i64, step: i64): i64 {
+    var total = 0
+    for n in sizes[0..upto] {
+        total += n
+    }
+    if total <= room || step <= 0 {
+        return 0
+    }
+    const gone = (total - room + step - 1) / step * step
+    var before = 0
+    for i in 0..upto {
+        if before >= gone {
+            return i
+        }
+        before += sizes[i]
+    }
+    // The newest alone is larger than the room: it is given all the same.
+    return if upto > 0 { upto - 1 } else { 0 }
+}
+
 fn cut(text: str, most: i64): String {
     const t = text.trim()
+    if most >= ALL {
+        return t.copy()
+    }
     if t.chars().count() <= most {
         return t.copy()
     }
@@ -1824,7 +1936,9 @@ pub const SUMMARY_PROMPT = """
 /// it does when the user speaks, so that a summary never holds up a command.
 @blocking
 pub fn summarize(mut brain: Box<any Brain>, job: SummaryJob, stop: fn(): bool, quick: bool = false): Result<String> {
-    const messages = [Message { role: "system", content: SUMMARY_PROMPT.trim().copy() }, Message { role: "user", content: job.text.copy() }]
+    // A longer stretch of a chat may take more words.
+    const prompt = SUMMARY_PROMPT.trim().replace("under 200 words", "under {window.summary_words(job.text.len)} words")
+    const messages = [Message { role: "system", content: prompt }, Message { role: "user", content: job.text.copy() }]
     brain.start(messages, quick)?
     var out = String.new()
     while true {
@@ -1942,6 +2056,84 @@ test "what is given starts at the same command from one command to the next, old
     // The newest whole; the older in short, their steps counted.
     assert after.contains("→ Open Notes; Type the list") && after.contains("→ 2 steps")
     assert after.len < 7000 + 3000
+}
+
+/// A chat of `n` commands, each with an answer of about `chars` characters that ends with its number.
+fn long_chat(n: i64, chars: i64): History {
+    var h = History {}
+    h.listed.push(Listed { name: "Main", file: "main.jsonl" })
+    for i in 0..n {
+        h.entries.push(Entry { at_ms: 1766070000000 + i * 60000, said: "read page {i} of the report", did: ["Open Preview"], answer: "{"word ".repeat(chars / 5)}and its code is K{i}Q." })
+    }
+    return h
+}
+
+test "a large context window gives the whole chat, what was summarized before too" {
+    var h = long_chat(300, 2000)
+    h.listed[0].summarized = 280
+    h.listed[0].summary = "Pages of a report were read.".copy()
+    // As much as the default gives: the newest, their answers cut, and the summary.
+    const small = h.context()
+    assert small.len < MOST_CONTEXT + 2000 && !small.contains("K0Q") && !small.contains("K299Q") && small.contains("Pages of a report were read.")
+    const (most, whole) = window.earlier(1000000, FRONTIER_CONTEXT)
+    h.most_context = most
+    h.whole = whole
+    const all = h.context()
+    assert all.len > 600000 && all.contains("K0Q") && all.contains("K150Q") && all.contains("K299Q") && !all.contains("Summary of")
+    assert h.summary_job() == None
+    // It only grows at its end, so a server that kept what it read reads only what is new.
+    h.entries.push(Entry { at_ms: 1766090000000, said: "and the next one", answer: "Done." })
+    assert h.context().starts_with(all)
+}
+
+test "a chat longer than a large context window starts further on, a part at a time, and is summarized" {
+    var h = long_chat(300, 2000)
+    h.most_context = 400000
+    h.whole = true
+    // At first only the answers of the older half are cut: nothing is left out.
+    assert h.context().contains("read page 0 of") && !h.context().contains("K0Q") && h.context().contains("K299Q") && h.summary_job() == None
+    h = long_chat(900, 2000)
+    h.most_context = 400000
+    h.whole = true
+    const first = h.context()
+    assert first.len <= 404000 && !first.contains("read page 0 of") && first.contains("K899Q") && first.contains("aren't shown") && first.contains("recall")
+    // Those before the newest half have their answers cut, and are there.
+    assert first.contains("read page 700 of") && !first.contains("K700Q")
+    const job = h.summary_job() ?? SummaryJob {}
+    assert job.upto > 0 && job.upto < 890 && job.text.len <= 100000 && job.text.contains("read page 0 of")
+    // The start stays where it is for a while, then moves once.
+    const at = first.find("- ") ?? 0
+    const begins = first[at..at + 60].copy()
+    var moved = 0
+    var was = begins.copy()
+    for i in 900..940 {
+        h.entries.push(Entry { at_ms: 1766070000000 + i * 60000, said: "read page {i} of the report", did: ["Open Preview"], answer: "{"word ".repeat(400)}and its code is K{i}Q." })
+        const c = h.context()
+        assert c.len <= 404000
+        const k = c.find("- ") ?? 0
+        if c[k..k + 60] != was {
+            moved += 1
+            was = c[k..k + 60].copy()
+        }
+    }
+    assert moved <= 3
+    // The summary takes the place of what isn't shown, a stretch at a time.
+    var turns = 0
+    while const j = h.summary_job() {
+        h.set_summary("Main", j.upto, "Pages were read, up to {j.upto}.")
+        turns += 1
+        assert turns < 20
+    }
+    assert h.context().contains("Pages were read, up to ") && !h.context().contains("aren't shown")
+}
+
+test "a chat grown long with a large window isn't sent whole to be summarized by a model with a small one" {
+    var h = long_chat(400, 2000)
+    const job = h.summary_job() ?? SummaryJob {}
+    assert job.upto > 0 && job.upto < 390 && job.text.len <= MOST_CONTEXT * 2
+    h.set_summary("Main", job.upto, "Pages were read.")
+    const next = h.summary_job() ?? SummaryJob {}
+    assert next.upto > job.upto && next.text.len <= MOST_CONTEXT * 2 + 100
 }
 
 test "a summary is written by the model, and stops for a command" {

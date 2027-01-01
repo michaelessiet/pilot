@@ -47,6 +47,7 @@ import pilot.stream
 import pilot.strict
 import pilot.web
 import pilot.setup
+import pilot.window
 import pilot.screen.{Node, Screen}
 
 /// What reads the screen and acts on it: this Mac through the Accessibility API, or a made-up
@@ -407,6 +408,15 @@ pub struct Settings {
     /// to a token), down to `history_low`.
     pub history_high: i64 = HISTORY_HIGH
     pub history_low: i64 = HISTORY_LOW
+    /// The most messages it may have before that (`trim`).
+    pub history_messages: i64 = 40
+    /// For a context window larger than the default: a conversation that has grown past
+    /// `history_high` starts again from the saved chat (`earlier`), which has every command in it,
+    /// rather than have its first one folded into a line, and the whole chat given with it lost.
+    pub starts_over: bool = false
+    /// The most tokens a request may have for the model in use (`window.most_prompt`); 0 when
+    /// nothing says how much it takes.
+    pub most_prompt: i64 = 0
     /// The most elements of the outline sent to the model.
     pub max_elements: i64 = 300
     /// How long an `expect` waits for the screen to show its text, in milliseconds.
@@ -958,6 +968,9 @@ pub struct Agent {
     cut_in: String = ""
     /// The command's first look is still to come: it reads the screen as it is (`settled`).
     first_look: bool = false
+    /// The most tokens the model took, once it refused more, and how often it has during this command.
+    fits: i64 = 0
+    refusals: i64 = 0
     /// What the model is told of the conversation before the screen (`history.context`): set
     /// before `warm` and `run`, kept until it is set again.
     pub earlier: String = ""
@@ -1313,6 +1326,7 @@ pub struct Agent {
         self.keeping.clear()
         self.checked = false
         self.looks = 0
+        self.refusals = 0
         self.closer = None
         self.eye_click.clear()
         self.eye_told = false
@@ -1712,7 +1726,7 @@ pub struct Agent {
             // A follow-up keeps the conversation, so "the first one" means the results the last
             // command showed; a long one keeps its latest turns.
             self.fresh = false
-            trim(mut self.history, high: self.settings.history_high, low: self.settings.history_low)
+            trim(mut self.history, most: self.settings.history_messages, high: self.settings.history_high, low: self.settings.history_low)
             without_pictures(mut self.history)
         }
         self.pictured = false
@@ -1805,7 +1819,7 @@ pub struct Agent {
             if asks_to_draw(command) {
                 self.brain.roomy()
             }
-            match self.brain.start(self.history, quick) {
+            match self.ask(quick) {
                 Ok(_) => {}
                 Err(e) => return Failed("the model didn't answer: {e.message}")
             }
@@ -1857,6 +1871,14 @@ pub struct Agent {
                     Ok(p) => p
                     Err(e) => {
                         self.brain.stop()
+                        // A program that says only now that the conversation is too long for its
+                        // model (Claude Code, Codex): asked again with less.
+                        if written.len == 0 && self.too_long(e.message) {
+                            match self.ask(quick) {
+                                Ok(_) => continue
+                                Err(still) => return Failed("the model didn't answer: {still.message}")
+                            }
+                        }
                         if e.message != steer.HUNG_UP {
                             return Failed("the model stopped: {e.message}")
                         }
@@ -2497,7 +2519,7 @@ pub struct Agent {
         // its first sentence is what it says.
         var acts = 0
         var prose = String.new()
-        match self.brain.start(self.history, false) {
+        match self.ask(false) {
             Ok(_) => {
                 var reader = Reader {}
                 while true {
@@ -2933,7 +2955,7 @@ pub struct Agent {
             msgs.push(Message { role: "system", content: self.system() })
         } else {
             msgs = self.history.copy()
-            trim(mut msgs, high: self.settings.history_high, low: self.settings.history_low)
+            trim(mut msgs, most: self.settings.history_messages, high: self.settings.history_high, low: self.settings.history_low)
             without_pictures(mut msgs)
         }
         const system = msgs[0].content.copy()
@@ -2941,6 +2963,7 @@ pub struct Agent {
         const (picture, pictured) = self.picture_for(s, heard, true)
         const extra = self.extra_for(s, heard, join_notes(note, pictured))
         msgs.push(Message { role: "user", content: user_message(s.outline(self.settings.max_elements, asked: heard), greeted(heard), named: extra, earlier: self.earlier_at(now)), images: self.with_sheet(picture) })
+        _ = fit(mut msgs, self.most_prompt())
         self.brain.prefetch(msgs)
         self.speculated = heard
         self.speculated_picture = (picture, pictured)
@@ -3144,12 +3167,13 @@ pub struct Agent {
             msgs.push(Message { role: "system", content: self.system() })
         } else {
             msgs = self.history.copy()
-            trim(mut msgs, high: self.settings.history_high, low: self.settings.history_low)
+            trim(mut msgs, most: self.settings.history_messages, high: self.settings.history_high, low: self.settings.history_low)
             without_pictures(mut msgs)
         }
         const system = msgs[0].content.copy()
         msgs[0].content = self.with_model(system, false)
         msgs.push(Message { role: "user", content: "{lead(self.earlier_at(now))}Screen:\n{s.outline(self.settings.max_elements)}" })
+        _ = fit(mut msgs, self.most_prompt())
         self.brain.warm(msgs)
         self.warmed_ms = time.now_ms()
     }
@@ -3213,7 +3237,52 @@ pub struct Agent {
     /// command, taken for a follow-up, was told no conversation ("This chat has only just
     /// started", asked what the chat was about).
     fn follows(self, now: i64): bool {
-        return self.history.len > 1 && now - self.last_ms <= self.settings.follow_up_ms
+        return self.history.len > 1 && now - self.last_ms <= self.settings.follow_up_ms && !self.outgrown()
+    }
+
+    /// Whether the conversation with the model starts again from the saved chat, as it has grown past
+    /// its size (`Settings.starts_over`).
+    fn outgrown(self): bool {
+        return self.settings.starts_over && self.earlier.len > 0 && size(self.history) > self.settings.history_high
+    }
+
+    /// The most tokens of a request: what the model takes, or less once it refused one as too long.
+    fn most_prompt(self): i64 {
+        const most = self.settings.most_prompt
+        return if self.fits > 0 && (most == 0 || self.fits < most) { self.fits } else { most }
+    }
+
+    /// Whether the model refused the conversation as longer than it takes (`why`); it is then to be
+    /// asked with three quarters of it, which is kept for the next time. A few times at most.
+    @blocking
+    fn too_long(mut self, why: str): bool {
+        const has = tokens(self.history)
+        // The server on this Mac turns a long one away when it is short of memory (`llm.Lm.start`).
+        const crowded = why.contains("short of memory") && has > 16000
+        if (!crowded && !window.refused(why)) || self.refusals >= 4 || has < 4000 {
+            return false
+        }
+        self.refusals += 1
+        self.fits = if crowded { has / 2 } else { has * 3 / 4 }
+        self.person.note("{if crowded { "the server has no memory for" } else { "the model takes less than" }} {has} tokens: asking with {self.fits}")
+        return true
+    }
+
+    /// Asks the model with the conversation so far, made to fit what it takes.
+    @blocking
+    fn ask(mut self, quick: bool): Result<void> {
+        while true {
+            const had = self.history.len
+            if fit(mut self.history, self.most_prompt()) {
+                self.person.note("the conversation was made shorter to fit the model: {tokens(self.history)} tokens, {had - self.history.len} messages fewer")
+            }
+            const r = self.brain.start(self.history, quick)
+            const e = r.err() ?? return
+            if !self.too_long(e.message) {
+                return error(e.message.copy())
+            }
+        }
+        return
     }
 
     /// The conversation so far for the message of a command at `now`. A follow-up's first
@@ -6624,6 +6693,126 @@ pub fn trim(mut history: List<Message>, most: i64 = 40, high: i64 = HISTORY_HIGH
     }
 }
 
+/// About how many tokens a conversation is, a picture as 1,600.
+fn tokens(history: [Message]): i64 {
+    var n = 0
+    for m in history {
+        n += window.tokens_in(m.content) + 8 + m.images.len * 1600
+    }
+    return n
+}
+
+/// Makes a conversation fit in `most` tokens (0 for no limit), for a model that takes no more, and
+/// says whether anything was left out. What the newest message says stays as long as it can. First
+/// the screens of before go, then the oldest part of the saved chat, the commands before this one,
+/// and the steps of this one before its last two; at the very last the middle of its longest text.
+pub fn fit(mut history: List<Message>, most: i64): bool {
+    // Most are far from it, and needn't be counted: a token is seldom under two characters.
+    if most <= 0 || history.len < 2 || size(history) <= most || tokens(history) <= most {
+        return false
+    }
+    // Where this command starts, and the screens that a newer one has taken the place of.
+    var now = history.len - 1
+    while now > 1 && !(history[now].role == "user" && (is_command(history[now].content) || lead_end(history[now].content) != None)) {
+        now -= 1
+    }
+    var newer = false
+    var i = history.len - 1
+    while i >= 1 {
+        if history[i].role == "user" {
+            const has_one = screen_at(history[i].content) != None || history[i].content.contains("The screen is now:\n")
+            if has_one && (newer || i < now) {
+                history[i].content = without_screen(history[i].content)
+            }
+            newer = newer || has_one
+        }
+        i -= 1
+    }
+    var over = tokens(history) - most
+    if over <= 0 {
+        return true
+    }
+    for k in 1..history.len {
+        const text = history[k].content.copy()
+        const at = lead_end(text) ?? continue
+        const (kept, gone) = without_oldest(text[0..at], over, most / 8)
+        history[k].content = "{kept}{text[at..text.len]}"
+        over -= gone
+        break
+    }
+    if over <= 0 {
+        return true
+    }
+    // The commands before this one become a line each, in the room a quarter of theirs.
+    if now > 1 {
+        const chars = size(history)
+        const room = chars - (chars / tokens(history) + 1) * over
+        // This command's own messages as they are: `trim` takes every screen out.
+        const mine = history[now..history.len].iter().map((m) => m.copy()).to_list()
+        trim(mut history, most: 1000000, high: 0, low: if room > 0 { room * 4 / 5 } else { 0 })
+        for k, m in mine {
+            history[history.len - mine.len + k] = m.copy()
+        }
+        over = tokens(history) - most
+        now = history.len - 1
+        while now > 1 && !(history[now].role == "user" && (is_command(history[now].content) || lead_end(history[now].content) != None)) {
+            now -= 1
+        }
+    }
+    // This command's own steps, the oldest first: its message and its last two rounds stay.
+    if over > 0 && history.len - now > 6 {
+        var gone = 0
+        over += most / 8
+        while over > 0 && history.len - now > 6 {
+            over -= window.tokens_in(history.remove(now + 1).content) + window.tokens_in(history.remove(now + 1).content)
+            gone += 1
+        }
+        history[now + 2].content = "(Your first {gone} replies for this command are left out here, to fit what this model takes. What they did is done.)\n{history[now + 2].content}"
+        over = tokens(history) - most
+    }
+    while over > 0 {
+        var longest = 1
+        for k in 1..history.len {
+            if history[k].content.len > history[longest].content.len {
+                longest = k
+            }
+        }
+        const text = history[longest].content.copy()
+        const has = window.tokens_in(text)
+        const left = has - over - 100
+        if left < 200 {
+            break
+        }
+        history[longest].content = cut_middle(text, text.chars().count() * left / has)
+        const less = tokens(history) - most
+        if less >= over {
+            break
+        }
+        over = less
+    }
+    return true
+}
+
+/// The saved chat in front of a command (`earlier`) without its oldest commands, so that at least
+/// `over` tokens go, and how many did. They go by whole stretches of `step` tokens, so that what is
+/// left starts at the same command for a while, and the model's server needn't read it all again.
+fn without_oldest(earlier: str, over: i64, step: i64): (String, i64) {
+    const first = earlier.find("\n- ") ?? return (earlier.copy(), 0)
+    const stretch = if step > 0 { (over + step - 1) / step * step } else { over }
+    var at = first
+    var gone = 0
+    while gone < stretch {
+        const next = (earlier[at + 1..earlier.len].find("\n- ") ?? break) + at + 1
+        gone += window.tokens_in(earlier[at..next])
+        at = next
+    }
+    if at == first {
+        return (earlier.copy(), 0)
+    }
+    const note = "\n(The oldest messages are left out here, to fit what this model takes: recall \"a time or words\" finds them.)"
+    return ("{earlier[0..first]}{note}{earlier[at..earlier.len]}", gone - window.tokens_in(note))
+}
+
 /// How the message of what was folded away begins.
 pub const COMPACTED = "Earlier in this conversation (folded to save room; ask again for anything you need):"
 
@@ -7423,6 +7612,21 @@ fn screen_at(content: str): i64? {
         if content.starts_with(lead) {
             if const at = content.find("\n\nScreen:\n") {
                 return Some(at + 2)
+            }
+        }
+    }
+    return None
+}
+
+/// Where what came before a command ends in its message (`earlier`), screen or not.
+fn lead_end(content: str): i64? {
+    // A subagent's starts with who it is (`subagents.context`).
+    for lead in ["Conversation:", "Your instructions for this channel", "You are "] {
+        if content.starts_with(lead) {
+            for mark in ["\n\nScreen:\n", "\n\nScreen then: "] {
+                if const at = content.find(mark) {
+                    return Some(at)
+                }
             }
         }
     }
@@ -9015,6 +9219,53 @@ test "commands that go are folded into a line each, kept after the system messag
     }
     assert digests == 1 && h[1].content.len <= HISTORY_LOW / 4 + COMPACTED.len + 2
     assert size(h) < HISTORY_HIGH + 6000
+}
+
+/// What the history gives of a chat of `n` commands (`History.context`).
+fn saved_chat(n: i64): String {
+    var out = "Conversation: Main.\nIts commands, oldest first:\n".copy()
+    for i in 0..n {
+        out.push("- Fri Dec 18 09:{i % 60}: “what is in letter {i}?” → said: {"It asks about the roof and the garden. ".repeat(20)}Its mark is K{i}Q.\n")
+    }
+    return out
+}
+
+test "a conversation that fits the model is left alone, and a longer one loses its oldest part first" {
+    const screen = "app \"Mail\", window \"Inbox\"\n{"button Send\n".repeat(200)}"
+    var h: List<Message> = [Message { role: "system", content: "rules" }, Message { role: "user", content: user_message(screen, "and letter 99?", earlier: saved_chat(100)) }]
+    const whole = h[1].content.copy()
+    assert !fit(mut h, 0) && !fit(mut h, 1000000) && h[1].content == whole
+    const has = tokens(h)
+    assert fit(mut h, has * 3 / 4) && tokens(h) <= has * 3 / 4 && tokens(h) > has / 2
+    const m = h[1].content.copy()
+    assert !m.contains("K0Q") && m.contains("K99Q") && m.starts_with("Conversation: Main.") && m.contains("recall") && m.contains("button Send") && m.ends_with("Command: and letter 99?")
+    // A little more said starts at the same command, so what was read of it still counts.
+    var later: List<Message> = [Message { role: "system", content: "rules" }, Message { role: "user", content: user_message(screen, "and letter 100?", earlier: saved_chat(101)) }]
+    assert fit(mut later, has * 3 / 4) && later[1].content[0..4000] == m[0..4000]
+}
+
+test "to fit a small model the commands before go next, then this one's first steps, and what it says now stays" {
+    const screen = "app \"Mail\"\n{"row message\n".repeat(100)}"
+    var h: List<Message> = [Message { role: "system", content: "rules" }, Message { role: "user", content: user_message(screen, "command 0", earlier: saved_chat(20)) }, Message { role: "assistant", content: "say \"ok 0\"\ndone" }]
+    for i in 1..6 {
+        h.push(Message { role: "user", content: user_message(screen, "command {i}") })
+        h.push(Message { role: "assistant", content: "say \"ok {i}\"\ndone" })
+    }
+    h.push(Message { role: "user", content: user_message(screen, "tidy the letters") })
+    for i in 0..12 {
+        h.push(Message { role: "assistant", content: "run \"ls {i}\"" })
+        h.push(Message { role: "user", content: "It printed:\n{"a file of some length.txt\n".repeat(60)}mark {i}.\nThe screen is now:\n{screen}\nWrite the actions that are left, or done." })
+    }
+    assert fit(mut h, 4000) && tokens(h) <= 4000
+    var all = String.new()
+    for m in h {
+        all.push(m.content)
+    }
+    assert h[0].content == "rules" && all.contains("Command: tidy the letters") && all.contains("mark 11.") && !all.contains("mark 0.") && all.contains("replies for this command are left out")
+    // One screen, the newest.
+    assert all.split("row message").count() == 101 && h[h.len - 1].content.contains("row message")
+    // However little it takes, something is sent.
+    assert fit(mut h, 800) && h[h.len - 1].content.ends_with("Write the actions that are left, or done.")
 }
 
 test "a smaller setting compacts sooner" {

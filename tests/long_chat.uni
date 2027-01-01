@@ -1,0 +1,299 @@
+// A chat of up to a million tokens, from the saved messages through the agent and the request to a
+// made-up service (tests/long_chat_server.py), which answers from what it was really sent and refuses
+// more than its model takes. Nothing leaves this computer, and no key is read.
+//
+//   scripts/test --only tests/long_chat.uni
+@experimental import testing
+import file
+import fs
+import json
+import process
+import time
+import pilot.agent
+import pilot.agent.{Agent, Brain, Message}
+import pilot.demo.{Desk, Listener}
+import pilot.history
+import pilot.history.{Entry, History}
+import pilot.hosted
+import pilot.hosted.{Hosted}
+import pilot.providers
+import pilot.setup
+import pilot.setup.{Settings}
+import pilot.steer
+import pilot.window
+
+/// The chat's text, by what it is made of.
+const ENGLISH = "The ferry to Setubal leaves at noon, and the market by the river is open until two. "
+const CHINESE = "去塞图巴尔的渡轮中午出发，河边的市场开到两点。"
+const NUMBERS = "4021 77.13 9,880 0.25 1203-44 65/12 "
+
+/// A saved chat of `n` messages, each of about `chars` characters of `words`, its code at its end.
+fn chat(n: i64, chars: i64, words: str): History {
+    var h = History {}
+    h.listed.push(history.Listed { name: "Main", file: "main.jsonl" })
+    const body = words.repeat(chars / words.len + 1)
+    for i in 0..n {
+        h.entries.push(Entry { at_ms: 1766070000000 + i * 60000, said: "read message {i} of the letters", answer: "{body}Its code is K{i}Q." })
+    }
+    return h
+}
+
+/// One request, as the made-up service wrote it down.
+struct Seen {
+    tokens: i64 = 0
+    refused: bool = false
+    characters: i64 = 0
+    same: i64 = 0
+}
+
+/// The made-up service, with the models it has.
+struct Service {
+    port: i64
+    child: process.Child
+    log: String
+    folder: String
+
+    @blocking
+    fn open(port: i64, models: [str]): Service? {
+        const folder = file.temp_dir("pilot-long-chat-").ok() ?? return None
+        const log = "{folder}/asked"
+        var args: List<String> = ["-I", "tests/long_chat_server.py", "{port}"]
+        for m in models {
+            args.push(m.copy())
+        }
+        args.push(log.copy())
+        const child = process.command("python3", args).stdout(process.Stdio.Null).stderr(process.Stdio.Null).spawn().ok() ?? return None
+        time.sleep_blocking(700)
+        return Some(Service { port: port, child: child, log: log, folder: folder })
+    }
+
+    /// What it was asked since the last time.
+    @blocking
+    fn asked(self): List<Seen> {
+        var out: List<Seen> = []
+        for line in (fs.read_text(self.log).ok() ?? "").split("\n") {
+            const v = json.parse(line).ok() ?? continue
+            out.push(Seen { tokens: v.get("tokens").as_int() ?? 0, refused: v.get("refused").as_bool() ?? false, characters: v.get("characters").as_int() ?? 0, same: v.get("same").as_int() ?? 0 })
+        }
+        _ = fs.write_text(self.log, "")
+        return out
+    }
+
+    @blocking
+    fn close(mut self) {
+        _ = self.child.kill()
+        _ = file.remove_all(self.folder)
+    }
+}
+
+/// Pilot's agent as it is for `model`, which its service says takes `said` tokens, with the size
+/// `chosen` in Settings; and how much of a chat it is given.
+@blocking
+fn planner(at: Service, model: str, said: i64, chosen: i64): (Agent, i64, bool) {
+    const s = Settings { provider: "together", provider_model: model.copy(), compact_at_away: chosen }
+    s.told.lock()[setup.window_key("together", model)] = "{said}"
+    const m = providers.Model { provider: "together", id: model.copy(), label: "Made up", images: false, context: said }
+    var a = Agent { desktop: Box.new(Desk { app: "Finder" }), brain: Box.new(Hosted.with(m, "http://127.0.0.1:{at.port}/v1", "test-key-together", "off")), person: Box.new(Listener { notes: false, quiet: true }) }
+    a.settings.settle_ms = 0
+    a.settings.use_macros = false
+    a.was_typed = true
+    setup.size_up(mut a, s)
+    const (most, whole) = s.earlier()
+    return (a, most, whole)
+}
+
+/// Asks for the code in message `n`, with the chat as it is, and keeps the answer in it.
+@blocking
+fn ask(mut a: Agent, mut h: History, n: i64): String {
+    const command = "what is the code in message {n}?"
+    a.earlier = h.context(1766370180000)
+    const o = a.run(command)
+    const said = match o {
+        Finished(words) => words.copy()
+        Failed(why) => "failed: {why}"
+        _ => "something else".copy()
+    }
+    h.entries.push(Entry { at_ms: 1766370000000 + h.entries.len, said: command, answer: said.copy() })
+    return said
+}
+
+test "at a million tokens the model gets the whole chat, its first message too, and reads only what is new after" {
+    var at = Service.open(8781, ["made/up=1048576"]) ?? testing.skip("python3 isn't installed")
+    const (big, most, whole) = planner(at, "made/up", 1048576, 1000000)
+    var a = big
+    var h = chat(700, 4000, ENGLISH)
+    h.most_context = most
+    h.whole = whole
+    assert whole && ask(mut a, mut h, 0) == "It is K0Q."
+    const first = at.asked()
+    assert first.len == 1 && !first[0].refused && first[0].characters > 2800000 && first[0].tokens > 600000 && first[0].tokens < 1000000
+    // Follow-ups, and a command after a while, which starts a new request from the saved chat.
+    assert ask(mut a, mut h, 350) == "It is K350Q." && ask(mut a, mut h, 699) == "It is K699Q."
+    a.settings.follow_up_ms = -1
+    assert ask(mut a, mut h, 1) == "It is K1Q."
+    const then = at.asked()
+    assert then.len == 3 && then[0].same > 2800000 && then[1].same > 2800000 && then[2].same > 2800000
+    at.close()
+}
+
+test "with the size there was before, the same chat's first message isn't given" {
+    var at = Service.open(8782, ["made/up=1048576"]) ?? testing.skip("python3 isn't installed")
+    for chosen in [12000, 0] {
+        const (small, most, whole) = planner(at, "made/up", 1048576, chosen)
+        var a = small
+        var h = chat(700, 4000, ENGLISH)
+        h.most_context = most
+        h.whole = whole
+        assert a.settings.history_high == 48000 && a.settings.history_low == 24000 && a.settings.history_messages == 40 && !a.settings.starts_over
+        assert !whole && most == history.FRONTIER_CONTEXT && ask(mut a, mut h, 0) == "I can't see that message."
+        const seen = at.asked()
+        assert seen.len == 1 && seen[0].characters < 110000
+    }
+    at.close()
+}
+
+test "a model is never sent more than it takes, whatever the chat is made of" {
+    var at = Service.open(8783, ["made/small=131072", "made/least=32768", "made/up=1048576"]) ?? testing.skip("python3 isn't installed")
+    for (model, takes, words) in [("made/small", 131072, ENGLISH), ("made/small", 131072, CHINESE), ("made/small", 131072, NUMBERS), ("made/least", 32768, ENGLISH), ("made/least", 32768, CHINESE), ("made/up", 1048576, NUMBERS)] {
+        const (small, most, whole) = planner(at, model, takes, 1000000)
+        var a = small
+        var h = chat(if takes > 1000000 { 800 } else { 250 }, 4000, words)
+        h.most_context = most
+        h.whole = whole
+        const newest = h.entries.len - 1
+        for n in [newest, newest, newest] {
+            // The least has answers cut, as the usual size does: its code is in none.
+            const said = ask(mut a, mut h, n)
+            assert said == "It is K{n}Q." || (!whole && said == "I can't see that message.")
+        }
+        for s in at.asked() {
+            assert !s.refused && s.tokens < takes
+        }
+    }
+    at.close()
+}
+
+test "a model that takes less than its service says is asked again with less, and answers" {
+    var at = Service.open(8784, ["made/less=131072:1048576"]) ?? testing.skip("python3 isn't installed")
+    const (wrong, most, whole) = planner(at, "made/less", 1048576, 300000)
+    var a = wrong
+    var h = chat(200, 4000, ENGLISH)
+    h.most_context = most
+    h.whole = whole
+    assert ask(mut a, mut h, 199) == "It is K199Q."
+    const seen = at.asked()
+    var refused = 0
+    for s in seen {
+        refused += if s.refused { 1 } else { 0 }
+    }
+    assert refused >= 1 && refused <= 3 && !seen[seen.len - 1].refused
+    // It is remembered: the next isn't refused.
+    assert ask(mut a, mut h, 198) == "It is K198Q."
+    for s in at.asked() {
+        assert !s.refused
+    }
+    at.close()
+}
+
+test "a conversation that outgrows its size starts again from the whole saved chat, not without it" {
+    var at = Service.open(8785, ["made/up=1048576"]) ?? testing.skip("python3 isn't installed")
+    const (big, most, whole) = planner(at, "made/up", 1048576, 64000)
+    var a = big
+    var h = chat(25, 4000, ENGLISH)
+    h.most_context = most
+    h.whole = whole
+    for i in 0..30 {
+        // Each leaves much in the conversation, as a page read does.
+        a.attached_text = "A page: {ENGLISH.repeat(300)}"
+        assert ask(mut a, mut h, 0) == "It is K0Q."
+    }
+    for s in at.asked() {
+        assert s.characters < 64000 * 4 + 60000
+    }
+    at.close()
+}
+
+test "the made-up HOME for a test copy is read as it is meant" {
+    const folder = file.temp_dir("pilot-long-home-").ok() ?? panic("no temporary folder")
+    const made = "{folder}/home"
+    _ = process.command("python3", ["-I", "tests/long_chat_server.py", "--home", made.copy(), "50"]).output_blocking().ok() ?? testing.skip("python3 isn't installed")
+    const h = History.open("{made}/.pilot/conversations")
+    assert h.entries.len == 50 && h.name == "Main" && h.entries[0].answer.ends_with("Its code is K0Q.")
+    const s = setup.read("{made}/Library/Application Support/Pilot/settings.toml").ok() ?? panic("its settings can't be read")
+    assert s.compact_at_away == 1000000 && s.provider == "together" && s.provider_model == "made/up" && s.compact_at == 12000
+    const listed = hosted.kept_list("{made}/.pilot/providers", "together")
+    assert listed.len == 2 && listed[0].context == 1048576 && listed[1].id == "made/small"
+    _ = file.remove_all(folder)
+}
+
+/// A model that refuses a conversation of more than `most` characters, with `why`: at once, as a server
+/// does, or only when its reply is read (`late`), as Claude Code and Codex do.
+struct Full implements Brain {
+    most: i64
+    why: String
+    late: bool = false
+    asked: Mutex<List<i64>> = Mutex.new([])
+    refusing: bool = false
+    written: bool = false
+
+    pub fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        var n = 0
+        for m in messages {
+            n += m.content.len
+        }
+        self.asked.lock().push(n)
+        self.refusing = n > self.most
+        self.written = false
+        if self.refusing && !self.late {
+            return error(self.why.copy())
+        }
+        return
+    }
+
+    pub fn next(mut self): Result<String?> {
+        if self.refusing {
+            return error(self.why.copy())
+        }
+        if self.written {
+            return None
+        }
+        self.written = true
+        return Some("say \"Here.\"\ndone\n".copy())
+    }
+
+    pub fn stop(mut self) {}
+    pub fn roomy(mut self) {}
+    @blocking
+    pub fn leave(mut self) {}
+    pub fn listen(mut self, mail: steer.Mail) {}
+    pub fn warm(mut self, messages: [Message]) {}
+    pub fn prefetch(mut self, messages: [Message]) {}
+    pub fn how_ended(self): String { return String.new() }
+    pub fn who(self, quick: bool): String { return String.new() }
+    pub fn stats(self): String { return String.new() }
+    pub fn thought_so_far(self): String { return String.new() }
+}
+
+test "a refusal for length gets a shorter conversation, at once or late, and another refusal is told" {
+    const h = chat(100, 4000, ENGLISH)
+    for (why, late, shorter) in [("Claude Code: Prompt is too long", true, true), ("the model's server is short of memory right now: try again in a moment", false, true), ("the model's server answered 401: bad key", false, false)] {
+        const asked = Mutex<List<i64>>.new([])
+        var a = Agent { desktop: Box.new(Desk { app: "Finder" }), brain: Box.new(Full { most: 200000, why: why.copy(), late: late, asked: asked }), person: Box.new(Listener { notes: false, quiet: true }) }
+        a.settings.settle_ms = 0
+        a.settings.use_macros = false
+        a.was_typed = true
+        var all = h.copy()
+        all.most_context = 1000000
+        all.whole = true
+        a.earlier = all.context()
+        const o = a.run("what was the last letter about?")
+        const sizes = asked.lock().copy()
+        assert sizes[0] > 400000
+        if shorter {
+            assert sizes.len >= 2 && sizes.len <= 4 && sizes[sizes.len - 1] <= 200000
+            assert match o { Finished(said) => said == "Here.", _ => false }
+        } else {
+            assert sizes.len == 1 && match o { Failed(said) => said.contains("bad key"), _ => false }
+        }
+    }
+}
