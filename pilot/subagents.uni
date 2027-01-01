@@ -25,7 +25,7 @@ import fs
 import json
 import time
 import pilot.agent
-import pilot.agent.{Agent, Brain, Desktop, Message, Outcome, Person, Shell}
+import pilot.agent.{Agent, Behalf, Brain, Desktop, Message, Outcome, Person, Shell}
 import pilot.demo.{Desk, Script}
 import pilot.guard
 import pilot.history
@@ -88,6 +88,9 @@ pub struct Sub {
     pub ended_ms: i64 = 0
     /// Its conversation: the task first, then what you wrote to it.
     pub entries: List<history.Entry> = []
+    /// The words of yours its task comes from, when Pilot wrote the task, and what held for that
+    /// command: in Auto, it may do no more unasked than the command could.
+    pub behalf: Behalf = Behalf {}
     /// What it is working on now, and what you wrote to it since.
     pub doing: String = ""
     pub added: List<history.Added> = []
@@ -115,6 +118,15 @@ pub struct Sub {
             o.set("web", json.boolean(true))
             o.set("page", json.boolean(self.page))
             o.set("yours", json.boolean(self.yours))
+        }
+        if self.behalf != (Behalf {}) {
+            var b = json.object()
+            b.set("words", json.text(self.behalf.words))
+            b.set("plan", json.text(self.behalf.plan))
+            b.set("away", json.boolean(self.behalf.away))
+            b.set("held", json.boolean(self.behalf.held))
+            b.set("read", json.boolean(self.behalf.read))
+            o.set("behalf", b)
         }
         o.set("state", json.text(self.state))
         var st = json.array()
@@ -154,7 +166,9 @@ pub fn sub_from(v: json.Value): Sub? {
             entries.push(got)
         }
     }
-    return Sub { id: id, chat: v.get("chat").as_text() ?? "", name: v.get("name").as_text() ?? "", task: v.get("task").as_text() ?? "", reads: v.get("reads").as_bool() ?? false, web: v.get("web").as_bool() ?? false, page: v.get("page").as_bool() ?? false, yours: v.get("yours").as_bool() ?? false, state: v.get("state").as_text() ?? "done", steps: steps, reply: v.get("reply").as_text() ?? "", asking: v.get("asking").as_text() ?? "", ask_n: v.get("ask_n").as_int() ?? 0, doing: v.get("doing").as_text() ?? "", added: history.added_from(v.items_of("added")), started_ms: v.get("started").as_int() ?? 0, ended_ms: v.get("ended").as_int() ?? 0, entries: entries }
+    const b = v.get("behalf")
+    const behalf = Behalf { words: b.get("words").as_text() ?? "", plan: b.get("plan").as_text() ?? "", away: b.get("away").as_bool() ?? false, held: b.get("held").as_bool() ?? false, read: b.get("read").as_bool() ?? false }
+    return Sub { behalf: behalf, id: id, chat: v.get("chat").as_text() ?? "", name: v.get("name").as_text() ?? "", task: v.get("task").as_text() ?? "", reads: v.get("reads").as_bool() ?? false, web: v.get("web").as_bool() ?? false, page: v.get("page").as_bool() ?? false, yours: v.get("yours").as_bool() ?? false, state: v.get("state").as_text() ?? "done", steps: steps, reply: v.get("reply").as_text() ?? "", asking: v.get("asking").as_text() ?? "", ask_n: v.get("ask_n").as_int() ?? 0, doing: v.get("doing").as_text() ?? "", added: history.added_from(v.items_of("added")), started_ms: v.get("started").as_int() ?? 0, ended_ms: v.get("ended").as_int() ?? 0, entries: entries }
 }
 
 /// What happens to a subagent, from its thread, the worker or the window: `new` (in `chat`,
@@ -174,6 +188,20 @@ pub struct SubEvent {
     pub items: List<String> = []
     /// For `ask`, which question it is, and for `answer`, which it answers.
     pub n: i64 = 0
+    /// For `new`, whose words the task comes from (`Sub.behalf`); for `message`, whether it was
+    /// sent from a phone.
+    pub behalf: Behalf = Behalf {}
+    pub away: bool = false
+}
+
+/// What a subagent's thread is given to do: its task, or what you wrote to it when it had nothing
+/// in hand, in your own words then (`theirs`).
+pub struct Order {
+    pub text: String = ""
+    pub theirs: bool = false
+    /// Sent from a phone, or with every step to ask (`steer.Update.asks`).
+    pub away: bool = false
+    pub asks: bool = false
 }
 
 /// A yes or no to question `n`. It has the question's number, so that a click or a tap meant
@@ -249,8 +277,8 @@ pub struct Board {
     }
 
     /// A new subagent of `chat`, for `task`, named by it.
-    pub fn add(mut self, chat: str, task: str, reads: bool, now_ms: i64, web: bool = false): Sub {
-        const s = Sub { id: self.next_id, chat: chat.copy(), name: history.title_of(task), task: task.trim().copy(), reads: reads, web: web, started_ms: now_ms, doing: task.trim().copy() }
+    pub fn add(mut self, chat: str, task: str, reads: bool, now_ms: i64, web: bool = false, behalf: Behalf = Behalf {}): Sub {
+        const s = Sub { behalf: behalf.copy(), id: self.next_id, chat: chat.copy(), name: history.title_of(task), task: task.trim().copy(), reads: reads, web: web, started_ms: now_ms, doing: task.trim().copy() }
         self.next_id += 1
         self.subs.insert(0, s.copy())
         // The oldest that are done go first.
@@ -881,6 +909,9 @@ pub struct Asker implements Person {
         if line.starts_with("step: ") {
             self.moved.store(true)
             self.events.send(SubEvent { id: self.id, kind: "step", text: line[6..line.len].copy() })
+        } else if line.starts_with("auto allowed: ") {
+            // What Auto let through, and why, with its steps, as in the chat.
+            self.events.send(SubEvent { id: self.id, kind: "step", text: "Auto: {line["auto allowed: ".len..line.len]}" })
         }
     }
 
@@ -921,12 +952,18 @@ pub struct Asker implements Person {
 /// to the board. What is written while it works goes in its `mail` and joins that task; what the
 /// task ended without reading is its next command. It ends when the inbox closes.
 @blocking
-pub fn run(mut a: Agent, own sub: Sub, inbox: Channel<String>, mail: steer.Mail, events: Channel<SubEvent>, turns: Turns, stop: Atomic<bool>, said: Mutex<String>, replies: Mutex<List<Update>>) {
+pub fn run(mut a: Agent, own sub: Sub, inbox: Channel<Order>, mail: steer.Mail, events: Channel<SubEvent>, turns: Turns, stop: Atomic<bool>, said: Mutex<String>, replies: Mutex<List<Update>>) {
     var mine = sub.copy()
     var left: List<Update> = []
     while true {
-        const command = if left.len > 0 { steer.together(left).text.copy() } else { inbox.receive_blocking() ?? return }
+        const order = if left.len > 0 { order_of(left) } else { inbox.receive_blocking() ?? return }
+        const command = order.text.copy()
         left.clear()
+        // For Auto: its task is Pilot's words, for what you had asked; what you write to it is yours.
+        a.behalf = if order.theirs { Behalf { held: order.asks } } else { mine.behalf.copy() }
+        a.approved = if order.theirs { String.new() } else { mine.behalf.plan.copy() }
+        a.away = order.away
+        a.talk = talk_with(mine)
         stop.store(false)
         mail.open()
         replies.lock().clear()
@@ -953,6 +990,32 @@ pub fn run(mut a: Agent, own sub: Sub, inbox: Channel<String>, mail: steer.Mail,
         mine.entries.push(e.copy())
         events.send(SubEvent { id: mine.id, kind: "done", text: if stopped { "stopped" } else { "" }, ok: e.ok, items: [e.to_json().to_json()] })
     }
+}
+
+/// What was written to it and never read, as its next order.
+fn order_of(left: [Update]): Order {
+    const one = steer.together(left)
+    var away = false
+    for u in left {
+        away = away || u.away
+    }
+    return Order { text: one.text.copy(), theirs: true, away: away, asks: one.asks || !one.sure }
+}
+
+/// What was said with a subagent before, for Auto's check: your words, those its task comes from
+/// first, and its last answer. The task itself is only among them when you wrote it.
+fn talk_with(s: Sub): agent.Talk {
+    var t = agent.Talk {}
+    if s.entries.len == 0 {
+        return t
+    }
+    t.said.push(if s.behalf.words.len > 0 { s.behalf.words.copy() } else { s.entries[0].said.copy() })
+    const n = s.entries.len
+    for e in s.entries[if n > 3 { n - 2 } else { 1 }..n] {
+        t.said.push(e.said.copy())
+    }
+    t.answer = s.entries[n - 1].answer.copy()
+    return t
 }
 
 // ---- Tests: the screen in turns, and the model's lane.
@@ -1190,14 +1253,14 @@ test "a subagent is told whose it is, its task and its conversation" {
 test "a subagent works through its task on its own thread, and its result comes back" {
     const t = Turns {}
     const events = Channel<SubEvent>.new()
-    const inbox = Channel<String>.new()
+    const inbox = Channel<Order>.new()
     const stop = Atomic.new(false)
     const said = Mutex.new(String.new())
     const answers = Channel<Answer>.new()
     const sub = Sub { id: 7, chat: "Main", name: "Open a new draft", task: "Open a new draft in Mail" }
     const tt = t.copy()
     var worker = spawn(() => sub_on_desk(sub.copy(), inbox, events, tt.copy(), stop, said, answers))
-    inbox.send("Open a new draft in Mail")
+    inbox.send(Order { text: "Open a new draft in Mail" })
     var kinds: List<String> = []
     var done: SubEvent? = None
     while done == None {
@@ -1220,7 +1283,7 @@ test "a subagent works through its task on its own thread, and its result comes 
 
 test "what is written to a subagent at work joins its task, and is kept with it" {
     const events = Channel<SubEvent>.new()
-    const inbox = Channel<String>.new()
+    const inbox = Channel<Order>.new()
     const mail = steer.Mail {}
     const its = mail.copy()
     const heard: Mutex<List<String>> = Mutex.new([])
@@ -1237,7 +1300,7 @@ test "what is written to a subagent at work joins its task, and is kept with it"
         a.settings.settle_ms = 0
         run(mut a, sub.copy(), inbox, its, events, Turns {}, stop, said, Mutex.new([]))
     })
-    inbox.send("Open a new draft in Mail")
+    inbox.send(Order { text: "Open a new draft in Mail" })
     var done: SubEvent? = None
     while done == None {
         const ev = events.receive_blocking() ?? break
@@ -1267,7 +1330,7 @@ test "what is written to a subagent at work joins its task, and is kept with it"
 
 /// A subagent on the made-up desktop, with a scripted model, for the test above.
 @blocking
-fn sub_on_desk(sub: Sub, inbox: Channel<String>, events: Channel<SubEvent>, t: Turns, stop: Atomic<bool>, said: Mutex<String>, answers: Channel<Answer>) {
+fn sub_on_desk(sub: Sub, inbox: Channel<Order>, events: Channel<SubEvent>, t: Turns, stop: Atomic<bool>, said: Mutex<String>, answers: Channel<Answer>) {
     var a = Agent { desktop: Box.new(Steady { inner: Box.new(Desk {}), turns: t.copy(), id: sub.id, events: events, stop: stop }), brain: Box.new(Lane { inner: Box.new(Script { plans: ["open \"Mail\"\nkey cmd+n\nsay \"The draft is open.\"\ndone\n"] }), turns: t.copy(), pilot: false }), person: Box.new(Asker { id: sub.id, events: events, answers: answers, stop: stop, said: said }) }
     a.settings.use_macros = false
     a.settings.settle_ms = 0
@@ -1298,4 +1361,89 @@ test "a research that answers in parts keeps them all, the answer first" {
     // One part, or words of its own at the end, stay as they were.
     assert entry_of("Which kettle?", Outcome.Finished("The steel one."), [], "The steel one.", 5).answer == "The steel one."
     assert entry_of("Which kettle?", Outcome.Finished("The steel one, $29."), [], "Looking.", 5).answer == "The steel one, $29."
+}
+
+/// A subagent with `task` and what holds for it, on the made-up desktop, in Auto: what it did, what
+/// it asked and what its check was given.
+@blocking
+fn in_auto(sub: Sub, orders: List<Order>, plans: List<String>, checks: List<String>, leave: agent.Leave): (List<String>, List<String>, List<String>) {
+    const events = Channel<SubEvent>.new()
+    const inbox = Channel<Order>.new()
+    const answers = Channel<Answer>.new()
+    const ran: Mutex<List<String>> = Mutex.new([])
+    const heard: Mutex<List<String>> = Mutex.new([])
+    const n = orders.len
+    for o in orders {
+        inbox.send(o.copy())
+    }
+    const mine = sub.copy()
+    const its_plans = plans.copy()
+    const its_checks = checks.copy()
+    const its_leave = leave.copy()
+    const worker = spawn(() => {
+        const stop = Atomic.new(false)
+        const said = Mutex.new(String.new())
+        const t = Turns {}
+        var a = Agent { desktop: Box.new(Steady { inner: Box.new(Desk { ran: ran }), turns: t.copy(), id: mine.id, events: events, stop: stop }), brain: Box.new(Lane { inner: Box.new(Script { plans: its_plans.copy() }), turns: t.copy(), pilot: false }), person: Box.new(Asker { id: mine.id, events: events, answers: answers, stop: stop, said: said, most_wait_ms: 1 }) }
+        a.settings.use_macros = false
+        a.settings.settle_ms = 0
+        a.settings.follow_up_ms = -1
+        a.leave = Some(its_leave.copy())
+        a.checker.push(Box.new(Lane { inner: Box.new(Script { plans: its_checks.copy(), heard: heard }), turns: t.copy(), pilot: false }))
+        run(mut a, mine.copy(), inbox, steer.Mail {}, events, t, stop, said, Mutex.new([]))
+    })
+    var asked: List<String> = []
+    var done = 0
+    while done < n {
+        const ev = events.receive_blocking() ?? break
+        if ev.kind == "ask" {
+            asked.push(ev.text.copy())
+        } else if ev.kind == "done" {
+            done += 1
+        }
+    }
+    inbox.close()
+    worker.wait()
+    return (ran.lock().copy(), asked, heard.lock().copy())
+}
+
+test "a subagent in Auto doesn't ask before what the user asked for, and its check knows whose words are whose" {
+    const leave = agent.Leave {}
+    const task = "Kill the old server on port 3000 and push the branch"
+    const sub = Sub { id: 7, chat: "Main", task: task.copy(), behalf: Behalf { words: "restart the server and push my work", read: true } }
+    const plans: List<String> = ["run \"kill 4312\"\nrun \"git push\"\nsay \"Done.\"\ndone\n"]
+    const yes: List<String> = ["ALLOW: asked for\n", "ALLOW: asked for\n"]
+    // In Ask it asks at the first, as it did in Auto too.
+    const (none, asks, _) = in_auto(sub, [Order { text: task.copy() }], plans.copy(), yes.copy(), leave)
+    assert none.len == 0 && asks.len == 1
+    leave.auto.store(true)
+    const (ran, asked, told) = in_auto(sub, [Order { text: task.copy() }], plans.copy(), yes.copy(), leave)
+    assert ran == ["kill 4312", "git push"] && asked.len == 0
+    assert told.len == 2 && told[0].contains("Request: restart the server and push my work\n") && told[0].contains("in Pilot's words: {task}") && told[0].contains("Pilot had read pages")
+    // Handed over by a command that asked at every step, or a phone's that Auto isn't for: it asks.
+    for b in [Behalf { words: "push my work", held: true }, Behalf { words: "push my work", away: true }] {
+        const (held_ran, held_asked, _) = in_auto(Sub { id: 7, chat: "Main", task: task.copy(), behalf: b.copy() }, [Order { text: task.copy() }], plans.copy(), yes.copy(), leave)
+        assert held_ran.len == 0 && held_asked.len == 1
+    }
+}
+
+test "what the user writes to a subagent is their word, with what came before; from a phone it asks as a phone's" {
+    const leave = agent.Leave {}
+    leave.auto.store(true)
+    const sub = Sub { id: 7, chat: "Main", task: "Look at the build", behalf: Behalf { words: "see how the build is doing" } }
+    const plans: List<String> = ["say \"It's old. Should I stop it?\"\ndone\n", "run \"kill 4312\"\ndone\n"]
+    const (ran, asked, told) = in_auto(sub, [Order { text: "Look at the build" }, Order { text: "yes, stop it", theirs: true }], plans.copy(), ["ALLOW: asked for\n"], leave)
+    assert ran == ["kill 4312"] && asked.len == 0
+    assert told.len == 1 && told[0].contains("- see how the build is doing\n") && told[0].contains("Request: yes, stop it\n") && !told[0].contains("in Pilot's words") && told[0].contains("Should I stop it?")
+    const (away_ran, away_asked, _) = in_auto(sub, [Order { text: "Look at the build" }, Order { text: "yes, stop it", theirs: true, away: true }], plans.copy(), [], leave)
+    assert away_ran.len == 0 && away_asked.len == 1
+}
+
+test "whose words a subagent works from is kept with it" {
+    var b = Board {}
+    const s = b.add("Main", "Push the branch", false, 1000, behalf: Behalf { words: "push my work", plan: "1. Push", away: true, held: true, read: true })
+    const back = sub_from(json.parse(b.lines()[0]).ok() ?? json.object()) ?? Sub {}
+    assert back.behalf == s.behalf && back.behalf.words == "push my work" && back.behalf.held
+    const own_task = b.add("Main", "Push the branch", false, 1000)
+    assert !own_task.to_json().to_json().contains("behalf") && (sub_from(own_task.to_json()) ?? Sub {}).behalf == Behalf {}
 }
