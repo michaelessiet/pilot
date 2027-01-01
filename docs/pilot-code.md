@@ -86,8 +86,9 @@ The rules are in [`code/leave.uni`](../code/leave.uni), on top of Pilot's own in
 
 **They are a seat belt, not a sandbox.** They go by what a command line says.
 
-- **A project's own scripts run as you.** In Edit freely and Auto, `npm test` and `make` run without a question, and so does what they start. An
-  agent can change a test and then run it. Nothing keeps that code from your files or the network. Use Ask first with a project, a package
+- **A project's own scripts run as you.** In Edit freely and Auto, `npm test` and `make` run without a question, and so does what they start. So does a script
+  that an agent wrote itself. Pilot Code reads that script first and asks when it names a place where keys are kept, but code can hide
+  what it does. Nothing keeps it from your files or the network. Use Ask first with a project, a package
   or a model you don't trust.
 - **Codex reads by its own rules.** It doesn't ask Pilot Code before it reads a file. What it changes and runs does ask.
 - **What an agent reads goes to its model**, so to the service that runs it, unless the model is on your Mac.
