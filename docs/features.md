@@ -23,7 +23,8 @@ opens it. Typed and spoken commands go to the same chats.
   to it. Return and Escape answer it only there.
 - **Replies:** reply to any message, yours or Pilot's, and its quote goes with yours.
 - **The chat:** your words on the right in Pilot's colour; Pilot's replies in grey bubbles
-  on the left, in Markdown, each with a link to the task it did ("Did 3 steps"); a few of your
+  on the left, in Markdown, with the line breaks Pilot writes and code in colours in about
+  twenty languages, each with a link to the task it did ("Did 3 steps"); a few of your
   saved commands to send with a click; the box, with + to give the message to a subagent,
   the microphone and the voice button to start a call, and Return to send.
 - **The task panel** (⌘. or the panel button) opens on its own when Pilot picks up a command:
@@ -328,9 +329,9 @@ a yes. `/undo` goes back to before the last command.
 
 **Settings:**
 
-- *General*: text size (also ⌘+ and ⌘−), spacing, a notification when a command ends or
-  Pilot needs an answer while you are elsewhere, the daily check for a newer version, and
-  the welcome shown on a first run.
+- *General*: the chat's text size in points, 10 to 32 (also ⌘+ and ⌘−, a point at a time),
+  spacing, a notification when a command ends or Pilot needs an answer while you are
+  elsewhere, the daily check for a newer version, and the welcome shown on a first run.
 - *Model*: temperature, top-p and the longest reply. *Model library* says whether each model
   fits this Mac's memory.
 - *Instructions*: your own words given to the model before every message, kept as presets
