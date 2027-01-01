@@ -26,12 +26,14 @@ import json
 import time
 import pilot.agent
 import pilot.agent.{Agent, Behalf, Brain, Desktop, Message, Outcome, Person, Shell}
+import pilot.cursor.{Pointer}
 import pilot.demo.{Desk, Script}
 import pilot.guard
 import pilot.history
+import pilot.overlay
 import pilot.plan
 import pilot.plan.{Act}
-import pilot.screen.{Node, Screen}
+import pilot.screen.{Node, Rect, Screen}
 import pilot.steer
 import pilot.steer.{Update}
 
@@ -489,6 +491,8 @@ pub struct Turns {
     pub using: Mutex<List<i64>> = Mutex.new([])
     /// How many command lines run beside the screen now (`Steady.run_start`).
     pub lines: Atomic<i64> = Atomic.new(0)
+    /// Pilot's cursor, moved by whoever has the screen.
+    pub cursor: Pointer = Pointer {}
 }
 
 /// Pilot takes the screen for a command, waiting only for the step a subagent has in hand.
@@ -509,6 +513,9 @@ pub fn take_for_pilot(t: Turns) {
 
 /// Pilot's command is done: the screen goes back to whoever waits for it.
 pub fn give_back_pilot(t: Turns) {
+    if t.owner.load() == PILOT {
+        _ = t.cursor.away()
+    }
     _ = t.owner.compare_exchange(PILOT, 0)
     t.pilot_wants.store(false)
 }
@@ -539,6 +546,9 @@ pub fn lines_end(t: Turns, ms: i64) {
 /// Subagent `id` gives the screen back.
 pub fn give_back(t: Turns, id: i64) {
     t.using.lock().retain((x) => x != id)
+    if t.owner.load() == id {
+        _ = t.cursor.away()
+    }
     _ = t.owner.compare_exchange(id, 0)
 }
 
@@ -563,6 +573,8 @@ pub struct Steady implements Desktop {
     pub events: Channel<SubEvent>? = None
     pub stop: Atomic<bool> = Atomic.new(false)
     seen_moves: i64 = 0
+    /// The window in front at the last look, for the cursor.
+    window: Rect = Rect {}
     line: Line = Idle
 
     /// Waits for this subagent's turn on the screen; false when it was stopped meanwhile.
@@ -603,7 +615,11 @@ pub struct Steady implements Desktop {
             return error("stopped")
         }
         self.seen_moves = self.turns.moves.load()
-        return self.inner.look()
+        const s = self.inner.look()
+        if const seen = s.ok() {
+            self.window = agent.window_rect(seen)
+        }
+        return s
     }
 
     @blocking
@@ -627,6 +643,15 @@ pub struct Steady implements Desktop {
             }
         }
         self.turns.acting.store(self.id)
+        // A picture of the whole screen that the user asked for is of the screen, not of Pilot.
+        const shot = match act {
+            Screenshot(what) => !what.contains("window")
+            _ => false
+        }
+        if shot && self.turns.cursor.away() {
+            rest(300)
+        }
+        self.turns.cursor.does(act, node, self.window)
         const r = self.inner.act(act, node)
         _ = self.turns.moves.fetch_add(1)
         self.seen_moves = self.turns.moves.load()
@@ -1058,6 +1083,44 @@ test "Pilot takes the screen from a subagent between its steps" {
     assert try_take(t, 3)
     give_back(t, 3)
     assert try_take(t, 4)
+}
+
+/// What the cursor was told, so far.
+fn told(c: Channel<overlay.Mark>): List<String> {
+    var out: List<String> = []
+    while const m = c.try_receive() {
+        out.push(overlay.encode(m))
+    }
+    return out
+}
+
+test "whoever has the screen moves Pilot's cursor, and it goes when the screen is given back" {
+    const c = Channel<overlay.Mark>.new()
+    const t = Turns { cursor: Pointer { to: Some(c) } }
+    const save = Node { role: "button", title: "Save", path: "window/button:Save", frame: Rect { x: 100, y: 200, w: 60, h: 20 } }
+    var mine = Steady { inner: Box.new(Desk {}), turns: t.copy() }
+    var its = Steady { inner: Box.new(Desk {}), turns: t.copy(), id: 3 }
+    _ = mine.look()
+    _ = its.look()
+    take_for_pilot(t)
+    _ = mine.act(Click("e1"), save.copy())
+    // Keys go nowhere on the screen: the cursor stays.
+    _ = mine.act(Key("cmd+s"), None)
+    assert told(c) == ["cursor\tclick\t130.0\t210.0"]
+    give_back_pilot(t)
+    assert told(c) == ["cursor away"]
+    // The subagent's turn: what it does, and the end of it.
+    _ = its.look()
+    _ = its.act(DoubleClick("e1"), save.copy())
+    assert told(c) == ["cursor\tdouble\t130.0\t210.0"]
+    // Pilot's command ends while the subagent has the screen: the cursor is the subagent's.
+    give_back_pilot(t)
+    assert told(c).len == 0
+    // The user's picture of the whole screen is without it.
+    _ = its.act(Screenshot("screen"), None)
+    assert told(c) == ["cursor away"]
+    give_back(t, 3)
+    assert told(c).len == 0
 }
 
 test "a subagent that only reads does no steps, and draws nothing" {

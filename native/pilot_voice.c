@@ -253,6 +253,24 @@ static double now_ms(void) {
     return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
 }
 
+/* When Pilot last clicked or typed. Needed on every system: the tests ask for it. */
+static volatile double own_input_at = -1e12;
+
+/* Pilot is about to click, type or press keys itself: what follows isn't the user. */
+void pv_own_input(void) {
+    own_input_at = now_ms();
+}
+
+/* How long ago that was, in ms. */
+double pv_own_ms(void) {
+    return now_ms() - own_input_at;
+}
+
+/* Whether Pilot clicked or typed in the last few seconds. */
+int32_t pv_just_did(void) {
+    return pv_own_ms() < 5000;
+}
+
 static char *join(const char *dir, const char *name) {
     size_t n = strlen(dir) + strlen(name) + 2;
     char *p = malloc(n);
@@ -1376,7 +1394,6 @@ static void vp_close(void) {
 /* The user taking over while Pilot works, as Skydive stops: moving or clicking the mouse, or
    pressing Esc twice. A thread looks every 30 ms at the system's input state, which needs no
    permission beyond what Pilot has; Pilot's own clicks and keys (`pv_own_input`) don't count. */
-static double own_input_at = -1e12;
 static volatile int32_t took_over;
 /* Whether the mouse counts: not with Pilot in its chat window, where the user goes on using
    their Mac beside it (`pv_mouse_takes_over`). Esc twice always does. */
@@ -1404,6 +1421,8 @@ static double since_ms(CGEventType t) {
 
 int32_t pd_watch_escape(void);
 void pd_stop_pen(void);
+/* Gives the user's pointer back after a click of Pilot's, for so many ms (pilot_pointer.c). */
+void pp_watch(int32_t ms);
 
 /* Esc was pressed `ago_ms` ago, seen in `where`. The same press may be told of more than once, by
    the windows it goes through (`pd_watch_escape`) and by the look at the keyboard below, and later
@@ -1444,7 +1463,7 @@ static void *watch_user(void *unused) {
         if (down && !esc_was_down) pv_escape_pressed(0, "the keyboard");
         esc_was_down = down;
         if (!esc_watched && looks++ % 32 == 0) esc_watched = pd_watch_escape();
-        usleep(30000);
+        pp_watch(30);
     }
     return NULL;
 }
@@ -1470,16 +1489,6 @@ void pv_mouse_takes_over(int32_t on) {
 void pv_guiding(int32_t on) {
     guiding = on ? 1 : 0;
     if (on && took_over == 1) took_over = 0;
-}
-
-/* Pilot is about to click, type or press keys itself: what follows isn't the user. */
-void pv_own_input(void) {
-    own_input_at = now_ms();
-}
-
-/* Whether Pilot clicked or typed in the last few seconds. */
-int32_t pv_just_did(void) {
-    return now_ms() - own_input_at < 5000;
 }
 
 /* The live screen picture: the Accessibility notifications of the app in front, and of the app
@@ -1848,7 +1857,6 @@ void pv_guiding(int32_t on) {
 void pv_mouse_takes_over(int32_t on) {
     (void)on;
 }
-void pv_own_input(void) {}
 void pv_watch_screen(void) {}
 int32_t pv_mic_permission(void) {
     return 3;
@@ -1982,6 +1990,12 @@ int32_t pd_closed(void) {
 double pd_moved_ms(void) {
     return 1e12;
 }
+void pc_go(int32_t does, double x, double y) {
+    (void)does;
+    (void)x;
+    (void)y;
+}
+void pc_away(void) {}
 void pd_say(const char *line) {
     (void)line;
 }

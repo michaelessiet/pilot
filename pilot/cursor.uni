@@ -1,0 +1,194 @@
+// Pilot's own cursor: where Pilot clicks, types and scrolls, drawn over the screen while it works.
+//
+// It is a picture, not a second mouse: macOS has one pointer, and it is the user's. A press of a
+// button, a link or a menu that the Accessibility API knows needs no pointer at all; for the rest
+// Pilot borrows the user's for a moment and gives it back (native/pilot_pointer.c). Either way this
+// cursor shows what was pressed. It never makes a step wait: it is told where to go as the step is
+// done, and glides there while the app answers.
+//
+// One is shared by Pilot and its subagents, as the screen is: whoever has the screen moves it
+// (`subagents.Steady`), and it goes when they give the screen back.
+import pilot.native
+import pilot.overlay.{Mark}
+import pilot.plan.{Act}
+import pilot.screen.{Node, Rect}
+
+/// The cursor, as those who use the screen have it: copies move the same one.
+pub struct Pointer {
+    /// To the overlay's process (`menubar.draw_bars`); none draws nothing.
+    pub to: Channel<Mark>? = None
+    /// Settings › General: Pilot's own cursor.
+    pub on: Atomic<bool> = Atomic.new(true)
+    /// Whether it may be on the screen; and whether the overlay's process was given a line, which
+    /// starts it.
+    up: Atomic<bool> = Atomic.new(false)
+    begun: Atomic<bool> = Atomic.new(false)
+
+    /// Turns it on or off, and with it whether the user's own pointer is given back.
+    pub fn turn(self, on: bool) {
+        self.on.store(on)
+        native.gives_back(on)
+        if !on {
+            _ = self.away()
+        }
+    }
+
+    /// A step is done now: the cursor goes to where. `window` is the window in front.
+    pub fn does(self, act: Act, node: Node?, window: Rect) {
+        const marks = shown(act, node, window)
+        if marks.len == 0 && self.on.load() && !self.begun.swap(true) {
+            // Most commands open an app or press keys first: the overlay starts then, so that it
+            // is there for the first click.
+            if const c = self.to {
+                c.send(Mark.CursorAway)
+            }
+        }
+        for m in marks {
+            self.tell(m)
+        }
+    }
+
+    /// Pilot asks before this step: the cursor waits where it would click.
+    pub fn asks(self, act: Act, node: Node?, window: Rect) {
+        const n = node ?? return
+        const (x, y) = spot(act, n, window) ?? return
+        self.tell(Mark.Cursor("ask", x, y))
+    }
+
+    /// Nobody uses the screen any more. Says whether the cursor was there.
+    pub fn away(self): bool {
+        const was = self.up.swap(false)
+        if was {
+            if const c = self.to {
+                c.send(Mark.CursorAway)
+            }
+        }
+        return was
+    }
+
+    fn tell(self, m: Mark) {
+        const c = self.to ?? return
+        if self.on.load() {
+            self.up.store(true)
+            self.begun.store(true)
+            c.send(m.copy())
+        }
+    }
+}
+
+/// What the cursor does for a step; nothing for one that is on no place on the screen (keys, an
+/// app opened, a command line).
+fn shown(act: Act, node: Node?, window: Rect): List<Mark> {
+    const does = match act {
+        Click(_) => "click"
+        DoubleClick(_) => "double"
+        RightClick(_) => "right"
+        Type(_, _) => "go"
+        Scroll(_, _, _) => "go"
+        Drag(from, to) => {
+            // Its ends are given as places on the screen by then (`agent`).
+            const (x0, y0) = place(from) ?? return []
+            const (x1, y1) = place(to) ?? return []
+            return [Mark.Cursor("grab", x0, y0), Mark.Cursor("drop", x1, y1)]
+        }
+        _ => return []
+    }
+    var on = node.copy()
+    if on == None && does == "go" && !window.is_empty() {
+        // A scroll of the window, whatever is in its middle. Typing with no field named goes where
+        // the caret is, which nobody knows here.
+        on = match act {
+            Scroll(_, _, _) => Some(Node { role: "window", frame: window.copy() })
+            _ => None
+        }
+    }
+    const n = on ?? return []
+    const (x, y) = spot(act, n, window) ?? return []
+    return [Mark.Cursor(does.copy(), x, y)]
+}
+
+/// Where on an element: its middle, as the click itself, and of one larger than the window the
+/// middle of what shows. In a field, near its end, so that the words typed aren't behind it.
+fn spot(act: Act, n: Node, window: Rect): (f64, f64)? {
+    const f = n.frame
+    if f.x == 0 && f.y == 0 && f.is_empty() {
+        return None
+    }
+    const left = if window.is_empty() || f.x > window.x { f.x } else { window.x }
+    const top = if window.is_empty() || f.y > window.y { f.y } else { window.y }
+    const right = if window.is_empty() || f.x + f.w < window.x + window.w { f.x + f.w } else { window.x + window.w }
+    const foot = if window.is_empty() || f.y + f.h < window.y + window.h { f.y + f.h } else { window.y + window.h }
+    // Not in the window read: a menu or a popover of its own, which can stand out of it.
+    if right < left || foot < top {
+        return Some((f.center_x(), f.center_y()))
+    }
+    const typed = match act {
+        Type(_, _) => true
+        _ => false
+    }
+    const x = if typed && right - left > 48 { right - 24 } else { (left + right) / 2 }
+    return Some((x, (top + foot) / 2))
+}
+
+/// "120,340" as a place.
+fn place(p: str): (f64, f64)? {
+    const at = p.find(",") ?? return None
+    return Some((f64.parse(p[0..at].trim()).ok() ?? return None, f64.parse(p[at + 1..p.len].trim()).ok() ?? return None))
+}
+
+fn lines(marks: [Mark]): List<String> {
+    var out: List<String> = []
+    for m in marks {
+        out.push(match m {
+            Cursor(does, x, y) => "{does} {x as i64},{y as i64}"
+            CursorAway => "away".copy()
+            _ => "?".copy()
+        })
+    }
+    return out
+}
+
+test "the cursor goes where a step is, and nowhere for one that is on no place" {
+    const window = Rect { x: 100, y: 100, w: 800, h: 600 }
+    const button = Node { role: "button", title: "Save", frame: Rect { x: 200, y: 300, w: 80, h: 30 } }
+    assert lines(shown(Click("e3"), button.copy(), window)) == ["click 240,315"]
+    assert lines(shown(DoubleClick("e3"), button.copy(), window)) == ["double 240,315"]
+    assert lines(shown(RightClick("e3"), button.copy(), window)) == ["right 240,315"]
+    // A point the model saw in the picture has no size.
+    assert lines(shown(Click("40,50"), Node { role: "point", frame: Rect { x: 420, y: 230 } }, window)) == ["click 420,230"]
+    // A page longer than its window: the middle of what shows.
+    const page = Node { role: "web page", frame: Rect { x: 100, y: -900, w: 800, h: 5000 } }
+    assert lines(shown(Scroll("e1", true, 5), page, window)) == ["go 500,400"]
+    assert lines(shown(Scroll("", true, 5), None, window)) == ["go 500,400"]
+    // The words typed stay readable.
+    const field = Node { role: "field", frame: Rect { x: 200, y: 200, w: 400, h: 24 } }
+    assert lines(shown(Type("e4", "hello"), field, window)) == ["go 576,212"]
+    // A menu's item below the window.
+    assert lines(shown(Click("e9"), Node { role: "menu item", frame: Rect { x: 200, y: 720, w: 100, h: 20 } }, window)) == ["click 250,730"]
+    assert lines(shown(Drag("10,20", "300,40"), None, window)) == ["grab 10,20", "drop 300,40"]
+    assert shown(Key("cmd+s"), None, window).len == 0 && shown(Open("Finder"), None, window).len == 0
+    assert shown(Type("", "hello"), None, window).len == 0 && shown(Click("e3"), Node { role: "button" }, window).len == 0
+}
+
+test "the cursor is taken away once, and says nothing while it is off" {
+    const c = Channel<Mark>.new()
+    const p = Pointer { to: Some(c) }
+    const window = Rect { x: 0, y: 0, w: 800, h: 600 }
+    const button = Node { role: "button", title: "Send", frame: Rect { x: 200, y: 300, w: 80, h: 30 } }
+    assert !p.away()
+    // The first step starts the overlay, though it is on no place; the next ones say nothing.
+    p.does(Open("Mail"), None, window)
+    p.does(Key("cmd+n"), None, window)
+    p.asks(Click("e3"), button.copy(), window)
+    // A copy moves the same one.
+    const other = p.copy()
+    other.does(Click("e3"), button.copy(), window)
+    assert other.away() && !p.away()
+    p.turn(false)
+    p.does(Click("e3"), button.copy(), window)
+    var got: List<Mark> = []
+    while const m = c.try_receive() {
+        got.push(m)
+    }
+    assert lines(got) == ["away", "ask 240,315", "click 240,315", "away"]
+}

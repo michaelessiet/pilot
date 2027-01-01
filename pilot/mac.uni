@@ -25,6 +25,8 @@ import pilot.agent
 import pilot.agent.{Desktop, Shell}
 import pilot.plan
 import pilot.plan.{Act}
+import pilot.reach
+import pilot.reach.{Last}
 import pilot.screen.{Node, Rect, Screen, said, steady}
 import pilot.inview
 import pilot.unnamed
@@ -149,6 +151,7 @@ const QUIET: [str; 9] = ["AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutAre
 /// Roles pressed by their own action (`AXPress`) rather than a click where they are: asking
 /// each element what it can do would double the time a look takes, so the role decides, and a
 /// press that fails is a click.
+const REACH_MS = 150
 const PRESSED: [str; 11] = ["AXButton", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle", "AXTab", "AXComboBox"]
 
 pub struct Mac implements Desktop {
@@ -178,6 +181,11 @@ pub struct Mac implements Desktop {
     /// before anything is clicked or typed, so the keys go where the model meant them.
     stand_in: i64 = 0
     stand_in_name: String = ""
+    /// Where something was last pressed for its place alone (`reach`).
+    pub last_press: Last = Last {}
+    /// Why the last thing at a place wasn't pressed there, and got the mouse: for
+    /// `tests/cursor_check.uni`.
+    pub not_reached: String = ""
     /// The elements of the latest look, by path, to act on.
     elements: Map<String, accessibility.Element> = Map<String, accessibility.Element>.new()
     /// What was found out of the page's parts that have no name (`ask_unnamed`): of those read now,
@@ -568,6 +576,123 @@ pub struct Mac implements Desktop {
         return if self.panel_up && self.read_pid > 0 { self.read_pid } else { 0 }
     }
 
+    /// For a step that needs the user's mouse, and may wait for their hand to pause (`native.click`):
+    /// whether it is still to be done then. They may have gone to another app meanwhile, or to Pilot's
+    /// own window, and what was to be clicked is under it.
+    @blocking
+    fn as_it_is(self): fn(): Result<void> {
+        const (front_app, held) = (top_pid(), native.holds_keys())
+        return () => {
+            if const why = front.moved_on(top_pid() != front_app, held, native.holds_keys(), native.is_typing()) {
+                return error(why)
+            }
+            return
+        }
+    }
+
+    /// Does `action` with what is where `n` is, without the mouse, when that says that it can and is
+    /// what is meant (`reach.is_meant`): a tile without a name, a place in a picture. Itself, or the
+    /// button or link that it is the words or the icon of. False leaves it to the mouse.
+    @blocking
+    fn reach(mut self, action: str, n: Node): bool {
+        const (x, y) = (n.frame.center_x(), n.frame.center_y())
+        const now = time.now_ms()
+        self.not_reached = ""
+        if self.read_pid <= 0 || self.last_press.is_again(x, y, now) {
+            self.not_reached = if self.read_pid <= 0 { "no app was read" } else { "pressed there a moment ago" }
+            return false
+        }
+        const app = accessibility.application(self.read_pid)
+        app.set_timeout_ms(REACH_MS)
+        var one = match app.element_at(x, y) {
+            Ok(e) => e
+            Err(e) => {
+                self.not_reached = "nothing there: {e.message}"
+                return false
+            }
+        }
+        for up in 0..3 {
+            const role = one.role() ?? ""
+            const can = (one.action_names() ?? []).contains(action)
+            // Above what is at the spot itself, only what is a control as a whole; a file is opened
+            // by its row or its icon.
+            if can && (up == 0 || reach.is_control(role) || action == "AXOpen") {
+                self.not_reached = "{role} has no place"
+                const f = (one.frame().ok() ?? None) ?? return false
+                if !reach.is_meant(role, Rect { x: f.x, y: f.y, w: f.width, h: f.height }, n.frame, opens: action == "AXOpen") || !one.is_enabled() {
+                    self.not_reached = "{role} of {f.width as i64}x{f.height as i64} isn't what was meant, or is off"
+                    return false
+                }
+                self.last_press.note(x, y, now)
+                const began = time.now_ms()
+                match one.perform(action) {
+                    Ok(_) => {
+                        self.not_reached = ""
+                        return true
+                    }
+                    Err(e) => {
+                        const took = time.now_ms() - began
+                        self.not_reached = "{role} {action}: {e.message}, after {took} ms"
+                        // It may well have done it: what opens a dialog answers when that closes. A
+                        // click now would land on what came up; the same place again gets the mouse.
+                        return reach.may_be_done(front.is_silent(e.message), took)
+                    }
+                }
+            }
+            if can {
+                self.not_reached = "{role} can {action}, but is more than what is there"
+                return false
+            }
+            self.not_reached = "nothing there can {action}"
+            one = (one.parent().ok() ?? None) ?? return false
+        }
+        return false
+    }
+
+    /// Scrolls what is at (x, y) by its scroll bar, where the app has one that can be set; a browser
+    /// other than Safari has none. The innermost that still goes that way, as the wheel does.
+    @blocking
+    fn roll(self, x: f64, y: f64, lines: i64): bool {
+        if self.read_pid <= 0 {
+            return false
+        }
+        const app = accessibility.application(self.read_pid)
+        app.set_timeout_ms(REACH_MS)
+        var one = app.element_at(x, y).ok() ?? return false
+        const until = time.now_ms() + REACH_MS
+        while time.now_ms() < until {
+            if (one.role() ?? "") == "AXScrollArea" {
+                if const bar = one.element("AXVerticalScrollBar").ok() {
+                    const value = number_of(bar)
+                    const shown = (one.frame().ok() ?? None) ?? return false
+                    var content = 0.0
+                    for c in one.elements("AXContents") ?? [] {
+                        if const f = c.frame().ok() ?? None {
+                            content = if f.height > content { f.height } else { content }
+                        }
+                    }
+                    if const from = value {
+                        if const to = reach.rolled(from, lines, shown.height, content) {
+                            if !bar.is_settable("AXValue") || bar.set("AXValue", accessibility.Value.Number(to)).is_error() {
+                                return false
+                            }
+                            // Some take a moment.
+                            for _ in 0..5 {
+                                if (number_of(bar) ?? from) != from {
+                                    return true
+                                }
+                                time.sleep_blocking(20)
+                            }
+                            return false
+                        }
+                    }
+                }
+            }
+            one = (one.parent().ok() ?? None) ?? return false
+        }
+        return false
+    }
+
     /// Does `act`; a click or keys go to the app with the floating chat's keys lent to it
     /// (`lend_keys`) for the step alone.
     @blocking
@@ -677,11 +802,19 @@ pub struct Mac implements Desktop {
                         }
                     }
                 }
-                input.click(n.frame.center_x(), n.frame.center_y())
+                if self.reach("AXPress", n) {
+                    return
+                }
+                const (x, y) = (n.frame.center_x(), n.frame.center_y())
+                native.click(x, y, still: self.as_it_is())?
             }
             DoubleClick(_) => {
                 const n = node ?? return error("nothing to click")
-                input.double_click(n.frame.center_x(), n.frame.center_y())
+                if self.reach("AXOpen", n) {
+                    return
+                }
+                const (x, y) = (n.frame.center_x(), n.frame.center_y())
+                native.click(x, y, count: 2, still: self.as_it_is())?
             }
             RightClick(_) => {
                 const n = node ?? return error("nothing to click")
@@ -690,7 +823,11 @@ pub struct Mac implements Desktop {
                         return
                     }
                 }
-                input.right_click(n.frame.center_x(), n.frame.center_y())
+                if self.reach("AXShowMenu", n) {
+                    return
+                }
+                const (x, y) = (n.frame.center_x(), n.frame.center_y())
+                native.click(x, y, right: true, still: self.as_it_is())?
             }
             Type(_, text) => {
                 if const n = node {
@@ -700,7 +837,8 @@ pub struct Mac implements Desktop {
                         focused = e.focus().is_ok()
                     }
                     if !focused {
-                        input.click(n.frame.center_x(), n.frame.center_y())
+                        const (x, y) = (n.frame.center_x(), n.frame.center_y())
+                        native.click(x, y, still: self.as_it_is())?
                     }
                     time.sleep_blocking(60)
                     // A one-line field is replaced; a text area is typed into where the caret is.
@@ -823,6 +961,7 @@ pub struct Mac implements Desktop {
                 // named, the middle of the window in front. Left where it was, "scroll up"
                 // scrolled whatever the pointer happened to be over (Pilot's own window, another
                 // app's), and the window asked about didn't move.
+                var spot: (f64, f64)? = None
                 if const n = node {
                     // The middle of what shows of it: a long document's text area is taller
                     // than its window, and its own middle was off the screen, where the wheel
@@ -839,24 +978,28 @@ pub struct Mac implements Desktop {
                             y = (top + bottom) / 2
                         }
                     }
-                    input.move_mouse(x, y)
+                    spot = Some((x, y))
                 } else if const f = top_window_frame() {
-                    input.move_mouse(f.x + f.width / 2, f.y + f.height / 2)
+                    spot = Some((f.x + f.width / 2, f.y + f.height / 2))
                 }
-                // The wheel goes where the pointer is once the window under it is known: sent at
-                // once, the first scroll of a saved skill, done as the command was typed, was lost.
-                time.sleep_blocking(80)
                 // Down is towards the end: negative, as `input.scroll` takes it. It was the other
                 // way round, so "scroll up" went down (by pixels, until uni-lang #133).
-                input.scroll(if down { -amount } else { amount })
+                const lines = if down { -amount } else { amount }
+                if spot == None {
+                    input.scroll(lines)
+                    return
+                }
+                const (x, y) = spot ?? (0, 0)
+                if self.roll(x, y, lines) {
+                    return
+                }
+                native.scroll(x, y, lines, still: self.as_it_is())?
             }
             Drag(from, to) => {
                 // The agent gives both ends as places on the screen, in points.
                 const (x0, y0) = plan.point(from) ?? return error("nowhere to drag from")
                 const (x1, y1) = plan.point(to) ?? return error("nowhere to drag to")
-                input.drag_blocking(x0 as f64, y0 as f64, x1 as f64, y1 as f64)
-                // The drag took a moment: what follows it is still Pilot's own.
-                native.own_input()
+                native.drag(x0 as f64, y0 as f64, x1 as f64, y1 as f64, still: self.as_it_is())?
             }
             Hold(k, ms) => {
                 const (code, mods) = input.parse_shortcut(key_name(k))?
@@ -1220,6 +1363,15 @@ fn screenshot_folder(): String {
         _ = fs.create_dir(desktop)
     }
     return desktop
+}
+
+/// Where a scroll bar is, from 0 to 1.
+@blocking
+fn number_of(bar: accessibility.Element): f64? {
+    return match bar.attribute("AXValue") {
+        Ok(Number(v)) => Some(v)
+        _ => None
+    }
 }
 
 /// The window server's number for the ordinary window on top that isn't Pilot's own.
