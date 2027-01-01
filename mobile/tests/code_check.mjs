@@ -4,6 +4,8 @@
 //   cd "$(mktemp -d)" && npm init -y && npm install wrangler@4 && node …/mobile/tests/code_check.mjs
 //
 // (Run from a folder that has the package; nothing is sent to Cloudflare, and no model is asked.)
+// With --hold it prints the link that lets a phone in and waits, for an app on a simulator: Return closes Pilot,
+// and Return again ends it all.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,7 +36,8 @@ const build = (dir, uni, file, to) => {
 };
 build(ROOT, 'scripts/uni', 'tests/page_server.uni', 'pilot');
 build(ROOT, 'scripts/uni', 'tests/code_far.uni', 'code');
-build(MOBILE, 'uni', 'tests/code_whole.uni', 'phone');
+const hold = process.argv.includes('--hold');
+if (!hold) build(MOBILE, 'uni', 'tests/code_whole.uni', 'phone');
 
 const dir = path.join(tmp, 'mac');
 fs.mkdirSync(dir);
@@ -47,6 +50,15 @@ const relay = run(path.resolve('node_modules/.bin/wrangler'), ['dev', '--port', 
 await until(() => relay.out.includes('Ready on'), 'the tunnel’s end');
 run(path.join(tmp, 'code'), [dir, at], { cwd: ROOT });
 const link = (await until(() => pilot.out.match(/#pair=([\w-]+)/), 'the code'))[1];
+if (hold) {
+  const entered = () => new Promise((done) => process.stdin.once('data', done));
+  console.log(`link	${at}/#pair=${link}`);
+  await entered();
+  process.kill(-pilot.pid);
+  console.log('Pilot is closed');
+  await entered();
+  over(0);
+}
 const phone = run(path.join(tmp, 'phone'), [path.join(tmp, 'keys'), `${at}/#pair=${link}`], { cwd: MOBILE });
 phone.stdout.pipe(process.stdout);
 await until(() => phone.out.includes('let in') || phone.exitCode !== null, 'the phone is let in');
