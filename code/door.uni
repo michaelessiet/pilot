@@ -45,6 +45,8 @@ const LINGERS_MS = 25000
 
 pub struct Door {
     crew: Crew
+    /// How often you turned a program away: what is under way for it then ends too.
+    turned: Atomic<i64> = Atomic<i64>.new(0)
     /// How it stands, for the window, at each change.
     pub told: Channel<Standing> = Channel<Standing>.new()
     kept: Mutex<Kept> = Mutex.new(Kept {})
@@ -80,10 +82,25 @@ pub struct Door {
         self.over.store(true)
     }
 
-    /// Your yes or no to a program; a no also takes back a yes.
+    /// Asks you again about a program you turned away: it stays out until you say yes.
+    pub fn ask_again(self, program: str) {
+        if program.len > 0 && program != self.standing().lets {
+            wait_for(mut self.kept.lock(), program)
+        }
+        self.told.send(self.standing())
+    }
+
+    /// Your yes or no to a program; a no also takes back a yes, and ends what is under way for it. What is
+    /// wrong when it can't be kept for the next start.
     @blocking
-    pub fn let_in(self, program: str, yes: bool) {
+    pub fn let_in(self, program: str, yes: bool): Result<void> {
+        if program.len == 0 {
+            return
+        }
         said_of(mut self.kept.lock(), program, yes)
+        if !yes {
+            _ = self.turned.fetch_add(1)
+        }
         const k = self.kept.lock().copy()
         var v = json.object()
         v.set("lets", json.text(k.now.lets))
@@ -92,9 +109,13 @@ pub struct Door {
             no.push(json.text(r))
         }
         v.set("refused", no)
+        // As it stands now, not as it did when this began.
+        self.told.send(self.standing())
         _ = fs.create_dir(self.crew.at)
-        _ = fs.write_text(self.file(), v.pretty())
-        self.told.send(k.now)
+        if const e = fs.write_text(self.file(), v.pretty()).err() {
+            return error("That holds until Pilot Code is closed, but couldn't be kept for the next time: {e.message}")
+        }
+        return
     }
 
     /// Whether `program` may come in; if not, what it is told.
@@ -291,6 +312,7 @@ pub struct Door {
     fn state(self, v: json.Value): Result<json.Value> {
         const seen = word(v, "seen")
         const until = time.now_ms() + math.min(v.get("wait").as_int() ?? 0, LINGERS_MS)
+        const turned = self.turned.load()
         while true {
             const k = self.known(v.get("id").as_int() ?? 0) ?? return error("That agent isn't there any more.")
             const busy = self.busy(k.a)
@@ -310,7 +332,7 @@ pub struct Door {
             }
             o.set("others", others)
             const now = o.to_json()
-            if now != seen || time.now_ms() >= until || self.over.load() {
+            if now != seen || time.now_ms() >= until || self.over.load() || self.turned.load() != turned {
                 o.set("seen", json.text(now))
                 if !busy {
                     o.set("state", json.text(team.state_word(k.a.state)))
@@ -428,7 +450,10 @@ pub struct Door {
                 fit = here
             }
         }
-        const close = closest(live, plain)
+        // The project you named decides over a word of another one's agent: "Tidepool's Lead" is no agent of
+        // Orchard's with "fix" in its name.
+        const there = live.iter().filter((k) => words_of(k.project).iter().any((w) => plain.contains(w))).map((k) => k.copy()).to_list()
+        const close = closest(if fit.iter().any((f) => there.iter().any((k) => k.a.id == f.a.id)) { there } else { live }, plain, says_lead(spoken) > says_lead(text))
         if close.len == 1 && fit.iter().any((k) => k.a.id == close[0].a.id) {
             return close[0].copy()
         }
@@ -576,6 +601,10 @@ fn put(mut k: Kept, own all: Kept) {
     k = all
 }
 
+fn wait_for(mut k: Kept, program: str) {
+    k.now.waits = program.copy()
+}
+
 fn said_of(mut k: Kept, program: str, yes: bool) {
     k.refused.retain((r) => r != program)
     if k.now.waits == program {
@@ -634,13 +663,19 @@ fn serve(d: Door, c: Caller) {
     const why = d.keeps_out(c.program)
     const v = c.asks() ?? return
     if const w = why {
-        var o = json.object()
-        o.set("error", json.text(w))
-        o.set("shut", json.boolean(true))
-        _ = c.told(o)
+        _ = c.told(shut_out(w))
         return
     }
-    _ = c.told(d.does(v))
+    const got = d.does(v)
+    // Turned off meanwhile: it isn't told any more.
+    _ = c.told(if const w = d.keeps_out(c.program) { shut_out(w) } else { got })
+}
+
+fn shut_out(why: str): json.Value {
+    var o = json.object()
+    o.set("error", json.text(why))
+    o.set("shut", json.boolean(true))
+    return o
 }
 
 fn said(text: str): json.Value {
@@ -717,14 +752,24 @@ fn spoken_words(spoken: str, text: str): List<String> {
     return left
 }
 
+/// How often a lead is spoken of.
+fn says_lead(text: str): i64 {
+    var plain = String.new()
+    for ch in text.to_lower().chars() {
+        plain.push_char(if ch >= 'a' && ch <= 'z' { ch } else { ' ' })
+    }
+    return plain.split(" ").filter((w) => w == "lead").count()
+}
+
 /// Those your words fit best: one whose whole name you said before those you said a part of, and of one
 /// name, those in the project you named. None when you named nobody.
-fn closest(all: [Known], plain: [String]): List<Known> {
+fn closest(all: [Known], plain: [String], leads: bool): List<Known> {
     var best = 0
     var out: List<Known> = []
     for k in all {
-        const name = if k.a.lead { List<String>.new() } else { words_of(k.a.name) }
-        var n = 0
+        // A lead is known by its project: "Tidepool's Lead".
+        const name = if !k.a.lead { words_of(k.a.name) } else if leads { words_of(k.project) } else { List<String>.new() }
+        var n = if k.a.lead && leads { 1 } else { 0 }
         for w in name {
             if plain.contains(w) {
                 n += 1
@@ -734,7 +779,7 @@ fn closest(all: [Known], plain: [String]): List<Known> {
             continue
         }
         // Names said whole count over parts, and longer ones over shorter.
-        const score = n * 10 + if n == name.len { 5 } else { 0 }
+        const score = n * 10 + (if n >= name.len { 5 } else { 0 }) + if k.a.lead { 6 } else { 0 }
         if score > best {
             best = score
             out.clear()
