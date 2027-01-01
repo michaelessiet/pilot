@@ -46,9 +46,9 @@ const key = () => { const e = crypto.createECDH('prime256v1'); e.generateKeys();
 const nameOf = (e) => crypto.createHash('sha256').update('pilot name 1').update(e.getPublicKey()).digest('hex').slice(0, 32);
 
 /** A Mac at the tunnel: `{ws}` once it is let in, or `{code}` it was turned away with. */
-function mac(port, host, me, { signs = me, forHost = host, on } = {}) {
+function mac(port, host, me, { signs = me, forHost = host, on, at = '' } = {}) {
   return new Promise((done) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/mac`, { headers: { host } });
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${at}/mac`, { headers: { host } });
     ws.on('error', () => {});
     ws.on('unexpected-response', (_, r) => done({ code: r.statusCode }));
     ws.on('close', (code) => { ws.code = code; done({ code }); });
@@ -152,6 +152,34 @@ const answers = (ws, m) => {
   again.ws.close();
   await rest(100);
   assert.equal((await ask(P, a, '/')).status, 503);
+  stop();
+}
+
+// ---- Pilot and Pilot Code on the same Mac.
+{
+  const P = 8804, host = 'pilot.you.workers.dev', stop = await start(P, { MACS: A }), from = (who) => (ws, m) => {
+    if (m[0] === 2) ws.send(Buffer.concat([Buffer.from([2]), m.subarray(1, 9), Buffer.from([0, 200]), Buffer.from(who)]));
+    else ws.send(reply(m, { s: 200, h: { 'content-type': 'application/json' } }, `${who} ${head(m).p}`));
+  };
+  const post = async (at) => { const r = await ask(P, host, at, { method: 'POST', body: '{}' }); return r.status === 200 ? String(r.body) : r.status; };
+  assert.equal((await mac(P, host, other, { at: '/code' })).code, 4001);
+  const code = await mac(P, host, mine, { at: '/code', on: from('code') });
+  assert(code.ws);
+  assert.deepEqual([await post('/code/visit'), await post('/visit')], ['code /visit', 503]);
+  const pilot = await mac(P, host, mine, { on: from('pilot') });
+  assert.deepEqual([await post('/code/visit'), await post('/visit'), await post('/code/say')], ['code /visit', 'pilot /visit', 'code /say']);
+  for (const at of ['/code/pair/1', '/code/back/1', '/code/code/visit', '/code/mac']) assert.equal(await post(at), 404);
+  for (const at of ['/code/', '/code/app.js', '/code/visit']) assert.equal((await ask(P, host, at)).status, 404);
+  const line = (at) => new Promise((done) => { const ws = new WebSocket(`ws://127.0.0.1:${P}${at}/line`, { headers: { host, origin: `http://${host}` } }); ws.on('open', () => done(ws)); ws.on('error', () => {}); });
+  const says = (ws) => new Promise((r) => { ws.once('message', (d) => r(String(d.subarray(6)))); ws.send(Buffer.from([0, 0, 0, 1, 9])); });
+  const a = await line(''), b = await line('/code');
+  assert.deepEqual([await says(a), await says(b)], ['pilot', 'code']);
+  const cut = new Promise((r) => a.on('close', r));
+  pilot.ws.close();
+  assert.equal(await cut, 4004);
+  await rest(100);
+  assert.deepEqual([await says(b), await post('/code/visit'), await post('/visit')], ['code', 'code /visit', 503]);
+  said('Pilot and Pilot Code are reached apart, by the same Mac alone, and one closing leaves the other');
   stop();
 }
 
