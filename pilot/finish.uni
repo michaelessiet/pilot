@@ -1,0 +1,882 @@
+// What of a request is still to be done when the model writes done.
+//
+// A model plans from the screen as it is, and what it is asked for may not be there yet: told to
+// open a chat app and ask Sam something, it opened the app, wrote done, and Pilot said so. Here
+// the parts of a request that ask for something beyond opening a place are read (`parts`), and
+// held against the steps that were done (`left`): a message has to have been typed, and sent
+// unless it is only to be drafted; something looked up has to have been looked for; something to
+// be told has to have been said. The agent then has the model go on with what is left, and keeps
+// no such run as a way to do the command again.
+//
+// Where the steps show that a part was done, or might have been, nothing is left: the model isn't
+// asked once more, so a plain command takes as long as before. What was done by a command line, a
+// connector's tool or a subagent isn't judged closely.
+
+import pilot.guard
+import pilot.plan
+import pilot.plan.{Act}
+
+/// What a part of a request asks for.
+enum Kind {
+    /// Words for somebody else: typed, and sent.
+    Message
+    /// Words written for the user to go on with: typed, or said.
+    Writing
+    /// What was written, sent: a press after it.
+    Sending
+    /// Something looked for.
+    Finding
+    /// An answer, said.
+    Telling
+    /// Something put in or changed: typed, or done by hand.
+    Changing
+    /// Something pressed, played, moved: done by hand.
+    Doing
+    /// Something that takes several steps after the first (an order, a form): asked about once,
+    /// whatever was done.
+    Long
+}
+
+/// A part of a request that asks for more than opening something, in the user's words.
+pub struct Part {
+    pub words: String = ""
+    kind: Kind = Kind.Doing
+    /// Asked for after something to open: "open chat and ask Sam".
+    opened: bool = false
+}
+
+/// The longest request read this way, in bytes: a longer one is a text with a task in it, whose
+/// sentences aren't each something to do.
+const LONGEST: i64 = 600
+
+const OPENING = ["open", "use", "launch", "go", "switch", "visit", "pull", "bring", "navigate", "head", "load", "focus", "get", "jump", "start"]
+const MESSAGE = ["ask", "tell", "message", "text", "dm", "email", "mail", "reply", "respond", "write", "shoot", "drop", "say", "notify", "ping", "invite", "let"]
+const WRITING = ["draft", "write", "compose", "jot", "note"]
+const FINDING = ["search", "find", "look", "google", "locate"]
+const TELLING = ["summarize", "summarise", "describe", "read", "list", "count", "compare", "translate", "explain", "calculate", "solve", "identify"]
+const CHANGING = ["type", "enter", "paste", "add", "insert", "set", "change", "edit", "rename", "replace", "update", "log", "record", "put", "fix", "format", "convert", "draw", "create", "make", "turn", "increase", "decrease", "raise", "lower"]
+const DOING = ["play", "watch", "run", "pause", "resume", "click", "press", "tap", "hit", "select", "choose", "pick", "delete", "remove", "archive", "move", "copy", "download", "upload", "attach", "share", "save", "close", "quit", "mute", "unmute", "like", "star", "follow", "unfollow", "subscribe", "join", "leave", "mark", "pin", "unpin", "scroll", "sort", "filter", "enable", "disable", "toggle", "print", "export", "accept", "decline", "call", "post", "publish", "underline", "highlight"]
+const LONG = ["order", "buy", "book", "reserve", "fill", "complete", "checkout"]
+
+/// Words before what is asked for.
+const LEADS = ["please", "pilot", "hey", "ok", "okay", "now", "then", "and", "also", "just", "first", "next", "finally", "can you", "could you", "would you", "will you", "i want you to", "i need you to", "i would like you to", "id like you to", "go ahead and", "help me to", "help me", "lets", "quickly", "try to", "to", "i want to", "i need to", "id like to", "i would like to", "i wanna", "when it loads", "when it opens", "when its open", "once it loads", "once it opens", "once its open", "when youre there", "once youre there", "once youre in"]
+/// Words that ask about something, or for something on a condition or at another time: what
+/// follows them in the sentence isn't to be done now.
+const ASKING = ["how", "why", "what", "whats", "who", "whos", "when", "whenever", "where", "which", "is", "are", "was", "were", "does", "did", "do", "should", "am", "has", "have", "if", "unless", "every", "remind", "schedule", "teach", "can i", "could i", "show me how", "tell me how to", "explain how", "describe how"]
+const NOT_THAT = ["dont", "do not", "never", "without", "no need", "not"]
+const TO_THE_USER = ["me", "us"]
+/// Words before one that names a thing and asks for nothing: "my last message", "the text".
+const NAMING = ["a", "an", "the", "my", "his", "her", "its", "their", "your", "our", "this", "that", "last", "latest", "first", "next", "new", "newest", "unread", "every", "any", "some", "apple", "google", "proton"]
+/// Words after one that names a thing: "the message from Ana".
+const OF_IT = ["from", "to", "in", "on", "of", "about", "at", "with", "and", "or", "for", "is", "app", "thread", "list", "page", "box", "settings", "window", "tab", "file", "folder", "client", "account"]
+
+/// Words in lower case with letters and digits alone, as they are compared. What has no space in
+/// it is one word: an address, "e-mail".
+fn plain(text: str): String {
+    var out = String.new()
+    var gap = false
+    for ch in text.to_lower().chars() {
+        if ch == ' ' || ch == '\n' || ch == '\t' {
+            gap = true
+        } else if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch as i64 > 127 && ch != '’' && ch != '‘' && ch != '“' && ch != '”' && ch != '…' {
+            if gap && out.len > 0 {
+                out.push(" ")
+            }
+            gap = false
+            out.push_char(ch)
+        }
+    }
+    return out
+}
+
+fn words_of(text: str): List<String> {
+    return plain(text).split(" ").filter((w) => w.len > 0).map((w) => w.copy()).to_list()
+}
+
+/// `text` with the spaces inside its quotes as tabs, so that nothing is split there: a message
+/// given word for word, or a name, may say "and".
+fn sheltered(text: str): String {
+    const flat = text.replace("\n", ". ").replace("\t", " ")
+    const straight = flat.split("\"").count() - 1
+    var out = String.new()
+    var within = false
+    for ch in flat.chars() {
+        if ch == '“' {
+            within = true
+        } else if ch == '”' {
+            within = false
+        } else if ch == '"' && straight % 2 == 0 {
+            within = !within
+        }
+        if ch == ' ' && within {
+            out.push("\t")
+        } else {
+            out.push_char(ch)
+        }
+    }
+    return out
+}
+
+/// Whether `w` starts with the words of `phrase`.
+fn leads(w: [String], phrase: str): bool {
+    const p = phrase.split(" ").to_list()
+    if w.len < p.len {
+        return false
+    }
+    for i, x in p {
+        if w[i] != x {
+            return false
+        }
+    }
+    return true
+}
+
+/// How many words come before what is asked for: "please", "can you", "in my notes".
+fn led_by(w: [String]): i64 {
+    var at = 0
+    while at < w.len {
+        var skipped = 0
+        for l in LEADS {
+            if leads(w[at..w.len], l) {
+                const n = l.split(" ").count()
+                skipped = if n > skipped { n } else { skipped }
+            }
+        }
+        if skipped == 0 {
+            break
+        }
+        at += skipped
+    }
+    // "On chat, ask Sam" has its comma; said aloud it hasn't.
+    if at < w.len && ["in", "on", "using", "with", "via", "from", "inside"].contains(w[at]) {
+        for i in at + 2..w.len {
+            if i <= at + 7 && (OPENING.contains(w[i]) || kind_of(w[i..w.len]) != None) && !NAMING.contains(w[i - 1]) {
+                return i
+            }
+        }
+    }
+    return at
+}
+
+/// What words ask for, from the first of them; `None` for opening something, and for what asks
+/// for nothing.
+fn kind_of(w: [String]): Kind? {
+    if w.len < 2 {
+        return None
+    }
+    const first = w[0]
+    const to_user = TO_THE_USER.contains(w[1])
+    if LONG.contains(first) {
+        return Some(Long)
+    }
+    // "Send Sam a message", "send a text to Sam", and not "send the message".
+    var new_words = false
+    for i in 1..if w.len < 6 { w.len } else { 6 } {
+        new_words = new_words || (["message", "text", "email", "mail", "dm", "reply", "note", "line"].contains(w[i]) && !["the", "this", "that", "these", "those", "my", "his", "her", "your", "last", "latest", "new"].contains(w[i - 1]))
+    }
+    if first == "send" || (first == "post" && w[1] == "it") {
+        return Some(if to_user { Telling } else if new_words { Message } else { Sending })
+    }
+    if (first == "shoot" || first == "drop") && !new_words {
+        return None
+    }
+    // "Say hi to Sam", and not "say hi".
+    if first == "say" && !w[1..w.len].contains("to".copy()) {
+        return None
+    }
+    if first == "let" && !w.contains("know".copy()) {
+        return None
+    }
+    if first == "give" || first == "tell" || first == "let" {
+        if to_user {
+            return Some(Telling)
+        }
+        if first == "give" {
+            return None
+        }
+    }
+    if first == "ask" && to_user {
+        return None
+    }
+    // "Write to Ana that", and not "write a poem".
+    if MESSAGE.contains(first) && (first != "write" || w[1] == "to") {
+        return if to_user { Some(Telling) } else { Some(Message) }
+    }
+    if WRITING.contains(first) {
+        // "Just draft it": what was asked for already.
+        return if w[1] == "it" { None } else { Some(Writing) }
+    }
+    // "See if Ana wrote", "find out when it starts".
+    const finds_out = w[1] == "out" && ["find", "figure", "work"].contains(first)
+    if finds_out || ((first == "see" || first == "check") && ["if", "whether", "what", "who", "how", "when", "which", "why", "any", "for", "that"].contains(w[1])) {
+        return Some(Telling)
+    }
+    // "Get directions home", and not "get to the settings".
+    if first == "get" && w[w.len - 1] != "open" && !["to", "into", "back", "out", "in", "on"].contains(w[1]) {
+        return Some(if to_user { Telling } else { Finding })
+    }
+    if FINDING.contains(first) {
+        if first != "look" || w[1] == "up" || w[1] == "for" {
+            return Some(Finding)
+        }
+        return None
+    }
+    if TELLING.contains(first) {
+        return Some(Telling)
+    }
+    if CHANGING.contains(first) {
+        return if w[1] == "sure" { None } else { Some(Changing) }
+    }
+    // "Watch netflix" is over once it is open.
+    return if DOING.contains(first) && (first != "watch" || w.len > 2) { Some(Doing) } else { None }
+}
+
+/// Where in a clause that opens something another thing is asked for without an "and": "open chat
+/// message Sam hi", as it is said aloud, and "open chat to ask Sam".
+fn second_ask(w: [String]): i64? {
+    for i in 2..w.len {
+        const before = w[i - 1]
+        if before == "to" && w[i] != "start" && kind_of(w[i..w.len]) != None {
+            return Some(i)
+        }
+        const alone = w[i] == "ask" || w[i] == "tell"
+        const noun = ["message", "text", "dm", "email", "reply", "play", "search"].contains(w[i])
+        if (alone || (noun && i + 2 < w.len && (!OF_IT.contains(w[i + 1]) || (w[i] == "search" && w[i + 1] == "for")))) && !NAMING.contains(before) && !before.ends_with("s") && kind_of(w[i..w.len]) != None {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+/// `clause` from its word `n` on (counted as `words_of` does), as the user wrote it.
+fn from_word(clause: str, n: i64): String {
+    var out: List<String> = []
+    var at = 0
+    for token in clause.split(" ") {
+        const words = words_of(token).len
+        if at >= n && (out.len > 0 || words > 0) {
+            out.push(token.copy())
+        }
+        at += words
+    }
+    return out.join(" ").trim().copy()
+}
+
+/// The parts of a request that ask for more than opening something, in order. None for a question,
+/// for what is to be done later or on a condition, and for a long text.
+pub fn parts(command: str): List<Part> {
+    const (all, _) = read(command)
+    return all
+}
+
+/// The same, and whether all of the command was read: each part of it asks for one of these, opens
+/// something, or says more of the part before it.
+fn read(command: str): (List<Part>, bool) {
+    var out: List<Part> = []
+    var whole = true
+    if command.len > LONGEST {
+        return (out, false)
+    }
+    var text = sheltered(command)
+    for joint in [". ", "; ", "! ", "? ", ", and then ", ", then ", " and then ", " then ", " after that ", "once that's done", "once that is done", "when that's done", ": "] {
+        text = text.replace(joint, "\n")
+    }
+    var opened = false
+    for sentence in text.split("\n") {
+        // What follows words for somebody is theirs: "ask Sam to come and bring the tent". Words for
+        // somebody else aren't: "message Sam I'm late and message Ana too".
+        var theirs = false
+        var asks = false
+        // Whether the last part is in this sentence, and goes on with words that start no other.
+        var going_on = false
+        for raw in sentence.replace(", ", "\u{1}, ").replace(" and ", "\u{1} and ").replace(" & ", "\u{1} & ").split("\u{1}") {
+            const clause = raw.replace("\t", " ")
+            const all = words_of(clause)
+            const w = all[led_by(all)..all.len]
+            if w.len == 0 || asks {
+                continue
+            }
+            const after = ["message", "text", "dm", "email"].contains(w[0]) || w[0] == "press" || w[0] == "hit" || (w.len > 1 && w[1] == "it" && (w[0] == "send" || w[0] == "save"))
+            const unwanted = NOT_THAT.iter().any((n) => leads(w, n))
+            if !theirs && ASKING.iter().any((a) => leads(w, a) || leads(all, a)) {
+                asks = true
+                whole = false
+                continue
+            }
+            if unwanted {
+                going_on = false
+                continue
+            }
+            const opens = OPENING.contains(w[0]) && kind_of(w) == None
+            if (theirs && !after) || (kind_of(w) == None && !opens) {
+                if going_on {
+                    out[out.len - 1].words.push(clause)
+                }
+                // "Just draft it" asks for nothing more.
+                whole = whole && (theirs || (WRITING.contains(w[0]) && w.len > 1 && w[1] == "it"))
+                continue
+            }
+            going_on = false
+            var at = 0
+            if opens {
+                opened = true
+                at = second_ask(w) ?? continue
+            }
+            const rest = w[at..w.len]
+            const kind = kind_of(rest) ?? continue
+            theirs = kind == Message
+            going_on = true
+            out.push(Part { words: from_word(clause, all.len - rest.len), kind: kind, opened: opened })
+        }
+    }
+    return (out, whole)
+}
+
+/// Whether what is written is to stay unsent: "don't send it, just draft it".
+pub fn only_drafts(command: str): bool {
+    const w = words_of(command)
+    const t = " {w.join(" ")} "
+    for i in 0..w.len {
+        const no = ["dont", "not", "never", "without", "before"].contains(w[i]) || (i > 0 && ((w[i] == "need" && w[i - 1] == "no") || (w[i] == "off" && w[i - 1] == "hold")))
+        if !no {
+            continue
+        }
+        for k in i + 1..if i + 5 < w.len { i + 5 } else { w.len } {
+            if !["send", "sending", "post", "posting", "submit"].contains(w[k]) {
+                continue
+            }
+            // The message, and not what it is about: "tell Sam don't send the invoice yet".
+            const what = if k + 1 < w.len { w[k + 1].copy() } else { "it".copy() }
+            const named_it = ["the", "my", "that", "this"].contains(what) && k + 2 < w.len && ["message", "text", "email", "mail", "reply", "draft", "dm", "post"].contains(w[k + 2])
+            if named_it || ["it", "anything", "yet", "just", "only", "but", "until", "without", "them", "i", "for"].contains(what) || (["this", "that"].contains(what) && k + 2 == w.len) {
+                return true
+            }
+        }
+    }
+    if [" unsent ", " ill send it myself ", " i will send it myself ", " let me check it ", " let me see it ", " let me read it ", " let me review it ", " let me check first ", " so i can check it ", " for me to send "].iter().any((d) => t.contains(d)) {
+        return true
+    }
+    // "Draft a reply", and not "draft a reply and send it" or "send the draft".
+    const all = parts(command)
+    const written = [" draft it ", " just draft ", " only draft ", " just type ", " only type "].iter().any((d) => t.contains(d)) || all.iter().any((p) => p.words.to_lower().starts_with("draft "))
+    return written && !all.iter().any((p) => p.kind == Sending)
+}
+
+/// What the steps of a run came to.
+struct Did {
+    /// What was typed into the app: not an address, a search, or an app's name.
+    typed: List<String> = []
+    /// What was looked for: searches, and the addresses opened.
+    sought: String = ""
+    /// A press after the last thing typed.
+    pressed: bool = false
+    /// Something done by hand other than typing and opening; and a key pressed for it, as Return.
+    handled: bool = false
+    keyed: bool = false
+    /// A press on what sends, or the key that does.
+    sent: bool = false
+    /// A command line or a connector's tool that changes something, and the words of them all.
+    ran: bool = false
+    lines: String = ""
+    /// Something new made by a key: a note, a folder; and a tab.
+    made: bool = false
+    tab: bool = false
+    /// How many things were done by hand, and whether one was since the last thing typed.
+    hands: i64 = 0
+    since: bool = false
+    /// Done in a way that isn't judged here: a subagent's work, a step kept short.
+    unclear: bool = false
+}
+
+fn is_address(text: str): bool {
+    const t = text.trim()
+    return t.starts_with("http") || (!t.contains(" ") && t.contains(".") && !t.ends_with("."))
+}
+
+fn named(target: str, names: [str]): bool {
+    const t = target.to_lower()
+    return names.iter().any((n) => t.contains(n))
+}
+
+fn read_steps(steps: [String]): Did {
+    var d = Did {}
+    // What is typed next goes into an address or a search, after the key that asks for one.
+    var elsewhere = false
+    // A press now is for that, not for what was typed.
+    var for_place = false
+    for line in steps {
+        const act = match plan.read(line) {
+            Step(a) => a
+            _ => {
+                d.unclear = true
+                continue
+            }
+        }
+        match act {
+            Open(_) | Window(_) | Say(_) | Expect(_) | Wait(_) | Confirm(_) | Look(_) | LookAt(_) | ReadText(_) => {}
+            Url(u) => d.sought.push(" {u}")
+            File(name) => d.sought.push(" {name}")
+            Search(q) => d.sought.push(" {q}")
+            Recall(q) => d.sought.push(" {q}")
+            Fetch(u) => d.sought.push(" {u}")
+            Key(k) => {
+                const key = k.to_lower()
+                if ["cmd+t", "cmd+l", "cmd+space", "cmd+f", "cmd+k"].contains(key) {
+                    d.tab = d.tab || key == "cmd+t"
+                    elsewhere = true
+                    for_place = true
+                } else if key.ends_with("cmd+n") || key.ends_with("shift+n") {
+                    d.made = true
+                    elsewhere = false
+                    for_place = false
+                } else if key.ends_with("return") || key.ends_with("enter") {
+                    if !for_place {
+                        d.pressed = d.typed.len > 0
+                        d.keyed = true
+                        d.sent = true
+                    }
+                    elsewhere = false
+                    for_place = false
+                } else if key == "cmd+v" {
+                    d.typed.push("what was copied, pasted here".copy())
+                    d.pressed = false
+                } else if ["escape", "tab", "down", "up", "cmd+tab", "cmd+a", "cmd+backspace", "ctrl+tab"].contains(key) || (key.len == 5 && key.starts_with("cmd+") && key[4] >= 48 && key[4] <= 57) {
+                    d.keyed = true
+                } else {
+                    d.handled = true
+                    d.since = true
+                    d.pressed = d.typed.len > 0
+                    d.sent = d.sent || key.ends_with("shift+d")
+                }
+            }
+            Type(target, words) => {
+                d.since = false
+                if elsewhere || is_address(words) || named(target, ["address", "url", "search", "location", "find", "filter"]) {
+                    d.sought.push(" {words}")
+                    for_place = true
+                } else {
+                    d.typed.push(words.copy())
+                    d.pressed = words.ends_with("\n")
+                    for_place = false
+                }
+                elsewhere = false
+            }
+            // A click in a search box is a step on the way.
+            Click(target) => if named(target, ["search", "address"]) {
+                for_place = true
+            } else {
+                d.handled = true
+                d.hands += 1
+                d.since = true
+                d.pressed = d.typed.len > 0
+                d.sent = d.sent || named(target, ["send", "submit", "post", "share", "publish", "reply"])
+                elsewhere = false
+                for_place = false
+            }
+            DoubleClick(_) | RightClick(_) | Drag(_, _) | Hold(_, _) | Scroll(_, _, _) => {
+                d.handled = true
+                d.hands += 1
+                d.since = true
+                d.pressed = d.typed.len > 0
+                elsewhere = false
+                for_place = false
+            }
+            Run(c) => {
+                const t = c.trim().to_lower()
+                d.lines.push(" {t}")
+                const opens = (t.starts_with("open ") || t.contains("to activate")) && !t.contains("keystroke") && !t.contains("&&")
+                const lists = t.contains("osascript") && t.contains("return ") && !t.contains("keystroke") && !t.contains("send ") && !t.contains("make new")
+                if !opens && !lists && !guard.reads_only(c) {
+                    d.ran = true
+                }
+            }
+            Tool(name, args) => {
+                d.lines.push(" tool {name.to_lower()} {args.to_lower()}")
+                if !["search", "list", "get", "read", "fetch", "find", "query"].iter().any((r) => name.to_lower().contains(r)) {
+                    d.ran = true
+                }
+            }
+            _ => d.unclear = true
+        }
+    }
+    return d
+}
+
+fn last_line(said: str): String {
+    const lines = said.trim().split("\n").to_list()
+    return lines[lines.len - 1].trim().copy()
+}
+
+/// Whether the last of what was said is only of the work as it starts: "Opening chat…".
+pub fn is_lead(said: str): bool {
+    const t = last_line(said)
+    const p = plain(t)
+    return p.len == 0 || t.ends_with("…") || t.ends_with("...") || ["opening ", "going ", "looking ", "searching ", "switching ", "launching ", "starting ", "loading ", "drafting ", "sending ", "let me ", "ill ", "i will ", "im ", "on it", "sure", "okay", "ok ", "one moment", "opened "].iter().any((l) => p.starts_with(l)) && p.len < 80
+}
+
+/// Whether a line says only how far the work is: "Done.", "Mail is open." It answers nothing.
+fn is_state(line: str): bool {
+    const p = plain(line)
+    return ["done", "all done", "its done", "ok done", "here you go"].contains(p) || (p.len < 60 && [" is open", " open now", " is opened", " now open", " is ready"].iter().any((e) => p.ends_with(e)))
+}
+
+/// Whether `text`, a search or an address, has a word that says what `part` is about, past its first.
+fn about(text: str, part: str): bool {
+    var t = text.replace("%20", " ")
+    for mark in ["+", "=", "?", ".", "-", "/", "_", "&"] {
+        t = t.replace(mark, " ")
+    }
+    const there = " {plain(t)} "
+    const w = words_of(part)
+    return w[1..w.len].iter().any((x) => x.len > 2 && !["the", "for", "and", "some", "latest", "with", "from", "about"].contains(x) && there.contains(" {x} "))
+}
+
+/// The names that somebody in a part may go by: "Sam" and "Sam Reed" of "ask Sam Reed if", and
+/// after "my brother" and "a message to" too.
+fn names_in(part: str): List<String> {
+    const w = words_of(part)
+    var starts: List<i64> = []
+    for i in 1..if w.len < 7 { w.len } else { 7 } {
+        if (i == 1 && w[1] != "to" && w[1] != "back") || w[i - 1] == "to" {
+            starts.push(i)
+            if NAMING.contains(w[i]) {
+                starts.push(i + 1)
+                starts.push(i + 2)
+            }
+        }
+    }
+    var names: List<String> = []
+    for at in starts {
+        for end in at + 1..at + 3 {
+            if end <= w.len {
+                names.push(w[at..end].join(" "))
+            }
+        }
+    }
+    return names
+}
+
+/// Of what was typed, what may be words for somebody: not who they are, typed to find their chat,
+/// nor what another part has looked for.
+fn messages(d: Did, all: [Part]): i64 {
+    var names: List<String> = []
+    var told = String.new()
+    var sought = String.new()
+    for p in all {
+        if p.kind == Message {
+            names.extend(names_in(p.words))
+            told.push(" {plain(p.words)} ")
+        } else if p.kind == Finding {
+            sought.push(" {plain(p.words)} ")
+        }
+    }
+    var n = 0
+    for t in d.typed {
+        const said = plain(t)
+        // "Sam Reed", typed for "ask Sam if": the name and a word that the request doesn't have.
+        const fuller = said.split(" ").count() == 2 && names.iter().any((x) => said.starts_with("{x} ")) && !told.contains(said)
+        if said.len > 0 && !fuller && !names.contains(said.copy()) && !sought.contains(" {said} ") {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// Whether the addresses opened are of one thing, which is played or joined as it opens.
+fn opens_item(sought: str): bool {
+    for u in sought.split(" ") {
+        if u.starts_with("tel:") || u.starts_with("facetime") || u.starts_with("spotify:") {
+            return true
+        }
+        if const at = u.find("://") {
+            const rest = u[at + 3..u.len]
+            const path = if const slash = rest.find("/") { rest[slash + 1..rest.len] } else { "" }
+            if path.len > 0 && !["search", "results", "q="].iter().any((x) => path.contains(x)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Whether a part was done, or might have been. `written` is how many texts are left for it, of
+/// those that may be words for somebody (`messages`).
+fn is_done(p: Part, d: Did, said: str, drafts: bool, asked: bool, written: i64): bool {
+    const told = said.split("\n").any((l) => !is_lead(l))
+    const words = " {plain(p.words)} "
+    const linked = ["text=", "body=", "message="].iter().any((q) => d.sought.contains(q))
+    return match p.kind {
+        // A link that opens a chat with the message in it leaves it there to be sent.
+        Message => (written > 0 && (drafts || d.pressed)) || (linked && (drafts || d.keyed || d.handled)) || (d.ran && (about(d.lines, p.words) || ["send", "mail", "message", "reply", "post", "keystroke", "draft", "tool code."].iter().any((s) => d.lines.contains(s))))
+        Writing => written > 0 || d.ran || linked || told
+        // Two presses may be the draft and a button that says something else than Send: asked
+        // again, it might be sent twice.
+        Sending => drafts || d.ran || d.sent || d.hands > 1
+        Finding => d.typed.len > 0 || d.handled || d.ran || d.lines.len > 0 || about(d.sought, p.words) || told
+        // "Check if the first box is on" is a click.
+        Telling => said.split("\n").any((l) => !is_lead(l) && !is_state(l)) || (words.starts_with(" check ") && d.handled)
+        Changing => d.typed.len > 0 || d.handled || d.ran || (d.tab && words.contains(" tab ")) || (d.made && ![" called ", " named ", " titled ", " saying ", " says ", " that ", " with "].iter().any((x) => words.contains(x)))
+        // "Play the news", typed and looked for, isn't playing yet.
+        Doing => d.ran || (if words.starts_with(" play ") { d.since } else { d.handled || d.keyed }) || ([" play ", " watch ", " join ", " call "].iter().any((x) => words.starts_with(x)) && opens_item(d.sought))
+        Long => asked
+    }
+}
+
+/// The parts of `command` that `steps` show nothing of, in the user's words; empty when there is
+/// none. `said` is all that was said, and `asked` whether the model was asked about them already.
+pub fn left(command: str, steps: [String], said: str, asked: bool): List<String> {
+    var out: List<String> = []
+    const all = parts(command)
+    if all.len == 0 {
+        return out
+    }
+    const d = read_steps(steps)
+    if d.unclear {
+        return out
+    }
+    const drafts = only_drafts(command)
+    // Each text written is for one part: a list, and then a message about it.
+    var written = messages(d, all)
+    for p in all {
+        if !is_done(p, d, said, drafts, asked, written) {
+            out.push(p.words.copy())
+        }
+        if p.kind == Message || p.kind == Writing {
+            written -= 1
+        }
+    }
+    return out
+}
+
+/// Whether the steps show that all of a request is done, where it asks for no more than messages and
+/// their sending, besides opening things: what was typed is there to be seen in the steps, as an
+/// answer or a click on the right thing isn't. Then the model isn't asked to check it, which a small
+/// one takes for being told to write the message again.
+pub fn settled(command: str, steps: [String]): bool {
+    const (all, whole) = read(command)
+    return whole && all.iter().any((p) => p.kind == Message) && all.iter().all((p) => p.kind == Message || p.kind == Sending) && !read_steps(steps).unclear && left(command, steps, "", false).len == 0
+}
+
+/// The text typed again by `line`, a type step as it is saved, when one of `steps` typed the same into
+/// the same place and nothing took it away since. None for a text typed where the keys went, with no
+/// place named: that may be another field.
+pub fn typed_again(line: str, steps: [String]): String? {
+    const text = match plan.read(line) {
+        Step(act) => match act {
+            Type(target, text) => if target.len > 0 && text.trim().len > 0 { text.copy() } else { return None }
+            _ => return None
+        }
+        _ => return None
+    }
+    var there = false
+    for step in steps {
+        if step == line {
+            there = true
+        } else if step.starts_with("key ") && ["delete", "backspace", "cmd+a", "cmd+x", "cmd+z"].iter().any((k) => step.contains(k)) {
+            there = false
+        }
+    }
+    return if there { Some(text) } else { None }
+}
+
+/// Whether the user is to be told that `undone` isn't done, when the model was asked about it and
+/// said `said`: where that is nothing, for what was asked for after something to open; and for
+/// words for somebody, which aren't written because the model says so.
+pub fn owns_up(command: str, undone: [String], said: str): bool {
+    return parts(command).iter().any((p) => undone.contains(p.words.copy()) && (p.kind == Message || (p.opened && is_lead(said))))
+}
+
+/// Whether the steps did nothing but open things and look at them.
+pub fn only_opened(steps: [String]): bool {
+    const d = read_steps(steps)
+    return !d.unclear && d.typed.len == 0 && !d.handled && !d.ran && !d.made && d.lines.len == 0
+}
+
+/// Whether what was said ends the command as it is: a question for the user, or, once the screen
+/// was seen (`seen`), why it can't be done.
+pub fn stays(said: str, seen: bool): bool {
+    const t = last_line(said)
+    if t.ends_with("?") {
+        return true
+    }
+    const p = " {plain(t)} "
+    return seen && !is_lead(t) && [" cant ", " cannot ", " couldnt ", " could not ", " not ", " isnt ", " doesnt ", " didnt ", " wasnt ", " no ", " nothing ", " none ", " wouldnt ", " wont ", " failed ", " refused ", " denied ", " log in ", " sign in ", " scan ", " you need to ", " unable "].iter().any((w) => p.contains(w))
+}
+
+/// What the model is told when it writes done with parts of the request left.
+pub fn check(command: str, left: [String]): String {
+    var out = "before you finish: the user asked “{command.trim()}”, and none of your steps shows this done:".copy()
+    for i, p in left {
+        out.push("\n{i + 1}. {p}")
+    }
+    out.push("\nOpening the place for it isn't doing it. Go on from the screen as it is now and do it, in the order asked, and nothing they didn't ask for. What they want to send themselves stays unsent.")
+    if only_drafts(command) {
+        out.push(" They want it written and left unsent: don't send it.")
+    }
+    out.push(" If it is done already, write done alone. If it can't be done, say why in a few words, then done")
+    return out
+}
+
+/// What the user is told when the model, asked about them, wrote done again with nothing done.
+pub fn unfinished(left: [String]): String {
+    return "I stopped before this part, so it isn't done: {left.join("; ")}. Ask me to go on and I'll do it."
+}
+
+/// The parts of a command, for a test.
+fn read_parts(command: str): List<String> {
+    return parts(command).iter().map((p) => p.words.copy()).to_list()
+}
+
+fn lines(text: str): List<String> {
+    return text.split("\n").map((l) => l.copy()).to_list()
+}
+
+test "what a request asks for beyond opening something is read, however it is put together" {
+    for command in [
+        "open chat in my personal window and ask Sam if we're gaming today",
+        "open chat, ask Sam if we're gaming today",
+        "Open chat. Then ask Sam if we're gaming today",
+        "open chat & ask Sam if we're gaming today",
+        "can you open chat and then please ask Sam if we're gaming today?",
+        "go to chat to ask Sam if we're gaming today",
+        "open chat ask Sam if we're gaming today",
+        "on chat, ask Sam if we're gaming today",
+        "in my chat app ask Sam if we're gaming today",
+        "ask Sam if we're gaming today on chat",
+    ] {
+        const got = read_parts(command)
+        assert got.len == 1 && got[0].starts_with("ask Sam if we're gaming today")
+    }
+    assert read_parts("open youtube and search for kites and play the first one") == ["search for kites".copy(), "play the first one".copy()]
+    assert read_parts("open the form and fill it in, then press Submit") == ["fill it in".copy(), "press Submit".copy()]
+    assert read_parts("open mail and see if Ana wrote, and find out when lunch is") == ["see if Ana wrote".copy(), "find out when lunch is".copy()]
+    assert read_parts("open chat message Sam hi there") == ["message Sam hi there".copy()]
+    // What is for somebody else isn't for Pilot, and nor is what stands in quotes or in a name.
+    assert read_parts("ask Sam to come, open the tent and call Ana") == ["ask Sam to come, open the tent and call Ana".copy()]
+    assert read_parts("open notes, write down milk, eggs and bread, and close it") == ["write down milk, eggs and bread".copy(), "close it".copy()]
+    assert read_parts("open music play some jazz") == ["play some jazz".copy()] && read_parts("open video search for kites") == ["search for kites".copy()]
+    assert read_parts("open Salt and Pepper") == [] && read_parts("open Bang and Olufsen and play the news") == ["play the news".copy()]
+    assert read_parts("open chat and tell Sam “bring the map and call Ana, then wait”") == ["tell Sam “bring the map and call Ana, then wait”".copy()]
+    for command in ["use chat to message Sam I'm late", "open chat, I want to ask Sam if he's in", "open chat and when it loads ask Sam if he's in", "open chat and e-mail Sam I'm late", "open chat and shoot Sam a message saying hi", "open chat and say hi to Sam", "open chat and send Sam a message saying I'm late", "I need to text Sam the address"] {
+        assert read_parts(command).len == 1 && parts(command)[0].kind == Message
+    }
+    assert parts("open mail and send the message")[0].kind == Sending
+    assert read_parts("message Sam I'm late and message Ana I'm late") == ["message Sam I'm late".copy(), "message Ana I'm late".copy()]
+    // Whatever is said, it is read: an address, marks alone, nothing.
+    for command in ["open https://example.com/how-to-make-bread", "please-ask-sam", "open chat/ask Sam", "", " ", "…", "ask", "ask -", "- ask -- Sam", "send", "tell “", "\"ask Sam", "ask Zoë 👋 wie geht's", "to to to", "and and, and", "open to ask", "message to", "ask the"] {
+        _ = left(command, lines("type \"x\"\nkey return"), "", false)
+        _ = check(command, left(command, [], "", false))
+        _ = only_drafts(command) && owns_up(command, ["x"], "")
+    }
+    assert read_parts("open https://example.com/how-to-make-bread") == []
+    // To go somewhere is no more than that.
+    for command in ["open a new tab", "open github.com in a new tab", "open my last message to Ana", "open the email from Ana", "open safari and show me uni-lang", "switch to Mail", "go to the next window and zoom", "open Settings and go to Sound"] {
+        assert read_parts(command) == []
+    }
+    // A question, a condition, something for later, and what isn't to be done.
+    for command in ["how do I open Mail and send a message?", "explain how to open Mail and message somebody", "what's on my screen?", "if Sam writes, ask him for the map", "every morning open Mail and read the newest", "remind me to text Sam", "don't send it", "can I message Sam and Ana at once?"] {
+        assert read_parts(command) == []
+    }
+}
+
+test "what is only to be written is told from what is to be sent" {
+    for command in ["draft a reply to Ana", "open chat and ask Sam if he's in. Don't send it, just draft it", "open mail and reply to Ana without sending", "write to Sam, just draft it", "write to Sam that I'm late, I'll send it myself", "message Sam hi, let me check it first", "reply to Ana but hold off on sending it", "message Ana, no need to send it", "don't actually send it, write to Ana", "message Sam, never send it without asking me", "tell Ana hi. Don't send the message yet"] {
+        assert only_drafts(command)
+    }
+    for command in ["open mail and send the draft to Ana", "draft a reply to Ana and send it", "open chat and ask Sam if he's in", "tell Sam don't send the invoice yet", "tell Sam I'll send it tomorrow"] {
+        assert !only_drafts(command)
+    }
+}
+
+test "opening the place for a message isn't writing it" {
+    const command = "open chat in my personal window and ask Sam if we're gaming today because I'll be out tomorrow"
+    const ask: List<String> = ["ask Sam if we're gaming today because I'll be out tomorrow".copy()]
+    assert left(command, lines("key cmd+t\nurl \"https://web.chat.example\"\nsay \"Opening…\""), "Opening…", false) == ask
+    for steps in ["open \"Chat\"\nexpect \"Chat\"\nwait 500", "run \"open -a Chat\"", "key cmd+space\ntype \"chat\"\nkey return", "key cmd+l\ntype \"web.chat.example\"\nkey return", "run \"osascript -e 'tell application \\\"Chat\\\" to activate'\"", "open \"Chat\"\nclick \"Sam\"", "open \"Chat\"\ntype \"Sam\"\nkey return", "open \"Chat\"\ntype \"Sam Reed\"\nkey return", "open \"Chat\"\ntype \"Search\" \"Sam Reed\"\nkey return"] {
+        assert left(command, lines(steps), "", false) == ask
+    }
+    // Somebody else's message, a search and a list aren't this one.
+    for (more, steps) in [
+        ("message Sam I'm late and message Ana I'm late", "type \"Sam\"\nkey return\ntype \"I'm late\"\nkey return"),
+        ("find a pizza place on maps and text Sam the address", "type \"pizza\"\nkey return"),
+        ("write my shopping list in notes, then ask Sam what's missing", "type \"milk, eggs\"\nkey return"),
+        ("open chat and send Sam a message saying I'm late", "click \"Chats\"\ntype \"Sam\"\nkey return"),
+        ("message Sam I'm late", "url \"https://chat.example/?text=I'm%20late\""),
+    ] {
+        assert left(more, lines(steps), "", false).len == 1
+    }
+    // Typed, and not sent.
+    const typed = "open \"Chat\"\nclick \"Sam\"\ntype \"Are we gaming today?\""
+    assert left(command, lines(typed), "", false) == ask && left("{command}. Don't send it, just draft it", lines(typed), "", false) == []
+    for steps in ["{typed}\nkey return", "{typed}\nclick \"Send\"", "url \"chat://send?to=sam&text=are%20we%20gaming\"\nkey return", "tool chat.send_message \{\"to\": \"sam\"\}", "run \"chat send sam 'gaming today?'\""] {
+        assert left(command, lines(steps), "", false) == []
+    }
+    // What is asked of an agent goes by a tool; reading what it did asks nothing of it.
+    assert left("tell the parser agent to skip the docs", ["tool code.tell \{\"agent\": \"parser\", \"words\": \"Skip them.\"\}".copy()], "", false) == []
+    assert left("tell the parser agent to skip the docs", ["tool code.read \{\"agent\": \"parser\"\}".copy()], "", false).len == 1
+    assert left("message Sam hi on chat", ["type \"hi\"".copy(), "key return".copy()], "", false) == []
+    assert left("message my brother Sam hi", ["type \"Sam\"".copy(), "key return".copy()], "", false).len == 1
+    assert left("reply to Sam with yes", ["type \"yes\"".copy(), "key return".copy()], "", false) == []
+}
+
+test "the other things asked for after opening something are held against what was done" {
+    const opened = ["open \"App\"".copy()]
+    const with = (more: str) => lines("open \"App\"\n{more}")
+    for (command, done) in [
+        ("open the store and search for a kettle", "type \"kettle\"\nkey return"),
+        ("open the store and search for a kettle", "url \"https://store.example/?q=kettle\""),
+        ("open music and play the news", "click \"The news\""),
+        ("open music and pause it", "key space"),
+        ("open video and watch the latest launch", "url \"https://video.example/watch?v=1\""),
+        ("open the form and press enter", "key return"),
+        ("open maps and get directions home", "type \"Directions\" \"home\"\nkey return"),
+        ("open mail and send the draft to Ana", "click \"Send\""),
+        ("open notes and add milk to my list", "type \"milk\""),
+        ("open notes and make a new note", "key cmd+n"),
+        ("open notes and write a poem about tides", "key cmd+n\ntype \"The sea comes in\""),
+        ("open files and delete the old report", "click \"old report\"\nkey cmd+backspace"),
+        ("open mail and reply to the first one saying thanks", "key cmd+r\ntype \"Thanks for this.\"\nkey cmd+shift+d"),
+    ] {
+        assert left(command, opened, "", false).len == 1
+        assert left(command, with(done), "", false) == []
+    }
+    for (command, steps) in [("make a new tab", "key cmd+t"), ("select all the text", "key cmd+a"), ("press escape", "key escape"), ("close this popup", "key escape"), ("move to the next tab", "key ctrl+tab"), ("delete this line", "key cmd+backspace"), ("check my email", "open \"Mail\""), ("let me see my calendar", "open \"Calendar\""), ("join my meeting", "url \"https://meet.example/abc-defg\""), ("watch netflix", "url \"https://netflix.example\""), ("call mum", "url \"tel:5550100\""), ("get safari open", "open \"Safari\""), ("open mail and send the draft to Ana", "click \"draft\"\nclick \"p4\"")] {
+        assert left(command, lines(steps), "", false) == []
+    }
+    for done in ["Done.", "Mail is open.", "Opening Mail…"] {
+        assert left("open mail and tell me how many are unread", opened, done, false).len == 1
+    }
+    assert left("open music and play the news", with("type \"the news\"\nkey return"), "", false).len == 1
+    assert left("open video and search for kites and play the first one", with("click \"Menu\"\ntype \"kites\"\nkey return"), "", false) == ["play the first one".copy()]
+    assert left("open mail and send the draft to Ana", with("click \"Ana: lunch\""), "", false).len == 1
+    // An answer is said, and the start of the work is none.
+    assert left("open mail and tell me how many are unread", opened, "Opening Mail…", false).len == 1
+    assert left("open mail and tell me how many are unread", opened, "Opening Mail…\nFour are unread.", false) == []
+    // What takes several steps is asked about once, whatever was done.
+    assert left("open the store and order a kettle", with("click \"Kettle\""), "", false).len == 1 && left("open the store and order a kettle", with("click \"Kettle\""), "", true) == []
+    // A subagent's work isn't judged.
+    assert left("open chat and ask Sam to call", ["task \"ask Sam to call\"".copy()], "", false) == []
+}
+
+test "a question for the user ends the command, and so does why it can't be done once the screen was seen" {
+    assert stays("Which Sam do you mean?", false) && stays("You need to scan the code to sign in.", true)
+    assert !stays("You need to scan the code to sign in.", false) && !stays("Opening chat…", true) && !stays("Opened chat.", true) && !stays("Chat is already open.", true)
+    assert check("open chat and ask Sam. Don't send it", ["ask Sam"]).contains("left unsent: don't send it") && !check("open chat and ask Sam", ["ask Sam"]).contains("left unsent")
+}
+
+test "a request for a message is settled by its steps, and one that asks for more isn't" {
+    const typed = lines("open \"Chat\"\nclick \"Sam\"\ntype \"@window/area:0\" \"Are we gaming today?\"")
+    for command in ["open chat and ask Sam if we're gaming today. Don't send it, just draft it", "open chat, go to Sam, ask Sam if we're gaming today, don't send it, just draft it"] {
+        assert settled(command, typed) && !settled(command, lines("open \"Chat\""))
+    }
+    for command in ["open chat, ask Sam if we're gaming today", "open chat, ask Sam if we're gaming today, don't send it, then tell me what Ana wrote", "open chat, frobnicate the list, message Sam I'm late, just draft it", "what's new, and then message Sam I'm late, just draft it", "open chat, go to Sam, then archive the chat"] {
+        assert !settled(command, typed)
+    }
+}
+
+test "the same text typed again into the same place is known, unless it was taken away" {
+    const again = "type @window/area:0 \"Are we gaming?\""
+    assert typed_again(again, [again.copy(), "key return".copy()]) == Some("Are we gaming?".copy())
+    assert typed_again(again, [again.copy(), "key cmd+a".copy(), "key delete".copy()]) == None && typed_again(again, []) == None
+    assert typed_again("type @window/area:1 \"Are we gaming?\"", [again.copy()]) == None && typed_again("type \"hello\"", ["type \"hello\"".copy()]) == None
+}
