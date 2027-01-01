@@ -1,5 +1,6 @@
 /* Small things of the phone's own, for app/phone.ios.uni: a tap in the hand, keeping the screen on while the
-   Mac's is watched, opening a link, how much memory the app takes, and whether it has another network. Main
+   Mac's is watched, opening a link, how much memory the app takes, whether it has another network, and the
+   cover in the app switcher. Main
    thread only, but for ph_networks. Written without ARC. */
 
 #import <Foundation/Foundation.h>
@@ -82,4 +83,35 @@ int64_t ph_networks(void) {
         nw_path_monitor_start(m);
     });
     return atomic_load(&turns);
+}
+
+/* iOS keeps a picture of an app that is left, for the app switcher, and takes it once the app is in the
+   background. A plain view lies over the window by then, and goes a moment after the app is back: what was
+   asked of its owner in between is drawn first. */
+void ph_cover(void) {
+    static UIView *cover;
+    if (cover) return;
+    cover = [[UIView alloc] init];
+    cover.backgroundColor = UIColor.systemBackgroundColor;
+    cover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if (![s isKindOfClass:UIWindowScene.class]) continue;
+            UIWindow *w = ((UIWindowScene *)s).windows.firstObject;
+            if (!w) continue;
+            cover.frame = w.bounds;
+            cover.alpha = 1;
+            [w addSubview:cover];
+            return;
+        }
+    }];
+    [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n;
+        if (!cover.superview) return;
+        [UIView animateWithDuration:0.15 delay:0.08 options:0 animations:^{ cover.alpha = 0; } completion:^(BOOL done) {
+            if (done) [cover removeFromSuperview];
+        }];
+    }];
 }

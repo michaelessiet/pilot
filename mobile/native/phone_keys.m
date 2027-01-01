@@ -177,6 +177,26 @@ int32_t ph_key_confirm(const uint8_t *ask, int64_t n, const char *reason, uint8_
     }
 }
 
+/* Whether whoever holds the phone is its owner: 1 when the system recognized them, 0 when it didn't or they said
+   no, -1 when there is no passcode and nothing can tell. Blocks, so never on the main thread. */
+int32_t ph_owner(const char *reason) {
+    @autoreleasepool {
+        LAContext *context = [[[LAContext alloc] init] autorelease];
+        NSError *none = nil;
+        if (![context canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&none]) return -1;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block BOOL yes = NO;
+        [context evaluatePolicy:LAPolicyDeviceOwnerAuthentication localizedReason:[NSString stringWithUTF8String:reason] reply:^(BOOL ok, NSError *e) {
+            (void)e;
+            yes = ok;
+            dispatch_semaphore_signal(done);
+        }];
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        dispatch_release(done);
+        return yes ? 1 : 0;
+    }
+}
+
 // ---- The Mac that let this phone in.
 
 static NSDictionary *item(void) {

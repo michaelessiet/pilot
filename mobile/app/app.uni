@@ -16,10 +16,16 @@ import app.door.{Mac}
 import app.gate.{Gate}
 import app.keys.{Keys}
 import app.line
+import app.lock
+import app.lock.{Lock}
 import app.look
+import app.guard
+import app.guard.{Guard}
+import app.parts
 import app.phone
 import app.session
 import app.session.{Heard, Session}
+import app.sheet.{Sheet}
 import app.talk.{Pilot}
 import code.look as clay
 
@@ -41,6 +47,10 @@ pub struct Phone implements ui.Component {
     pub keys: Keys
     /// The Mac that let this phone in, when one did.
     pub mac: Mac? = None
+    /// What this phone keeps for itself, and whether it asks who you are as it opens.
+    pub guard: Guard = Guard {}
+    pub asks: bool = true
+    pub guarded: bool = false
     /// A link to a code, from the command line (`--pair`).
     pub given: String = ""
     /// Says on standard output how much memory the app takes and how the screen goes (`--measure`).
@@ -69,6 +79,12 @@ pub struct Phone implements ui.Component {
     /// Whether the Mac's screen fills the phone.
     @state full: bool = false
     @state turns: i64 = 0
+    /// Whether it waits for its owner, whether it does so after a while away, and how many times that changed.
+    @state locked: bool = false
+    @state changes: i64 = 0
+    /// The sheet about this phone, and whether the Mac is to be forgotten.
+    @state about: bool = false
+    @state forgets: bool = false
     /// How many Macs were left: each is told.
     @state leaving: i64 = 0
     /// The Code tour has taken the app to its section.
@@ -82,6 +98,9 @@ pub struct Phone implements ui.Component {
         self.mac = Some(mac.copy())
         self.why = String.new()
         self.inside = true
+        // Only the Mac that was kept: whoever adds another is asked on the way.
+        self.locked = self.guarded && self.mac != None && self.turns == 0 && self.leaving == 0
+        phone.cover()
         if self.tour || self.code_tour {
             phone.tell("in")
         }
@@ -99,6 +118,9 @@ pub struct Phone implements ui.Component {
         spawn(() => keys.forget()).detach()
         self.mac = None
         self.inside = false
+        self.locked = false
+        self.about = false
+        self.forgets = false
         self.full = false
         self.why = why.copy()
         phone.stay_on(false)
@@ -135,9 +157,31 @@ pub struct Phone implements ui.Component {
         self.active = on
         if on {
             self.rested = time.now_ms() - self.away_at
+            if self.inside && self.asks && self.rested > guard.AWAY_MS {
+                self.lock()
+            }
         } else {
             self.away_at = time.now_ms()
+            if self.inside && !self.locked {
+                const g = self.guard.copy()
+                spawn(() => g.left()).detach()
+            }
         }
+    }
+
+    /// Shows nothing until the phone's owner says who they are.
+    pub fn lock(mut self) {
+        self.locked = true
+        self.about = false
+        self.forgets = false
+        self.full = false
+    }
+
+    /// Whether the phone asks for its owner from now on. Not to is for the owner to say.
+    fn asks_from_now(mut self, on: bool) {
+        self.asks = on
+        const g = self.guard.copy()
+        spawn(() => g.set_asks(on)).detach()
     }
 
     fn mac_name(self): String {
@@ -158,13 +202,42 @@ pub struct Phone implements ui.Component {
                 at = k
             }
         }
-        return Column(padding_x: 16, padding_y: 8) {
+        return Row(padding_x: 16, padding_y: 8, gap: 4, align: Center) {
             Segmented(at, options: names, label: "Section", on_change: (mut me, k) => me.section = sections()[k].copy(), grow: 1)
+            parts.round<Phone>("phone", "This phone", (mut me) => me.about = true, color: Muted, size: 21)
+        }
+    }
+
+    /// What there is to set on this phone, for every section alike.
+    fn about_it(self): ui.View<Phone> {
+        const n = self.changes
+        return Column(padding_x: 16, gap: 10) {
+            Column(radius: 14, background: Subtle, padding_x: 14, padding_y: 11, gap: 4) {
+                Row(align: Center, gap: 10) {
+                    Text("Ask for Face ID", size: look.BODY, grow: 1)
+                    Switch(self.asks, label: "", on_toggle: (mut me) => if me.asks { me.changes += 1 } else { me.asks_from_now(true) }).accessibility(label: "Ask for Face ID")
+                }
+                Text("When Pilot was closed for 5 minutes. Without it, whoever holds this phone unlocked can read your chats, answer for you and watch your Mac.", size: look.SMALL, color: Muted)
+            }
+            Pressable(on_click: (mut me) => {
+                me.about = false
+                me.forgets = true
+            }, label: "Forget This Mac", role: Button, radius: 14, background: Subtle, padding_x: 14, height: 50) {
+                Row(align: Center, gap: 10, grow: 1) {
+                    parts.drawing<Phone>("trash", Danger, 20)
+                    Text("Forget {self.mac_name()}", size: look.BODY, color: Danger, lines: 1, grow: 1)
+                }
+            }
+            Text("If you lose this phone, remove it on your Mac: Pilot’s Settings, Phone.", size: look.SMALL, color: Muted, padding_x: 14)
+            Text("Version {guard.VERSION}", size: look.LEAST, color: Muted, align: Center, padding_y: 4)
+            if n > 0 && self.asks {
+                Effect(key: "no longer {n}", run: () => lock.asked("Stop asking when Pilot opens"), then: (mut me, yes: bool) => if yes { me.asks_from_now(false) })
+            }
         }
     }
 
     fn view(self): ui.View<Phone> {
-        const tint = if self.inside { self.pilot.tint() } else { look.CLAY.copy() }
+        const tint = if self.inside && !self.locked { self.pilot.tint() } else { look.CLAY.copy() }
         const s = self.session
         const rested = self.rested
         const code = self.inside && self.section == Code
@@ -202,13 +275,27 @@ pub struct Phone implements ui.Component {
                         me.toured = true
                     })
                 }
-                if code {
-                    CodePage(team: self.code, mac: self.mac_name(), across: self.across, dark: self.dark, tour: self.code_tour) {
-                        self.chooser()
+                Stack(grow: 1) {
+                    if self.locked {
+                        Lock(on_open: (mut me) => me.locked = false)
+                    } else if code {
+                        CodePage(team: self.code, mac: self.mac_name(), across: self.across, dark: self.dark, tour: self.code_tour) {
+                            self.chooser()
+                        }
+                    } else {
+                        ChatPage(session: self.session, pilot: self.pilot, mac: self.mac_name(), across: self.across, tall: self.tall, full: self.full, measure: self.measure, tour: self.tour, still: self.still.copy(), on_turn: (mut me) => me.turns += 1, on_full: (mut me, on: bool) => me.full = on) {
+                            self.chooser()
+                        }
                     }
-                } else {
-                    ChatPage(session: self.session, pilot: self.pilot, mac: self.mac_name(), across: self.across, tall: self.tall, full: self.full, measure: self.measure, tour: self.tour, still: self.still.copy(), on_turn: (mut me) => me.turns += 1, on_full: (mut me, on: bool) => me.full = on, on_forget: (mut me) => me.leave()) {
-                        self.chooser()
+                    Sheet(open: self.about && !self.locked, title: "This phone", across: self.across, tall: self.tall, on_close: (mut me) => me.about = false) {
+                        self.about_it()
+                    }
+                }
+                if self.forgets {
+                    Dialog("Forget {self.mac_name()}?", on_dismiss: (mut me) => me.forgets = false, width: self.across - 60, gap: 14, padding: 20, blur: 0) {
+                        Text("This phone can’t reach Pilot there until you add it again with a new code.", size: look.SIDE, color: Muted)
+                        parts.wide<Phone>("Forget", (mut me) => me.leave(), Rgb(1, 1, 1, 1))
+                        parts.wide<Phone>("Cancel", (mut me) => me.forgets = false, Foreground, strong: false)
                     }
                 }
             }
