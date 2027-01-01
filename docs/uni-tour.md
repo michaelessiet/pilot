@@ -192,6 +192,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | [`steer.uni`](../pilot/steer.uni) | What you send while it works: where it waits, and how the model is told |
 | **What it remembers** | |
 | [`history.uni`](../pilot/history.uni), [`memory.uni`](../pilot/memory.uni), [`notice.uni`](../pilot/notice.uni) | Chats and channels; facts about you; noticing them |
+| [`window.uni`](../pilot/window.uni) | The context window: how much of a chat the model is given, and never more than it takes |
 | [`learn.uni`](../pilot/learn.uni), [`appskills.uni`](../pilot/appskills.uni), [`macros.uni`](../pilot/macros.uni) | What went well, and corrections; each app's map; saved commands |
 | **Reaching out** | |
 | [`mcp.uni`](../pilot/mcp.uni), [`connectors.uni`](../pilot/connectors.uni), [`registry.uni`](../pilot/registry.uni), [`oauth.uni`](../pilot/oauth.uni), [`secrets.uni`](../pilot/secrets.uni) | Connectors: the protocol, what is installed, the library, signing in, the keychain |

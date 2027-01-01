@@ -21,6 +21,7 @@ import pilot.servers
 import pilot.steer
 import pilot.thinking
 import pilot.thinking.{Takes}
+import pilot.window
 
 /// A plan asked for ahead (`Lm.prefetch`): the request it was, and the answer as it has come.
 /// Each method is one step under the lock (`ahead.lock().add(...)`), so none sees another
@@ -120,6 +121,9 @@ fn rate_in(stats: str): String {
 /// How long a reply may take, start to end, at the levels of thinking above high.
 const LONG_THOUGHT_MS: i64 = 240000
 
+/// From how many characters a conversation's first message is marked to be cached (`Lm.cache_system`).
+const LONG_CHAT: i64 = 50000
+
 /// The most times `max_tokens` a reply may be given (`Lm.room`).
 const MOST_ROOM = 16
 /// What a reply that draws a picture is given at once (`Lm.roomy`): some 1,500 tokens are usual.
@@ -199,7 +203,8 @@ pub struct Lm implements Brain {
     /// (`hosted.thinking_fields`), in place of those `body` writes; none for those.
     pub thinking_fields: json.Value? = None
     /// Marks the end of the system message as a place to cache up to, for a service whose
-    /// models cache only what they are told to (Claude's, through OpenRouter).
+    /// models cache only what they are told to (Claude's, through OpenRouter); and of the message
+    /// after it when a long chat is in it, which every step of a task would else pay for again.
     pub cache_system: bool = false
     /// The server refused the fields that turn thinking off, so they aren't sent again.
     no_thinking_fields: bool = false
@@ -261,7 +266,7 @@ pub struct Lm implements Brain {
     /// the settings above.
     pub fn body(self, messages: [Message], quick: bool): String {
         var list = json.array()
-        for m in messages {
+        for i, m in messages {
             var o = json.object()
             o.set("role", json.text(m.role))
             if m.images.len > 0 {
@@ -280,7 +285,7 @@ pub struct Lm implements Brain {
                 words.set("text", json.text(m.content))
                 parts.push(words)
                 o.set("content", parts)
-            } else if self.cache_system && m.role == "system" {
+            } else if self.cache_system && (m.role == "system" || (i == 1 && m.content.len > LONG_CHAT)) {
                 var words = json.object()
                 words.set("type", json.text("text"))
                 words.set("text", json.text(m.content))
@@ -438,7 +443,7 @@ pub struct Lm implements Brain {
         while true {
             const url = if self.native() { "{self.root()}/api/v1/chat" } else { "{self.base}/chat/completions" }
             const body = if self.native() { self.native_body(messages, quick) } else { self.body(messages, quick) }
-            const r = self.client.send_streaming_blocking("POST", url, self.headers(), body.bytes().to_list())?
+            const r = self.patient(body.len).send_streaming_blocking("POST", url, self.headers(), body.bytes().to_list())?
             if r.is_success() {
                 // Not a warm-up's, nor one asked for ahead: a message is no reason to end those.
                 if !self.asking_ahead {
@@ -829,6 +834,16 @@ pub struct Lm implements Brain {
         }
     }
 
+    /// The client for a request of `chars` characters: one with a long conversation has more time, as
+    /// the model has to read it before its first word.
+    fn patient(self, chars: i64): http.Client {
+        const more = window.patience_ms(chars, self.kind != "hosted")
+        if more == 0 {
+            return self.client.copy()
+        }
+        return http.Client { timeout_ms: self.client.timeout_ms + more, total_timeout_ms: self.client.total_timeout_ms + more, max_body: 0 }
+    }
+
     /// For a request that only helps (the suggestions over the box): it gives up at once when
     /// the server is short of memory, rather than waiting its turn, and after `ms` in all.
     pub fn in_background(mut self, ms: i64) {
@@ -941,6 +956,19 @@ test "a reasoning level turns thinking on, at that effort" {
     }
     // A model known not to think isn't told not to: LM Studio refuses that.
     assert !(Lm { model: "oak", takes: thinking.nothing() }).native_body(msgs, false).contains("reasoning")
+}
+
+test "a long chat is marked to be cached, for a service that caches only what it is told to" {
+    const long = [Message { role: "system", content: "s" }, Message { role: "user", content: "word ".repeat(20000) }, Message { role: "assistant", content: "done" }, Message { role: "user", content: "word ".repeat(20000) }]
+    assert (Lm { kind: "hosted", cache_system: true }).body(long, false).split("cache_control").count() == 3
+    assert (Lm { kind: "hosted", cache_system: true }).body([long[0].copy(), Message { role: "user", content: "hi" }], false).split("cache_control").count() == 2
+    assert !(Lm { kind: "hosted" }).body(long, false).contains("cache_control")
+}
+
+test "a request with a long chat is waited for longer, and the usual one as before" {
+    const lm = Lm { kind: "omlx" }
+    assert lm.patient(48000).total_timeout_ms == 120000 && lm.patient(4000000).total_timeout_ms == 1120000 && lm.patient(4000000).timeout_ms == 1120000
+    assert (Lm { kind: "hosted" }).patient(4000000).total_timeout_ms == 320000
 }
 
 test "LM Studio's own chat is asked with thinking off" {
