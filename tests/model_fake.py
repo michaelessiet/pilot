@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """A made-up model server for pilot/menubar.uni's tests: it answers each request, in the shape
-of OpenAI's API, with the next of the answers it was given: port answer answer ..."""
+of OpenAI's API, with the next of the answers it was given: port answer answer ...
+It goes when the tests that started it are over, also when one of them failed before stopping it:
+the next run then finds its port free, and not a model whose answers are used up."""
 import http.server
 import json
+import os
 import sys
+import threading
+import time
 
 answers = [a.replace("\\n", "\n") for a in sys.argv[2:]]
 
@@ -29,4 +34,11 @@ class Model(http.server.BaseHTTPRequestHandler):
         self.give("text/event-stream", "".join(f"data: {json.dumps(p)}\n\n" for p in parts).encode() + b"data: [DONE]\n\n")
 
 
+def go_with_the_tests(started_by):
+    while os.getppid() == started_by:
+        time.sleep(0.2)
+    os._exit(0)
+
+
+threading.Thread(target=go_with_the_tests, args=(os.getppid(),), daemon=True).start()
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Model).serve_forever()
