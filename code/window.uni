@@ -1,0 +1,1159 @@
+// Pilot Code's window: your projects and their agents at the side, the project's lead or any one
+// agent in the middle, and the team, the changes, a terminal and a preview at the right.
+//
+// Everything that moves (rings, the orb, panels, cards) moves on the window's clock or on springs;
+// a card is a component of its own (`cards`), so that one agent at work builds one card again.
+@experimental import ui
+@experimental import ui.testing
+@experimental import ui.term
+@experimental import font
+import math
+import code.board.{Board, Tile}
+import code.cards
+import code.cards.{AgentCard, AgentRow, ProjectCard}
+import code.hub
+import code.hub.{Hub, Local, Use}
+import code.look
+import code.sample
+import code.team
+import code.team.{Agent, Changed, Item, Mode, Project, State}
+import pilot.md
+import pilot.providers.{Status}
+import pilot.work
+import time
+
+const WIDTH: f64 = 1360
+const HEIGHT: f64 = 860
+const SIDEBAR: f64 = 244
+const PANEL: f64 = 388
+/// The conversation's column, as wide as reads well.
+const COLUMN: f64 = 720
+
+const PANELS: [str; 4] = ["Team", "Changes", "Terminal", "Preview"]
+
+pub struct Code implements ui.Component {
+    pub projects: List<Project> = []
+    /// Which page: `home`, `project` or `hub` (the models and keys Pilot and Pilot Code share).
+    pub page: String = "home"
+    pub project: i64 = 0
+    /// The agent whose conversation is open.
+    pub agent: i64 = 0
+    /// How the project is shown: 0 the conversation, 1 the board, 2 reviewing changes.
+    pub tab: i64 = 0
+    pub sidebar: bool = true
+    pub panel: bool = true
+    pub panel_tab: i64 = 0
+    pub draft: String = ""
+    pub changed: List<Changed> = []
+    /// What the page of models shows: every service, the servers on this Mac, and who uses what.
+    pub services: List<Status> = []
+    pub local: List<Local> = []
+    pub uses: List<Use> = [Use { name: "Pilot" }, Use { name: "Pilot Code" }]
+    /// The sheet for a new agent, its words and its mode.
+    pub starting: bool = false
+    pub new_task: String = ""
+    pub new_mode: Mode = Edit
+    pub new_copy: bool = true
+    pub made_up: bool = false
+    pub file: i64 = 0
+    pub note: String = ""
+    pub terminal: shared mut term.Terminal = shared mut term.terminal()
+    /// The project's folded agents that are merged are shown.
+    pub merged: bool = false
+
+    fn view(self): ui.View<Code> {
+        return Window("Pilot Code", width: WIDTH, height: HEIGHT, min_width: 860, min_height: 560, theme: look.light(), dark_theme: look.dark(), title_bar: Inset(x: 20, y: 20), on_key: [Key("cmd-1", (mut me) => me.show_tab(0)), Key("cmd-2", (mut me) => me.show_tab(1)), Key("cmd-3", (mut me) => me.show_tab(2)), Key("cmd-0", (mut me) => me.page = "home".copy()), Key("cmd-,", (mut me) => me.page = "hub".copy()), Key("cmd-n", (mut me) => me.starting = me.project > 0), Key("cmd-s", (mut me) => me.sidebar = !me.sidebar)]) {
+            Row(grow: 1, height: 0, key: 1) {
+                if self.sidebar {
+                    self.side()
+                        .transition(SlideRight)
+                }
+                Column(grow: 1, width: 0, key: 2) {
+                    self.top()
+                    if self.page == "home" {
+                        self.home()
+                    } else if self.page == "hub" {
+                        Hub(all: self.services, local: self.local, uses: self.uses, on_pick: (mut me, p) => me.uses[p.0].pick = p.1, on_manage: (mut me, _) => me.note = "", key: 41)
+                    } else {
+                        self.project_page()
+                    }
+                }
+            }
+            if self.starting {
+                self.new_agent()
+            }
+        }
+    }
+
+    // ---- State.
+
+    pub fn here(self): Project {
+        for p in self.projects {
+            if p.id == self.project {
+                return p.copy()
+            }
+        }
+        return Project {}
+    }
+
+    /// Where the open agent is: its project's place in `projects`, and its own in that one's
+    /// `agents`. Read through these, a conversation isn't copied for each of its rows.
+    fn place(self): (i64, i64)? {
+        for i in 0..self.projects.len {
+            for k in 0..self.projects[i].agents.len {
+                if self.projects[i].agents[k].id == self.agent {
+                    return (i, k)
+                }
+            }
+        }
+        return None
+    }
+
+    /// The open agent, without what was said.
+    pub fn open_agent(self): Agent {
+        const (i, k) = self.place() ?? return Agent {}
+        return self.projects[i].agents[k].face()
+    }
+
+    fn show_tab(mut self, tab: i64) {
+        if self.project > 0 {
+            self.page = "project".copy()
+            self.tab = tab
+        }
+    }
+
+    /// Opens an agent's conversation, and its project with it.
+    pub fn open(mut self, project: i64, agent: i64) {
+        self.page = "project".copy()
+        self.project = project
+        self.agent = agent
+        self.tab = 0
+    }
+
+    /// An agent's changes, to read and merge.
+    fn review(mut self, project: i64, agent: i64) {
+        self.open(project, agent)
+        self.tab = 2
+        self.file = 0
+    }
+
+    fn answer(mut self, agent: i64, yes: bool) {
+        for i in 0..self.projects.len {
+            for k in 0..self.projects[i].agents.len {
+                if self.projects[i].agents[k].id == agent {
+                    self.projects[i].agents[k].state = Working
+                    self.projects[i].agents[k].doing = if yes { "Installing what it asked for".copy() } else { "Looking for a way without it".copy() }
+                }
+            }
+        }
+    }
+
+    // ---- The side: every project, its agents, and the models at its foot.
+
+    fn side(self): ui.View<Code> {
+        var needs = 0
+        for p in self.projects {
+            needs += p.needs()
+        }
+        return Column(width: SIDEBAR, padding: 8, key: 10) {
+            Column(grow: 1, height: 0, radius: 18, background: Surface, border: Border, padding_x: 8, padding_y: 8) {
+                Row(height: 34, align: Center, gap: 2) {
+                    Spacer()
+                    IconButton(Search, label: "Search", on_click: (mut me) => me.page = "home".copy(), size: 26)
+                        .tooltip("Search  ⌘K")
+                    IconButton(PanelLeft, label: "Hide the sidebar", on_click: (mut me) => me.sidebar = false, size: 26)
+                        .tooltip("Hide sidebar  ⌘S")
+                }
+                    .drags_window()
+                Scroll(grow: 1, padding_y: 4, key: 11) {
+                    Column(gap: 1) {
+                        self.nav(0, "home", "Everything", self.page == "home", needs)
+                        self.nav(1, "clock", "Routines", false, 0)
+                        for p in self.projects {
+                            self.project_group(p)
+                        }
+                        Pressable(on_click: (mut me) => me.page = "home".copy(), padding_x: 8, radius: 8, key: 19) {
+                            Row(height: 32, gap: 9, align: Center) {
+                                Row(width: 18, height: 18, radius: 5.5, border: Border, justify: Center, align: Center) {
+                                    Icon(Plus, label: "", color: Muted, size: 11)
+                                }
+                                Text("Add a project", size: 13, color: Muted)
+                            }
+                        }
+                    }
+                }
+                self.hub_row()
+            }
+        }
+    }
+
+    fn nav(self, k: i64, icon: str, title: str, on: bool, n: i64): ui.View<Code> {
+        return Pressable(on_click: (mut me) => me.page = "home".copy(), selected: on, padding_x: 8, radius: 8, key: 20 + k) {
+            Row(height: 32, gap: 9, align: Center) {
+                Row(width: 18, justify: Center) {
+                    look.drawn<Code>(icon, if on { ui.Color.Accent } else { ui.Color.Muted }, 15)
+                }
+                Text(title, size: 13, weight: if on { Semibold } else { Medium }, grow: 1)
+                if n > 0 {
+                    Row(height: 18, min_width: 18, padding_x: 6, radius: 9, background: Warning, align: Center, justify: Center) {
+                        Text("{n}", size: 11, weight: Bold, color: Elevated)
+                    }
+                }
+            }
+        }
+    }
+
+    fn project_group(self, p: Project): ui.View<Code> {
+        const id = p.id
+        const open = self.page == "project" && self.project == p.id
+        const lead = if p.agents.len > 0 { p.agents[0].id } else { 0 }
+        return Column(gap: 1, key: 100 + p.id) {
+            Row(height: 12)
+            Pressable(on_click: (mut me) => me.open(id, lead), padding_x: 8, radius: 8) {
+                Row(height: 32, gap: 9, align: Center) {
+                    look.badge<Code>(p.name, p.color, 18)
+                    Text(p.name, size: 13, weight: Semibold, wrap: false, lines: 1, grow: 1, width: 0)
+                    if !open && p.needs() > 0 {
+                        Row(width: 7, height: 7, radius: 3.5, background: Warning) {}
+                    } else if !open && p.working() > 0 {
+                        Text("{p.working()} working", size: 11, color: Muted, wrap: false)
+                    }
+                }
+            }
+            if open {
+                Column(gap: 1, padding_x: 0) {
+                    for a in sorted(p.agents) {
+                        if a.state != Done || self.merged {
+                            const agent = a.id
+                            AgentRow(agent: a.face(), open: self.agent == a.id, on_open: (mut me) => me.open(id, agent), key: a.id)
+                        }
+                    }
+                    Pressable(on_click: (mut me) => me.merged = !me.merged, padding_x: 8, radius: 8, key: 99) {
+                        Row(height: 28, gap: 9, align: Center) {
+                            Row(width: 18, justify: Center) {
+                                Icon(if self.merged { ChevronDown } else { ChevronRight }, label: "", color: Muted, size: 12)
+                            }
+                            Text("Merged", size: 12, color: Muted, grow: 1)
+                        }
+                    }
+                }
+                    .transition(Fade)
+            }
+        }
+    }
+
+    /// The model new agents start with, and that it is Pilot's: the way to the page both share.
+    fn hub_row(self): ui.View<Code> {
+        return Pressable(on_click: (mut me) => me.page = "hub".copy(), selected: self.page == "hub", padding_x: 10, padding_y: 8, radius: 12, background: Elevated, border: Border, key: 12) {
+            Row(gap: 10, align: Center) {
+                look.drawn<Code>("hub", ui.Color.Accent, 17)
+                Column(grow: 1, width: 0) {
+                    Text("Claude Opus", size: 12.5, weight: Semibold, wrap: false, lines: 1)
+                    Text("Same as Pilot", size: 11, color: Muted, wrap: false, lines: 1)
+                }
+                Icon(Settings, label: "Models and keys", color: Muted, size: 14)
+            }
+        }
+            .tooltip("The model new agents use. Set once, for Pilot and Pilot Code  ⌘,")
+    }
+
+    // ---- The bar over the page.
+
+    fn top(self): ui.View<Code> {
+        const p = self.here()
+        const on_project = self.page == "project"
+        return Row(height: 56, padding_x: 16, gap: 10, align: Center, key: 30) {
+            if !self.sidebar {
+                Row(width: 70)
+                IconButton(PanelLeft, label: "Show the sidebar", on_click: (mut me) => me.sidebar = true, size: 26)
+            }
+            Row(grow: 1, width: 0, gap: 10, align: Center) {
+                if on_project {
+                    Text(p.name, size: 15, weight: Semibold, wrap: false)
+                    Row(gap: 5, height: 22, padding_x: 9, radius: 11, background: Subtle, align: Center) {
+                        Icon(GitBranch, label: "", color: Muted, size: 11)
+                        Text(p.branch, size: 11.5, weight: Medium, color: Muted, wrap: false)
+                    }
+                } else {
+                    Text(if self.page == "hub" { "Models and keys" } else { "Everything" }, size: 15, weight: Semibold)
+                }
+            }
+            if on_project {
+                self.tabs()
+            }
+            Row(grow: 1, width: 0, gap: 8, align: Center, justify: End) {
+                if on_project {
+                    Pressable(on_click: (mut me) => me.starting = true, height: 30, padding_x: 13, radius: 15, background: Primary, role: Button, label: "New agent") {
+                        Row(grow: 1, gap: 6, align: Center) {
+                            Icon(Plus, label: "", color: Hex("#ffffff"), size: 13)
+                            Text("New agent", size: 12.5, weight: Semibold, color: Hex("#ffffff"), wrap: false)
+                        }
+                    }
+                        .tooltip("New agent  ⌘N")
+                    IconButton(PanelRight, label: if self.panel { "Hide the panel" } else { "Show the panel" }, on_click: (mut me) => me.panel = !me.panel, size: 28)
+                }
+            }
+        }
+            .drags_window()
+    }
+
+    fn tabs(self): ui.View<Code> {
+        return Row(height: 32, padding: 3, gap: 2, radius: 16, background: Surface, border: Border) {
+            for k, t in [("team", "Talk"), ("board", "Board"), ("diff", "Review")] {
+                const on = self.tab == k
+                Pressable(on_click: (mut me) => me.tab = k, selected: on, padding_x: 14, radius: 13, role: Tab, label: t.1, key: k) {
+                    Row(grow: 1, gap: 6, align: Center) {
+                        look.drawn<Code>(t.0, if on { ui.Color.Accent } else { ui.Color.Muted }, 13)
+                        Text(t.1, size: 12.5, weight: if on { Semibold } else { Medium }, color: if on { Foreground } else { Muted }, wrap: false)
+                    }
+                }
+                    .animated(curve: Snappy)
+            }
+        }
+            .accessibility(role: TabList, label: "How the project is shown")
+    }
+
+    // ---- The first page: what needs you, in any project, then the projects.
+
+    fn home(self): ui.View<Code> {
+        return Scroll(grow: 1, key: 40) {
+            Row(justify: Center, padding_x: 28) {
+                Column(max_width: 980, width: 0, grow: 1, gap: 14, padding_y: 14) {
+                    Text("Needs you", size: 20, weight: Bold)
+                    for p in self.projects {
+                        for a in sorted(p.agents) {
+                            if a.state == Asking || a.state == Review {
+                                self.need(p, a)
+                            }
+                        }
+                    }
+                    Row(height: 8)
+                    Text("Projects", size: 20, weight: Bold)
+                    Row(gap: 14) {
+                        for p in self.projects {
+                            const id = p.id
+                            const lead = p.agents[0].id
+                            Column(grow: 1, width: 0, key: id) {
+                                ProjectCard(project: p.copy(), said: last_said(p.agents[0]), on_open: (mut me) => me.open(id, lead))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn need(self, p: Project, a: Agent): ui.View<Code> {
+        const id = p.id
+        const agent = a.id
+        const asks = a.state == Asking
+        return Row(gap: 14, padding_x: 16, padding_y: 13, radius: 14, background: Elevated, border: if asks { Warning } else { Border }, align: Center, key: 500 + a.id) {
+            look.ring_view<Code>(a.state, 18)
+            Column(grow: 1, width: 0, gap: 3) {
+                Row(gap: 8, align: Center) {
+                    Text(a.name, size: 14, weight: Semibold, wrap: false)
+                    Text(p.name, size: 12, color: Muted, wrap: false)
+                }
+                Text(if asks { a.asks.copy() } else if a.doing.len > 0 { a.doing.copy() } else { "Done, and ready for you to read.".copy() }, size: 13, color: Muted, wrap: true)
+                if a.wants.len > 0 {
+                    Text(a.wants, size: 12, mono: true, wrap: false, lines: 1)
+                }
+            }
+            if a.plus + a.minus > 0 {
+                look.counts<Code>(a.plus, a.minus, 12)
+            }
+            if asks {
+                self.button("Don't", false, 700 + a.id * 2, (mut me) => me.answer(agent, false))
+                self.button("Allow", true, 701 + a.id * 2, (mut me) => me.answer(agent, true))
+            } else {
+                self.button("Review", true, 701 + a.id * 2, (mut me) => me.review(id, agent))
+            }
+        }
+            .transition(Rise)
+    }
+
+    /// A rounded button, filled for the one thing to press.
+    fn button(self, label: str, main: bool, key: i64, own on_click: fn(mut Code)): ui.View<Code> {
+        return Pressable(on_click: on_click, height: 30, padding_x: 15, radius: 15, background: if main { Primary } else { Subtle }, role: Button, label: label, key: key) {
+            Row(grow: 1, align: Center, justify: Center) {
+                Text(label, size: 12.5, weight: Semibold, color: if main { Hex("#ffffff") } else { Foreground }, wrap: false)
+            }
+        }
+    }
+
+    // ---- A project.
+
+    fn project_page(self): ui.View<Code> {
+        return Row(grow: 1, height: 0, key: 50) {
+            if self.tab == 2 {
+                self.review_page()
+            } else if self.tab == 1 {
+                self.board_page()
+            } else {
+                self.talk()
+                if self.panel {
+                    self.side_panel()
+                        .transition(SlideLeft)
+                }
+            }
+        }
+    }
+
+    fn board_page(self): ui.View<Code> {
+        const id = self.project
+        var agents: List<Agent> = []
+        for a in sorted(self.here().agents) {
+            if a.state != Done || a.lead {
+                agents.push(a.face())
+            }
+        }
+        return Column(grow: 1, width: 0, padding: 8, key: 90) {
+            Board(agents: agents, tiles: if self.made_up && id == 1 { [Tile { agent: 13, title: "localhost:5173", paint: shared (mut p, z) => made_up_site(mut p, z) }] } else { [] }, open: self.agent, on_open: (mut me, a) => me.open(id, a), on_yes: (mut me, a) => me.answer(a, true), on_no: (mut me, a) => me.answer(a, false), on_review: (mut me, a) => me.review(id, a), key: id)
+        }
+    }
+
+    /// The conversation with the open agent, and the box to write in.
+    fn talk(self): ui.View<Code> {
+        const a = self.open_agent()
+        const (p, k) = self.place() ?? (-1, -1)
+        const rows = if p < 0 { 0 } else { self.projects[p].agents[k].items.len }
+        return Column(grow: 1, width: 0, key: 60) {
+            if !a.lead {
+                self.agent_head(a)
+            }
+            ListView(rows + 1, row: (me: Code, i: i64) => me.item_row(i), estimated_height: 90, row_key: (me: Code, i: i64) => me.agent * 10000 + i, anchor: Bottom, glides: true, grow: 1, height: 0, key: 61)
+            self.composer(a)
+        }
+    }
+
+    /// Whose conversation it is, its work, its branch, and where it stands.
+    fn agent_head(self, a: Agent): ui.View<Code> {
+        const lead = if self.here().agents.len > 0 { self.here().agents[0].id } else { 0 }
+        const id = self.project
+        return Row(justify: Center, padding_x: 24, key: 62) {
+            Row(max_width: COLUMN, width: 0, grow: 1, gap: 10, height: 44, align: Center) {
+                IconButton(ChevronLeft, label: "Back to the lead", on_click: (mut me) => me.open(id, lead), size: 26)
+                look.ring_view<Code>(a.state, 15)
+                Text(a.name, size: 14, weight: Semibold, wrap: false)
+                Text(a.branch, size: 11.5, color: Muted, mono: true, wrap: false, lines: 1, grow: 1, width: 0)
+                if a.steps > 0 {
+                    Row(width: 84) {
+                        Column(grow: 1) {
+                            look.steps_bar<Code>(a.step, a.steps, a.state)
+                        }
+                    }
+                    Text("{a.step} of {a.steps}", size: 11.5, color: Muted, wrap: false)
+                }
+                Text(a.time, size: 11.5, color: Muted, wrap: false)
+            }
+        }
+    }
+
+    fn item_row(self, i: i64): ui.View<Code> {
+        const (p, k) = self.place() ?? return Row(height: 1)
+        const a = self.projects[p].agents[k]
+        return Row(justify: Center, padding_x: 24, key: i) {
+            Column(max_width: COLUMN, width: 0, grow: 1, padding_y: 5) {
+                if i < a.items.len {
+                    self.item(a.items[i], a.lead)
+                } else {
+                    self.tail(a)
+                }
+            }
+        }
+    }
+
+    fn item(self, x: Item, lead: bool): ui.View<Code> {
+        return match x.kind {
+            You => Row(justify: End, padding_y: 6) {
+                Text(x.text, size: 14, color: Hex("#ffffff"), weight: Medium, padding_x: 15, padding_y: 9, radius: 18, background: Primary, max_width: 480)
+                    .selectable(highlight: Hex("#00000059"))
+            }
+            Said => Row(gap: 10, align: Start, padding_y: 6) {
+                if lead {
+                    Column(padding_y: 1) {
+                        look.orb_view<Code>(false, 22)
+                    }
+                }
+                Column(grow: 1, width: 0) {
+                    md.Markdown(x.text, selectable: true, actions: true, scale: 0.97)
+                }
+            }
+            Handed => self.handed(x)
+            Step => self.line("read", x.text, x.more)
+            Ran => self.ran(x)
+            Edited => Row(height: 30, gap: 9, align: Center) {
+                Icon(Pencil, label: "", color: Muted, size: 13)
+                Text("Changed", size: 13, color: Muted, wrap: false)
+                Text(x.text, size: 12.5, mono: true, wrap: false, lines: 1)
+                look.counts<Code>(x.plus, x.minus, 11.5)
+            }
+            Question => Text(x.text, size: 14)
+        }
+    }
+
+    fn line(self, icon: str, text: str, more: str): ui.View<Code> {
+        return Row(height: 30, gap: 9, align: Center) {
+            Icon(Eye, label: "", color: Muted, size: 13)
+            Text(text, size: 13, color: Muted, wrap: false)
+            Text(more, size: 12, mono: true, color: Muted, wrap: false, lines: 1, grow: 1, width: 0, opacity: 0.75)
+        }
+    }
+
+    /// A command and what it printed, its end first to be read.
+    fn ran(self, x: Item): ui.View<Code> {
+        return Column(radius: 12, background: Surface, border: Border, padding: 0) {
+            Row(height: 34, gap: 9, padding_x: 12, align: Center) {
+                Icon(if x.ok { CircleCheck } else { CircleX }, label: if x.ok { "Worked" } else { "Failed" }, color: if x.ok { Success } else { Danger }, size: 14)
+                Text(x.text, size: 12.5, mono: true, weight: Medium, wrap: false, lines: 1, grow: 1, width: 0)
+            }
+            Divider()
+            Text(x.more, size: 12, mono: true, color: Muted, padding_x: 12, padding_y: 9, wrap: true)
+                .selectable()
+        }
+    }
+
+    /// Work the lead gave away: who has it, and where it stands, a click from its conversation.
+    fn handed(self, x: Item): ui.View<Code> {
+        var who = Agent {}
+        for a in self.here().agents {
+            if a.name == x.more {
+                who = a.face()
+            }
+        }
+        const id = self.project
+        const agent = who.id
+        return Row(padding_y: 1) {
+            Row(width: 32)
+            Pressable(on_click: (mut me) => me.open(id, agent), padding_x: 12, radius: 12, background: Surface, border: Border, grow: 1, width: 0) {
+                Row(height: 42, gap: 10, align: Center) {
+                    look.ring_view<Code>(who.state, 14)
+                    Text(x.more, size: 13, weight: Semibold, wrap: false)
+                    Text(x.text, size: 13, color: Muted, wrap: false, lines: 1, grow: 1, width: 0)
+                    Icon(ChevronRight, label: "", color: Muted, size: 13)
+                }
+            }
+        }
+    }
+
+    /// Under the last message: what it does now, its question, and what waits to be given to it.
+    fn tail(self, a: Agent): ui.View<Code> {
+        const agent = a.id
+        return Column(gap: 8, padding_y: 6) {
+            if a.state == Working {
+                Row(height: 28, gap: 10, align: Center) {
+                    if a.lead {
+                        look.orb_view<Code>(true, 22)
+                    } else {
+                        look.ring_view<Code>(a.state, 14)
+                    }
+                    Text(a.doing, size: 13, color: Muted, wrap: false, lines: 1)
+                }
+            }
+            if a.asks.len > 0 && a.state == Asking {
+                Column(gap: 12, padding: 16, radius: 16, background: Elevated, border: Warning, max_width: 560) {
+                    Text(a.asks, size: 14, weight: Semibold, wrap: true)
+                    Row(padding_x: 12, padding_y: 9, radius: 9, background: Subtle) {
+                        Text(a.wants, size: 12.5, mono: true, wrap: true, grow: 1, width: 0)
+                    }
+                    Row(gap: 8, align: Center) {
+                        self.button("Allow", true, 901, (mut me) => me.answer(agent, true))
+                        self.button("Don't", false, 902, (mut me) => me.answer(agent, false))
+                        Text("↩ Allow   Esc Don't", size: 11.5, color: Muted, wrap: false)
+                    }
+                }
+                    .shadow(blur: 24, y: 8, color: Rgb(0.0, 0.0, 0.0, 0.14))
+                    .transition(Scale)
+            }
+            for q in a.queued {
+                Row(justify: End, gap: 8, align: Center) {
+                    Text("Next", size: 11, weight: Medium, color: Muted, wrap: false)
+                    Text(q, size: 13.5, color: Muted, padding_x: 14, padding_y: 8, radius: 17, border: Border, max_width: 440)
+                }
+            }
+        }
+    }
+
+    /// The box to write in: the words, then what they are sent with.
+    fn composer(self, a: Agent): ui.View<Code> {
+        const words = self.draft.trim().len > 0
+        const working = a.state == Working && !a.lead
+        return Row(justify: Center, padding_x: 24, padding_y: 14, key: 63) {
+            Column(max_width: COLUMN, width: 0, grow: 1, gap: 2, padding: 8, radius: 22, background: Elevated, border: Border) {
+                TextArea(self.draft, on_change: (mut me, t) => me.draft = t, label: "Message", placeholder: if a.lead { "What should the team do next?" } else if working { "Add something while it works" } else { "Message {a.name}" }, rows: 8, min_rows: 1, enter_sends: true, bordered: false, on_submit: (mut me) => me.send(), autofocus: true, padding_x: 8, padding_y: 7, key: 64)
+                Row(gap: 4, height: 32, align: Center) {
+                    IconButton(Plus, label: "Add files, pictures or a skill", on_click: (mut me) => me.note = "", size: 30)
+                        .glass(symbol: "plus")
+                    MenuButton(team.mode_word(a.mode), style: Ghost, size: Small, key: 65) {
+                        for m in [Mode.Look, Mode.Ask, Mode.Edit, Mode.Auto] {
+                            const chosen = m.copy()
+                            MenuItem(team.mode_word(m), on_click: (mut me) => me.pick_mode(chosen), checked: m == a.mode)
+                        }
+                    }
+                        .tooltip(team.mode_hint(a.mode))
+                    MenuButton(a.model, style: Ghost, size: Small, key: 66) {
+                        MenuItem("Same as Pilot (Claude Opus)", checked: a.shared)
+                        Divider()
+                        MenuItem("Claude Code") {
+                            MenuItem("Claude Opus")
+                            MenuItem("Claude Sonnet")
+                            MenuItem("Claude Haiku")
+                        }
+                        MenuItem("Codex") {
+                            MenuItem("The account's own choice")
+                        }
+                        MenuItem("OpenRouter") {
+                            MenuItem("Kimi K3.1 Pro")
+                        }
+                        MenuItem("Together AI") {
+                            MenuItem("DeepSeek V4.1 Flash")
+                        }
+                        MenuItem("Fireworks Nexus") {
+                            MenuItem("Nexus Auto")
+                        }
+                        MenuItem("On this Mac") {
+                            MenuItem("Qwen4 35B")
+                        }
+                        Divider()
+                        MenuItem("Models and Keys…", on_click: (mut me) => me.page = "hub".copy(), shortcut: "⌘,")
+                    }
+                        .tooltip(if a.shared { "Pilot's model. Pick another for this agent alone" } else { "This agent's own model. Pilot keeps its own" })
+                    Spacer()
+                    Pressable(on_click: (mut me) => me.note = "", width: 32, height: 32, radius: 16, role: Button, label: "Talk", key: 67) {
+                        Row(grow: 1, align: Center, justify: Center) {
+                            look.drawn<Code>("mic", ui.Color.Muted, 16)
+                        }
+                    }
+                        .glass(symbol: "mic")
+                    Pressable(on_click: (mut me) => me.send(), width: 32, height: 32, radius: 16, background: if words { Primary } else { Subtle }, role: Button, label: "Send", key: 68) {
+                        Row(grow: 1, align: Center, justify: Center) {
+                            Icon(ArrowUp, label: "", color: if words { Hex("#ffffff") } else { Muted }, size: 16)
+                        }
+                    }
+                        .glass(symbol: "arrow.up", tint: Some(ui.Color.Primary))
+                        .animated(curve: Snappy)
+                }
+            }
+                .shadow(blur: 28, y: 8, color: Rgb(0.0, 0.0, 0.0, 0.12))
+        }
+    }
+
+    /// The sheet that starts an agent: what it should do, on which model, and how freely.
+    fn new_agent(self): ui.View<Code> {
+        const p = self.here()
+        const (model, _) = hub.said(hub.used(self.uses, 1), self.services)
+        return Popover(on_dismiss: (mut me) => me.starting = false, width: 600, top: 130, blur: 24, padding: 0, key: 95) {
+            Column(gap: 14, padding: 18) {
+                Row(gap: 9, align: Center) {
+                    look.badge<Code>(p.name, p.color, 20)
+                    Text("New agent in {p.name}", size: 15, weight: Semibold, grow: 1)
+                }
+                TextArea(self.new_task, on_change: (mut me, t) => me.new_task = t, label: "What should it do?", placeholder: "What should it do?", rows: 8, min_rows: 3, enter_sends: true, on_submit: (mut me) => me.start_agent(), autofocus: true, key: 96)
+                Row(gap: 8) {
+                    for k, m in [Mode.Look, Mode.Ask, Mode.Edit, Mode.Auto] {
+                        const pick = m.copy()
+                        const on = m == self.new_mode
+                        Column(grow: 1, width: 0, key: k) {
+                            Pressable(on_click: (mut me) => me.new_mode = pick.copy(), selected: on, height: 34, radius: 11, border: if on { Primary } else { Border }, role: Radio, label: team.mode_word(m)) {
+                                Row(grow: 1, align: Center, justify: Center) {
+                                    Text(team.mode_word(m), size: 12.5, weight: if on { Semibold } else { Medium }, wrap: false)
+                                }
+                            }
+                        }
+                    }
+                }
+                Text(team.mode_hint(self.new_mode), size: 12.5, color: Muted)
+                Divider()
+                Row(gap: 8, align: Center) {
+                    look.drawn<Code>("hub", ui.Color.Accent, 15)
+                    Text(model, size: 13, weight: Medium, wrap: false)
+                    look.pill<Code>("Same as Pilot", "", ui.Color.Accent)
+                    Spacer()
+                    Switch(self.new_copy, label: "In a copy of its own", on_toggle: (mut me) => me.new_copy = !me.new_copy)
+                    Row(width: 6)
+                    self.button("Start", true, 97, (mut me) => me.start_agent())
+                }
+            }
+        }
+    }
+
+    fn start_agent(mut self) {
+        const task = self.new_task.trim().copy()
+        if task.len == 0 {
+            return
+        }
+        for i in 0..self.projects.len {
+            if self.projects[i].id == self.project {
+                const id = self.projects[i].agents.len + self.project * 10
+                self.projects[i].agents.push(Agent { id: id, name: task.shorten(28).copy(), task: task.copy(), mode: self.new_mode.copy(), model: hub.said(hub.used(self.uses, 1), self.services).0.copy(), doing: "Reading the project", items: [Item { kind: You, text: task.copy() }] })
+                self.agent = id
+            }
+        }
+        self.tab = 0
+        self.starting = false
+        self.new_task = ""
+    }
+
+    fn pick_mode(mut self, m: Mode) {
+        for i in 0..self.projects.len {
+            for k in 0..self.projects[i].agents.len {
+                if self.projects[i].agents[k].id == self.agent {
+                    self.projects[i].agents[k].mode = m.copy()
+                }
+            }
+        }
+    }
+
+    /// Sends what is written: at once to an agent that waits, and next to one that works.
+    fn send(mut self) {
+        const words = self.draft.trim().copy()
+        if words.len == 0 {
+            return
+        }
+        self.draft = ""
+        for i in 0..self.projects.len {
+            for k in 0..self.projects[i].agents.len {
+                if self.projects[i].agents[k].id == self.agent {
+                    if self.projects[i].agents[k].state == Working && !self.projects[i].agents[k].lead {
+                        self.projects[i].agents[k].queued.push(words.copy())
+                    } else {
+                        self.projects[i].agents[k].items.push(Item { kind: You, text: words.copy() })
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- The panel at the right.
+
+    fn side_panel(self): ui.View<Code> {
+        return Column(width: PANEL, padding: 8, key: 70) {
+            Column(grow: 1, height: 0, radius: 18, background: Surface, border: Border) {
+                Row(height: 46, padding_x: 12, gap: 2, align: Center) {
+                    for k, t in PANELS {
+                        const on = self.panel_tab == k
+                        Pressable(on_click: (mut me) => me.panel_tab = k, selected: on, height: 28, padding_x: 12, radius: 14, role: Tab, label: t, key: k) {
+                            Row(grow: 1, align: Center) {
+                                Text(t, size: 12.5, weight: if on { Semibold } else { Medium }, color: if on { Foreground } else { Muted }, wrap: false)
+                            }
+                        }
+                            .animated(curve: Snappy)
+                    }
+                }
+                    .accessibility(role: TabList, label: "Panel")
+                match self.panel_tab {
+                    0 => self.team_panel()
+                    1 => self.changes_panel()
+                    2 => self.terminal_panel()
+                    _ => self.preview_panel()
+                }
+            }
+        }
+    }
+
+    fn team_panel(self): ui.View<Code> {
+        const p = self.here()
+        const id = p.id
+        return Scroll(grow: 1, padding_x: 12, key: 71) {
+            Column(gap: 10, padding_y: 2) {
+                for a in sorted(p.agents) {
+                    if !a.lead && a.state != Done {
+                        const agent = a.id
+                        AgentCard(agent: a.face(), open: self.agent == a.id, on_open: (mut me) => me.open(id, agent), on_yes: (mut me) => me.answer(agent, true), on_no: (mut me) => me.answer(agent, false), on_review: (mut me) => me.review(id, agent), key: a.id)
+                    }
+                }
+                Row(height: 12)
+            }
+        }
+    }
+
+    fn changes_panel(self): ui.View<Code> {
+        const a = self.open_agent()
+        const id = self.project
+        const agent = a.id
+        return Column(grow: 1, height: 0, padding_x: 12, gap: 8, key: 72) {
+            Column(gap: 1, radius: 12, background: Elevated, border: Border, padding: 4) {
+                for k, c in self.changed {
+                    Pressable(on_click: (mut me) => me.file = k, selected: self.file == k, padding_x: 9, radius: 9, key: k) {
+                        Row(height: 32, gap: 8, align: Center) {
+                            Text(c.path, size: 12, mono: true, wrap: false, lines: 1, grow: 1, width: 0)
+                            look.counts<Code>(c.plus, c.minus)
+                        }
+                    }
+                }
+            }
+            Scroll(grow: 1, radius: 12, background: Elevated, border: Border, padding_y: 8, key: 73) {
+                if self.file < self.changed.len {
+                    diff_lines(self.changed[self.file].diff, 11.5)
+                }
+            }
+            Row(height: 48, gap: 8, align: Center, justify: End) {
+                self.button("Read and merge", true, 74, (mut me) => me.review(id, agent))
+            }
+        }
+    }
+
+    fn terminal_panel(self): ui.View<Code> {
+        return Column(grow: 1, height: 0, padding: 10, key: 75) {
+            Terminal(self.terminal, label: "The agent's terminal", size: 12, grow: 1)
+        }
+    }
+
+    fn preview_panel(self): ui.View<Code> {
+        return Column(grow: 1, height: 0, padding_x: 12, gap: 10, key: 76) {
+            Row(height: 32, padding_x: 10, gap: 8, radius: 16, background: Elevated, border: Border, align: Center) {
+                Icon(RefreshCw, label: "Reload", color: Muted, size: 12)
+                Text("localhost:5173", size: 12, grow: 1, width: 0, wrap: false)
+                Icon(ExternalLink, label: "Open in the browser", color: Muted, size: 12)
+            }
+            Column(grow: 1, height: 0, radius: 12, border: Border, background: Hex("#eef4f7")) {
+                Canvas("The site as it is now", paint: (mut p) => made_up_site(mut p, 1), grow: 1)
+            }
+            Row(height: 12)
+        }
+    }
+
+    // ---- Reading an agent's changes.
+
+    fn review_page(self): ui.View<Code> {
+        const a = self.open_agent()
+        const agent = a.id
+        const p = self.here()
+        const id = p.id
+        return Row(grow: 1, width: 0, padding: 8, gap: 10, key: 80) {
+            Column(width: 268, gap: 2, padding_x: 6) {
+                look.heading<Code>("Ready for you", 8)
+                for x in sorted(p.agents) {
+                    if x.state == Review {
+                        const one = x.id
+                        AgentRow(agent: x.face(), open: x.id == a.id, on_open: (mut me) => me.review(id, one), key: x.id)
+                    }
+                }
+                Row(height: 10)
+                look.heading<Code>("{self.changed.len} files", 8)
+                for k, c in self.changed {
+                    Pressable(on_click: (mut me) => me.file = k, selected: self.file == k, padding_x: 8, radius: 8, key: 1000 + k) {
+                        Row(height: 34, gap: 8, align: Center) {
+                            Text(c.state, size: 11, weight: Bold, color: if c.state == "A" { Success } else { Warning }, min_width: 10)
+                            Text(c.path, size: 12, mono: true, wrap: false, lines: 1, grow: 1, width: 0)
+                            look.counts<Code>(c.plus, c.minus)
+                        }
+                    }
+                        .animated(curve: Snappy)
+                }
+            }
+            Column(grow: 1, width: 0, radius: 18, background: Surface, border: Border) {
+                Column(padding_x: 20, padding_y: 16, gap: 8) {
+                    Row(gap: 10, align: Center) {
+                        look.ring_view<Code>(a.state, 17)
+                        Text(a.name, size: 17, weight: Bold, grow: 1, width: 0, wrap: false)
+                        look.counts<Code>(a.plus, a.minus, 13)
+                    }
+                    Text(a.task, size: 13.5, color: Muted, wrap: true)
+                    Row(gap: 8, align: Center) {
+                        fact("212 tests pass", true)
+                        fact("No conflicts with main", true)
+                        fact("Built and opened", true)
+                    }
+                }
+                Divider()
+                Scroll(grow: 1, padding_y: 10, key: 81) {
+                    if self.file < self.changed.len {
+                        diff_lines(self.changed[self.file].diff, 12.5)
+                    }
+                }
+                Divider()
+                Row(height: 62, padding_x: 16, gap: 8, align: Center) {
+                    TextField(self.note, on_change: (mut me, t) => me.note = t, label: "What should change", placeholder: "Say what should change, and send it back", radius: 15, grow: 1, width: 0, key: 82)
+                    self.button("Send back", false, 83, (mut me) => me.note = "")
+                    self.button("Merge into main", true, 84, (mut me) => me.merge(agent))
+                }
+            }
+        }
+    }
+
+    fn merge(mut self, agent: i64) {
+        for i in 0..self.projects.len {
+            for k in 0..self.projects[i].agents.len {
+                if self.projects[i].agents[k].id == agent {
+                    self.projects[i].agents[k].state = Done
+                }
+            }
+        }
+        self.tab = 0
+        self.agent = self.here().agents[0].id
+    }
+}
+
+/// The agents in the order of the lists: the lead, those that need you, those at work, the rest.
+pub fn sorted(agents: [Agent]): List<Agent> {
+    var out: List<Agent> = []
+    for a in agents {
+        if a.lead {
+            out.push(a.copy())
+        }
+    }
+    for r in 0..7 {
+        for a in agents {
+            if !a.lead && team.rank(a.state) == r {
+                out.push(a.copy())
+            }
+        }
+    }
+    return out
+}
+
+fn last_said(a: Agent): String {
+    var i = a.items.len - 1
+    while i >= 0 {
+        if a.items[i].kind == Said {
+            return a.items[i].text.replace("**", "").replace("\n", " ").copy()
+        }
+        i -= 1
+    }
+    return String.new()
+}
+
+fn fact(text: str, ok: bool): ui.View<Code> {
+    return Row(gap: 6, height: 24, padding_x: 10, radius: 12, background: Elevated, border: Border, align: Center) {
+        Icon(if ok { Check } else { Close }, label: "", color: if ok { Success } else { Danger }, size: 12)
+        Text(text, size: 11.5, weight: Medium, wrap: false)
+    }
+}
+
+/// A diff's lines, each on its colour, with the numbers of the lines it is in the new file.
+pub fn diff_lines(diff: str, size: f64): ui.View<Code> {
+    const lines = work.diff_lines(diff, most: 2000)
+    var at: List<String> = []
+    var n = 0
+    for l in lines {
+        if l.kind == "@" {
+            // "@@ -8,17 +8,25 @@": where the new lines start.
+            const from = l.text.find("+") ?? 0
+            var digits = String.new()
+            for ch in l.text[from + 1..l.text.len].chars() {
+                if ch < '0' || ch > '9' {
+                    break
+                }
+                digits.push_char(ch)
+            }
+            n = i64.parse(digits) ?? 1
+            at.push(String.new())
+        } else if l.kind == "-" || l.kind == "h" {
+            at.push(String.new())
+        } else {
+            at.push("{n}")
+            n += 1
+        }
+    }
+    return Column(gap: 0) {
+        for k, l in lines {
+            Row(padding_x: 12, padding_y: 1.5, background: if l.kind == "+" { Rgb(0.25, 0.72, 0.42, 0.14) } else if l.kind == "-" { Rgb(0.93, 0.32, 0.3, 0.14) } else { None }, key: k) {
+                Row(width: size * 2.6, justify: End) {
+                    Text(at[k], size: size - 1, mono: true, color: Muted, opacity: 0.6, wrap: false)
+                }
+                Row(width: 22, justify: Center) {
+                    Text(if l.kind == "+" { "+" } else if l.kind == "-" { "−" } else { " " }, size: size, mono: true, weight: Bold, color: if l.kind == "+" { Success } else { Danger }, wrap: false)
+                }
+                Text(l.text, size: size, mono: true, color: if l.kind == "@" { Accent } else { Foreground }, wrap: true, grow: 1, width: 0)
+            }
+        }
+    }
+}
+
+/// A made-up page for the preview's picture, drawn `z` times its size.
+fn made_up_site(mut p: ui.Painter, z: f64) {
+    const ink: ui.Color = ui.Color.Hex("#1f3a4a")
+    const w = p.width
+    p.rect(0, 0, w, p.height, Hex("#eef4f7"), radius: 11 * z)
+    p.text("Tidepool", 14 * z, 11 * z, color: ink, size: 14 * z, weight: Bold)
+    p.rect(12 * z, 40 * z, w - 24 * z, 32 * z, Hex("#ffffff"), radius: 16 * z)
+    p.text("north pier", 28 * z, 48 * z, color: ink, size: 12 * z)
+    for k, s in ["North Pier", "North Point Light", "Pier Nine, inner", "Northgate Lock"] {
+        const y = (84.0 + 62.0 * (k as f64)) * z
+        if y + 54 * z > p.height {
+            break
+        }
+        p.rect(12 * z, y, w - 24 * z, 54 * z, if k == 0 { Hex("#cfe5f0") } else { Hex("#ffffff") }, radius: 11 * z)
+        p.text(s, 26 * z, y + 9 * z, color: ink, size: 12.5 * z, weight: Semibold)
+        p.text(["1.4 m, rising", "0.9 m, falling", "1.1 m, slack", "1.6 m, rising"][k], 26 * z, y + 29 * z, color: Hex("#4f6b79"), size: 11 * z)
+        var pts: List<f64> = []
+        for i in 0..22 {
+            pts.push(w - 98 * z + 3.2 * z * (i as f64))
+            pts.push(y + 27 * z - 10 * z * math.sin((i as f64) / 22.0 * 2.0 * math.PI + (k as f64)))
+        }
+        p.polyline(pts, Hex("#2f8fb5"), width: 1.8 * z)
+    }
+}
+
+/// The window with the made-up team, on the search page's agent or the lead.
+pub fn made_up(): Code {
+    var c = Code { projects: sample.projects(), changed: sample.changes(), page: "project", project: 1, agent: 10, services: sample.services(), local: sample.servers(), uses: sample.uses(), made_up: true }
+    c.terminal.feed_str(sample.TERMINAL)
+    return c
+}
+
+/// Draws every page into `dir`, light and dark. `font_file` is a font for the characters the one
+/// built in hasn't (a terminal's ticks and arrows); on a Mac the system has them.
+@blocking
+pub fn pictures(dir: str, font_file: str) {
+    for dark in [true, false] {
+        const how = if dark { "dark" } else { "light" }
+        var fonts: List<font.Font> = []
+        if const f = font.load(font_file).ok() {
+            fonts.push(f)
+        }
+        var t = ui.testing.start(made_up(), width: WIDTH, height: HEIGHT, fonts: fonts)
+        t.set_appearance(dark)
+        t.set_caret_blink(false)
+        t.advance(600)
+        shot(mut t, dir, "team-{how}")
+        t.root.open(1, 13)
+        t.root.panel_tab = 2
+        t.refresh()
+        t.advance(900)
+        shot(mut t, dir, "agent-{how}")
+        t.root.panel_tab = 3
+        t.refresh()
+        t.advance(900)
+        shot(mut t, dir, "preview-{how}")
+        t.root.panel_tab = 0
+        t.root.tab = 1
+        t.refresh()
+        t.advance(900)
+        shot(mut t, dir, "board-{how}")
+        t.root.review(1, 12)
+        t.refresh()
+        t.advance(900)
+        shot(mut t, dir, "review-{how}")
+        t.root.page = "hub"
+        t.refresh()
+        t.advance(900)
+        shot(mut t, dir, "models-{how}")
+        t.root.open(1, 10)
+        t.root.starting = true
+        t.root.new_task = "Show when each station was last read, and grey out the ones older than a day"
+        t.refresh()
+        t.advance(900)
+        shot(mut t, dir, "new-agent-{how}")
+        t.root.starting = false
+        t.root.page = "home"
+        t.refresh()
+        t.advance(900)
+        shot(mut t, dir, "everything-{how}")
+    }
+}
+
+@blocking
+fn shot(mut t: ui.Tester<Code>, dir: str, name: str) {
+    match t.render() {
+        Ok(img) => match img.save_png("{dir}/{name}.png") {
+            Ok(_) => print("{dir}/{name}.png")
+            Err(e) => print("not saved: {e.message}")
+        }
+        Err(e) => print("no picture: {e.message}")
+    }
+}
+
+/// What a frame of each kind of movement costs the processor (building, laying out and painting
+/// the scene; not the GPU's part), in microseconds: the middle of them, and the slowest of 20.
+/// At 120 frames a second there are 8,333 for all of it.
+@blocking
+pub fn measure() {
+    var t = ui.testing.start(made_up(), width: WIDTH, height: HEIGHT)
+    t.advance(500)
+    t.root.tab = 1
+    t.refresh()
+    t.advance(500)
+    timed("moving the board", mut t, (mut t, k) => t.wheel_at(700, 600, 6, if k % 40 < 20 { 4 } else { -4 }))
+    timed("zooming the board", mut t, (mut t, k) => t.wheel_at(700, 500, 0, if k % 40 < 20 { 6 } else { -6 }, command: true))
+    t.root.open(1, 13)
+    t.refresh()
+    t.advance(800)
+    timed("scrolling a conversation", mut t, (mut t, k) => t.scroll_at(600, 400, if k % 60 < 30 { -14 } else { 14 }))
+    timed("a reply being written", mut t, (mut t, k) => {
+        const n = t.root.projects[0].agents[3].items.len - 1
+        if k == 0 {
+            t.root.projects[0].agents[3].items.push(Item { kind: Said, text: "" })
+        } else {
+            t.root.projects[0].agents[3].items[n].text.push("word{k} ")
+        }
+        t.refresh()
+    })
+    timed("rings turning, nothing else", mut t, (mut t, _) => t.advance(8))
+    timed("another agent opened, while it moves", mut t, (mut t, k) => {
+        if k % 40 == 0 {
+            t.root.open(1, if k % 80 == 0 { 10 } else { 13 })
+            t.refresh()
+        }
+        t.advance(8)
+    })
+}
+
+@blocking
+fn timed(what: str, mut t: ui.Tester<Code>, step: fn(mut ui.Tester<Code>, i64)) {
+    var took: List<i64> = []
+    for k in 0..240 {
+        const from = time.now_us()
+        step(mut t, k)
+        _ = t.paint()
+        took.push(time.now_us() - from)
+    }
+    took.sort()
+    print("{what}: {took[took.len / 2]} us, {took[took.len * 95 / 100]} at most in 19 of 20, slowest {took[took.len - 1]}")
+}
+
+fn test_window(): ui.Tester<Code> {
+    var t = ui.testing.start(made_up(), width: WIDTH, height: HEIGHT)
+    t.advance(400)
+    return t
+}
+
+test "what needs you is answered where it shows" {
+    var t = test_window()
+    assert t.root.here().needs() == 2
+    t.click(label: "Allow")
+    assert t.root.here().needs() == 1
+    assert t.root.here().agents[1].state == Working
+}
+
+test "an agent opens from the side, and what is written while it works waits its turn" {
+    var t = test_window()
+    t.click(text: "Search page", key: None)
+    assert t.root.agent == 13
+    const had = t.root.projects[0].agents[3].queued.len
+    t.type_text(key: 64, text: "And a test for it")
+    t.press("enter")
+    assert t.root.projects[0].agents[3].queued.len == had + 1
+    assert t.root.draft == ""
+}
+
+test "the pages open by their keys" {
+    var t = test_window()
+    t.press("cmd-2")
+    assert t.root.tab == 1
+    t.press("cmd-,")
+    assert t.root.page == "hub"
+    t.press("cmd-0")
+    assert t.root.page == "home"
+}
+
+test "a new agent starts in the project it was asked for in, on Pilot's model" {
+    var t = test_window()
+    const had = t.root.here().agents.len
+    t.press("cmd-n")
+    assert t.root.starting
+    t.type_text(key: 96, text: "Grey out old stations")
+    t.click(label: "Start")
+    assert !t.root.starting && t.root.here().agents.len == had + 1
+    assert t.root.open_agent().model == "Claude Opus" && t.root.open_agent().mode == Edit
+}
+
+test "a merged agent leaves the list, and the lead's conversation opens" {
+    var t = test_window()
+    t.root.review(1, 12)
+    t.refresh()
+    t.click(label: "Merge into main")
+    assert t.root.here().agents[2].state == Done
+    assert t.root.agent == 10
+}
