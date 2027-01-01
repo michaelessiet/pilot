@@ -6,6 +6,7 @@
 #import <UIKit/UIKit.h>
 #include <mach/mach.h>
 #include <stdint.h>
+#include <string.h>
 
 /* 0 a light touch, 1 it worked, 2 it needs you, 3 it didn't work. */
 void ph_feel(int32_t kind) {
@@ -32,6 +33,22 @@ void ph_open(const char *address) {
         NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:address] ?: @""];
         if (!u || ![@[@"http", @"https", @"mailto"] containsObject:u.scheme.lowercaseString ?: @""]) return;
         [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];
+    }
+}
+
+void ph_copy(const char *text) {
+    @autoreleasepool {
+        UIPasteboard.generalPasteboard.string = [NSString stringWithUTF8String:text] ?: @"";
+    }
+}
+
+/* The clipboard's text, when it fits in `cap` bytes; how long it is. */
+int64_t ph_pasted(uint8_t *out, int64_t cap) {
+    @autoreleasepool {
+        NSData *d = [UIPasteboard.generalPasteboard.string dataUsingEncoding:NSUTF8StringEncoding];
+        if (!d || (int64_t)d.length > cap) return 0;
+        memcpy(out, d.bytes, d.length);
+        return (int64_t)d.length;
     }
 }
 
