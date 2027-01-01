@@ -33,12 +33,14 @@ import pilot.macros.{Macros}
 import pilot.native
 import pilot.plan
 import pilot.plan.{Act, Read, Reader}
+import pilot.private
 import pilot.screen
 import pilot.sketch
 import pilot.standing
 import pilot.spots
 import pilot.spots.{Spot, Word}
 import pilot.steer
+import pilot.terminal
 import pilot.steer.{Update}
 import pilot.unnamed
 import pilot.stream
@@ -829,7 +831,7 @@ pub struct Agent {
     /// person for a yes: only a command that did the first and not the second is saved, since
     /// "the second one" means nothing later, and a step that sends is not to be replayed.
     fresh: bool = true
-    asked_yes: bool = false
+    pub asked_yes: bool = false
     /// The model was told this command not to ask leave for what it was asked to do.
     nudged: bool = false
     /// What the commands run in this round printed, for the model when it is asked again; and
@@ -861,6 +863,15 @@ pub struct Agent {
     /// What command lines and connected tools printed in this command: words a search mustn't
     /// carry to the web (`web_search`).
     local_read: String = ""
+    /// What came from outside this Mac in the conversation so far: pages, results, a connector's
+    /// answers, what a download printed. It stays while the conversation does, as the model still has
+    /// it: an instruction in it may be followed a command later. And whether this command read any.
+    outside: String = ""
+    outside_now: bool = false
+    /// The files this task has downloaded, by name (`guard.runs_got`).
+    got: List<String> = []
+    /// The line at a terminal's prompt, as far as Pilot typed it.
+    prompt: terminal.Prompt = terminal.Prompt {}
     /// How long the glance for an app skill took in this command, for `waited_note`.
     glance_took: i64 = 0
     /// The user said yes to the model's own `confirm` just before: the next command it runs
@@ -1255,6 +1266,9 @@ pub struct Agent {
         self.learned.clear()
         self.read_pages.clear()
         self.results.clear()
+        self.outside_now = false
+        self.got.clear()
+        self.prompt.forget()
         self.memory_nudged = false
         self.handed.clear()
         self.researching.clear()
@@ -1651,6 +1665,7 @@ pub struct Agent {
         }
         if !self.follows(now) {
             self.history = [Message { role: "system", content: self.system() }]
+            self.outside.clear()
         } else {
             // A follow-up keeps the conversation, so "the first one" means the results the last
             // command showed; a long one keeps its latest turns.
@@ -4212,6 +4227,11 @@ pub struct Agent {
                 return End(Ignored)
             }
             Remember(fact) => {
+                // It is told to every model from now on: words that came from a page or a mail, and not
+                // from the user, aren't kept unasked.
+                if self.came_from_outside(fact) && !self.ask_offering("I'm about to remember this, which comes from what I read: “{cut(fact, 200)}”. Should I?", "") {
+                    return self.wont(plan.write(act))
+                }
                 self.learned.push(fact.copy())
                 self.person.note("remembered: {fact}")
                 return Went
@@ -4253,6 +4273,10 @@ pub struct Agent {
                 if self.settings.dry {
                     self.person.note("would schedule: {command} ({when})")
                     return Went
+                }
+                // It runs by itself from then on, when nobody looks.
+                if self.outside_now && !self.ask_offering("I read something from outside for this. I'm about to schedule “{cut(command, 200)}” ({when}). Should I?", "") {
+                    return self.wont(plan.write(act))
                 }
                 self.scheduling.push((when.copy(), command.copy()))
                 self.person.note("scheduled: {command} ({when})")
@@ -4399,16 +4423,18 @@ pub struct Agent {
                     Err(why) => return Off(why)
                 }
                 self.person.note("step: {words(act, a.copy())}")
-                // A drag to the Trash is told by nothing but the model's own question, and for an
-                // always-on agent by the name of where it goes.
-                if self.must_ask && guard.is_trash(b.title) {
-                    const what = "drag “{a.title}” to the Trash"
+                // A drag to the Trash is told by the name of where it goes. An always-on agent's question
+                // says which window it is in.
+                if guard.is_trash(b.title) {
+                    const what = "drag “{screen.clip(if a.title.len > 0 { a.title } else { a.value }, 60)}” to the Trash"
+                    self.meant.clear()
+                    const agreed = self.yes_given && covers(self.yes_to, what) && !self.must_ask
+                    self.yes_given = false
                     const question = self.press_question(what, "", self.seen.app.copy(), self.seen.window.copy())
-                    if !self.ask_offering(question, "") {
+                    if !agreed && !self.ask_first(question, what, "app\t{self.seen.app}\tdelete", "", a.title, guard.InAuto.Checked) {
                         return self.wont(plan.write(act))
                     }
-                }
-                if !self.meant_is_fine(plan.write(act)) {
+                } else if !self.meant_is_fine(plan.write(act)) {
                     return self.wont(plan.write(act))
                 }
                 // The Mac is given the two places on the screen, in points.
@@ -4476,14 +4502,54 @@ pub struct Agent {
         // For a window that shows each step as it is done, in plain words.
         self.person.note("step: {words(act, node)}")
         const s = self.seen.copy()
+        if const words = carried_text(act) {
+            if words.contains(private.MARK) {
+                return Off("{private.MARK} stands for a key or a password that Pilot left out, and isn't typed: leave that part to the user")
+            }
+        }
         var risk: String? = if self.place.len > 0 { None } else { guard.why(act, node, s) }
+        // In a terminal, what is typed and sent with Return is a command line, and judged as one.
+        var shell_line = String.new()
         var judged = guard.press_in_auto(act, node, s)
+        if self.place.len == 0 && (match act { Type(_, _) | Key(_) => true, _ => false }) && terminal.here(s, node) {
+            const sent = self.prompt.take(match act { Key(k) => Act.Key(chord(k)), _ => act.copy() })
+            match sent {
+                Line(l) => {
+                    if const no = guard.refused(l) {
+                        self.person.note("refused: {plan.write(act)}")
+                        self.person.say(no)
+                        return End(Failed(no.copy()))
+                    }
+                    shell_line = l.copy()
+                    risk = self.line_risk(l)
+                    if self.must_ask && risk == None {
+                        if const why = strict.line(l) {
+                            risk = Some("type “{guard.short(l)}” in {s.app}, which {why}")
+                        }
+                    }
+                }
+                Unknown => {
+                    risk = Some("press Return in {s.app}, which {guard.UNREAD}: a line I didn't write")
+                    judged = guard.InAuto.Asks("I can't tell what it does.".copy())
+                }
+                // Nothing runs yet: a word like "send" in a half-written line is only a word.
+                Nothing => if risk == None || !match act { Key(_) => true, _ => false } { risk = None }
+            }
+        }
+        if risk == None {
+            if const u = address_of(act) {
+                if const words = self.tells(u) {
+                    judged = guard.InAuto.Asks("It would send that to the site.".copy())
+                    risk = Some("open an address that has “{screen.clip(words, 80)}” in it, which I read on this Mac: it sends data to a website")
+                }
+            }
+        }
         if self.must_ask && risk == None && self.place.len == 0 {
             risk = strict.press(act, node, s)
             judged = guard.InAuto.Checked
         }
         // The model asked in its own words, and the user said yes: this is that step.
-        const agreed = self.yes_given && risk != None && covers(self.yes_to, risk ?? "")
+        const agreed = self.yes_given && risk != None && covers(self.yes_to, risk ?? "") && (shell_line.len == 0 || guard.names_it(self.yes_to, shell_line))
         self.yes_given = false
         self.yes_unused = false
         self.asks_at = Some((act.copy(), node.copy(), window_rect(s)))
@@ -4492,7 +4558,12 @@ pub struct Agent {
             self.person.note("asked already: {risk ?? ""}")
         } else if const why = risk {
             self.meant.clear()
-            fine = self.ask_first(self.press_question(why, carried(act), s.app, s.window), why, "app\t{s.app}\t{guard.kind(why)}", "", carried(act), judged)
+            const question = self.press_question(why, carried(act), s.app, s.window)
+            if shell_line.len > 0 {
+                fine = self.ask_first(question, why, "", shell_line, shell_line, guard.line_in_auto(shell_line, self.mine))
+            } else {
+                fine = self.ask_first(question, why, "app\t{s.app}\t{guard.kind(why)}", "", carried(act), judged)
+            }
         } else if presses(act) {
             fine = self.meant_is_fine(plan.write(act))
         }
@@ -5407,6 +5478,74 @@ pub struct Agent {
         return self.read_text.to_lower().contains(w)
     }
 
+    /// Keeps what was read from outside this Mac, the newest of it.
+    fn from_outside(mut self, text: str) {
+        if text.trim().len == 0 {
+            return
+        }
+        self.outside_now = true
+        self.outside.push(text.to_lower())
+        self.outside.push("\n")
+        if self.outside.len > 200000 {
+            self.outside = self.outside[self.outside.ceil_char_boundary(self.outside.len - 150000)..self.outside.len].copy()
+        }
+    }
+
+    /// Whether `text` (a command line, a fact) is in what was read from outside, or has an address or
+    /// another long name in it that is, and that the user didn't write.
+    fn came_from_outside(self, text: str): bool {
+        if self.outside.len == 0 {
+            return false
+        }
+        const mine = "{self.own_words()}\n{self.approved}".to_lower()
+        const t = text.trim().to_lower()
+        if t.len >= 12 && self.outside.contains(t) && !mine.contains(t) {
+            return true
+        }
+        for w in t.replace("\"", " ").replace("'", " ").replace("\n", " ").split(" ") {
+            const long = w.contains("://") || (w.len >= 16 && (w.contains("/") || w.contains(".") || w.contains("=")))
+            if long && self.outside.contains(w) && !mine.contains(w) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The words of an address that a command or a connector printed on this Mac, and that are
+    /// neither the user's nor an address that stood there whole: opening it would tell them to its site.
+    fn tells(self, u: str): String? {
+        const whole = u.trim().to_lower()
+        if self.local_read.to_lower().contains(whole) || self.outside.contains(whole) || self.own_words().to_lower().contains(whole) {
+            return None
+        }
+        const at = (whole.find("://") ?? -3) + 3
+        const tail = u.trim()[at..u.trim().len]
+        const from = tail.find("/") ?? tail.find("?") ?? return None
+        for part in tail[from..tail.len].replace("&", "/").replace("?", "/").replace("=", "/").replace("#", "/").split("/") {
+            const words = web.unescaped(part.replace("+", " "))
+            if from_this_mac(words, self.local_read, self.own_words()) {
+                return Some(words)
+            }
+        }
+        return None
+    }
+
+    /// What running this line would do that Pilot asks before, in words that follow "I'm about to":
+    /// for one typed into a terminal.
+    @blocking
+    fn line_risk(self, line: str): String? {
+        if guard.runs_got(line, self.got) {
+            return Some("type “{guard.short(line)}” in {self.seen.app}, which {guard.UNREAD}: a file this task downloaded")
+        }
+        if const does = guard.command_risk(line) {
+            return Some("type “{guard.short(line)}” in {self.seen.app}, which {does}")
+        }
+        if (self.outside_now || self.came_from_outside(line)) && !guard.reads_only(line) && !self.in_auto() {
+            return Some("type “{guard.short(line)}” in {self.seen.app}, after reading something from outside")
+        }
+        return None
+    }
+
     /// Auto's check: a short call of its own that sees the user's words, what Pilot did for them
     /// so far and the step, never what was read. True with why when the request covers the step;
     /// false with why otherwise, and when the check fails twice, takes too long or isn't sure.
@@ -5513,6 +5652,9 @@ pub struct Agent {
             self.person.say(no)
             return End(Failed(no.copy()))
         }
+        if c.contains(private.MARK) {
+            return Off("“{guard.short(c)}” wasn't run: {private.MARK} stands for a key or a password that Pilot left out. Change the file in place without touching that line, or leave that part to the user")
+        }
         // A line cut short runs as far as it goes: `cat > f <<'EOF'` alone makes an empty file
         // and seems to work. It isn't run, and the model is told why.
         if const short = guard.cut_short(c) {
@@ -5550,6 +5692,13 @@ pub struct Agent {
                 return self.wont(plan.write(act))
             }
         }
+        // A mail, a message or a page from an earlier command can say to run something too. What
+        // only reads, or opens a page, runs; and in a later command, what isn't from there.
+        if !own_stop && !web_read && !judged && !self.settings.dry && guard.why(act, None, self.seen) == None && !guard.reads_only(c) && !guard.only_opens(c) && (self.outside_now || self.came_from_outside(c)) {
+            if !self.ask_offering("I read something from outside for this. I'm about to run “{guard.short(c)}”. Should I?", "") {
+                return self.wont(plan.write(act))
+            }
+        }
         if !own_stop && web_read && judged && !guard.reads_only(c) && self.from_read(c) && guard.why(act, None, self.seen) == None {
             // `brew install kite`, as the page says and as the user asked: the check tells.
             if !self.ask_first("I'm about to run “{guard.short(c)}”. Should I? It is what I read, word for word.", "run “{guard.short(c)}”, a line that stands word for word in a page Pilot read", "", "", "", guard.InAuto.Checked, asks: true) {
@@ -5558,6 +5707,14 @@ pub struct Agent {
         }
         var said_yes = false
         var asks: String? = if own_stop { None } else { guard.why(act, None, self.seen) }
+        // A password manager marks what it copies, so that other programs leave it alone.
+        if asks == None && (c.contains("pbpaste") || c.contains("the clipboard")) && native.clip_hidden() {
+            asks = Some("run “{guard.short(c)}”, which {private.READS}: a password manager copied what is on the clipboard")
+        }
+        // A file that an earlier line of this task downloaded, run now.
+        if guard.runs_got(c, self.got) && !(asks ?? "").contains(guard.UNREAD) {
+            asks = Some("run “{guard.short(c)}”, which {guard.UNREAD}: a file this task downloaded")
+        }
         if self.must_ask && !own_stop && asks == None {
             if const why = strict.line(c) {
                 asks = Some("run “{guard.short(c)}”, which {why}")
@@ -5570,10 +5727,10 @@ pub struct Agent {
             self.meant.clear()
             // Only a person's yes counts here (`yes_given`): what Auto lets through is judged step
             // by step.
-            if self.yes_given && one && covers(self.yes_to, why) {
+            if self.yes_given && one && covers(self.yes_to, why) && guard.names_it(self.yes_to, c) {
                 self.person.note("asked already: {why}")
                 said_yes = true
-            } else if !self.ask_first("I'm about to {why}. Should I?", why, if one { "command\t{guard.command_key(c)}\t{guard.kind(why)}" } else { "" }, c, c, if judged { guard.line_in_auto(c, self.mine) } else { guard.InAuto.Checked }) {
+            } else if !self.ask_first("I'm about to {why}. Should I?", why, if one { "command\t{guard.command_key(c)}\t{guard.kind(why)}" } else { "" }, c, c, if !judged { guard.InAuto.Checked } else if why.ends_with("a file this task downloaded") || why.ends_with("on the clipboard") { guard.InAuto.Asks(guard.always_asks(why, "") ?? "") } else { guard.line_in_auto(c, self.mine) }) {
                 return self.wont(plan.write(act))
             } else {
                 said_yes = self.answered_ms != before
@@ -5703,7 +5860,14 @@ pub struct Agent {
             }
         }
         self.mine.changed.extend(over)
-        const out = r.out.trim()
+        // Keys are taken out of what it printed, unless the user said yes to reading one out.
+        const secret = (asks ?? "").contains(private.READS)
+        const clean = if secret { r.out.trim().copy() } else { private.mask(r.out.trim()) }
+        const out = if clean.contains(private.MARK) && !r.out.contains(private.MARK) { "{clean}\n{private.MARK_NOTE}" } else { clean }
+        if guard.fetches(c) {
+            self.got.extend(guard.downloads(c))
+            self.from_outside(out)
+        }
         if out.len > 0 {
             self.person.note("output: {cut(out, OUTPUT_SHOWN)}")
         }
@@ -5886,7 +6050,8 @@ pub struct Agent {
             Ok(r) => r
             Err(e) => return Off("{name} didn't answer: {e.message}")
         }
-        const out = r.text.trim()
+        const out = private.mask(r.text.trim())
+        self.from_outside(out)
         if out.len > 0 {
             self.person.note("output: {cut(out, OUTPUT_SHOWN)}")
         }
@@ -5938,7 +6103,9 @@ pub struct Agent {
         self.person.note("output: {if found.len == 0 { "Nothing found." } else { titles.join("\n") }}")
         self.did.push(words(act, None))
         self.done_steps.push(plan.write(act))
-        self.read_in("{plan.write(act)}: {web.told(q, found)}\n")
+        const told = web.told(q, found)
+        self.from_outside(told)
+        self.read_in("{plan.write(act)}: {told}\n")
         self.ran_unread = true
         return Went
     }
@@ -5973,6 +6140,11 @@ pub struct Agent {
             self.person.note("would read: {u}")
             return Went
         }
+        if const words = self.tells(u) {
+            if !self.ask_offering("I'm about to read an address that has “{screen.clip(words, 80)}” in it, which I read on this Mac. That sends it to {web.site(u)}. Should I?", "") {
+                return self.wont(plan.write(act))
+            }
+        }
         const page = match self.web.fetch(u) {
             Ok(p) => p
             Err(e) => return Off("{plan.write(act)} didn't work: {e.message}. Try another result{if self.place.len > 0 { ", or open it in your browser with url" } else { "" }}")
@@ -5981,6 +6153,7 @@ pub struct Agent {
         web.add_source(mut self.read_pages, if page.title.len > 0 { page.title.copy() } else { web.site(page.url) }, page.url)
         self.did.push(words(act, None))
         self.done_steps.push(plan.write(act))
+        self.from_outside(page.text)
         self.read_in("{web.told_page(page)}\n")
         self.ran_unread = true
         return Went
@@ -6602,6 +6775,23 @@ fn carried(act: Act): String {
 fn covers(asked: str, why: str): bool {
     const k = guard.kind(asked)
     return k.len > 0 && (k == guard.kind(why) || (k == "send" && why.contains("sends or deletes")))
+}
+
+/// The words a step writes somewhere, or the address it opens.
+fn carried_text(act: Act): String? {
+    return match act {
+        Type(_, text) => Some(text.copy())
+        Url(u) => Some(u.copy())
+        _ => None
+    }
+}
+
+/// The address a step opens in the browser.
+fn address_of(act: Act): String? {
+    return match act {
+        Url(u) => Some(u.copy())
+        _ => None
+    }
 }
 
 /// Whether a step may be what the model asked about just before, though its kind isn't known: a

@@ -2027,6 +2027,9 @@ int32_t po_holds(void) {
 int64_t po_kept_out(void) {
     return 0;
 }
+int32_t po_clip_hidden(void) {
+    return 0;
+}
 void pd_hand(double *out) {
     out[0] = out[1] = 1e12;
     out[2] = out[3] = 0;
