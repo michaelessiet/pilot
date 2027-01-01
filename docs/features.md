@@ -147,8 +147,9 @@ back until it has looked whether it happened (tests: *after a force quit it goes
 is told how late it is. When Pilot closed three times in a row in the middle of its work, it asks you whether to go on.
 
 **What it can't do:** work while the Mac is asleep, its lid is closed, or Pilot isn't open. No app can: macOS
-stops them all. While an agent works, Pilot keeps the Mac from falling asleep by itself if it has power
-(a switch on the Agents page, `caffeinate -s`), never on battery, and a closed lid always wins. Turn on
+stops them all. While an agent works, Pilot keeps the Mac from falling asleep by itself if it is plugged in
+(a switch on the Agents page, `caffeinate -s`): not on battery, nor while an agent rests or waits for your
+answer, and a closed lid always wins. Turn on
 *Open Pilot when I log in* so that they go on after a restart.
 
 **It asks, and waits.** Before it sends, pays or deletes anything it asks, in Auto too
@@ -162,7 +163,9 @@ provider doesn't show isn't in it). Sleep and waiting for you don't count. At a 
 stops and asks whether to go on that day; the next day it goes on by itself. Both are set on the
 Agents page. At most three agents work at once on a hosted model, one on the model on this Mac. One that rests has no thread and asks the
 model nothing: Pilot looks at the clock and the folders twice a minute, and only while there is an agent to
-wake. When the model doesn't answer, it tries again after 1, 2, 5, 15 and then every 30 minutes, with the same model.
+wake. When the model lets it wait for half a minute, its row says so. A model that says nothing for two minutes is
+given up on, and it tries again at the next look, then after 1, 2, 5, 15 and then every 30 minutes, with the same
+model (`scripts/uni run tests/agents_check.uni --hang` leaves one hanging for real).
 
 It works with whatever provider and model Pilot uses, with command lines and connected tools where it can, and
 takes the screen in turns as a subagent does. Between two times it remembers what it wrote down for itself

@@ -160,8 +160,10 @@ sends, whatever the button is called…*).
   was about, or for that button in that window with those words written there; anything else asks again. Stop, a
   message of yours or another goal takes back a yes it hasn't used (tests: *a question waits
   through a quit…*, *a yes is taken back by Stop…*, *a yes that came while an always-on agent wasn't at hand…*).
-- **A no is for that step.** The agent leaves it out, doesn't ask about it again in that piece of work, and does the
-  rest of its goal.
+- **A no is for that step.** The agent leaves it out and does the rest of its goal. In that piece of work it can't
+  ask about it again, also after a wait or a quit: a step that is the same act, as `rm -f ./a.txt` is `rm a.txt`, is
+  turned away in code. A message of yours lifts that, since it may ask for just that step (test: *what you said no to
+  isn't asked about again in that work…*).
 - **The rest follows the mode.** In Ask, every step in the table asks. In Auto, what the table has beside those
   kinds, such as closing an app or writing over a file, goes by Auto's rules. An agent that a time, a folder or
   news wakes counts as a scheduled task: Auto is for it only when *Auto for scheduled and phone tasks* is on.

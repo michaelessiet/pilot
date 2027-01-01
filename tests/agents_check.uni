@@ -5,6 +5,8 @@
 //   scripts/uni run tests/agents_check.uni --idle    what an agent that rests costs, half a minute
 //   scripts/uni run tests/agents_check.uni --freeze  the process held still for two and a half
 //                                                    minutes, as a Mac's sleep holds it
+//   scripts/uni run tests/agents_check.uni --hang    the model never answers the first time, about
+//                                                    two and a half minutes
 //   scripts/uni run tests/agents_check.uni --model   only the made-up model, for trying the app: an
 //                                                    agent for "write three lines" or "delete the
 //                                                    old file"
@@ -40,7 +42,7 @@ fn plan_for(asked: str, dir: str, slow: i64): String {
     const at = "{dir}/lines"
     const two = "run \"sleep {slow}; echo two >> {at}\"\n"
     if asked.contains("for this goal: delete the old file") {
-        return if asked.contains("The user said no") || asked.contains("the user said no") {
+        return if asked.contains("user said no to") || asked.contains("user answered no to") {
             "say \"The old file is still there.\"\ndone\n"
         } else if asked.contains("did: run \"rm") || asked.contains("rm {dir}/old.txt\" printed") {
             "say \"The old file is gone.\"\ndone\n"
@@ -74,17 +76,20 @@ fn said_in(body: str): String {
     return out
 }
 
-@blocking
-fn model(over: Atomic<bool>, own dir: String, slow: i64) {
+/// Answers each connection by itself: an app keeps some open that it asks nothing on. The first
+/// `hang` plans asked for never get an answer.
+async fn model(own dir: String, slow: i64, hang: i64) {
     const server = http.listen(PORT, host: "127.0.0.1").ok() ?? panic("no port {PORT} to listen on")
-    while !over.load() {
-        _ = server.handle_one_blocking((req) => answer(req, dir, slow))
-    }
+    const asked = Atomic<i64>.new(0)
+    _ = await server.run((req) => answer(req, dir.copy(), slow, hang, asked))
 }
 
-fn answer(req: http.Request, dir: str, slow: i64): http.Response {
+async fn answer(req: http.Request, own dir: String, slow: i64, hang: i64, asked: Atomic<i64>): http.Response {
     if req.method != "POST" {
         return http.respond(200, "\{\"data\":[\{\"id\":\"made-up\"\}]\}", content_type: "application/json")
+    }
+    if asked.fetch_add(1) < hang {
+        await time.sleep(600000)
     }
     const plan = json.text(plan_for(said_in(req.text()), dir, slow)).to_json()
     return http.respond(200, "data: \{\"choices\":[\{\"index\":0,\"delta\":\{\"content\":{plan}\},\"finish_reason\":null\}]\}\n\ndata: \{\"choices\":[\{\"index\":0,\"delta\":\{\},\"finish_reason\":\"stop\"\}]\}\n\ndata: [DONE]\n\n", content_type: "text/event-stream")
@@ -195,27 +200,36 @@ fn cut_off(home: str, how: str) {
 }
 
 @blocking
-fn main() {
+fn for_app() {
+    _ = fs.remove("{FOR_APP}/lines")
+    _ = fs.create_dir(FOR_APP)
+    _ = fs.write_text("{FOR_APP}/old.txt", "old\n")
+    print("The made-up model answers at http://127.0.0.1:{PORT}/v1; its agents work in {FOR_APP}. Control-C ends it.")
+    io.flush()
+}
+
+async fn main() {
     const args = os.args()
-    if args.len > 1 && args[1] == "keep" {
-        keep(if args.len > 2 { args[2] } else { "" })
-        return
-    }
-    const home = "/tmp/pilot-agents-check-{time.now_ms()}"
-    _ = fs.create_dir(home)
-    const over = Atomic.new(false)
     const what = if args.len > 1 { args[1].copy() } else { String.new() }
-    if what == "--model" {
-        _ = fs.remove("{FOR_APP}/lines")
-        _ = fs.create_dir(FOR_APP)
-        _ = fs.write_text("{FOR_APP}/old.txt", "old\n")
-        print("The made-up model answers at http://127.0.0.1:{PORT}/v1; its agents work in {FOR_APP}. Control-C ends it.")
-        io.flush()
-        model(over, FOR_APP.copy(), 60)
-        return
+    if what == "keep" {
+        const make = if args.len > 2 { args[2].copy() } else { String.new() }
+        await spawn(() => keep(make))
+    } else if what == "--model" {
+        await spawn(() => for_app())
+        await model(FOR_APP.copy(), 60, 0)
+    } else {
+        const home = "/tmp/pilot-agents-check-{time.now_ms()}"
+        const hang = if what == "--hang" { 1 } else { 0 }
+        const dir = home.copy()
+        spawn(() => look(what, home)).detach()
+        await model(dir, 4, hang)
     }
-    const dir = home.copy()
-    spawn(() => model(over, dir.copy(), 4)).detach()
+}
+
+/// The checks, each with Pilot's agents in a process of their own. It ends the program.
+@blocking
+fn look(what: String, home: String) {
+    _ = fs.create_dir(home)
     time.sleep_blocking(300)
     if what == "--idle" {
         var p = start(home, "every 24h write three lines")
@@ -238,11 +252,22 @@ fn main() {
         print("let go, it was done after {(time.now_ms() - again) / 1000} s: {lines(home).join(", ")}; it counts {(kept(home).keeps ?? standing.Keeps {}).worked_ms / 1000} s of work")
         _ = fs.write_text("{home}/quit", "")
         _ = p.wait_blocking()
+    } else if what == "--hang" {
+        // The model takes the first plan asked for and never answers.
+        var p = start(home, "write three lines")
+        const from = time.now_ms()
+        until(p, "the model to be given up on", 200000, () => (kept(home).keeps ?? standing.Keeps {}).trouble.len > 0)
+        print("given up on after {(time.now_ms() - from) / 1000} s: {(kept(home).keeps ?? standing.Keeps {}).trouble}")
+        until(p, "its work to be done after that", 90000, () => kept(home).state == "done")
+        print("  done after {(time.now_ms() - from) / 1000} s: {lines(home).join(", ")}")
+        _ = fs.write_text("{home}/quit", "")
+        _ = p.wait_blocking()
     } else {
         cut_off(home, "quit")
         cut_off(home, "force quit")
         print("ok: each line was written once")
     }
-    over.store(true)
     _ = file.remove_all(home)
+    io.flush()
+    os.exit(0)
 }

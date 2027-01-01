@@ -104,6 +104,13 @@ pub struct Sub {
     /// For an always-on agent (pilot/standing.uni), what wakes it and what it keeps. Its `task` is
     /// its goal, and it is `resting` between two stretches of work.
     pub keeps: Keeps? = None
+    /// Whether the model has let it wait for a while now (`standing.SLOW_MS`).
+    pub slow: bool = false
+
+    /// When its last answer came. It has no end while it works again.
+    pub fn told_ms(self): i64 {
+        return if self.ended_ms > 0 || self.entries.len == 0 { self.ended_ms } else { self.entries[self.entries.len - 1].at_ms }
+    }
 
     /// Whether it has a thread of its own: an always-on agent whose question waits for hours has
     /// none.
@@ -178,7 +185,7 @@ pub struct Sub {
         }
         match self.state {
             "asking" => return "Needs you".copy()
-            "working" => return "Working".copy()
+            "working" => return if self.slow { "Waiting for the model to answer".copy() } else { "Working".copy() }
             "waiting" => return "Waiting for the screen".copy()
             "queued" => return "About to start".copy()
             _ => {}
@@ -213,6 +220,9 @@ pub struct Sub {
         o.set("name", json.text(self.name))
         o.set("task", json.text(self.task))
         o.set("reads", json.boolean(self.reads))
+        if self.slow {
+            o.set("slow", json.boolean(true))
+        }
         if self.web {
             o.set("web", json.boolean(true))
             o.set("page", json.boolean(self.page))
@@ -270,7 +280,7 @@ pub fn sub_from(v: json.Value): Sub? {
     }
     const b = v.get("behalf")
     const behalf = Behalf { words: b.get("words").as_text() ?? "", plan: b.get("plan").as_text() ?? "", away: b.get("away").as_bool() ?? false, held: b.get("held").as_bool() ?? false, read: b.get("read").as_bool() ?? false }
-    return Sub { behalf: behalf, id: id, chat: v.get("chat").as_text() ?? "", name: v.get("name").as_text() ?? "", task: v.get("task").as_text() ?? "", reads: v.get("reads").as_bool() ?? false, web: v.get("web").as_bool() ?? false, page: v.get("page").as_bool() ?? false, yours: v.get("yours").as_bool() ?? false, state: v.get("state").as_text() ?? "done", steps: steps, reply: v.get("reply").as_text() ?? "", asking: v.get("asking").as_text() ?? "", ask_n: v.get("ask_n").as_int() ?? 0, doing: v.get("doing").as_text() ?? "", added: history.added_from(v.items_of("added")), started_ms: v.get("started").as_int() ?? 0, ended_ms: v.get("ended").as_int() ?? 0, entries: entries, keeps: standing.keeps_from(v.get("keeps")) }
+    return Sub { behalf: behalf, id: id, chat: v.get("chat").as_text() ?? "", name: v.get("name").as_text() ?? "", task: v.get("task").as_text() ?? "", reads: v.get("reads").as_bool() ?? false, web: v.get("web").as_bool() ?? false, page: v.get("page").as_bool() ?? false, yours: v.get("yours").as_bool() ?? false, state: v.get("state").as_text() ?? "done", steps: steps, reply: v.get("reply").as_text() ?? "", asking: v.get("asking").as_text() ?? "", ask_n: v.get("ask_n").as_int() ?? 0, doing: v.get("doing").as_text() ?? "", added: history.added_from(v.items_of("added")), started_ms: v.get("started").as_int() ?? 0, ended_ms: v.get("ended").as_int() ?? 0, entries: entries, keeps: standing.keeps_from(v.get("keeps")), slow: v.get("slow").as_bool() ?? false }
 }
 
 /// What happens to a subagent, from its thread, the worker or the window: `new` (in `chat`,
@@ -441,6 +451,9 @@ pub struct Board {
         const i = self.index_of(ev.id) ?? return false
         var s = self.subs[i].copy()
         var keep = false
+        if ev.kind != "used" {
+            s.slow = false
+        }
         match ev.kind {
             "working" => {
                 s.state = "working"
@@ -611,6 +624,16 @@ pub struct Board {
             s.asking = String.new()
             s.state = if k.due.len > 0 { "queued" } else if k.finished { "done" } else { "resting" }
         })
+    }
+
+    /// Whether the model lets agent `id` wait. True when that changed.
+    pub fn set_slow(mut self, id: i64, slow: bool): bool {
+        const i = self.index_of(id) ?? return false
+        if self.subs[i].slow == slow {
+            return false
+        }
+        self.subs[i].slow = slow
+        return true
     }
 
     /// Whether an always-on agent is kept that something may wake.
@@ -1218,6 +1241,14 @@ pub struct Asker implements Person {
             }
         } else if line.starts_with("said yes to before: ") {
             self.events.send(SubEvent { id: self.id, kind: "yes_used" })
+        } else if line.starts_with("said no to: ") {
+            if const k = self.kept {
+                k.ledger.log.add("no", line["said no to: ".len..line.len])
+            }
+        } else if line == "no taken back" {
+            if const k = self.kept {
+                k.ledger.log.add("wrote", "the user wrote to you")
+            }
         } else if line.starts_with("auto allowed: ") {
             // What Auto let through, and why, with its steps, as in the chat.
             self.events.send(SubEvent { id: self.id, kind: "step", text: "Auto: {line["auto allowed: ".len..line.len]}" })
@@ -1274,6 +1305,9 @@ pub struct Kept {
 /// says of the work it is in, and what it may do unasked.
 @blocking
 fn begin(mut a: Agent, s: Sub, k: Keeps, its: Kept, order: Order) {
+    if k.denied.len > 0 && !order.theirs {
+        its.ledger.log.add("no", k.denied)
+    }
     const past = its.ledger.log.past(its.offset_min)
     const why = if order.theirs { "the user wrote to you: “{order.text}”" } else if order.why.len > 0 { order.why.copy() } else { "the user started you" }
     its.ledger.log.add("woken", why)
@@ -1286,6 +1320,11 @@ fn begin(mut a: Agent, s: Sub, k: Keeps, its: Kept, order: Order) {
     const n = s.entries.len
     a.earlier = standing.context(s.task, s.chat, k, why, s.entries[if n > 5 { n - 5 } else { 0 }..n], past, its.offset_min)
     a.must_ask = true
+    // Words of yours may be just that: then it is asked about again.
+    a.denied = if order.theirs { [] } else { past.refused.copy() }
+    if k.denied.len > 0 && !order.theirs && !a.denied.contains(k.denied.copy()) {
+        a.denied.push(k.denied.copy())
+    }
     var answers = String.new()
     for e in s.entries[if n > 5 { n - 5 } else { 0 }..n] {
         answers.push("{e.answer}\n")
@@ -1995,6 +2034,42 @@ test "a question waits through a quit; the yes runs that step once, and a no doe
     _ = file.remove_all(home)
 }
 
+test "what you said no to isn't asked about again in that work, however it is written, through a wait and a quit, until you write" {
+    const home = file.temp_dir("pilot-kept-") ?? panic("no temporary folder")
+    const ran: Mutex<List<String>> = Mutex.new([])
+    var b = Board.open("{home}/subagents.json")
+    const id = b.add("Site", "Tidy up", false, 1000, keeps: Some(Keeps {})).id
+    const stubborn: List<String> = ["run \"rm old.txt\"\n", "run \"/bin/rm -f './old.txt'\"\n", "run \"make\"\nsay \"The old file is still there.\"\ndone\n"]
+    // Answered after it had given up waiting: the model writes the step again, twice.
+    assert work(mut b, id, home, ["run \"rm old.txt\"\ndone\n"], ran) == "parked"
+    assert b.answer(id, (b.get(id) ?? panic("gone")).ask_n, false)
+    b.save()
+    var c = Board.open("{home}/subagents.json")
+    const due = c.wakes(history.now(), 0, 0, 3).0.copy()
+    const heard: Mutex<List<String>> = Mutex.new([])
+    // A question would end it there, as nobody answers.
+    assert work(mut c, id, home, stubborn.copy(), ran, why: due[0].1, heard: heard) == ""
+    const told = heard.lock().copy()
+    assert ran.lock().copy() == ["make"] && told[0].contains("don't ask about it again") && told[1].contains("the user said no to this")
+    // The next time is another piece of work.
+    assert work(mut c, id, home, ["run \"rm old.txt\"\ndone\n"], ran) == "parked"
+    _ = c.change(id, (mut s, mut k) => k = Keeps {})
+    // Answered while it was at hand, and closed in the middle of the work: its log has the no.
+    Log.open(home, id).add("rest", "")
+    Log.open(home, id).add("no", "run \"rm old.txt\"")
+    assert work(mut c, id, home, stubborn.copy(), ran, why: "Pilot was closed while you worked") == ""
+    // Words of yours may be just that: it asks.
+    Log.open(home, id).add("no", "run \"rm old.txt\"")
+    assert work(mut c, id, home, ["run \"rm old.txt\"\ndone\n"], ran, theirs: true) == "parked"
+    // So may another goal.
+    Log.open(home, id).add("no", "run \"rm old.txt\"")
+    Log.open(home, id).add("woken", "the user changed your goal")
+    _ = c.change(id, (mut s, mut k) => k = Keeps {})
+    assert work(mut c, id, home, ["run \"rm old.txt\"\ndone\n"], ran) == "parked"
+    assert !ran.lock().iter().any((r) => r.contains("old.txt"))
+    _ = file.remove_all(home)
+}
+
 test "a yes is taken back by Stop, by your words and with another goal; a no leaves out one step, not the rest" {
     const home = file.temp_dir("pilot-kept-") ?? panic("no temporary folder")
     const ran: Mutex<List<String>> = Mutex.new([])
@@ -2018,6 +2093,23 @@ test "a yes is taken back by Stop, by your words and with another goal; a no lea
     const how = work(mut b, id, home, ["run \"rm old.txt\"\nrun \"make\"\n", "run \"rm old.txt\"\n", "run \"make\"\nsay \"Made, and the old file is still there.\"\ndone\n"], ran, answer: Some(false))
     assert how == "" && ran.lock().copy() == ["make"]
     _ = file.remove_all(home)
+}
+
+test "an agent at work again says when its last answer came, and that the model lets it wait" {
+    var b = Board {}
+    const id = b.add("Site", "Tidy up", false, 1000, keeps: Some(Keeps {})).id
+    const e = history.Entry { at_ms: 90000000, said: "Tidy up", answer: "All tidy.", ok: true }
+    _ = b.apply(SubEvent { id: id, kind: "working", text: "Tidy up" }, 2000)
+    _ = b.apply(SubEvent { id: id, kind: "done", ok: true, items: [e.to_json().to_json()] }, 90000000)
+    assert (b.get(id) ?? panic("gone")).told_ms() == 90000000
+    _ = b.apply(SubEvent { id: id, kind: "working", text: "Tidy up" }, 99000000)
+    const s = b.get(id) ?? panic("gone")
+    assert s.ended_ms == 0 && s.told_ms() == 90000000 && s.stands(99000000, 0) == "Working"
+    assert b.set_slow(id, true) && !b.set_slow(id, true)
+    const waits = sub_from((b.get(id) ?? panic("gone")).to_json()) ?? panic("not read")
+    assert waits.stands(99000000, 0) == "Waiting for the model to answer"
+    _ = b.apply(SubEvent { id: id, kind: "step", text: "Look" }, 99000000)
+    assert !(b.get(id) ?? panic("gone")).slow
 }
 
 test "an agent that was about to start when Pilot closed starts when it opens, and knows your words" {

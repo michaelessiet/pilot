@@ -3620,6 +3620,9 @@ fn sub_detail(s: subagents.Sub): String {
     if s.steps.len > 0 {
         return "Working · step {s.steps.len}"
     }
+    if s.slow {
+        return "Working · the model is slow to answer".copy()
+    }
     return "Working · {if s.web { "looking it up" } else if s.reads { "reading" } else { "planning" }}"
 }
 
@@ -8538,7 +8541,8 @@ pub struct Pilot implements ui.Component {
             } else if s.busy() && s.steps.len > 0 {
                 Text(s.steps[s.steps.len - 1].copy(), style: Caption, color: Muted, wrap: false, lines: 1)
             } else if last.len > 0 {
-                Text("{history.day_label(s.ended_ms, now, self.offset_min)}, {history.clock(s.ended_ms, self.offset_min)} · {last}", style: Caption, color: Muted, lines: 2)
+                const told = s.told_ms()
+                Text("{history.day_label(told, now, self.offset_min)}, {history.clock(told, self.offset_min)} · {last}", style: Caption, color: Muted, lines: 2)
             }
         }
             .animated(curve: Snappy)
@@ -16650,6 +16654,8 @@ struct Run {
     /// For an always-on agent: the answer given to it that it may not have heard, as it was
     /// just ending its work with the question left open.
     told: Answer? = None
+    /// Since when it has waited for the model's next word (`standing.Meter`).
+    waits: Atomic<i64> = Atomic.new(0)
 }
 
 /// What a subagent works on: this Mac.
@@ -16671,6 +16677,19 @@ fn give_work(common: Mutex<Shared>, crew: Crew, sub: Sub, order: subagents.Order
     runs.push(r)
 }
 
+/// Whether an always-on agent does something now. One that waits for your answer, or for its turn on
+/// the screen, doesn't.
+fn kept_busy(board: Board, runs: [Run]): bool {
+    for r in runs {
+        if const s = board.get(r.id) {
+            if s.keeps != None && s.state == "working" {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 /// How many always-on agents have a thread, which is how many are at work.
 fn kept_at_work(board: Board, runs: [Run]): i64 {
     var n = 0
@@ -16682,8 +16701,15 @@ fn kept_at_work(board: Board, runs: [Run]): i64 {
     return n
 }
 
-/// The Mac stays awake while always-on agents work, when it has power: `caffeinate -s` holds only
-/// then, and never against a lid that is closed. It ends with Pilot (`-w`).
+/// Whether the Mac is plugged in.
+@blocking
+fn on_power(): bool {
+    const o = process.command("/usr/bin/pmset", ["-g", "ps"]).timeout_ms(3000).output_blocking().ok() ?? return true
+    return standing.has_power(o.text())
+}
+
+/// The Mac stays awake while always-on agents work and it has power; nothing holds it against a
+/// lid that is closed. It ends with Pilot (`-w`).
 @blocking
 fn hold_awake(mut holding: process.Child?, want: bool) {
     if want && holding == None {
@@ -16886,8 +16912,8 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
     var looking: Map<i64, bool> = Map<i64, bool> {}
     while true {
         rest_watches(board, crew, mut looking)
-        // Also once the last one is over, when nothing is looked through any more.
-        if holding != None && kept_at_work(board, runs) == 0 {
+        // At once when the last one is over or asks you something.
+        if holding != None && !kept_busy(board, runs) {
             hold_awake(mut holding, false)
         }
         const has_kept = board.has_kept()
@@ -16917,7 +16943,15 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                 board.save()
                 tell_subagents(board, crew, events)
             }
-            hold_awake(mut holding, s.agents_awake && kept_at_work(board, runs) > 0)
+            hold_awake(mut holding, s.agents_awake && kept_busy(board, runs) && on_power())
+            var changed = false
+            for r in runs {
+                const since = r.waits.load()
+                changed = board.set_slow(r.id, since > 0 && time.now_ms() - since > standing.SLOW_MS) || changed
+            }
+            if changed {
+                tell_subagents(board, crew, events)
+            }
         }
         const ev = came ?? continue
         if kept_event(mut board, ev, crew, events, runs) {
@@ -17188,8 +17222,9 @@ fn start_run(common: Mutex<Shared>, crew: Crew, sub: Sub, mut threads: List<Task
     const mine = sub.copy()
     const mail = steer.Mail {}
     const its = mail.copy()
-    threads.push(spawn(() => run_sub(s.copy(), c.copy(), mine.copy(), inbox, its, answers, stop)))
-    return Run { id: sub.id, mail: mail, inbox: inbox, answers: answers, stop: stop }
+    const waits = Atomic<i64>.new(0)
+    threads.push(spawn(() => run_sub(s.copy(), c.copy(), mine.copy(), inbox, its, answers, stop, waits)))
+    return Run { id: sub.id, mail: mail, inbox: inbox, answers: answers, stop: stop, waits: waits }
 }
 
 /// The least room a research's reply has, in tokens: its answer, a list with prices, is longer than
@@ -17208,7 +17243,7 @@ fn auto_as_pilot(mut a: agent.Agent, s: setup.Settings, crew: Crew) {
 /// A subagent's thread: its agent reads and acts through the screen's turns, and asks the model
 /// after Pilot.
 @blocking
-fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Order>, mail: steer.Mail, answers: Channel<Answer>, stop: Atomic<bool>) {
+fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Order>, mail: steer.Mail, answers: Channel<Answer>, stop: Atomic<bool>, waits: Atomic<i64>) {
     const said = Mutex.new(String.new())
     const replies: Mutex<List<Update>> = Mutex.new([])
     var its = s.copy()
@@ -17246,7 +17281,7 @@ fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Ord
         // Its model, and Auto's checks, count toward its day.
         const allowed = its.agent_limits()
         const times = 1 + (keeps ?? Keeps {}).more
-        a.brain = Box.new(subagents.Lane { inner: Box.new(standing.Meter { inner: its.brain(), used: k.used, allowed: allowed.copy(), times: times }), turns: crew.turns.copy(), pilot: false })
+        a.brain = Box.new(subagents.Lane { inner: Box.new(standing.Meter { inner: its.brain(), used: k.used, allowed: allowed.copy(), times: times, waits: waits }), turns: crew.turns.copy(), pilot: false })
         a.brain.listen(mail)
         a.leave = Some(crew.leave.copy())
         a.checker = [Box.new(subagents.Lane { inner: Box.new(standing.Meter { inner: its.checker(), used: k.used, allowed: allowed, times: times }), turns: crew.turns.copy(), pilot: false, most_wait_ms: 10000 })]
@@ -23343,6 +23378,36 @@ test "the form of an agent says what wakes it, sends it, and keeps the time of o
     t.root.agent_goal = "Read my mail".copy()
     t.root.keep_it()
     assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { id: 11, kind: "edit", chat: t.root.conversation.copy(), text: "Read my mail", how: "same" }
+}
+
+test "an agent at work again shows when its last answer came, and when the model lets it wait" {
+    var t = chat_tester()
+    var s = sample_agents()[0].copy()
+    s.state = "working".copy()
+    s.ended_ms = 0
+    t.root.go("agents")
+    t.root.got(subs_note([s.copy()]))
+    t.refresh()
+    t.settle()
+    // It showed the start of 1970.
+    const at = s.entries[0].at_ms
+    assert t.scene().contains("{history.day_label(at, history.now(), t.root.offset_min)}, {history.clock(at, t.root.offset_min)} · Two need an answer")
+    s.slow = true
+    t.root.got(subs_note([s.copy()]))
+    t.refresh()
+    t.settle()
+    assert t.scene().contains("Waiting for the model to answer") && sub_detail(s).contains("slow to answer")
+}
+
+test "the Mac is kept awake only for an agent that does something" {
+    var b = Board {}
+    const id = b.add("Site", "Tidy up", false, 1000, keeps: Some(Keeps {})).id
+    const runs: List<Run> = [Run { id: id, mail: steer.Mail {}, inbox: Channel<subagents.Order>.new(), answers: Channel<Answer>.new(), stop: Atomic.new(false) }]
+    for (kind, busy) in [("working", true), ("ask", false), ("answered", true), ("waiting", false)] {
+        _ = b.apply(SubEvent { id: id, kind: kind.copy(), text: "Should I?" }, 2000)
+        assert kept_busy(b, runs) == busy
+    }
+    assert !kept_busy(b, [])
 }
 
 test "an agent's own page has its goal and why it was woken, and the lists keep it apart from what is over" {
