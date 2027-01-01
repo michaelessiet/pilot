@@ -164,6 +164,23 @@ something of yours there while the task runs, the task may delete it with the fo
 
 - **Buy, send or sign up in a research.** See the next part.
 
+## Pilot Code's agents
+
+Pilot reaches Pilot Code through a file on this Mac (`~/.pilot/pilot-code.sock`) that only your user can open. It
+isn't on the network, so no web page can reach it. Pilot Code asks macOS which program is at the other end, and
+answers only the one you allowed in its window, by its path. Others get nothing and are shown to you once (test:
+*a program that knocks waits for your yes, and one you never let in does nothing, whatever it says*).
+
+- **Whose words.** What Pilot writes reaches an agent marked as Pilot's, with what you said to Pilot in quotes. It
+  is never taken for your word.
+- **Questions are yours.** Pilot's model has no tool that answers an agent's question, allows a command, merges, pushes or
+  adds a folder. Your press on the card is the answer, and only to the question you saw. A page or file that
+  tells Pilot to approve changes nothing (test: *a file that tells Pilot to approve approves nothing*). Pilot
+  refuses to click or type in Pilot Code's window, and to script it.
+- **A project you didn't name** is asked about before an agent starts there, in Auto too. So are words from one
+  project that go to another.
+- **What agents say** is information to Pilot, as a page is.
+
 ## Research on websites
 
 A research ([docs/features.md](features.md#research-in-the-background)) reads websites in a browser of Pilot's own.
@@ -228,6 +245,8 @@ Checked against `pilot/guard.uni` as it is in this commit:
 - **Buttons with other names.** A Send button drawn as an icon with no name, called "OK", or in a language not
   listed above isn't recognized. Return sends only in the chat apps and chat pages listed in `guard.uni`; a page
   is known by its window's title and its message box, so a chat that names itself differently isn't one.
+- **A program in the allowed one's place.** Pilot Code knows Pilot by its path, not by its signature. A program
+  that can replace the Pilot you allowed comes in as Pilot. It could already do what you can on this Mac.
 - **A connector that lies.** A tool whose server marks it read-only is never asked about.
 
 ## Words that try to steer it

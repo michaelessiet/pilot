@@ -153,6 +153,27 @@ a site is then a command like any other, for which Pilot opens it in your own br
 is limited, a research looks at another search engine's page of results. A research isn't kept if
 Pilot quits in the middle: write to it in the panel to start it again.
 
+### Pilot Code's agents
+
+When Pilot Code is open, Pilot works with its agents for you (`coders.uni`, `code/door.uni`), with every
+model. Say or write, in your own words:
+
+- "What are my agents doing?" The ones that need you come first.
+- "Start an agent in Tidepool to fix the login test", on the model you name or the project's own.
+- "Tell the parser one to skip the docs", also while it works. So with the Orchestrator and a project's Lead.
+- "What did the login one change?" It sums up the agent's last words and its changes.
+- "Stop the login one." Its work and its conversation are kept.
+- "Tell me when it's done."
+
+The agent is then a card beside the subagents. Its question comes to your chat, over the message box, with
+Don't and Do it, and its end is told in the chat. What you press or write on the card goes to the agent
+as yours; what Pilot passes on is shown there as "From Pilot". When two names fit, Pilot asks
+which one you mean.
+
+The first time, Pilot Code asks whether to let Pilot work with your agents. Turn off in Pilot Code's settings (the gear) takes it back.
+What Pilot can't do there is in [safety.md](safety.md#pilot-codes-agents). Not yet: opening Pilot Code for you,
+picking a local model or one of Codex's by name, and an agent's own Ask or Auto.
+
 ### How the chat window moves
 
 The look and motion borrow from two design videos ("10 high craft transitions" and "10

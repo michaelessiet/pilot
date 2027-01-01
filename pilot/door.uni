@@ -1,0 +1,219 @@
+// The door between Pilot and Pilot Code, two programs of yours on one Mac. Pilot Code listens at a
+// socket in your home folder (native/pilot_door.c), which no web page and no other user can reach, and
+// the system tells it which program knocks: it answers the one you let in (`code/door.uni`). A question
+// and its answer are a line of JSON each, one pair to a connection. What may be asked is Pilot Code's
+// to say; what Pilot makes of it is `pilot/coders.uni`.
+import file
+import fs
+import json
+import os
+import pilot.subagents
+@experimental import testing
+import time
+
+extern fn pd_connect(path: *u8): i32
+extern fn pd_listen(path: *u8): i32
+extern fn pd_accept(fd: i32): i32
+extern fn pd_who(fd: i32, out: *u8, size: i32): i32
+extern fn pd_read(fd: i32, to: *u8, most: i64): i64
+extern fn pd_write(fd: i32, from: *u8, size: i64): i64
+extern fn pd_close(fd: i32)
+
+/// The longest line taken, and how long a side may take to say its own.
+const MOST = 4000000
+const SAY_MS = 5000
+
+/// Where the door is. PILOT_CODE_DOOR names another place, for a trial.
+pub fn place(): String {
+    return os.env("PILOT_CODE_DOOR") ?? "{os.home() ?? "/tmp"}/.pilot/pilot-code.sock"
+}
+
+/// One side of a connection, closed with the last copy of it.
+struct End {
+    fd: i32
+
+    fn drop(mut self) {
+        unsafe {
+            pd_close(self.fd)
+        }
+    }
+}
+
+/// Whoever knocks at the door.
+pub struct Caller {
+    end: shared End
+    /// The program it is, by its path; empty when the system doesn't say, or it is another user's.
+    pub program: String = ""
+
+    /// What it asks.
+    @blocking
+    pub fn asks(self): json.Value? {
+        return json.parse(line(self.end.fd, SAY_MS)?).ok()
+    }
+
+    @blocking
+    pub fn told(self, v: json.Value): bool {
+        return say(self.end.fd, v)
+    }
+}
+
+/// The door, held open by Pilot Code.
+pub struct Open {
+    end: shared End
+    at: String
+
+    /// Who knocks within `ms`, looked for every `each` ms.
+    @blocking
+    pub fn next(self, ms: i64, each: i64 = 20): Caller? {
+        var fd: i32 = -1
+        var waited = 0
+        while true {
+            unsafe {
+                fd = pd_accept(self.end.fd)
+            }
+            if fd >= 0 {
+                break
+            }
+            if waited >= ms {
+                return None
+            }
+            subagents.rest(each)
+            waited += each
+        }
+        const end = shared End { fd: fd }
+        var name = List<u8>.filled(0, 4200)
+        var known = 0
+        unsafe {
+            known = pd_who(fd, &name[0], name.len as i32) as i64
+        }
+        var n = 0
+        while n < name.len && name[n] != 0 {
+            n += 1
+        }
+        return Some(Caller { end: end, program: if known == 1 { String.from_utf8_lossy(name[0..n]) } else { String.new() } })
+    }
+
+    /// Takes the door away, when Pilot Code ends.
+    @blocking
+    pub fn close(self) {
+        _ = fs.remove(self.at)
+    }
+}
+
+/// Opens the door at `at`; what is wrong when it can't, such as another Pilot Code having it.
+@blocking
+pub fn open(at: str): Result<Open> {
+    const c = at.to_c()
+    var fd: i32 = -1
+    unsafe {
+        fd = pd_listen(c.ptr)
+    }
+    if fd < 0 {
+        return error(if fd == -2 { "Another Pilot Code is open, and Pilot talks to that one." } else { "Pilot can't reach Pilot Code: nothing can listen at {at}." })
+    }
+    return Open { end: shared End { fd: fd }, at: at.copy() }
+}
+
+/// Asks Pilot Code something, and waits up to `ms` for what it says.
+@blocking
+pub fn ask(at: str, what: json.Value, ms: i64 = 20000): Result<json.Value> {
+    const c = at.to_c()
+    var fd: i32 = -1
+    unsafe {
+        fd = pd_connect(c.ptr)
+    }
+    if fd < 0 {
+        return error(CLOSED.copy())
+    }
+    const end = shared End { fd: fd }
+    if !say(end.fd, what) {
+        return error(CLOSED.copy())
+    }
+    const got = line(end.fd, ms) ?? return error("Pilot Code didn't answer.")
+    return json.parse(got)
+}
+
+pub const CLOSED: str = "Pilot Code isn't open on this Mac."
+
+@blocking
+fn say(fd: i32, v: json.Value): bool {
+    const bytes = "{v.to_json()}\n".bytes().to_list()
+    const until = time.now_ms() + SAY_MS
+    var at = 0
+    while at < bytes.len {
+        var n = 0
+        unsafe {
+            n = pd_write(fd, &bytes[at], bytes.len - at)
+        }
+        if n > 0 {
+            at += n
+        } else if n < -1 || time.now_ms() > until {
+            return false
+        } else {
+            subagents.rest(2)
+        }
+    }
+    return true
+}
+
+/// A line as it comes; None when it doesn't in `ms`, or is too long.
+@blocking
+fn line(fd: i32, ms: i64): String? {
+    var got: List<u8> = []
+    var part = List<u8>.filled(0, 65536)
+    const until = time.now_ms() + ms
+    var pause = 1
+    while got.len < MOST {
+        var n = 0
+        unsafe {
+            n = pd_read(fd, &part[0], part.len)
+        }
+        if n == 0 || n < -1 || (n < 0 && time.now_ms() > until) {
+            return None
+        }
+        if n < 0 {
+            // Most answers are there in a moment; for the rest it looks less and less often.
+            subagents.rest(pause)
+            pause = if pause < 32 { pause * 2 } else { 50 }
+            continue
+        }
+        got.extend(part[0..n])
+        if part[n - 1] == 10 {
+            return Some(String.from_utf8_lossy(got[0..got.len - 1]))
+        }
+    }
+    return None
+}
+
+test "what is asked at the door is answered, by the program that holds it, to one the system names" {
+    const dir = file.temp_dir("pilot-door-").ok() ?? panic("no folder")
+    const at = "{dir}/d.sock"
+    assert (ask(at, json.object()).err() ?? panic("nobody is there")).message == CLOSED
+    const o = open(at).ok() ?? panic("no door")
+    // A second one leaves the first alone.
+    assert open(at).is_error()
+    _ = o.next(1000)
+    const held = o.copy()
+    const t = spawn(() => {
+        const c = held.next(5000) ?? return "nobody".copy()
+        const v = c.asks() ?? return "nothing".copy()
+        var back = json.object()
+        back.set("said", json.text("{v.get("long").as_text() ?? ""}!"))
+        _ = c.told(back)
+        return c.program.copy()
+    })
+    var v = json.object()
+    const long = "é\n".repeat(100000)
+    v.set("long", json.text(long))
+    const got = ask(at, v).ok() ?? panic("no answer")
+    assert got.get("said").as_text() == Some("{long}!")
+    assert t.wait().starts_with("/")
+    const mode = file.info(at).ok() ?? panic("no socket")
+    assert mode.mode % 0o1000 == 0o600
+    o.close()
+    assert !fs.exists(at)
+    // What isn't a socket is never taken away for one.
+    _ = fs.write_text(at, "mine")
+    assert open(at).is_error() && fs.read_text(at).ok() == Some("mine")
+    _ = file.remove_all(dir)
+}
