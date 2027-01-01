@@ -33,6 +33,7 @@ import json
 import os
 import pilot.agent
 import pilot.agent.{Brain, Message}
+import pilot.fast
 import pilot.frontier
 import pilot.llm
 import pilot.llm.{Lm}
@@ -242,6 +243,9 @@ pub fn detail(m: Model): String {
     if providers.auto(m.provider, m.id) {
         parts.push("picks a model for each turn")
     }
+    if m.standard.len > 0 && m.price.len == 0 {
+        parts.push("costs more than the standard one")
+    }
     return parts.join(" · ")
 }
 
@@ -374,9 +378,7 @@ pub fn nexus_models(v: json.Value): List<Model> {
     const rows = if v.has("models") { v.get("models") } else if v.has("data") { v.get("data") } else { v.copy() }
     for m in rows.items() {
         const full = named_text(m, ["id", "name", "model"]) ?? continue
-        // Its own models go by their short names, as its documentation has them.
-        const own_models = "accounts/fireworks/models/"
-        const id = if full.starts_with(own_models) { full[own_models.len..full.len].copy() } else { full }
+        const id = fast.nexus_id(full)
         const context = m.get("contextLength").as_int() ?? m.get("context_length").as_int() ?? 0
         if id.len == 0 || id == providers.AUTO || (context > 0 && context < LEAST_CONTEXT) || (named_text(m, ["kind", "type"]) ?? "").to_lower().contains("embedding") {
             continue
@@ -390,18 +392,22 @@ pub fn nexus_models(v: json.Value): List<Model> {
                 model.images = has_text(m, n, "image")
             }
         }
+        const (quicker, times) = fast.mode_of(m)
+        model.fast = quicker
+        model.fast_times = times
         out.push(model)
     }
     return out
 }
 
-/// A service's list with what it leaves out: Nexus Auto, first, also while the list couldn't be read.
+/// A service's list with what it leaves out: Nexus Auto, first, also while the list couldn't be
+/// read; and which model is the fast version of which (`fast`).
 pub fn whole(id: str, list: [Model]): List<Model> {
     var out: List<Model> = []
     if id == providers.NEXUS {
         out.push(nexus_auto())
     }
-    out.extend(list.copy())
+    out.extend(fast.paired(id, list))
     return out
 }
 
@@ -470,6 +476,10 @@ fn to_json(m: Model): json.Value {
     o.set("thinks", json.boolean(m.thinks))
     o.set("always_thinks", json.boolean(m.always_thinks))
     o.set("price", json.text(m.price))
+    if m.fast.len > 0 {
+        o.set("fast", json.text(m.fast))
+        o.set("fast_times", json.number(m.fast_times))
+    }
     var e = json.array()
     for x in m.efforts {
         e.push(json.text(x))
@@ -488,6 +498,8 @@ fn from_json(id: str, v: json.Value): Model? {
         thinks: v.get("thinks").as_bool() ?? true,
         always_thinks: v.get("always_thinks").as_bool() ?? false,
         price: v.get("price").as_text() ?? "",
+        fast: v.get("fast").as_text() ?? "",
+        fast_times: v.get("fast_times").as_number() ?? 0.0,
     }
     for e in v.items_of("efforts") {
         if const t = e.as_text() {
@@ -644,6 +656,8 @@ pub struct Hosted implements Brain {
     pub plain: bool = false
     /// Whether the model can think, as its service says.
     thinks: bool = false
+    /// For a fast version (`fast`), the id of the model it is of.
+    standard: String = ""
 
     /// The planner for `model`, with what the kept list says of it.
     @blocking
@@ -675,6 +689,7 @@ pub struct Hosted implements Brain {
             key: key.copy(),
             pictures: m.images,
             thinks: !takes.never(),
+            standard: if m.standard.len > 0 { m.standard.copy() } else { fast.standard_of(m.provider, m.id) ?? "" },
             lm: Lm {
                 kind: "hosted",
                 base: base.copy(),
@@ -756,16 +771,27 @@ pub struct Hosted implements Brain {
             const again = self.prepared(messages)
             const second = self.lm.start(again, false)
             const e2 = second.err() ?? return
-            return error(explain(self.id, self.key, e2.message))
+            return error(self.told(e2.message))
         }
-        return error(explain(self.id, self.key, e.message))
+        return error(self.told(e.message))
+    }
+
+    /// `explain`, and of a fast version also that the model itself is a switch away. Pilot doesn't go
+    /// back to it by itself: that Fast is off would only be known from the bill, or not at all.
+    fn told(self, why: str): String {
+        const said = explain(self.id, self.key, why)
+        const key_or_bill = why.starts_with("the model's server answered 401") || why.starts_with("the model's server answered 402") || why.starts_with("the model's server answered 412")
+        if self.standard.len == 0 || key_or_bill || !why.starts_with("the model's server") {
+            return said
+        }
+        return "{said} This was {providers.named(self.label, self.lm.model)}, the fast version: with Fast switched off, Pilot asks {self.standard}."
     }
 
     @blocking
     pub fn next(mut self): Result<String?> {
         return match self.lm.next() {
             Ok(piece) => piece
-            Err(e) => error(if e.message == steer.HUNG_UP { e.message.copy() } else { explain(self.id, self.key, e.message) })
+            Err(e) => error(if e.message == steer.HUNG_UP { e.message.copy() } else { self.told(e.message) })
         }
     }
 
@@ -1132,4 +1158,29 @@ test "Nexus Auto is asked as auto, with room to think, and the model it picked i
     assert (asked.try_receive() ?? "").contains("\"reasoning_effort\":\"high\"") && one.who(false) == "GLM-5.3 (glm-5p3), through Fireworks Nexus's API"
     // A conversation is kept together by made-up words, no other service is sent any.
     assert h.lm.session.len == 24 && h.lm.session != one.lm.session && Hosted.with(Model { provider: "together", id: "m/x" }, "https://x/v1", "k", "off").lm.session == ""
+}
+
+test "a fast version is asked by its own id alone, and refused, it says so and nothing else is asked" {
+    const server = http.listen(0, host: "127.0.0.1").ok() ?? panic("no port to listen on")
+    const asked = Channel<String>.new()
+    const seen = asked
+    const base = "http://127.0.0.1:{server.port()}/v1"
+    const t = spawn(() => stand_in(server.copy(), [json_answer(404, "\{\"error\":\{\"message\":\"Model id not found\"\}\}"), json_answer(401, "\{\}")], seen))
+    const list = whole("nexus", [Model { provider: "nexus", id: "oak", label: "Oak", images: false, thinks: true, fast: "oak-ultrafast", fast_times: 2.5 }])
+    const m = picked("nexus", ["oak-ultrafast"], list)[0].copy()
+    assert m.standard == "oak" && !m.images && detail(m) == "no pictures · costs more than the standard one"
+    var h = Hosted.with(m, base, "test-key-1", "off")
+    const msgs = [Message { role: "user", content: "Command: open Mail" }]
+    const why = h.start(msgs, false).err()?.message ?? ""
+    assert why.contains("Model id not found") && why.ends_with("This was Oak Ultra-fast (oak-ultrafast), the fast version: with Fast switched off, Pilot asks oak.")
+    // A wrong key is no matter of Fast.
+    assert !(h.start(msgs, false).err()?.message ?? "Fast").contains("Fast")
+    t.wait()
+    const first = asked.try_receive() ?? ""
+    assert first.contains("\"model\":\"oak-ultrafast\"") && !first.contains("service_tier") && (asked.try_receive() ?? "").contains("\"model\":\"oak-ultrafast\"") && asked.try_receive() == None
+    // The list is kept with it.
+    const dir = file.temp_dir("pilot-hosted-").ok() ?? panic("no temporary folder")
+    keep_list(dir, "nexus", [Model { provider: "nexus", id: "oak", fast: "oak-ultrafast", fast_times: 2.5 }])
+    assert fast.pairs(whole("nexus", kept_list(dir, "nexus")))[0].times == "2.5"
+    _ = file.remove_all(dir)
 }

@@ -60,7 +60,7 @@ them on from its Settings › Permissions.
 | `scripts/uni run . --dry-run --once "open a new tab"` | Reads the screen and asks the model, but only prints what it would do |
 | `scripts/uni run . --listen` | Talk at the terminal |
 | `scripts/uni run tests/cursor_check.uni` | Counts which of Pilot's clicks land, and whether your pointer comes back, on a page and a folder of its own; with `--hand`, while you use the mouse |
-| `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in, and whether your keys for OpenRouter, Together AI and Fireworks Nexus work |
+| `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in, and whether your keys for OpenRouter, Together AI and Fireworks Nexus work, and which of their models have a fast version |
 | `scripts/uni run . --bench` | Times each model server with Pilot's prompts (`--bench pilot,omlx` for only those) |
 | `scripts/uni run . --look-check 5` | Reads the screen five times, times each read, and counts the tiles and icon buttons it found names for, and the buttons left without one |
 | `scripts/uni run . --picture-check 25` | Takes 25 pictures of the screen, five a second, times each, and leaves the last in `picture.png`: what a command that needs one waits, and whether an animation elsewhere keeps its frame rate meanwhile |
