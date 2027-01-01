@@ -1477,6 +1477,11 @@ void pv_own_input(void) {
     own_input_at = now_ms();
 }
 
+/* Whether Pilot clicked or typed in the last few seconds. */
+int32_t pv_just_did(void) {
+    return now_ms() - own_input_at < 5000;
+}
+
 /* The live screen picture: the Accessibility notifications of the app in front, and of the app
    Pilot reads when that is another (`pv_screen_hint`), are counted as changes, so that Pilot
    reads the screen again only once it has changed, and after acting waits for the change
@@ -1980,6 +1985,13 @@ double pd_moved_ms(void) {
 void pd_say(const char *line) {
     (void)line;
 }
+void po_watch(void) {}
+int32_t po_holds(void) {
+    return 0;
+}
+int64_t po_kept_out(void) {
+    return 0;
+}
 void pd_hand(double *out) {
     out[0] = out[1] = 1e12;
     out[2] = out[3] = 0;
@@ -2051,6 +2063,54 @@ int64_t pv_playing(char *out, int64_t cap) {
 }
 
 #endif
+
+/* Whether a key or a click that reached a window of Pilot's isn't the user's, by who posted it
+   (`from`, a process; 0 for the keyboard and the mouse themselves). Pilot's own (`me`) isn't, when
+   Pilot has just typed or clicked (`just_did`): what AppKit makes up inside Pilot may carry its
+   number too. Nor is what a command line of Pilot's has another program press (`works_for_it`),
+   while it runs (`line_runs`). Any other program is one of the user's: their dictation, a text
+   expander, a remote desktop. */
+int32_t pv_not_yours(int64_t from, int64_t me, int32_t just_did, int32_t line_runs, int32_t works_for_it) {
+    if (from == 0) return 0;
+    if (from == me) return just_did != 0;
+    return line_runs && works_for_it;
+}
+
+/* The command lines of Pilot's that run now: one starts (1) or is over (0). What it had pressed
+   may arrive a moment later. */
+static pthread_mutex_t line_lock = PTHREAD_MUTEX_INITIALIZER;
+static int32_t lines_now;
+static double line_over_at = -1e12;
+
+void pv_line(int32_t starts) {
+    pthread_mutex_lock(&line_lock);
+    if (starts) {
+        lines_now++;
+    } else {
+        if (lines_now > 0) lines_now--;
+        line_over_at = now_ms();
+    }
+    pthread_mutex_unlock(&line_lock);
+}
+
+int32_t pv_line_runs(void) {
+    pthread_mutex_lock(&line_lock);
+    int32_t on = lines_now > 0 || now_ms() - line_over_at < 1500;
+    pthread_mutex_unlock(&line_lock);
+    return on;
+}
+
+/* When the text in one of Pilot's message boxes last changed under the user's hands, or by their
+   dictation; sent or left (0), it is over. */
+static volatile double typed_at = -1e12;
+
+void pv_typed(int32_t goes_on) {
+    typed_at = goes_on ? now_ms() : -1e12;
+}
+
+double pv_typed_ms(void) {
+    return now_ms() - typed_at;
+}
 
 /* Gives the microphone samples, as if heard: for tests, and on systems with no device. */
 void pv_feed(const double *samples, int64_t n) {

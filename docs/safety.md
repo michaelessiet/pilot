@@ -79,6 +79,23 @@ covers nothing after a message: the model's own question, or a plan said yes to*
 asked for by you; a message from a phone that Auto isn't on for, or in a voice that only partly matches yours, has every
 step after it ask.
 
+**What Pilot types is never you.** Pilot presses keys and clicks as you do, so the system gives them to whichever window is
+in front, and that can be Pilot's own: you click a button there, or start to write, while a step is on its way. A line meant
+for a document then stood in Pilot's box, and its Return sent it as your message. Three things stop that, in the chat window,
+the floating chat and a subagent's box alike:
+
+- Every key and click that reaches a window of Pilot's is asked who sent it
+  ([`native/pilot_own.m`](../native/pilot_own.m)). Pilot's own are dropped, and so are those that a command line of its has
+  System Events or another program send while it runs: they write nothing, send nothing and answer no question. Your
+  keyboard and mouse, and your own programs (dictation, a text expander, a remote desktop) go in as always (test: *what Pilot
+  types and clicks is never the user's, and what the user does is*).
+- Just before a step, Pilot looks whether its own window has the keys. The app it meant comes forward first; when it
+  can't tell which that is, it presses nothing and looks again (test: *nothing Pilot types goes to its own window…*).
+- A script that presses or types in Pilot's windows (`tell process "Pilot" to click …`) is refused, in every mode.
+
+The holes: a script that finds Pilot by something other than its name, and a program that Pilot's line left running and that
+types once the line is over.
+
 ## The three modes
 
 The picker is beside the message box, and in Settings › Asking first.
