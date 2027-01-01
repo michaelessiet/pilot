@@ -1,0 +1,332 @@
+// An agent on Codex: the user's own Codex, with their account and its tools, in the agent's copy of
+// the project, through its app-server (JSON-RPC, a message a line), as its own apps do. Codex runs
+// what it can in its sandbox by itself: it can read, and write in the copy alone. What needs more it
+// asks for, and that is settled as for every agent (`code/leave.uni`). The conversation is Codex's own
+// thread, gone on with by its id.
+import code.desk
+import code.desk.{Desk, Engine, Letter}
+import code.plain
+import code.team.{Agent, Item, Mode}
+import code.tools
+import code.tools.{Heard, Reader}
+import code.wire
+import code.wire.{Wire}
+import json
+import pilot.frontier
+import pilot.guard
+import pilot.providers
+import pilot.shell
+import pilot.work
+import time
+
+pub struct Codex implements Engine {
+    pub path: String = "codex"
+    pub env: Map<String, String> = Map<String, String>.new()
+    pub model: String = ""
+    pub effort: String = ""
+    pub wire: Wire = Wire {}
+    next_id: i64 = 1
+    thread: String = ""
+    /// Messages read while waiting for an answer.
+    kept: List<json.Value> = []
+    mode: Mode = Edit
+
+    @blocking
+    pub fn turn(mut self, letters: [Letter], mut d: Desk): Result<void> {
+        const a = d.agent()
+        if self.wire.is_open() && self.mode != a.mode {
+            self.wire.close()
+        }
+        if !self.wire.is_open() {
+            d.doing("Starting Codex")
+            self.mode = a.mode.copy()
+            self.kept.clear()
+            self.wire = Wire.open(self.path, ["app-server"], self.env, a.dir, d.programs)?
+            var info = json.object()
+            info.set("clientInfo", wire.object([("name", "pilot-code"), ("title", "Pilot Code"), ("version", "1")]))
+            _ = self.ask("initialize", info, 30000)?
+            self.tell("initialized", json.object())?
+            self.begin(a, mut d)?
+        }
+        var p = self.input(desk.told(letters))
+        if self.effort.len > 0 {
+            p.set("effort", json.text(self.effort))
+        }
+        d.doing("Thinking")
+        const started = self.ask("turn/start", p, 60000)?
+        const turn = started.get("turn").get("id").as_text() ?? ""
+        var r = Reader { team: a.lead }
+        var stopping = 0
+        while true {
+            if d.stopped() && stopping == 0 {
+                stopping = time.now_ms()
+                _ = self.send("turn/interrupt", wire.object([("threadId", self.thread), ("turnId", turn)]))
+            }
+            if stopping > 0 && time.now_ms() - stopping > 4000 {
+                self.wire.close()
+                return
+            }
+            if stopping == 0 {
+                if const more = d.seat.take(ends: false) {
+                    for l in more {
+                        if l.from == Person {
+                            d.add(Item { kind: You, text: l.text.copy() })
+                        }
+                    }
+                    var s = self.input(desk.told(more))
+                    s.set("expectedTurnId", json.text(turn))
+                    _ = self.send("turn/steer", s)?
+                }
+            }
+            var got: json.Value? = None
+            if self.kept.len > 0 {
+                got = Some(self.kept.remove(0))
+            } else {
+                match self.wire.read(100) {
+                    Ok(m) => got = m.copy()
+                    Err(e) => return error("Codex stopped: {e.message}{frontier.hint(e.message, "codex login")}")
+                }
+            }
+            const m = got ?? continue
+            const method = m.get("method").as_text() ?? continue
+            const q = m.get("params")
+            if m.has("id") {
+                self.settle(m, method, q, mut d)?
+                continue
+            }
+            if const t = q.get("threadId").as_text() {
+                if t != self.thread {
+                    continue
+                }
+            }
+            match method {
+                "item/agentMessage/delta" => {
+                    for h in r.feed(q.get("delta").as_text() ?? "") {
+                        hear(h, mut d)
+                    }
+                }
+                "item/started" => begun(q.get("item"), mut d)
+                "item/completed" => {
+                    const x = q.get("item")
+                    if x.get("type").as_text() == Some("agentMessage") {
+                        for h in r.finish() {
+                            hear(h, mut d)
+                        }
+                        d.said()
+                    } else {
+                        ended(x, mut d)
+                    }
+                }
+                "turn/plan/updated" => {
+                    const all = q.items_of("plan")
+                    var done = 0
+                    for t in all {
+                        if t.get("status").as_text() == Some("completed") {
+                            done += 1
+                        } else if t.get("status").as_text() == Some("inProgress") {
+                            d.doing(t.get("step").as_text() ?? "Working")
+                        }
+                    }
+                    const n = all.len
+                    d.seat.change((mut x) => {
+                        x.step = done
+                        x.steps = n
+                    })
+                }
+                "error" => {
+                    if !(q.get("willRetry").as_bool() ?? false) {
+                        const why = q.get("error").get("message").as_text() ?? "an error"
+                        return error("Codex: {why}{frontier.hint(why, "codex login")}")
+                    }
+                }
+                "turn/completed" => {
+                    const t = q.get("turn")
+                    if t.get("status").as_text() == Some("failed") {
+                        const why = t.get("error").get("message").as_text() ?? "the turn failed"
+                        return error("Codex: {why}{frontier.hint(why, "codex login")}")
+                    }
+                    return
+                }
+                _ => {}
+            }
+        }
+        return
+    }
+
+    @blocking
+    pub fn close(mut self) {
+        self.wire.close()
+    }
+
+    fn input(self, text: str): json.Value {
+        var list = json.array()
+        list.push(wire.object([("type", "text"), ("text", text)]))
+        var p = wire.object([("threadId", self.thread)])
+        p.set("input", list)
+        return p
+    }
+
+    /// Goes on with the agent's thread, or starts one when it has none or Codex no longer knows it.
+    @blocking
+    fn begin(mut self, a: Agent, mut d: Desk): Result<void> {
+        const reads = a.mode == Look || a.lead
+        var words = plain.who(a)
+        if a.lead {
+            words.push("\n{tools.taught_team()}")
+        }
+        var p = wire.object([("cwd", a.dir), ("approvalPolicy", if reads { "never" } else if a.mode == Ask { "untrusted" } else { "on-request" }), ("sandbox", if reads || a.mode == Ask { "read-only" } else { "workspace-write" }), ("developerInstructions", words)])
+        if self.model.len > 0 {
+            p.set("model", json.text(self.model))
+        }
+        if a.session.len > 0 && a.session_of == providers.CODEX {
+            var again = p.copy()
+            again.set("threadId", json.text(a.session))
+            if const r = self.ask("thread/resume", again, 60000).ok() {
+                self.thread = r.get("thread").get("id").as_text() ?? a.session.copy()
+                return
+            }
+        }
+        const r = self.ask("thread/start", p, 60000)?
+        self.thread = r.get("thread").get("id").as_text() ?? return error("Codex gave no thread")
+        const id = self.thread.copy()
+        d.seat.change((mut x) => {
+            x.session = id.copy()
+            x.session_of = providers.CODEX.copy()
+        })
+        return
+    }
+
+    @blocking
+    fn send(mut self, method: str, own params: json.Value): Result<i64> {
+        const id = self.next_id
+        self.next_id += 1
+        var m = wire.object([("jsonrpc", "2.0"), ("method", method)])
+        m.set("id", json.int(id))
+        m.set("params", params)
+        self.wire.write(m)?
+        return id
+    }
+
+    @blocking
+    fn tell(mut self, method: str, own params: json.Value): Result<void> {
+        var m = wire.object([("jsonrpc", "2.0"), ("method", method)])
+        m.set("params", params)
+        return self.wire.write(m)
+    }
+
+    /// Asks, and waits for the answer; what comes meanwhile is kept for the turn.
+    @blocking
+    fn ask(mut self, method: str, own params: json.Value, ms: i64): Result<json.Value> {
+        const id = self.send(method, params)?
+        const until = time.now_ms() + ms
+        while time.now_ms() < until {
+            const m = match self.wire.read(until - time.now_ms()) {
+                Ok(m) => (m ?? break).copy()
+                Err(e) => return error("Codex stopped: {e.message}{frontier.hint(e.message, "codex login")}")
+            }
+            if m.has("method") {
+                self.kept.push(m)
+            } else if m.get("id").as_int() == Some(id) {
+                if m.has("error") {
+                    return error("Codex: {m.get("error").get("message").as_text() ?? "an error"}")
+                }
+                return m.get("result")
+            }
+        }
+        return error("Codex didn't answer in {ms / 1000} seconds")
+    }
+
+    /// Codex asks whether it may do something its sandbox doesn't let it.
+    @blocking
+    fn settle(mut self, m: json.Value, method: str, q: json.Value, mut d: Desk): Result<void> {
+        var out = wire.object([("jsonrpc", "2.0")])
+        out.set("id", m.get("id"))
+        var may: Result<void>? = None
+        if method == "item/commandExecution/requestApproval" {
+            const line = unwrapped(q.get("command").as_text() ?? "")
+            may = Some(if line.len > 0 { d.may_run(line) } else { d.may_use(q.get("reason").as_text() ?? "the network") })
+        } else if method == "item/fileChange/requestApproval" {
+            // Without a folder of its own to open, it is its own copy it wants to change.
+            may = Some(d.may_change(q.get("grantRoot").as_text() ?? "these files"))
+        }
+        if const answer = may {
+            out.set("result", wire.object([("decision", if answer.is_ok() { "accept" } else { "decline" })]))
+        } else {
+            var e = wire.object([("message", "Pilot Code doesn't do this")])
+            e.set("code", json.int(-32601))
+            out.set("error", e)
+        }
+        return self.wire.write(out)
+    }
+}
+
+@blocking
+fn hear(h: Heard, mut d: Desk) {
+    match h {
+        Words(t) => d.words(t)
+        Asked(c) => d.orders.push(c.copy())
+    }
+}
+
+/// The line itself, of `/bin/zsh -lc 'npm test'`.
+pub fn unwrapped(command: str): String {
+    const cs = shell.commands(command) ?? return command.copy()
+    if cs.len == 1 && cs[0].words.len == 3 && cs[0].words[0].ends_with("sh") && (cs[0].words[1] == "-lc" || cs[0].words[1] == "-c") {
+        return cs[0].words[2].copy()
+    }
+    return command.copy()
+}
+
+@blocking
+fn begun(x: json.Value, mut d: Desk) {
+    match x.get("type").as_text() ?? "" {
+        "commandExecution" => {
+            const line = unwrapped(x.get("command").as_text() ?? "")
+            d.doing("Running {line.shorten(60)}")
+        }
+        "fileChange" => d.doing("Editing")
+        "webSearch" => d.read("the web for “{x.get("query").as_text() ?? ""}”")
+        "mcpToolCall" => d.doing("Using {x.get("server").as_text() ?? ""}: {x.get("tool").as_text() ?? ""}")
+        "reasoning" => d.doing("Thinking")
+        _ => {}
+    }
+}
+
+@blocking
+fn ended(x: json.Value, mut d: Desk) {
+    const dir = d.agent().dir
+    match x.get("type").as_text() ?? "" {
+        "commandExecution" => {
+            const line = unwrapped(x.get("command").as_text() ?? "")
+            const code = x.get("exitCode").as_int() ?? (if x.get("status").as_text() == Some("completed") { 0 } else { 1 })
+            if code == 0 && guard.reads_only(line) {
+                // It looks around with commands, which would bury what it does.
+                d.read(line)
+            } else {
+                d.add(Item { kind: Ran, text: line, more: tools.readable(x.get("aggregatedOutput").as_text() ?? "", 4000), ok: code == 0 })
+            }
+        }
+        "fileChange" => {
+            if x.get("status").as_text() == Some("completed") || x.get("status").as_text() == None {
+                for c in x.items_of("changes") {
+                    var at = c.get("path").as_text() ?? ""
+                    if at.starts_with("{dir}/") {
+                        at = at[dir.len + 1..at.len].copy()
+                    }
+                    const diff = c.get("diff").as_text() ?? ""
+                    const kind = c.get("kind").get("type").as_text() ?? (c.get("kind").as_text() ?? "update")
+                    // A new file's diff is all of it.
+                    const n = if kind == "add" && !diff.contains("@@") { tools.lines_changed("", diff) } else { work.counts(work.diff_lines(diff, most: 20000)) }
+                    d.changed = true
+                    d.add(Item { kind: Edited, text: at, plus: n.0, minus: n.1 })
+                }
+            }
+        }
+        "mcpToolCall" => d.add(Item { kind: Step, text: "Used", more: "{x.get("server").as_text() ?? ""}: {x.get("tool").as_text() ?? ""}", ok: x.get("status").as_text() != Some("failed") })
+        _ => {}
+    }
+}
+
+test "the shell Codex runs a line in isn't the line" {
+    assert unwrapped("/bin/zsh -lc 'npm test -- a'") == "npm test -- a" && unwrapped("bash -c \"ls\"") == "ls" && unwrapped("npm test") == "npm test"
+}
