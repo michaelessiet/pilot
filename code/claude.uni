@@ -3,7 +3,10 @@
 // `-p` and JSON both ways, as Claude's own Agent SDK does, and is asked there before each tool that
 // needs a yes (`can_use_tool`): what runs by itself and what asks you is then the same for every agent,
 // whatever its model (`code/leave.uni`). The conversation is kept by Claude Code and gone on with by its
-// id, so nothing is sent again after a restart.
+// id, so nothing is sent again after a restart. The connections you turned on in Pilot Code it has by way
+// of `code/bridge.uni`.
+import code.bridge
+import code.bridge.{Bridge}
 import code.desk
 import code.desk.{Desk, Engine, Letter, News, Seat}
 import code.plain
@@ -34,6 +37,12 @@ pub struct Claude implements Engine {
     pub model: String = "opus"
     pub effort: String = ""
     pub wire: Wire = Wire {}
+    /// Where Pilot Code keeps its things: the address of its connections is told to it in a file there.
+    pub at: String = ""
+    bridge: Bridge = Bridge {}
+    /// What its connections' tools start with, as Claude Code names them.
+    lent: String = ""
+    told_in: String = ""
     uses: List<Use> = []
     asks: i64 = 0
     /// The mode it was started for: another needs it started again.
@@ -71,13 +80,16 @@ pub struct Claude implements Engine {
     @blocking
     pub fn turn(mut self, letters: [Letter], mut d: Desk): Result<void> {
         const a = d.agent()
-        if self.wire.is_open() && self.mode != a.mode {
-            self.wire.close()
+        if self.wire.is_open() && (self.mode != a.mode || !self.bridge.lists(d.plugs)) {
+            self.close()
         }
         if !self.wire.is_open() {
+            self.close()
             d.doing("Starting Claude Code")
             self.mode = a.mode.copy()
-            self.wire = Wire.open(self.path, self.args(a), self.env, a.dir, d.programs)?
+            var args = self.args(a)
+            args.extend(self.lend(a, d)?)
+            self.wire = Wire.open(self.path, args, self.env, a.dir, d.programs)?
             var hello = json.object()
             hello.set("subtype", json.text("initialize"))
             self.request(hello)?
@@ -98,6 +110,7 @@ pub struct Claude implements Engine {
                 self.wire.close()
                 return
             }
+            self.bridge.serve(mut d)
             // What you write while it works goes to it at once: it reads it between two steps.
             if stopping == 0 {
                 if const more = d.seat.take(ends: false) {
@@ -161,8 +174,10 @@ pub struct Claude implements Engine {
                         d.said()
                     } else if what == "tool_use" && !inner {
                         const u = Use { id: b.get("id").as_text() ?? "", name: b.get("name").as_text() ?? "", input: b.get("input") }
-                        begun(u, mut d)
-                        self.uses.push(u)
+                        if !self.ours(u.name) {
+                            begun(u, mut d)
+                            self.uses.push(u)
+                        }
                     }
                 }
             } else if kind == "user" && !inner {
@@ -192,6 +207,44 @@ pub struct Claude implements Engine {
     @blocking
     pub fn close(mut self) {
         self.wire.close()
+        if self.bridge.port > 0 {
+            self.bridge.close()
+            self.bridge = Bridge {}
+            _ = fs.remove(self.told_in)
+        }
+    }
+
+    /// Opens the way to the agent's connections, and gives the arguments that tell Claude Code of it. What
+    /// it is told is in a file of Pilot Code's that only you can read, and not on its command line, where
+    /// any program could see it.
+    @blocking
+    fn lend(mut self, a: Agent, d: Desk): Result<List<String>> {
+        self.lent = String.new()
+        if d.plugs.len == 0 {
+            return []
+        }
+        self.bridge = Bridge.open(d.plugs)?
+        const name = bridge.server_name(a.id, a.made_ms)
+        self.lent = "mcp__{name}__"
+        var server = wire.object([("type", "http"), ("url", self.bridge.address())])
+        server.set("headers", wire.object([("Authorization", "Bearer {self.bridge.word}")]))
+        // You may take your time to say yes.
+        server.set("timeout", json.int(86400000))
+        self.env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] = "0".copy()
+        var servers = json.object()
+        servers.set(name, server)
+        var all = json.object()
+        all.set("mcpServers", servers)
+        const dir = "{self.at}/agents/{a.id}"
+        fs.create_dir(dir)?
+        self.told_in = "{dir}/connections.json"
+        file.write_text(self.told_in, all.to_json(), 0o600)?
+        return ["--mcp-config", self.told_in.copy()]
+    }
+
+    /// Whether a tool is one of the connections Pilot Code gave it: those ask, and are told, by themselves.
+    fn ours(self, tool: str): bool {
+        return self.lent.len > 0 && tool.starts_with(self.lent)
     }
 
     @blocking
@@ -216,6 +269,14 @@ pub struct Claude implements Engine {
         return self.wire.write(m)
     }
 
+    @blocking
+    fn may(self, tool: str, input: json.Value, mut d: Desk): Result<void> {
+        if self.ours(tool) {
+            return
+        }
+        return allowed(tool, input, mut d)
+    }
+
     /// Claude Code asks whether it may use a tool.
     @blocking
     fn asked(mut self, m: json.Value, mut d: Desk): Result<void> {
@@ -227,7 +288,8 @@ pub struct Claude implements Engine {
             body.set("error", json.text("Pilot Code doesn't do this"))
         } else {
             const input = q.get("input")
-            const may = allowed(q.get("tool_name").as_text() ?? "", input, mut d)
+            const tool = q.get("tool_name").as_text() ?? ""
+            const may = self.may(tool, input, mut d)
             var say = json.object()
             match may {
                 Ok(_) => {
@@ -352,6 +414,7 @@ fn begun(u: Use, mut d: Desk) {
             }
         }
         "Task" | "Agent" => d.doing(u.input.get("description").as_text() ?? "Working with a helper")
+        "ToolSearch" => d.doing("Looking through its tools")
         "WebSearch" => d.read("the web for “{u.input.get("query").as_text() ?? ""}”")
         "WebFetch" => d.read(u.input.get("url").as_text() ?? "a page")
         _ => d.doing("Using {u.name.replace("mcp__", "").replace("__", ": ")}")
@@ -387,7 +450,7 @@ fn ended(u: Use, ok: bool, said: str, mut d: Desk) {
             }
             d.add(Item { kind: Edited, text: at, plus: plus, minus: minus })
         }
-        "Read" | "Grep" | "Glob" | "TodoWrite" | "WebSearch" | "WebFetch" | "LS" => {}
+        "Read" | "Grep" | "Glob" | "TodoWrite" | "WebSearch" | "WebFetch" | "LS" | "ToolSearch" => {}
         "Task" | "Agent" => d.add(Item { kind: Step, text: "Had a helper", more: u.input.get("description").as_text() ?? "", ok: ok })
         _ => d.add(Item { kind: Step, text: "Used", more: u.name.replace("mcp__", "").replace("__", ": "), ok: ok })
     }
