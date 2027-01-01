@@ -26,6 +26,7 @@ Their full texts are in uni's
 |---|---|
 | uni's standard library and runtime | MIT |
 | BearSSL, in part (see above) | MIT |
+| musl's maths functions, in part, © 2005-2020 Rich Felker, et al., © 2018 Arm Limited and © 1993, 2004 Sun Microsystems | MIT, and Sun's notice |
 | FreeType | FreeType Licence. *Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved.* |
 | HarfBuzz | Old MIT |
 | Noto Sans, cut down | SIL Open Font License 1.1 |
