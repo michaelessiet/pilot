@@ -346,8 +346,8 @@ warning before it. With Reduce Motion on it doesn't glide.
 | Types, or presses keys | Not touched, unless a field takes no focus without a click |
 | Scrolls where there is a scroll bar that macOS can set: most Mac apps and Safari | Not touched |
 | Opens a file or a folder in Finder | Not touched: Finder is asked to open it |
-| Clicks anything else in the browser in front, when that is Chrome, Brave, Edge, Arc or another built on Chromium: a drawing, a chart, a tile that the page doesn't tell macOS of; double clicks, right clicks and drags there | Not touched: the click is given to the browser's window. The same place clicked again within half a minute gets the mouse, as nobody tells Pilot whether the first arrived |
-| Clicks anything else in another app, Safari and Firefox included | Borrowed: it is there for about a twentieth of a second, and then back where you had it |
+| Clicks anything else in the browser in front, when that is Safari, Chrome, Brave, Edge, Arc or another built on Chromium: a drawing, a chart, a tile that the page doesn't tell macOS of; double clicks, right clicks and drags there | Not touched: the click is given to the browser's window. The same place clicked again within half a minute gets the mouse, as nobody tells Pilot whether the first arrived |
+| Clicks anything else in another app, Firefox included | Borrowed: it is there for about a twentieth of a second, and then back where you had it |
 | Drags in other apps; scrolls in Chrome, Brave and the like | Borrowed in the same way, for as long as the drag or the scroll takes |
 
 A click that needs your mouse waits for a pause in your hand, a quarter of a second without a move, and a second and a half at most.
