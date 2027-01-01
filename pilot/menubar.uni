@@ -101,6 +101,7 @@ import pilot.steer.{Update}
 import pilot.thinking
 import pilot.thinking.{Takes}
 import pilot.tunnel
+import pilot.window
 import pilot.update
 import pilot.watch
 import pilot.work
@@ -1284,11 +1285,14 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             log.line(log_file, "model", planner)
             logged = planner
         }
-        // How much of the conversation is given: more to the other providers than to the model on
-        // this Mac, which slows past about 24,000 characters. The rest, and the other chats,
-        // `recall` looks back in.
-        const frontier = if model_here.len > 0 { !model_here.starts_with("local") } else { s.provider != "local" }
-        past.most_context = if frontier { history.FRONTIER_CONTEXT } else { history.MOST_CONTEXT }
+        // How much of the conversation is given, by the size picked and what the model takes, which
+        // may be known only since its last answer. The rest, and the other chats, `recall` looks
+        // back in.
+        const asking = s.with_model(model_here)
+        setup.size_up(mut a, asking)
+        const (most_given, whole) = asking.earlier()
+        past.most_context = most_given
+        past.whole = whole
         a.archive.clear()
         if s.history {
             a.archive.push(Box.new(past.shelf()))
@@ -1478,7 +1482,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         // A Stop pressed before this command is not for it.
         crew.stop.store(false)
         // What was given with it: its files, and what it names with an @.
-        const given = extras.gather(job.files, command, past, common.lock().mem.text(), shrink)
+        const given = extras.gather(job.files, command, past, common.lock().mem.text(), shrink, budget: window.files(asking.context_size(), attach.BUDGET))
         a.attached_text = given.text.copy()
         a.attached_images = given.images.copy()
         if given.files.len > 0 {
@@ -1673,6 +1677,10 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 events.send(conversation_note(past))
                 events.send(history_note(past))
                 events.send(tasks_note(past))
+            }
+            // Claude Code and Codex say how much their model takes with an answer.
+            if asking.provider == providers.CLAUDE || asking.provider == providers.CODEX {
+                events.send(Note { kind: "window", text: "{asking.provider}\t{asking.provider_model}", items: ["{asking.window()}"] })
             }
             // What the model asked to remember about you.
             const here = past.channel()
@@ -2329,7 +2337,13 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 s.compact_at = i64.parse(job.value) ?? 12000
                 keep(s, "compact_at", "{s.compact_at}")
                 changed = true
-                said = "The model is given up to {tokens_words(s.compact_at)} tokens of the conversation; past that, Pilot folds the oldest commands away."
+                said = "The model is given up to {window.words(s.compact_at)} tokens of the conversation; past that, Pilot summarizes the oldest messages."
+            }
+            "compact_at_away" => {
+                s.compact_at_away = i64.parse(job.value) ?? 0
+                keep(s, "compact_at_away", "{s.compact_at_away}")
+                changed = true
+                said = "Another provider's model is given up to {window.words(if s.compact_at_away > 0 { s.compact_at_away } else { s.compact_at })} tokens of the conversation, if it takes as many."
             }
             // The voice reads these when it starts: they apply from Pilot's next start.
             "live_words" => {
@@ -2506,7 +2520,9 @@ fn summarize_quietly(common: Mutex<Shared>, quiet: Quiet, log_file: String) {
                 rest(500)
             }
             const s = common.lock().s.with_model(job.model)
-            var brain = s.helper(SUMMARY_MS, s.max_tokens, s.temperature)
+            // A long stretch's summary is longer, at about two tokens a word with room to spare.
+            const room = window.summary_words(job.text.len) * 2
+            var brain = s.helper(SUMMARY_MS, if room > s.max_tokens && room > 400 { room } else { s.max_tokens }, s.temperature)
             const stop = gives_way(s, quiet.busy)
             if s.frontier() {
                 // Each try may be charged.
@@ -2937,9 +2953,11 @@ fn tell_models(common: Mutex<Shared>, events: Channel<Note>, quiet: bool, ask: b
                 items.push("{r.id}\t{if r.loaded { "1" } else { "0" }}\t{mtp}\t{r.mtp_note}\t{r.context}\t{r.takes}")
                 // The command worker asks for a level the model has.
                 s.told.lock()["{providers.LOCAL}\t{r.id}"] = r.takes.copy()
+                s.told.lock()[setup.window_key(providers.LOCAL, r.id)] = "{r.context}"
                 if r.loaded && !named {
                     // With no model picked, the server uses this one.
                     named = true
+                    s.told.lock()[setup.window_key(providers.LOCAL, "")] = "{r.context}"
                     s.told.lock()["{providers.LOCAL}\t"] = if r.takes.len > 0 { r.takes.copy() } else { thinking.here(h.kind, r.id).line() }
                 }
             }
@@ -3878,82 +3896,6 @@ fn oauth_redirect(): String {
 
 /// The most models of a hosted provider listed at once in Settings: it has hundreds.
 const HOSTED_SHOWN = 6
-
-/// The sizes a conversation may be compacted at, in tokens; 12k is the default. Not under 8k:
-/// the system message and one screen are about 4k, and at 4k a 60-command session compacted
-/// at 58 of them, so the server reread most of the prompt each time (66% reused, against 82%
-/// at 12k).
-/// The context windows to choose among, in tokens: how much of the conversation the model
-/// is given before its oldest commands are folded away.
-const COMPACT_AT: [i64; 10] = [8000, 12000, 16000, 24000, 32000, 48000, 64000, 96000, 128000, 200000]
-/// About what a prompt holds besides the conversation (Pilot's instructions, the tools, the
-/// screen's outline) with the reply to come: a context window must leave the server this.
-const CONTEXT_ROOM: i64 = 12000
-
-/// The windows offered: those the model's own (`window`, 0 when the server doesn't say) has
-/// room for, and the one `chosen`, whatever it is.
-fn compact_sizes(window: i64, chosen: i64): List<i64> {
-    var out: List<i64> = []
-    var placed = false
-    for t in COMPACT_AT {
-        if !placed && chosen < t {
-            out.push(chosen)
-            placed = true
-        }
-        if t == chosen {
-            placed = true
-        }
-        if window <= 0 || t <= window || t == chosen || out.len == 0 {
-            out.push(t)
-        }
-    }
-    if !placed {
-        out.push(chosen)
-    }
-    return out
-}
-
-fn compact_labels(sizes: [i64]): List<String> {
-    var out: List<String> = []
-    for t in sizes {
-        out.push(if t == 12000 { "12k tokens (default)" } else { "{tokens_words(t)} tokens" })
-    }
-    return out
-}
-
-fn compact_index(sizes: [i64], tokens: i64): i64 {
-    for i, t in sizes {
-        if t == tokens {
-            return i
-        }
-    }
-    return 0
-}
-
-/// "12k", "131k", "1M": a count of tokens, short.
-fn tokens_words(n: i64): String {
-    if n >= 1000000 {
-        const tenths = n / 100000
-        return if tenths % 10 == 0 { "{tenths / 10}M" } else { "{tenths / 10}.{tenths % 10}M" }
-    }
-    return if n >= 1000 { "{n / 1000}k" } else { "{n}" }
-}
-
-/// What Settings says under "Context window": what it does, the most the model in use takes
-/// (`window`; 0 when its server doesn't say), and when the choice leaves the server too little
-/// room.
-fn context_caption(model: str, server: str, window: i64, chosen: i64): String {
-    var out = "How much of the conversation the model is given. Past it, Pilot folds the oldest commands into a line each. Larger remembers more; each answer then takes longer and more memory.".copy()
-    if window <= 0 {
-        out.push(" Keep it under your server's context window.")
-        return out
-    }
-    out.push(" {if model.len > 0 { model_label(model) } else { "This model".copy() }} takes up to {tokens_words(window)} tokens on {server}.")
-    if chosen + CONTEXT_ROOM > window {
-        out.push(" That is too little for {tokens_words(chosen)} of conversation with the screen and the reply (about {tokens_words(CONTEXT_ROOM)} more): {server} may refuse a long one.")
-    }
-    return out
-}
 
 /// A section's title, large, and a line about it.
 fn settings_title(title: str, line: str): ui.View<Pilot> {
@@ -5037,6 +4979,10 @@ pub struct Pilot implements ui.Component {
     @state pub perms: List<String> = []
     /// When a conversation is compacted, in tokens (`setup.Settings.compact_at`).
     @state pub compact_at: i64 = 12000
+    /// The same for another provider's model (`compact_at_away`; 0 for the same), and how many
+    /// tokens Claude Code's and Codex's take once they have said it ("provider\tmodel\ttokens").
+    @state pub compact_at_away: i64 = 0
+    @state pub windows: List<String> = []
     @state pub see_screen: bool = true
     /// The connectors and skills, as the worker says (`Hub.states`): a line each.
     @state pub connectors: List<String> = []
@@ -9138,8 +9084,15 @@ pub struct Pilot implements ui.Component {
             }
             settings_section_label("Conversation")
             settings_card(8240) {
-                setting_stack("Context window", context_caption(self.current_model(), self.server_name, self.model_window(), self.compact_at)) {
-                    Select(compact_index(self.compact_sizes(), self.compact_at), options: compact_labels(self.compact_sizes()), label: "Context window", on_change: (mut me, i) => me.choose_compact(i), width: 170, key: 8241)
+                const away = self.other_providers()
+                setting_stack(if away { "Context window on this Mac" } else { "Context window" }, window.caption_here(model_label(self.current_model()), self.server_name, self.model_window(), self.compact_at)) {
+                    Select(window.index(self.compact_sizes(), self.compact_at), options: window.labels(self.compact_sizes()), label: "Context window on this Mac", on_change: (mut me, i) => me.choose_compact(i), width: 170, key: 8241)
+                }
+                if away {
+                    Divider()
+                    setting_stack("Context window for other providers", self.away_caption()) {
+                        Select(if self.compact_at_away == 0 { 0 } else { window.index(self.away_sizes(), self.compact_at_away) + 1 }, options: self.away_labels(), label: "Context window for other providers", on_change: (mut me, i) => me.choose_away(i), width: 210, key: 8242)
+                    }
                 }
             }
             settings_section_label("Screen")
@@ -10730,7 +10683,82 @@ pub struct Pilot implements ui.Component {
 
     /// The context windows Settings offers for the model in use.
     pub fn compact_sizes(self): List<i64> {
-        return compact_sizes(self.model_window(), self.compact_at)
+        return window.sizes(self.model_window(), self.compact_at)
+    }
+
+    /// Whether a model of another provider may be used, so that its context window is asked about.
+    fn other_providers(self): bool {
+        return self.provider != "local" || self.hosted_keys.len > 0 || self.frontier_models.len > 0
+    }
+
+    /// How many tokens a model takes, "provider\tmodel"; 0 when nothing says.
+    fn window_of(self, model: str): i64 {
+        if model.starts_with("local\t") {
+            const id = model["local\t".len..model.len]
+            for row in self.models {
+                const f = fields(row)
+                if f[0] == id {
+                    return i64.parse(f[4]) ?? 0
+                }
+            }
+            return 0
+        }
+        // Claude's and Codex's as they said it, and a hosted one's from its service's list, last.
+        for rows in [self.windows.copy(), self.hosted_models.copy()] {
+            for row in rows {
+                if row.starts_with("{model}\t") {
+                    return i64.parse(tab_fields(row).last() ?? "") ?? 0
+                }
+            }
+        }
+        return 0
+    }
+
+    /// The context windows Settings offers for the other provider's model in use, and for any when
+    /// none is.
+    pub fn away_sizes(self): List<i64> {
+        return window.sizes(if self.provider != "local" { self.window_of(self.app_model()) } else { 0 }, if self.compact_at_away > 0 { self.compact_at_away } else { window.USUAL })
+    }
+
+    fn away_labels(self): List<String> {
+        var out: List<String> = ["Same as this Mac ({window.words(self.compact_at)})"]
+        for t in self.away_sizes() {
+            out.push("{window.words(t)} tokens")
+        }
+        return out
+    }
+
+    fn away_caption(self): String {
+        const chosen = if self.compact_at_away > 0 { self.compact_at_away } else { self.compact_at }
+        if self.provider == "local" {
+            return window.caption_away("", "", 0, chosen, "")
+        }
+        var price = String.new()
+        for row in self.hosted_models {
+            const f = tab_fields(row)
+            if f.len > 5 && row.starts_with("{self.app_model()}\t") {
+                price = f[5].copy()
+            }
+        }
+        return window.caption_away(self.app_model_label(), providers.label(self.provider), self.window_of(self.app_model()), chosen, price)
+    }
+
+    /// The first is the same as on this Mac.
+    pub fn choose_away(mut self, i: i64) {
+        const sizes = self.away_sizes()
+        const tokens = if i <= 0 || i > sizes.len { 0 } else { sizes[i - 1] }
+        if tokens != self.compact_at_away {
+            self.compact_at_away = tokens
+            self.model_jobs.send(Job { action: "compact_at_away", value: "{tokens}" })
+        }
+    }
+
+    /// How much of the chat in view its model is given, in tokens.
+    fn context_here(self): i64 {
+        const own_model = self.channel_here().model
+        const model = if own_model.len > 0 { own_model.copy() } else { self.app_model() }
+        const away = !model.starts_with("local\t") && self.compact_at_away > 0
+        return window.given(self.window_of(model), if away { self.compact_at_away } else { self.compact_at })
     }
 
     pub fn choose_compact(mut self, i: i64) {
@@ -12215,6 +12243,12 @@ pub struct Pilot implements ui.Component {
                 self.model_note = n.text
                 self.model_busy = n.ok
             }
+            "window" => {
+                self.windows.retain((row) => !row.starts_with("{n.text}\t"))
+                if n.items.len > 0 && n.items[0] != "0" {
+                    self.windows.push("{n.text}\t{n.items[0]}")
+                }
+            }
             "machine" => self.ram = i64.parse(n.text) ?? 0
             "offers" => {
                 self.path_offers = n.items
@@ -13353,8 +13387,8 @@ pub struct Pilot implements ui.Component {
         var next = json.object()
         next.set("chat", json.text(self.conversation))
         const chars = self.context_chars()
-        next.set("share", json.int((extras.context_share(chars, self.compact_at) * 100.0) as i64))
-        next.set("context", json.text(extras.context_words(chars, self.compact_at)))
+        next.set("share", json.int((extras.context_share(chars, self.context_here()) * 100.0) as i64))
+        next.set("context", json.text(extras.context_words(chars, self.context_here())))
         const f = self.suggested_for.split("\t").to_list()
         next.set("ideas_for", json.text(f[0]))
         next.set("ideas_at", json.int(if f.len > 1 { i64.parse(f[1]) ?? 0 } else { 0 }))
@@ -14593,8 +14627,8 @@ pub struct Pilot implements ui.Component {
     /// A small bar that fills as the conversation nears where it is compacted.
     fn context_meter(self): ui.View<Pilot> {
         const chars = self.context_chars()
-        const share = extras.context_share(chars, self.compact_at)
-        const words = extras.context_words(chars, self.compact_at)
+        const share = extras.context_share(chars, self.context_here())
+        const words = extras.context_words(chars, self.context_here())
         // As tall as the buttons beside it, so that its tooltip comes where theirs do and a
         // screen reader has it; its track is drawn to be seen on the bar.
         return Canvas(words, paint: (mut p) => meter(mut p, share), width: 44, height: 22, key: 7310)
@@ -16067,6 +16101,7 @@ fn see_screen(on: bool, log_file: str) {
 /// Has an agent use the model of `s` for its plans and Auto's checks: a channel's own.
 @blocking
 fn plan_with(mut a: agent.Agent, s: setup.Settings, turns: Turns, mail: steer.Mail) {
+    setup.size_up(mut a, s)
     a.brain = Box.new(subagents.Lane { inner: s.brain(), turns: turns.copy() })
     a.brain.listen(mail)
     a.checker.clear()
@@ -16581,7 +16616,7 @@ pub fn read_full(dir: str, key: str, events: Channel<Note>) {
 /// Runs Pilot in the menu bar until it is quit.
 @blocking
 pub fn run(s: setup.Settings): Result<void> {
-    var p = Pilot { hotkey: s.hotkey.copy(), look: if s.look == "window" { "window" } else { "overlay" }, overlay_kind: s.overlay.copy(), voice: s.kokoro_voice.copy(), live_words: if s.live_words == "nemotron" { "nemotron" } else { "parakeet" }, speech: if s.speech == "caramel" { "caramel" } else { "kokoro" }, caramel_voice: caramel.voice_of(s.caramel_voice), caramel_there: caramel.downloaded(caramel.home()), know_voice: s.know_my_voice, voice_low_memory: s.voice_low_memory, auto_memory: s.auto_memory, learn_on: s.learn, app_skills_on: s.app_skills, speak: setup.speak_mode(s), provider: s.provider.copy(), provider_model: s.provider_model.copy(), claude_dir: s.claude_config_dir.copy(), codex_home: s.codex_home.copy(), web_on: s.web, research_on: s.research, browser: Browser.open(if s.history { pilot_home() } else { "" }), web_engine: s.web_engine.copy(), brave_saved: s.brave_key.len > 0, searxng_url: s.searxng_url.copy(), compact_at: s.compact_at, see_screen: s.see_screen, offset_min: date.now_local().offset_min, calm: reduce_motion() }
+    var p = Pilot { hotkey: s.hotkey.copy(), look: if s.look == "window" { "window" } else { "overlay" }, overlay_kind: s.overlay.copy(), voice: s.kokoro_voice.copy(), live_words: if s.live_words == "nemotron" { "nemotron" } else { "parakeet" }, speech: if s.speech == "caramel" { "caramel" } else { "kokoro" }, caramel_voice: caramel.voice_of(s.caramel_voice), caramel_there: caramel.downloaded(caramel.home()), know_voice: s.know_my_voice, voice_low_memory: s.voice_low_memory, auto_memory: s.auto_memory, learn_on: s.learn, app_skills_on: s.app_skills, speak: setup.speak_mode(s), provider: s.provider.copy(), provider_model: s.provider_model.copy(), claude_dir: s.claude_config_dir.copy(), codex_home: s.codex_home.copy(), web_on: s.web, research_on: s.research, browser: Browser.open(if s.history { pilot_home() } else { "" }), web_engine: s.web_engine.copy(), brave_saved: s.brave_key.len > 0, searxng_url: s.searxng_url.copy(), compact_at: s.compact_at, compact_at_away: s.compact_at_away, see_screen: s.see_screen, offset_min: date.now_local().offset_min, calm: reduce_motion() }
     p.temperature = s.temperature
     p.speak_mode.store(speak_code(p.speak))
     p.top_p = s.top_p
@@ -18109,33 +18144,80 @@ test "the context window is chosen in Settings, Model, up to what the model take
     t.root.set_compact(8000)
     assert t.root.model_jobs.try_receive() == None
     // A server that doesn't say what its model takes: every size, and a word of care.
-    assert t.root.model_window() == 0 && t.root.compact_sizes().len == COMPACT_AT.len
-    assert context_caption("", "oMLX", 0, 12000).ends_with("Keep it under your server's context window.")
+    assert t.root.model_window() == 0 && t.root.compact_sizes().len == window.SIZES.len
     // One that does (oMLX, of a model that reads a million tokens): said, and all are offered.
     t.root.server_name = "oMLX".copy()
     t.root.got(Note { kind: "models", items: ["unsloth/Qwen4-35B-A3B-MLX-4bit\t1\t-\t\t1048576"] })
     t.refresh()
     assert t.root.model_window() == 1048576
-    t.expect_text(context_caption("unsloth/Qwen4-35B-A3B-MLX-4bit", "oMLX", 1048576, 8000))
-    assert context_caption("unsloth/Qwen4-35B-A3B-MLX-4bit", "oMLX", 1048576, 8000).ends_with("Qwen4-35B-A3B takes up to 1M tokens on oMLX.")
-    t.root.choose_compact(compact_index(t.root.compact_sizes(), 64000))
+    t.expect_text(window.caption_here("Qwen4-35B-A3B", "oMLX", 1048576, 8000))
+    t.root.choose_compact(window.index(t.root.compact_sizes(), 64000))
     assert t.root.compact_at == 64000 && (t.root.model_jobs.try_receive() ?? Job {}).value == "64000"
+    t.root.choose_compact(window.index(t.root.compact_sizes(), 1000000))
+    assert t.root.compact_at == 1000000 && (t.root.model_jobs.try_receive() ?? Job {}).value == "1000000"
+    t.refresh()
+    t.expect_text(window.caption_here("Qwen4-35B-A3B", "oMLX", 1048576, 1000000))
+    t.root.set_compact(64000)
     // A model loaded with a small window: only what fits it, and the size in use; that one
-    // is said to be too much.
+    // is said to be more than it is given.
     t.root.got(Note { kind: "models", items: ["google/gemma-3n\t1\t-\t\t32768"] })
     t.refresh()
     assert t.root.compact_sizes() == [8000, 12000, 16000, 24000, 32000, 64000]
-    const tight = context_caption("google/gemma-3n", "oMLX", 32768, 64000)
-    assert tight.ends_with("That is too little for 64k of conversation with the screen and the reply (about 12k more): oMLX may refuse a long one.")
+    const tight = window.caption_here("gemma-3n", "oMLX", 32768, 64000)
+    assert tight.contains("so Pilot gives it 20k of the chat")
     t.expect_text(tight)
     t.root.set_compact(16000)
     t.refresh()
-    t.expect_text(context_caption("google/gemma-3n", "oMLX", 32768, 16000))
-    assert !context_caption("google/gemma-3n", "oMLX", 32768, 16000).contains("refuse") && t.root.compact_sizes() == [8000, 12000, 16000, 24000, 32000]
+    assert t.root.compact_sizes() == [8000, 12000, 16000, 24000, 32000]
+    // With no other provider there is one size, and nothing said of others.
+    assert !t.exists(text: "Context window for other providers")
     // The sizes as they read, and one set by hand in the settings file keeps its place.
-    assert compact_labels(COMPACT_AT)[1] == "12k tokens (default)" && compact_labels([200000])[0] == "200k tokens"
-    assert compact_sizes(0, 20000)[3] == 20000 && compact_sizes(4096, 6000) == [6000] && compact_sizes(4096, 8000) == [8000]
-    assert tokens_words(1048576) == "1M" && tokens_words(1500000) == "1.5M" && tokens_words(32768) == "32k" && tokens_words(900) == "900"
+    assert window.labels(window.SIZES)[1] == "12k tokens (default)" && window.labels([1000000])[0] == "1M tokens"
+    assert window.sizes(0, 20000)[3] == 20000 && window.sizes(4096, 6000) == [6000] && window.sizes(4096, 8000) == [8000]
+}
+
+test "another provider's model has a context window of its own, up to a million, and says what it costs" {
+    var t = start_pilot(Pilot { look: "window", provider: "together", provider_model: "deepseek-ai/DeepSeek-V4.1-Flash" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    const deep = providers.Model { provider: "together", id: "deepseek-ai/DeepSeek-V4.1-Flash", label: "DeepSeek V4.1 Flash", thinks: true, context: 1048576, price: "$0.30 in, $1.20 out per million tokens" }
+    const small = providers.Model { provider: "together", id: "maker/small", label: "Small", context: 65536 }
+    t.root.frontier_models = [providers.model_line(deep), providers.model_line(small)]
+    t.root.hosted_models = [hosted.list_line(deep), hosted.list_line(small)]
+    t.root.open_settings("model")
+    t.refresh()
+    t.use_window("settings")
+    while t.root.model_jobs.try_receive() != None {}
+    // Until one is picked it is the size for this Mac.
+    t.expect_text("Context window on this Mac")
+    t.expect_text("Context window for other providers")
+    assert t.root.compact_at_away == 0 && t.root.away_labels()[0] == "Same as this Mac (12k)" && t.root.context_here() == 12000
+    t.root.choose_away(t.root.away_labels().len - 1)
+    assert t.root.compact_at_away == 1000000 && (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "compact_at_away", value: "1000000" }
+    t.refresh()
+    assert t.root.away_caption().contains("DeepSeek V4.1 Flash takes up to 1M tokens.") && t.root.away_caption().contains("$0.30 a step")
+    t.expect_text(t.root.away_caption())
+    assert t.root.context_here() == 1000000
+    if const dir = os.env("PILOT_SHOTS") {
+        for dark in [false, true] {
+            t.set_appearance(dark)
+            t.scroll(2000, key: 8100 + section_index("model"))
+            t.settle()
+            shot(mut t, dir, if dark { "context-window-dark" } else { "context-window" })
+        }
+    }
+    // A channel's own model with a small window has what fits it, and one on this Mac its own size.
+    for (model, size) in [("together\tmaker/small", 53536), ("local\toak", 12000)] {
+        t.root.chats = [history.Listed { name: t.root.conversation.copy(), model: model.copy() }]
+        assert t.root.context_here() == size
+    }
+    t.root.chats = []
+    // Claude Code says how much its model takes with an answer: 200k at most before it has.
+    t.root.provider = "claude".copy()
+    t.root.provider_model = "opus".copy()
+    assert t.root.context_here() == window.UNSAID_MOST
+    t.root.got(Note { kind: "window", text: "claude\topus", items: ["1000000"] })
+    assert t.root.context_here() == 988000 && t.root.away_caption().contains("takes up to 1M tokens, so Pilot gives it 988k")
+    t.root.choose_away(0)
+    assert t.root.compact_at_away == 0 && t.root.context_here() == 12000
 }
 
 test "Settings opens from the chat, and each section shows its settings" {

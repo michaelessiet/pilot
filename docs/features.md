@@ -45,7 +45,7 @@ opens it. Typed and spoken commands go to the same chats.
   the conversation*). They live in `~/.pilot/memory.md`, which you can edit.
 - **The model sees the whole chat:** every command, what Pilot did and said, and what its
   subagents sent back, up to the size set in Settings (see *The context window*). Past it the
-  oldest commands are folded into a line each, only while nobody is speaking and no command runs.
+  oldest messages are summarized, only while nobody is speaking and no command runs.
 - **Speed:** the chat goes at the start of the message, before the screen, and only grows
   from one command to the next, so the model's server keeps it in its cache; your memory is in
   the system message, which changes only when a fact does. Hello, thanks, the memory and chat
@@ -698,20 +698,38 @@ shown under the reply with Forget.
 
 Settings › Model › Conversation has a **Context window** setting:
 
-- **Up to 200k**, in ten steps from 8k (12k is still the default). It is how much of the
-  conversation the model is given before Pilot folds the oldest commands into a line each.
-- **It says what the model takes.** Pilot reads the window of the model in use from its
-  server (`servers.context_of`: oMLX's per-model setting or the model's own, LM Studio's
-  loaded window, `max_model_len` elsewhere) and says it under the setting: "Qwen4-35B-A3B
-  takes up to 1M tokens on oMLX". Sizes past the model's window aren't offered.
-- **It warns when there is too little room.** A prompt also holds Pilot's instructions, the
-  tools, the screen's outline and the reply, about 12k tokens: a choice that leaves the
-  server less than that is said to risk a refusal.
+- **Up to 1M tokens**, in steps from 8k (12k is still the default). It is how much of the
+  conversation the model is given before Pilot summarizes the oldest messages.
+- **One size for this Mac, one for other providers** (`compact_at` and `compact_at_away`), once a provider
+  is set up. On a Mac a long chat costs time and memory, elsewhere money. Until you pick one, the
+  second is the same as the first.
+- **With more than the default, the saved chat is given whole.** At the default the model gets about
+  6,000 tokens of older messages (20,000 with another provider), their answers cut to 600 characters. A larger size
+  gives three quarters of itself to them, each as it is kept, from the first message on for as long as they fit.
+  The rest is for what is said now: the screens, what commands print, the files you give.
+- **It starts again from the saved chat** when what is being said now has outgrown the size, so a long
+  chat isn't lost halfway.
+- **Never more than the model takes.** Pilot reads the window of the model in use from its server
+  (`servers.context_of`: oMLX's per-model setting or the model's own, LM Studio's loaded window, `max_model_len`
+  elsewhere), its service's list, or what Claude Code and Codex say with an answer. Sizes past it aren't offered,
+  and each request is counted before it goes and made shorter to fit (`agent.fit`): old screens first, then
+  the oldest messages. A model that doesn't say gets 200k at most, and one that still refuses is asked
+  again with less, which costs nothing.
+- **Files** you give with a message come whole up to a quarter of the window, when it is over 16k.
+- A reply may take longer: a request with a long chat is waited for longer, in step with its size.
 
-A larger window costs time and memory on a local model, not only the model's limit: on the
-64 GB Mac it was built on, oMLX turned away prompts of 9k tokens at a moment when its memory
-was nearly full. LM Studio's fields were written from its documentation and not tried against a
-running LM Studio.
+**What a large one costs.** Every step of a task sends the whole conversation again. Settings says what a full
+one is at the price of the model in use: at Together AI's price for DeepSeek V4.1 Flash on January 1, 2027, $0.30
+for a million tokens read, and $0.006 for those it still has from the step before. What is given only grows at its
+end, so that most of it can be such. On a Mac, reading is slower: Qwen4 on an M5 Max read 10,000 tokens in 4.7
+seconds (December 22), so a full million would take 8 minutes or more the first time, if the server has the
+memory for it: on the 64 GB Mac it was built on, oMLX turned away prompts of 9k tokens at a moment when its
+memory was nearly full. Pilot then asks with half.
+
+Tested with a made-up service that refuses what is too long (`tests/long_chat.uni`): 700 messages,
+2.9 million characters, whose first is answered from. Tokens are counted by words, signs and letters, not by each
+model's own rules. No real model has been given a million tokens by Pilot yet, and LM Studio's fields were written
+from its documentation and not tried against a running LM Studio.
 
 ## Nemotron for your words as you speak (`live_words`)
 
