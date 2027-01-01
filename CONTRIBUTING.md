@@ -7,7 +7,7 @@ right now are holes in the safety rules, apps Pilot reads badly, and code that i
 ## Build and test
 
 You need Rust 1.82 or later, a C compiler (clang is best; on a Mac, `xcode-select --install`) and Python 3 with `numpy`
-for the Python voice's tests. The uni compiler is built for you, at the commit in `uni.rev`.
+for the Python voice's tests, which are skipped without it. The uni compiler is built for you, at the commit in `uni.rev`.
 
 ```sh
 git clone https://github.com/michaelessiet/pilot && cd pilot
