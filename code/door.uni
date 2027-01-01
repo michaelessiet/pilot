@@ -1,0 +1,849 @@
+// What Pilot may do here for you, over the door between the two apps (`pilot/door.uni`): see what every
+// agent does, read one, start one, write to one and stop one. Once you let it in: another program that
+// knocks is asked about by its path, and waits until you say yes.
+//
+// What Pilot writes reaches an agent as Pilot's, with what you had said to it in quotes, and is never
+// taken for your word. An agent's question is answered here only by what you pressed in Pilot's window or
+// on your phone, and only the question you saw. Merging, adding a folder, and what an agent may do
+// without asking aren't on this door at all.
+import code.crew
+import code.crew.{Crew}
+import code.desk.{Answer, From}
+import code.fresh
+import code.store
+import code.team
+import code.team.{Agent, Item, Project, State}
+import file
+import fs
+import json
+import math
+import path
+import pilot.door
+import pilot.door.{Caller, Open}
+import pilot.providers
+import pilot.subagents
+@experimental import testing
+import time
+
+/// Who knocks and waits for your yes, whom you let in, and whom you last said no to, as paths.
+pub struct Standing {
+    pub waits: String = ""
+    pub lets: String = ""
+    pub shut: String = ""
+    /// What the signature of the one that waits says of it, which your yes is for (`Caller.sign`); and
+    /// whether you let in another one at its place before.
+    pub sign: String = ""
+    pub changed: bool = false
+}
+
+/// A program you said no to, and its signature then.
+struct Refused {
+    at: String = ""
+    sign: String = ""
+}
+
+struct Kept {
+    now: Standing = Standing {}
+    /// The signature of the one you let in: another program at its place isn't it.
+    sign: String = ""
+    refused: List<Refused> = []
+}
+
+/// The most said of a reply, and of changes, at once.
+const SAID = 4000
+const SHOWN = 6000
+/// The longest an answer waits for something to change.
+const LINGERS_MS = 25000
+
+pub struct Door {
+    crew: Crew
+    /// How often you turned a program away: what is under way for it then ends too.
+    turned: Atomic<i64> = Atomic<i64>.new(0)
+    /// How it stands, for the window, at each change.
+    pub told: Channel<Standing> = Channel<Standing>.new()
+    kept: Mutex<Kept> = Mutex.new(Kept {})
+    over: Atomic<bool> = Atomic<bool>.new(false)
+    /// For a test: the signature of whoever knocks, in place of what the system says of it; "?" when it can't say.
+    pub trial: Mutex<String> = Mutex.new(String.new())
+
+    /// Opens the door at `at` for what knocks, until the program ends.
+    @blocking
+    pub fn open(crew: Crew, at: str): Result<Door> {
+        const held = door.open(at)?
+        const d = Door { crew: crew.copy() }
+        const v = json.parse(fs.read_text(d.file()).ok() ?? "\{\}").ok() ?? json.object()
+        var k = Kept { now: Standing { lets: word(v, "lets") }, sign: word(v, "sign") }
+        for r in v.items_of("refused") {
+            k.refused.push(Refused { at: word(r, "at"), sign: word(r, "sign") })
+            k.now.shut = word(r, "at")
+        }
+        put(mut d.kept.lock(), k)
+        d.told.send(d.standing())
+        const its = d.copy()
+        spawn(() => attend(its, held)).detach()
+        return d
+    }
+
+    fn file(self): String {
+        return "{self.crew.at}/pilot.json"
+    }
+
+    pub fn standing(self): Standing {
+        return self.kept.lock().now.copy()
+    }
+
+    /// The signature of the one you let in.
+    pub fn signed(self): String {
+        return self.kept.lock().sign.copy()
+    }
+
+    pub fn close(self) {
+        self.over.store(true)
+    }
+
+    /// Asks you again about a program you turned away: it stays out until you say yes.
+    pub fn ask_again(self, program: str) {
+        if program.len > 0 && program != self.standing().lets {
+            wait_for(mut self.kept.lock(), program)
+        }
+        self.told.send(self.standing())
+    }
+
+    /// Your yes or no to a program; a no also takes back a yes, and ends what is under way for it. A yes is
+    /// for the one with the signature `sign`, which you were asked about. What is wrong when it can't be
+    /// kept for the next start.
+    @blocking
+    pub fn let_in(self, program: str, yes: bool, sign: str = ""): Result<void> {
+        if program.len == 0 {
+            return
+        }
+        said_of(mut self.kept.lock(), program, yes, sign)
+        if !yes {
+            _ = self.turned.fetch_add(1)
+        }
+        const k = self.kept.lock().copy()
+        var v = json.object()
+        v.set("lets", json.text(k.now.lets))
+        v.set("sign", json.text(k.sign))
+        var no = json.array()
+        for r in k.refused {
+            var o = json.object()
+            o.set("at", json.text(r.at))
+            o.set("sign", json.text(r.sign))
+            no.push(o)
+        }
+        v.set("refused", no)
+        // As it stands now, not as it did when this began.
+        self.told.send(self.standing())
+        _ = fs.create_dir(self.crew.at)
+        if const e = fs.write_text(self.file(), v.pretty()).err() {
+            return error("That holds until Pilot Code is closed, but couldn't be kept for the next time: {e.message}")
+        }
+        return
+    }
+
+    /// Whether the one that knocks may come in; if not, what it is told. It is the one you let in when it is
+    /// at that place and its signature meets what that one's said: a newer Pilot by the same signer does,
+    /// and another program put there doesn't.
+    @blocking
+    fn keeps_out(self, c: Caller): String? {
+        const program = c.program.copy()
+        if program.len == 0 {
+            return Some("Pilot Code couldn't tell that I was the one asking, so nothing was done.".copy())
+        }
+        const k = self.kept.lock().copy()
+        const trial = self.trial.lock().copy()
+        const now: String? = if trial == "?" { None } else if trial.len > 0 { Some(trial.copy()) } else if k.now.lets == program && k.sign.len > 0 && c.fits(k.sign) { Some(k.sign.copy()) } else { c.sign() }
+        const sign = now ?? return Some("Pilot was changed while it was open, so Pilot Code can't tell that it's the one you allowed. Quit Pilot and open it again, then say this again.".copy())
+        const (why, new) = met(mut self.kept.lock(), program, sign)
+        if new {
+            self.told.send(self.standing())
+        }
+        return why
+    }
+
+    /// Does what was asked, and gives what came of it: `text` for Pilot's model, `asks` for a question to
+    /// you first, `error` for why nothing was done.
+    @blocking
+    fn does(self, v: json.Value): json.Value {
+        const r = match v.get("op").as_text() ?? "" {
+            "list" => self.list()
+            "read" => self.read(v)
+            "start" => self.start(v)
+            "tell" => self.tell(v)
+            "stop" => self.stop(v)
+            "follow" => self.follow(v)
+            "state" => self.state(v)
+            "answer" => self.answer(v)
+            "say" => self.say(v)
+            "end" => self.end(v)
+            _ => error("This Pilot is newer than Pilot Code here.")
+        }
+        return match r {
+            Ok(x) => x.copy()
+            Err(e) => {
+                var o = json.object()
+                o.set("error", json.text(e.message))
+                o
+            }
+        }
+    }
+
+    // ---- What Pilot's model may ask.
+
+    /// How everything stands, what needs you first.
+    @blocking
+    fn list(self): Result<json.Value> {
+        const all = self.everyone()
+        var out = String.new()
+        var asking = json.array()
+        for group, title in ["Needs the user's answer", "Done, for the user to read and merge", "At work", "Not at work"] {
+            var lines: List<String> = []
+            for k in all {
+                // A lead nobody has written to has nothing to say.
+                if group_of(k.a.state) != group || (k.a.lead && k.a.state == Waiting && k.a.worked_ms == 0) || (k.a.over_all && k.a.state == Waiting) {
+                    continue
+                }
+                lines.push("- {k.label()}: {how(k.a)}{if k.a.task.len > 0 { ", on “{k.a.task.shorten(100)}”" } else { "" }}")
+                if k.a.state == Asking {
+                    asking.push(self.card(k))
+                }
+            }
+            if lines.len > 0 {
+                out.push("{title}:\n{lines.join("\n")}\n")
+            }
+        }
+        const names = self.crew.named_projects().iter().map((p) => p.1.copy()).to_list()
+        out.push(if names.len > 0 { "Projects: {names.join(", ")}." } else { "There are no projects in Pilot Code yet. The user adds one there, or the {team.ORCHESTRATOR} makes a new one." })
+        var o = said(out)
+        o.set("asking", asking)
+        var known = json.array()
+        for k in all {
+            if k.a.works() && k.a.state != Done {
+                known.push(json.text(k.a.name))
+            }
+        }
+        for n in names {
+            known.push(json.text(n))
+        }
+        o.set("names", known)
+        return o
+    }
+
+    /// One agent: what it was asked, where it is, what it said last, and what it changed.
+    @blocking
+    fn read(self, v: json.Value): Result<json.Value> {
+        const k = self.which(v, "", true)?
+        var out = "{k.label()}: {how(k.a)}.".copy()
+        if k.a.task.len > 0 {
+            out.push("\nIts task: {k.a.task}")
+        }
+        const last = self.last_said(k.a)
+        if last.len > 0 {
+            out.push("\nWhat it said last:\n{last}")
+        }
+        if k.a.state == Done {
+            out.push("\nThe user merged its work, which is over.")
+        } else if k.a.works() {
+            const files = self.crew.changes(k.a.id)?
+            if files.len == 0 {
+                out.push("\nIt has changed no files.")
+            } else {
+                out.push("\nIt changed {counted(files.len, "file")}, which only the user can merge:")
+                for f in files.iter().take(40) {
+                    out.push("\n- {f.path} (+{f.plus} −{f.minus})")
+                }
+                var left = SHOWN
+                for f in files {
+                    if left < 200 {
+                        break
+                    }
+                    const d = f.diff.shorten(left)
+                    left -= d.len
+                    out.push("\n\n{f.path}:\n{d}")
+                }
+            }
+        }
+        var o = said(out)
+        o.set("card", self.card(k))
+        o.set("busy", json.boolean(self.busy(k.a)))
+        return o
+    }
+
+    /// Starts an agent in a project.
+    @blocking
+    fn start(self, v: json.Value): Result<json.Value> {
+        const task = word(v, "task").trim().copy()
+        if task.len == 0 {
+            return error("Nothing was started: say in task what it is to do.")
+        }
+        const (p, name, sure) = self.project(word(v, "project"), word(v, "words"), task)?
+        const pick = self.model(word(v, "model"))?
+        var asks = if sure { String.new() } else { "Should I start an agent in {name}, on “{task.shorten(300)}”?" }
+        if const q = self.hands_over(p.id, name, task, v) {
+            asks = q
+        }
+        if asks.len > 0 && word(v, "yes") != asks {
+            return first(asks)
+        }
+        const id = self.crew.start(p.id, task, Edit, name: word(v, "name"), pick: pick, by: Pilot, words: word(v, "words").shorten(2000))
+        const k = self.known(id) ?? return error("It wasn't started.")
+        var o = said("Started {k.label()}{if k.a.model.len > 0 { ", on {k.a.model}" } else { "" }}.")
+        o.set("card", self.card(k))
+        return o
+    }
+
+    /// Passes words on to an agent, a lead or the Orchestrator, also while it works.
+    @blocking
+    fn tell(self, v: json.Value): Result<json.Value> {
+        const text = word(v, "text").trim().copy()
+        if text.len == 0 {
+            return error("Nothing was passed on: text is empty.")
+        }
+        const k = self.which(v, text, false)?
+        if k.a.project > 0 {
+            if const q = self.hands_over(k.a.project, k.project, text, v) {
+                if word(v, "yes") != q {
+                    return first(q)
+                }
+            }
+        }
+        const asks = k.a.state == Asking
+        self.crew.say(k.a.id, text, by: Pilot, words: word(v, "words").shorten(2000))
+        var o = said("Passed on to {k.label()}.{if asks { " It reads that after the user has answered its question, which only they can." } else { "" }}")
+        o.set("card", self.card(k))
+        return o
+    }
+
+    /// Stops what one does now. It stays, with its work, and goes on when it is written to.
+    @blocking
+    fn stop(self, v: json.Value): Result<json.Value> {
+        const k = self.which(v, "", false)?
+        if !self.busy(k.a) {
+            return said("{k.label()} isn't at work: {how(k.a)}.")
+        }
+        self.halt(k.a)
+        return said("Stopped {k.label()}. Its conversation and its changes are kept.")
+    }
+
+    /// Nothing but who it is, for Pilot to show its questions and its end.
+    @blocking
+    fn follow(self, v: json.Value): Result<json.Value> {
+        const k = self.which(v, "", true)?
+        var o = said("{k.label()}: {how(k.a)}.")
+        o.set("card", self.card(k))
+        o.set("busy", json.boolean(self.busy(k.a)))
+        return o
+    }
+
+    // ---- What Pilot's window asks, for what you do there. An agent is named by its number.
+
+    /// How an agent stands, once that is other than `seen`, or after a while.
+    @blocking
+    fn state(self, v: json.Value): Result<json.Value> {
+        const seen = word(v, "seen")
+        const until = time.now_ms() + math.min(v.get("wait").as_int() ?? 0, LINGERS_MS)
+        const turned = self.turned.load()
+        while true {
+            const k = self.known(v.get("id").as_int() ?? 0) ?? return error("That agent isn't there any more.")
+            const busy = self.busy(k.a)
+            var o = self.card(k)
+            o.set("busy", json.boolean(busy))
+            o.set("doing", json.text(k.a.doing))
+            if k.a.state == Asking {
+                o.set("question", json.int(self.crew.question(k.a.id)))
+                o.set("asks", json.text(k.a.asks))
+                o.set("wants", json.text(k.a.wants))
+            }
+            var others = json.array()
+            for x in self.under(k.a) {
+                if x.a.state == Asking {
+                    others.push(self.card(x))
+                }
+            }
+            o.set("others", others)
+            const now = o.to_json()
+            if now != seen || time.now_ms() >= until || self.over.load() || self.turned.load() != turned {
+                o.set("seen", json.text(now))
+                if !busy {
+                    o.set("state", json.text(team.state_word(k.a.state)))
+                    o.set("failed", json.boolean(k.a.state == Failed))
+                    o.set("stopped", json.boolean(k.a.state == Stopped))
+                    o.set("said", json.text(self.last_said(k.a)))
+                    o.set("files", json.int(if k.a.state == Review { k.a.files } else { 0 }))
+                    o.set("plus", json.int(k.a.plus))
+                    o.set("minus", json.int(k.a.minus))
+                    // So that one end is told from the next.
+                    o.set("length", json.int(store.talk(self.crew.at, k.a.id).len))
+                }
+                return o
+            }
+            subagents.rest(80)
+        }
+        return error("")
+    }
+
+    /// Your answer to the question you saw. One that is over takes none.
+    @blocking
+    fn answer(self, v: json.Value): Result<json.Value> {
+        const id = v.get("id").as_int() ?? 0
+        const a = self.crew.agent(id) ?? return error("That agent isn't there any more.")
+        if a.state != Asking || v.get("question").as_int() != Some(self.crew.question(id)) {
+            return error("That question is over. Nothing was answered.")
+        }
+        const yes = v.get("yes").as_bool() ?? return error("That isn't a yes or a no.")
+        self.crew.answer(id, if yes { Answer.Allow } else { Answer.Refuse })
+        return json.object()
+    }
+
+    /// What you wrote to an agent in its card: your own words.
+    @blocking
+    fn say(self, v: json.Value): Result<json.Value> {
+        const id = v.get("id").as_int() ?? 0
+        _ = self.crew.agent(id) ?? return error("That agent isn't there any more.")
+        self.crew.say(id, word(v, "text"))
+        return json.object()
+    }
+
+    /// The Stop you pressed on its card.
+    @blocking
+    fn end(self, v: json.Value): Result<json.Value> {
+        self.halt(self.crew.agent(v.get("id").as_int() ?? 0) ?? return error("That agent isn't there any more."))
+        return json.object()
+    }
+
+    // ---- Who is meant.
+
+    fn known(self, id: i64): Known? {
+        for k in self.everyone() {
+            if k.a.id == id {
+                return Some(k.copy())
+            }
+        }
+        return None
+    }
+
+    /// The Orchestrator, and every project's agents with the project's name.
+    fn everyone(self): List<Known> {
+        var out: List<Known> = []
+        if const a = self.crew.agent(team.OVER_ALL) {
+            out.push(Known { a: a })
+        }
+        for (p, name) in self.crew.named_projects() {
+            for a in self.crew.agents(p.id) {
+                out.push(Known { a: a.copy(), project: name.copy() })
+            }
+        }
+        return out
+    }
+
+    /// The agent `v` names. Its name is a model's reading of what you said, so what you said is held against
+    /// it: when that fits two, or another one, nothing is done and Pilot asks you.
+    fn which(self, v: json.Value, text: str, over_too: bool): Result<Known> {
+        const name = word(v, "agent")
+        const spoken = word(v, "words")
+        const all = self.everyone()
+        if words_of(name).contains("orchestrator") {
+            return all[0].copy()
+        }
+        // Those merged are read, and no more.
+        const live = all.iter().filter((k) => !k.a.over_all && (over_too || k.a.state != Done)).map((k) => k.copy()).to_list()
+        const asked = words_of("{name} {word(v, "project")}")
+        const lead = " {name.to_lower()} ".contains(" lead ")
+        var fit: List<Known> = []
+        for exact in [true, false] {
+            for k in live {
+                if fit.len > 0 && exact == false {
+                    break
+                }
+                if if exact { k.a.name.to_lower() == name.trim().to_lower() && (word(v, "project").len == 0 || alike(word(v, "project"), k.project)) } else { asked.len > 0 && k.a.lead == lead && asked.iter().all((w) => words_of(k.label()).contains(w)) } {
+                    fit.push(k.copy())
+                }
+            }
+            if fit.len > 1 && exact {
+                break
+            }
+        }
+        if fit.len == 0 {
+            for k in all {
+                if k.a.state == Done && k.a.name.to_lower() == name.trim().to_lower() {
+                    return error("{k.label()} is merged and over. Start another one for more.")
+                }
+            }
+            const names = live.iter().filter((k) => !k.a.lead).map((k) => k.label()).to_list()
+            return error("There is no agent called “{name}”. {if names.len > 0 { "There are: {names.join("; ")}." } else { "There are none yet." }} If it isn't clear which one the user means, ask them.")
+        }
+        // Your words, without those that are for the agent.
+        const plain = spoken_words(spoken, text)
+        if fit.len > 1 {
+            const here = fit.iter().filter((k) => words_of(k.project).iter().any((w) => plain.contains(w))).map((k) => k.copy()).to_list()
+            if here.len > 0 {
+                fit = here
+            }
+        }
+        // The project you named decides over a word of another one's agent: "Tidepool's Lead" is no agent of
+        // Orchard's with "fix" in its name.
+        const there = live.iter().filter((k) => words_of(k.project).iter().any((w) => plain.contains(w))).map((k) => k.copy()).to_list()
+        const close = closest(if fit.iter().any((f) => there.iter().any((k) => k.a.id == f.a.id)) { there } else { live }, plain, says_lead(spoken) > says_lead(text))
+        if close.len == 1 && fit.iter().any((k) => k.a.id == close[0].a.id) {
+            return close[0].copy()
+        }
+        if close.len == 0 && fit.len == 1 {
+            return fit[0].copy()
+        }
+        const two = if close.len > 1 { close } else if close.len == 1 { [close[0].copy(), fit[0].copy()] } else { fit }
+        return error("Nothing was done: what the user said fits more than one: {two.iter().map((k) => "{k.label()} ({how(k.a)})").to_list().join("; ")}. Ask the user which one they mean.")
+    }
+
+    /// The project meant, its name, and whether you said it yourself (there may be only one).
+    fn project(self, name: str, spoken: str, text: str): Result<(Project, String, bool)> {
+        const all = self.crew.named_projects()
+        if all.len == 0 {
+            return error("There are no projects in Pilot Code yet. The user adds a folder there.")
+        }
+        const names = all.iter().map((p) => p.1.copy()).to_list().join(", ")
+        var fit: List<(Project, String)> = []
+        for p in all {
+            if alike(name, p.1) || alike(name, p.0.name) {
+                fit.push((p.0.copy(), p.1.copy()))
+            }
+        }
+        if fit.len == 0 {
+            const asked = words_of(name)
+            for p in all {
+                if asked.len > 0 && asked.iter().all((w) => words_of(p.1).contains(w)) {
+                    fit.push((p.0.copy(), p.1.copy()))
+                }
+            }
+        }
+        if fit.len == 0 {
+            return error("There is no project called “{name}” in Pilot Code. There are: {names}. Only the user can add a folder, in Pilot Code. If it isn't clear which project they mean, ask them.")
+        }
+        if fit.len > 1 {
+            return error("Nothing was started: “{name}” fits more than one project: {fit.iter().map((p) => p.1.copy()).to_list().join("; ")}. Ask the user which one they mean.")
+        }
+        const plain = spoken_words(spoken, "")
+        const sure = all.len == 1 || words_of(fit[0].0.name).iter().any((w) => plain.contains(w))
+        return (fit[0].0.copy(), fit[0].1.copy(), sure)
+    }
+
+    /// The question to you before one project's own words go to another, as with the Orchestrator.
+    @blocking
+    fn hands_over(self, to: i64, name: str, text: str, v: json.Value): String? {
+        const other = self.crew.carried(to, text, word(v, "words"))?
+        return Some("This has words from {other} in it, and would go to {name}: “{text.shorten(600)}”. Should I pass it on?")
+    }
+
+    /// The model you named: "provider\tmodel", empty for the project's own.
+    @blocking
+    fn model(self, name: str): Result<String> {
+        const asked = words_of(name)
+        if asked.len == 0 {
+            return String.new()
+        }
+        var fit: List<(String, String)> = []
+        for m in self.crew.models() {
+            const its = words_of("{m.label} {m.id} {providers.label(m.provider)}")
+            if asked.iter().all((w) => its.iter().any((x) => x.starts_with(w))) {
+                fit.push(("{m.provider}\t{m.id}", m.label.copy()))
+            }
+        }
+        if fit.len == 1 {
+            return fit[0].0.copy()
+        }
+        return error(if fit.len == 0 { "Nothing was started: there is no model “{name}” to use in Pilot Code. Without model it runs on the project's own." } else { "Nothing was started: “{name}” fits more than one model: {fit.iter().take(8).map((m) => m.1.copy()).to_list().join(", ")}. Ask the user which one they mean." })
+    }
+
+    // ---- What is said of an agent.
+
+    /// Those a lead started, or those at work on what the Orchestrator handed out.
+    fn under(self, a: Agent): List<Known> {
+        var out: List<Known> = []
+        if a.works() {
+            return out
+        }
+        const all = self.everyone()
+        for k in all {
+            if a.lead && k.a.project == a.project && k.a.led {
+                out.push(k.copy())
+            } else if a.over_all && k.a.project > 0 && (k.a.given || (k.a.led && all.iter().any((x) => x.a.lead && x.a.given && x.a.project == k.a.project))) {
+                out.push(k.copy())
+            }
+        }
+        return out
+    }
+
+    /// Whether it, or what it handed out, is being worked on.
+    fn busy(self, a: Agent): bool {
+        return self.crew.busy(a.id) || self.under(a).iter().any((k) => self.crew.busy(k.a.id) || k.a.given)
+    }
+
+    @blocking
+    fn halt(self, a: Agent) {
+        self.crew.stop(a.id)
+        if a.over_all {
+            self.crew.stop_given()
+        }
+    }
+
+    fn card(self, k: Known): json.Value {
+        var o = json.object()
+        o.set("id", json.int(k.a.id))
+        o.set("label", json.text(k.label()))
+        return o
+    }
+
+    /// What it ended with: its last reply; for the Orchestrator, with what came back since you wrote.
+    @blocking
+    fn last_said(self, a: Agent): String {
+        var out: List<String> = []
+        for x in store.talk(self.crew.at, a.id) {
+            match x.kind {
+                You | Pilot | Lead | Above => out.clear()
+                Said => {
+                    if !a.over_all {
+                        out.clear()
+                    }
+                    out.push(x.text.copy())
+                }
+                Told => out.push("{x.more}: {x.text}")
+                Note => {
+                    if !x.ok || a.over_all {
+                        out.push(x.text.copy())
+                    }
+                }
+                _ => {}
+            }
+        }
+        return out.join("\n\n").shorten(SAID).copy()
+    }
+}
+
+struct Known {
+    a: Agent
+    project: String = ""
+
+    fn label(self): String {
+        return if self.a.over_all { "the {team.ORCHESTRATOR}" } else if self.a.lead { "{self.project}'s Lead" } else { "{self.a.name} in {self.project}" }
+    }
+}
+
+fn put(mut k: Kept, own all: Kept) {
+    k = all
+}
+
+fn wait_for(mut k: Kept, program: str) {
+    k.now.waits = program.copy()
+    k.now.changed = false
+    for r in k.refused.copy() {
+        if r.at == program {
+            k.now.sign = r.sign.copy()
+        }
+    }
+}
+
+fn said_of(mut k: Kept, program: str, yes: bool, sign: str) {
+    const was = if k.now.lets == program { k.sign.copy() } else if k.now.waits == program { k.now.sign.copy() } else { String.new() }
+    k.refused.retain((r) => r.at != program)
+    if k.now.waits == program {
+        k.now.waits.clear()
+        k.now.sign.clear()
+        k.now.changed = false
+    }
+    if yes {
+        k.now.lets = program.copy()
+        k.sign = sign.copy()
+        k.now.shut.clear()
+    } else {
+        k.now.shut = program.copy()
+        if k.now.lets == program {
+            k.now.lets.clear()
+            k.sign.clear()
+        }
+        k.refused.push(Refused { at: program.copy(), sign: was })
+    }
+}
+
+/// Why `program` stays out, and whether that is news: it waits for you from now on.
+fn met(mut k: Kept, program: str, sign: str): (String?, bool) {
+    if k.now.lets == program && k.sign == sign {
+        return (None, false)
+    }
+    if k.refused.iter().any((r) => r.at == program) {
+        return (Some("You don't let me work with Pilot Code's agents. You can change that in Pilot Code's settings, under Models and keys.".copy()), false)
+    }
+    const new = k.now.waits != program || k.now.sign != sign
+    k.now.waits = program.copy()
+    k.now.sign = sign.copy()
+    k.now.changed = k.now.lets == program
+    if k.now.changed {
+        return (Some("Pilot Code asks again whether I may work with your agents, since I'm not the same app as the one you allowed. Press Allow in Pilot Code's window if you updated me or built me anew, then say this again.".copy()), new)
+    }
+    return (Some("Pilot Code asks whether I may work with your agents. Press Allow in Pilot Code's window, then say this again.".copy()), new)
+}
+
+/// The app a program is of, for you to read: "Pilot" for what runs in Pilot.app, else its path.
+pub fn app_of(program: str): String {
+    if const at = program.find(".app/") {
+        return path.base(program[0..at]).copy()
+    }
+    return fresh.short(program)
+}
+
+@blocking
+fn attend(d: Door, held: Open) {
+    var heard = 0
+    while !d.over.load() {
+        // Often while Pilot has something to do here, and ten times a second else.
+        if const c = held.next(500, each: if time.now_ms() - heard < 20000 { 15 } else { 100 }) {
+            heard = time.now_ms()
+            const its = d.copy()
+            spawn(() => serve(its, c)).detach()
+        }
+    }
+    held.close()
+}
+
+@blocking
+fn serve(d: Door, c: Caller) {
+    // Known before it is heard.
+    const why = d.keeps_out(c)
+    const v = c.asks() ?? return
+    if const w = why {
+        _ = c.told(shut_out(w))
+        return
+    }
+    const got = d.does(v)
+    // Turned off meanwhile: it isn't told any more.
+    if d.standing().lets != c.program {
+        _ = c.told(shut_out(d.keeps_out(c) ?? "You turned this off meanwhile."))
+        return
+    }
+    _ = c.told(got)
+}
+
+fn shut_out(why: str): json.Value {
+    var o = json.object()
+    o.set("error", json.text(why))
+    o.set("shut", json.boolean(true))
+    return o
+}
+
+fn said(text: str): json.Value {
+    var o = json.object()
+    o.set("text", json.text(text))
+    return o
+}
+
+fn first(asks: str): json.Value {
+    var o = json.object()
+    o.set("asks", json.text(asks))
+    return o
+}
+
+fn word(v: json.Value, key: str): String {
+    return v.get(key).as_text() ?? ""
+}
+
+fn counted(n: i64, what: str): String {
+    return "{n} {what}{if n == 1 { "" } else { "s" }}"
+}
+
+/// Where it is in the list: what needs you, what is at work, the rest; those merged are left out.
+fn group_of(s: State): i64 {
+    return match s {
+        Asking => 0
+        Review => 1
+        Working => 2
+        Done => -1
+        _ => 3
+    }
+}
+
+/// Where an agent is, in words.
+fn how(a: Agent): String {
+    return match a.state {
+        Asking => "needs the user's answer: {a.asks} {a.wish().0.shorten(200)}".trim().copy()
+        Review => "done, with {counted(a.files, "file")} for the user to read and merge (+{a.plus} −{a.minus})"
+        Working => "working{if a.doing.len > 0 { ": {a.doing.shorten(80)}" } else { "" }}"
+        Waiting => "done, and waiting"
+        Done => "merged".copy()
+        Failed => "couldn't go on".copy()
+        Stopped => "stopped".copy()
+    }
+}
+
+fn alike(a: str, b: str): bool {
+    return a.trim().to_lower() == b.trim().to_lower()
+}
+
+/// Words that say nothing of which agent or project is meant.
+const COMMON: [str; 46] = ["the", "a", "an", "one", "ones", "agent", "agents", "session", "sessions", "lead", "in", "on", "to", "of", "and", "or", "for", "it", "its", "that", "this", "with", "from", "at", "by", "is", "be", "my", "me", "you", "pilot", "code", "tell", "ask", "stop", "start", "make", "add", "new", "project", "please", "not", "do", "if", "what", "them"]
+
+fn words_of(text: str): List<String> {
+    var plain = String.new()
+    for ch in text.to_lower().chars() {
+        plain.push_char(if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || (ch as i64) > 127 { ch } else { ' ' })
+    }
+    return plain.split(" ").filter((w) => w.len > 0 && !COMMON.contains(w)).map((w) => w.copy()).to_list()
+}
+
+/// What you said, without the words that are in what is passed on: "tell the parser one to fix the tests"
+/// names the parser, not the tests. A word you said twice still counts once.
+fn spoken_words(spoken: str, text: str): List<String> {
+    var left = words_of(spoken)
+    for w in words_of(text) {
+        for i in 0..left.len {
+            if left[i] == w {
+                _ = left.remove(i)
+                break
+            }
+        }
+    }
+    return left
+}
+
+/// How often a lead is spoken of.
+fn says_lead(text: str): i64 {
+    var plain = String.new()
+    for ch in text.to_lower().chars() {
+        plain.push_char(if ch >= 'a' && ch <= 'z' { ch } else { ' ' })
+    }
+    return plain.split(" ").filter((w) => w == "lead").count()
+}
+
+/// Those your words fit best: one whose whole name you said before those you said a part of, and of one
+/// name, those in the project you named. None when you named nobody.
+fn closest(all: [Known], plain: [String], leads: bool): List<Known> {
+    var best = 0
+    var out: List<Known> = []
+    for k in all {
+        // A lead is known by its project: "Tidepool's Lead".
+        const name = if !k.a.lead { words_of(k.a.name) } else if leads { words_of(k.project) } else { List<String>.new() }
+        var n = if k.a.lead && leads { 1 } else { 0 }
+        for w in name {
+            if plain.contains(w) {
+                n += 1
+            }
+        }
+        if n == 0 {
+            continue
+        }
+        // Names said whole count over parts, and longer ones over shorter.
+        const score = n * 10 + (if n >= name.len { 5 } else { 0 }) + if k.a.lead { 6 } else { 0 }
+        if score > best {
+            best = score
+            out.clear()
+        }
+        if score == best {
+            out.push(k.copy())
+        }
+    }
+    if out.len > 1 {
+        const here = out.iter().filter((k) => words_of(k.project).iter().any((w) => plain.contains(w))).map((k) => k.copy()).to_list()
+        if here.len > 0 {
+            return here
+        }
+    }
+    return out
+}
