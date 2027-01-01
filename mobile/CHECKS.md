@@ -38,7 +38,7 @@ for f in code/phone_test.uni code/crew_test.uni pilot/devices.uni; do scripts/un
 
 export T=$(mktemp -d) && cd "$T" && npm init -y && npm install wrangler@4 ws
 node "$P/relay/test.mjs"                        # the relay on this Mac: lines of ok
-node "$P/mobile/tests/code_check.mjs"           # Pilot Code's section by touch, 12 lines
+node "$P/mobile/tests/code_check.mjs"           # Pilot Code's section by touch, 15 lines
 ```
 
 Nothing of this reaches Cloudflare. No Xcode or iOS runtime: stop and say so, since installing one is the owner's to decide. If the
@@ -179,6 +179,8 @@ leave out part 7.
    the phone. Under a second is good.
 5. The owner answers a real question if one waits, and merges only what they want merged.
 6. Quit Pilot Code and open it again; leave the phone asleep for ten minutes. Both times it finds its way back.
+7. Write to a made-up project's agent, and turn on aeroplane mode the moment you send. Turn it off after half a minute: the words
+   arrive once, or are back in the box. Then the same on mobile data in place of Wi-Fi.
 7. In Pilot, Settings › Phone, **Remove** the phone: both sections are out at once. Add it again if it is to stay.
 
 ## 8. Clean up, and what to say
