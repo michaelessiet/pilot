@@ -5,7 +5,7 @@
 //
 // (Run from a folder that has the package; nothing is sent to Cloudflare, and no model is asked.)
 // With --hold it prints the link that lets a phone in and waits, for an app on a simulator: Return closes Pilot,
-// and Return again ends it all.
+// and Return again ends it all. A line `cut` cuts the next answer on Pilot Code's line, as a bad connection.
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -61,7 +61,15 @@ await until(() => relay.out.includes('Ready on'), 'the tunnel’s end');
 run(path.join(tmp, 'code'), [dir, at], { cwd: ROOT });
 const link = (await until(() => pilot.out.match(/#pair=([\w-]+)/), 'the code'))[1];
 if (hold) {
-  const entered = () => new Promise((done) => process.stdin.once('data', done));
+  // Each line read: `cut` arms a bad connection, anything else is a Return.
+  const lines = [];
+  let waiting = null;
+  process.stdin.on('data', (d) => {
+    for (const l of String(d).split('\n').slice(0, -1)) {
+      if (l.trim() === 'cut') { bad = true; console.log('(armed)'); } else if (waiting) { const w = waiting; waiting = null; w(); } else lines.push(l);
+    }
+  });
+  const entered = () => new Promise((done) => { if (lines.length) { lines.shift(); done(); } else waiting = done; });
   console.log(`link	${at}/#pair=${link}`);
   await entered();
   process.kill(-pilot.pid);
