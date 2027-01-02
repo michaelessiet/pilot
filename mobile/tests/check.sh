@@ -2,7 +2,7 @@
 # The app against a made-up Pilot (tests/phone_stand_in.uni) on this computer: its words to it alone (talk.uni),
 # then the whole app by touch (whole.uni); each twice, a request for each message and all on one line as
 # through the tunnel. `check.sh whole` runs one of them. Last, the look around the app has without any Mac
-# (around.uni). UNI names another compiler than the pinned one.
+# (around.uni, code_around.uni). UNI names another compiler than the pinned one.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 uni=${UNI:-"$here/uni"}
@@ -14,6 +14,7 @@ build=$!
 (cd "$here" && "$uni" build tests/talk.uni -o "$tmp/talk") > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
 (cd "$here" && "$uni" build tests/whole.uni -o "$tmp/whole") > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
 (cd "$here" && "$uni" build tests/around.uni -o "$tmp/around") > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
+(cd "$here" && "$uni" build tests/code_around.uni -o "$tmp/code_around") > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
 wait "$build" || { cat "$tmp/stand-in.log"; exit 1; }
 port=8811
 cp "$here/../assets/icon.png" "$tmp/shed.png"
@@ -39,3 +40,6 @@ done
 "$tmp/around" > "$tmp/around.out" 2>&1 || true
 diff -u "$here/tests/around.out" "$tmp/around.out" || exit 1
 echo "ok: around, no Mac"
+"$tmp/code_around" > "$tmp/code_around.out" 2>&1 || true
+diff -u "$here/tests/code_around.out" "$tmp/code_around.out" || exit 1
+echo "ok: around Pilot Code, no Mac"
