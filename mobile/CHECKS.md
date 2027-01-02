@@ -54,6 +54,7 @@ for f in code/phone_test.uni code/crew_test.uni pilot/devices.uni; do scripts/un
 export T=$(mktemp -d) && cd "$T" && npm init -y && npm install wrangler@4 ws
 node "$P/relay/test.mjs"                        # the relay on this Mac: lines of ok
 node "$P/mobile/tests/code_check.mjs"           # Pilot Code's section by touch, 15 lines
+node "$P/mobile/tests/attack.mjs"               # a thief between the phone and the Mac, 56 lines that say ok
 ```
 
 Nothing of this reaches Cloudflare. No Xcode or iOS runtime: stop and say so, since installing one is the owner's to decide. If the
