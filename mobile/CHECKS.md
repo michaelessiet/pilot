@@ -7,13 +7,13 @@ says how the app is made.
 
 ## Look at these first
 
-Written on Linux and checked there only for their types. No Apple compiler has seen them and they have never run, so expect
-small fixes here before anything else:
+Written on Linux and checked there only for their types. They have never run, and Apple's compiler has seen only some of them
+(`phone_pick.m` since af1305c), so expect small fixes here before anything else:
 
 | File | What is new in it | Checked in part 2 by |
 |---|---|---|
 | `native/phone_pick.m` | All of it: choosing photos and files, small pictures, the system's pages to look and to share | 5, 6 |
-| `native/phone_feel.m` | `ph_cover` (the app switcher), `ph_networks` (another network), `ph_say` (VoiceOver), `ph_twelve` (the clock) | 3, 8, 10, 13 |
+| `native/phone_feel.m` | `ph_cover` (the app switcher), `ph_networks` (another network), `ph_say` (VoiceOver), `ph_twelve` (the clock), `ph_stays` (no backup of what is written) | 3, 7, 8, 10, 13 |
 | `native/phone_keys.m` | `ph_owner`: Face ID on coming back | 8 |
 | uni's `std/ui/host.ios.uni` | Selection, handles and the edit menu; what VoiceOver reads; the text size | 1, 9, 10 |
 | uni's `--app` for iOS | The icon through Xcode's `actool`, and `PrivacyInfo.xcprivacy` in the bundle | 14 |
@@ -84,7 +84,11 @@ Pictures with `xcrun simctl io booted screenshot X.png`, light and dark (`xcrun 
 phone (run without `--pair`), chat, list of chats, question, screen in the panel, screen filling the phone, keyboard up,
 phone on its side.
 
-By hand or computer use:
+By touch, with Xcode's UI tests: [`tests/ui/`](tests/ui/README.md) has steps for much of this list. `typing`, `chat` and `screen` go by
+places and are older than the new pages, so a place may have moved; `around`, `sheets` and `away` go by name. Once that works, a step by
+name is the better one to write for the rest. `sh tests/steps.sh` tries the names on any computer first.
+
+By those, by hand or with computer use:
 
 1. **Typing**, hardware keyboard off: `teh weather is niec` gets corrected, and predictions show. Delete, move the caret by a
    tap and by holding space, write five lines. Send, then type again: no letters of the sent message come back. Compose a
@@ -123,8 +127,7 @@ By hand or computer use:
    Assets.car` names `AppIcon`, and the build printed no warning about the icon. On the Home Screen the icon fills its shape to the edge,
    with no black corners.
 
-A UI test finds all of it by name (`app.buttons["Scan the Code"]`), since uni gives each element its
-label. That part of uni is new too: `xcrun simctl` has no tree of its own, so print `app.debugDescription` once first.
+That a test finds things by name is new in uni too, and has never run: print the step `tree` once first.
 
 ## 3. Pilot Code's section, on the simulator
 

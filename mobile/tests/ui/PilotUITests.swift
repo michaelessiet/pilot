@@ -10,6 +10,7 @@
 //     pinch SCALE                   turn left|right|up           home    back (to the app)
 //     shot NAME                     wait SECONDS                 tree (what the system sees, on the output)
 //     value (the text the system is told is in the box, on the output)
+//     press NAME (what VoiceOver calls NAME, wherever it is)    see NAME | gone NAME (waits 10 seconds for it); NAME* is what begins so
 //     mark WORDS (with the time in microseconds since 1970, on the output, to set beside the app's own lines)
 //     tell WORDS (into TOLD, for whoever runs it)               until FILE (waits for it, up to a minute)
 import XCTest
@@ -26,6 +27,15 @@ final class PilotUITests: XCTestCase {
         app.activate()
         let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
         func at(_ x: Double, _ y: Double) -> XCUICoordinate { origin.withOffset(CGVector(dx: x, dy: y)) }
+        func named(_ name: String) -> XCUIElement {
+            // A heading over a field may have its name: the field, then a button, is what is meant.
+            let wanted = name.hasSuffix("*") ? NSPredicate(format: "label BEGINSWITH %@", String(name.dropLast())) : NSPredicate(format: "label == %@", name)
+            for kind in [XCUIElement.ElementType.textField, .button] {
+                let it = app.descendants(matching: kind).matching(wanted).firstMatch
+                if it.exists { return it }
+            }
+            return app.descendants(matching: .any).matching(wanted).firstMatch
+        }
 
         for raw in script.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -74,7 +84,20 @@ final class PilotUITests: XCTestCase {
             case "wait": Thread.sleep(forTimeInterval: n[0])
             case "tree": print(app.debugDescription)
             case "mark": print("MARK \(rest) \(Int64(Date().timeIntervalSince1970 * 1_000_000))")
-            case "value": print("VALUE \((app.textViews.firstMatch.value as? String ?? "").debugDescription)")
+            case "value":
+                // The box is a text field to the system since uni names what it draws, and was a text view before.
+                let box = named("Message").exists ? named("Message") : app.textViews.firstMatch
+                print("VALUE \((box.value as? String ?? "").debugDescription)")
+            case "press":
+                _ = named(rest).waitForExistence(timeout: 10)
+                let it = named(rest)
+                if it.exists { it.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() } else { XCTFail("not there: \(rest)") }
+            case "see":
+                if !named(rest).waitForExistence(timeout: 10) { XCTFail("not there: \(rest)") }
+            case "gone":
+                let end = Date().addingTimeInterval(10)
+                while named(rest).exists && Date() < end { Thread.sleep(forTimeInterval: 0.2) }
+                if named(rest).exists { XCTFail("still there: \(rest)") }
             case "tell":
                 if let f = told {
                     let h = (try? FileHandle(forWritingTo: f)) ?? { FileManager.default.createFile(atPath: f.path, contents: nil); return try! FileHandle(forWritingTo: f) }()
