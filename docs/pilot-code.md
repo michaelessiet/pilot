@@ -156,6 +156,7 @@ It is written in [`code/fence.uni`](../code/fence.uni).
   agent asks something, is done or couldn't go on, and a click opens that agent. macOS asks you once whether it may.
 - **While an agent works, the Mac doesn't go to sleep by itself.** The screen may go dark. Closing the lid still has it sleep, and the
   agents go on when you open it. An agent that waits for you keeps nothing awake.
+- **A server that an agent started goes on between its turns.** It ends when you merge or remove the agent, and when you quit Pilot Code.
 
 ## When something goes wrong
 

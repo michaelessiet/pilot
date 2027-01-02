@@ -12,6 +12,7 @@ import code.crew.{Crew}
 import code.desk.{Answer, News}
 import code.grok
 import code.hub
+import code.left.{Left}
 import code.hub.{Local, Use}
 import code.sample
 import code.store
@@ -47,6 +48,8 @@ pub enum Ask {
     ForgetProject(project: i64)
     Remove(agent: i64)
     Changes(agent: i64)
+    /// What was said, of an agent whose conversation isn't in memory.
+    Talk(agent: i64)
     /// Which branch a project is on now.
     Branch(project: i64)
     /// Into the branch you were shown.
@@ -74,6 +77,8 @@ pub enum Ask {
 pub enum Told {
     /// Everything that was kept, as the window opens.
     All(projects: List<Project>, over: Agent)
+    /// An agent's conversation as it was kept.
+    Talk(agent: i64, items: List<Item>)
     /// The folder new projects are made in; empty while you haven't said.
     Folder(dir: String)
     Opened(project: Project)
@@ -101,6 +106,8 @@ pub struct Line {
     pub quick: Channel<Ask> = Channel<Ask>.new()
     pub slow: Channel<Ask> = Channel<Ask>.new()
     pub told: Channel<Told> = Channel<Told>.new()
+    /// What agents' commands leave running, for when the program ends.
+    left: Left = Left {}
 }
 
 pub struct Work {
@@ -129,6 +136,8 @@ pub struct Work {
     pub searching: bool = false
     /// What agents are saying, not yet whole.
     pub writing: Map<i64, String> = Map<i64, String> {}
+    /// The agent whose conversation was read last, until something new is heard from it.
+    just_read: i64 = 0
     /// What couldn't be done, until it is read.
     pub trouble: String = ""
     /// Whether what was kept has been read.
@@ -156,6 +165,12 @@ pub struct Work {
         const c = crew.copy()
         spawn(() => attend(c, quick, slow, told)).detach()
         return Work { line: Some(l), ready: true }
+    }
+
+    /// What agents' commands leave running: it ends with Pilot Code.
+    pub fn left(self): Left {
+        const l = self.line ?? return Left {}
+        return l.left.copy()
     }
 
     /// Where the crew tells things, for the window's stream; none for the made-up team.
@@ -422,6 +437,25 @@ pub struct Work {
     }
 
     /// Has the changes of an agent read, into `changed`.
+    /// Has an agent's conversation read when it isn't in memory, and lets go of the one that was open before
+    /// when its work is merged: those only grow in number.
+    pub fn read_talk(mut self, agent: i64, before: i64) {
+        if self.made_up {
+            return
+        }
+        if const at = self.place(before) {
+            const (i, k) = at
+            if before != agent && self.projects[i].agents[k].state == Done && !self.projects[i].agents[k].lead {
+                self.projects[i].agents[k].items = []
+                self.projects[i].agents[k].unread = true
+            }
+        }
+        const at = self.place(agent) ?? return
+        if self.projects[at.0].agents[at.1].unread {
+            self.ask(Ask.Talk(agent))
+        }
+    }
+
     pub fn read_changes(mut self, agent: i64) {
         if self.changes_of != agent {
             self.changed.clear()
@@ -560,6 +594,14 @@ pub struct Work {
                 self.name_uses()
             }
             Heard(n) => self.heard(n)
+            Talk(agent, items) => {
+                if const at = self.place(agent) {
+                    const (i, k) = at
+                    self.projects[i].agents[k].items = items.copy()
+                    self.projects[i].agents[k].unread = false
+                    self.just_read = agent
+                }
+            }
             Changed(agent, files) => {
                 if self.changes_of == agent {
                     self.changed = files.copy()
@@ -659,6 +701,7 @@ pub struct Work {
                 const plus = self.projects[i].agents[k].plus + self.projects[i].agents[k].minus
                 // Its conversation stays with it.
                 var now = a.copy()
+                now.unread = self.projects[i].agents[k].unread
                 now.items = self.projects[i].agents[k].items.copy()
                 if now.since_ms > 0 {
                     now.time = team.spent(now.worked_ms + math.max(0, time.now_ms() - now.since_ms))
@@ -683,6 +726,20 @@ pub struct Work {
                 if x.kind == Said {
                     _ = self.writing.remove(id)
                 }
+                if self.projects[i].agents[k].unread {
+                    // It is on the disk, and read with the rest.
+                    return
+                }
+                if self.just_read == id {
+                    // What was on its way as the conversation was read may be in it already.
+                    const its = self.projects[i].agents[k].items.len
+                    for j in (if its > 3 { its - 3 } else { 0 })..its {
+                        if self.projects[i].agents[k].items[j] == x {
+                            return
+                        }
+                    }
+                    self.just_read = 0
+                }
                 self.projects[i].agents[k].items.push(x.copy())
             }
             Unsaid(id) => {
@@ -705,11 +762,12 @@ fn start(own at: String, line: Line) {
     const quick = line.quick
     const slow = line.slow
     const told = line.told
-    spawn(() => serve(at, quick, slow, told)).detach()
+    const left = line.left.copy()
+    spawn(() => serve(at, quick, slow, told, left)).detach()
 }
 
 @blocking
-fn serve(at: str, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>) {
+fn serve(at: str, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>, left: Left) {
     // Held until the program ends.
     const mine = store.hold(at)
     const ready = opens(at, mine.err())
@@ -725,7 +783,7 @@ fn serve(at: str, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>) 
             return
         }
     }
-    const (crew, all) = Crew.open(at, settings_now())
+    const (crew, all) = Crew.open(at, settings_now(), left: left)
     told.send(Told.All(all, crew.over_all()))
     told.send(Folder(choice.folder_of(choice.file_of(settings_now()))))
     for n in notes {
@@ -826,6 +884,7 @@ fn answer_one(crew: Crew, a: Ask, told: Channel<Told>): Result<void> {
         ForgetProject(id) => crew.forget_project(id)?
         Remove(id) => crew.remove(id)?
         Branch(id) => told.send(OnBranch(id, crew.see_branch(id)))
+        Talk(id) => told.send(Told.Talk(id, store.talk(crew.at, id)))
         Changes(id) => {
             told.send(Told.Changed(id, crew.changes(id)?))
             told.send(Fits(id, crew.clashes(id)?))
