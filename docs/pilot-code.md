@@ -73,7 +73,10 @@ Pilot Code's. Nothing of it is looked for or loaded until you open Preview.
 What is missing is said in the list. Pilot Code doesn't install anything or make devices.
 
 - **One device for a project**, shared by you and its agents. A device that is open in one project can't be opened in another.
-- **The ✕ lets go of it**, and it goes on running, as it does when you close Pilot Code. **Turn off** shuts it down.
+- **The ✕ lets go of it**, and it goes on running, so that it is there at once the next time. **Turn off** shuts it down.
+- **When you quit Pilot Code**, the devices it started are turned off, as they have no window to show that they run. Apps and files on
+  them stay. One that was running before goes on.
+- An emulator that stops answering is said so after about 20 seconds, and can be turned off or opened again.
 - An emulator that Android Studio started in its own window may keep itself to that window. Stop it there, and start it here.
 
 **Your agents can use it too**: open a device, look at the screen, tap, swipe, type, and open the app they built. That is on for a

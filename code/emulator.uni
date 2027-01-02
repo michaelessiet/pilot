@@ -82,6 +82,12 @@ pub struct Emulator {
         return false
     }
 
+    /// Whether it is well: one that hangs says nothing.
+    @blocking
+    pub fn answers(self, ms: i64 = SOON_MS): bool {
+        return self.client.unary_blocking("{AT}/getStatus", [], timeout_ms: ms).is_ok()
+    }
+
     pub fn is_open(self): bool {
         return self.client.is_open()
     }
@@ -94,6 +100,8 @@ pub struct Emulator {
     /// for. Ends with the device, or with why the emulator ended it.
     @blocking
     pub fn show(self, id: i64, stop: Atomic<bool>): Result<void> {
+        // How often in a row it refused.
+        var refused = 0
         while !stop.load() {
             if !self.is_open() {
                 return error("The emulator stopped.")
@@ -108,7 +116,14 @@ pub struct Emulator {
             want.uint(4, SIDE)
             const call = match self.client.server_stream_blocking("{AT}/streamScreenshot", want.data) {
                 Ok(c) => c.copy()
-                Err(s) => return error(words(s))
+                Err(s) => {
+                    refused += 1
+                    if refused > TRIES || !passes(s) {
+                        return error(words(s))
+                    }
+                    subagents.rest(200 * refused)
+                    continue
+                }
             }
             while true {
                 match call.next_blocking() {
@@ -116,11 +131,29 @@ pub struct Emulator {
                         const image = m ?? break
                         const now = read_image(image)?
                         if now.width > 0 {
+                            refused = 0
                             self.turned.store(now.turned)
-                            glass.frame(id, now.dots, now.width, now.height)
+                            // The last one before a still screen has to be shown, so it waits for room.
+                            var tries = 0
+                            while !glass.frame(id, now.dots, now.width, now.height) && tries < 50 && glass.seen(id) && !stop.load() {
+                                tries += 1
+                                subagents.rest(4)
+                            }
                         }
                     }
-                    Err(s) => return error(words(s))
+                    Err(s) => {
+                        // One broken off is asked for again, as after the Mac slept.
+                        refused += 1
+                        if refused > TRIES || !passes(s) {
+                            return error(words(s))
+                        }
+                        subagents.rest(200 * refused)
+                        break
+                    }
+                }
+                if stop.load() {
+                    call.cancel_blocking()
+                    return
                 }
                 if !glass.seen(id) {
                     // The next one is asked for when it can be seen again.
@@ -226,6 +259,14 @@ pub struct Emulator {
     }
 }
 
+/// How many times in a row it may refuse its frames.
+const TRIES = 5
+
+/// Whether asking again may help.
+fn passes(s: grpc.Status): bool {
+    return ![grpc.UNAUTHENTICATED, grpc.PERMISSION_DENIED, grpc.UNIMPLEMENTED].contains(s.code)
+}
+
 fn place(at: f64, of: i64): i64 {
     const n = (at * of as f64) as i64
     return if n < 0 { 0 } else if n >= of { of - 1 } else { n }
@@ -282,6 +323,13 @@ fn read_image(m: [u8]): Result<Image> {
 
 // ---- A stand-in, for the tests here and of `code/device.uni`.
 
+/// How the stand-in does: well, with a screen that is still, with frames that break off after one, or not
+/// answering at all.
+pub const WELL = 0
+pub const STILL = 1
+pub const BREAKS = 2
+pub const HUNG = 3
+
 /// An emulator of 1080 by 2400 that answers as one does, on a port of its own. What it is asked is noted
 /// in `heard`, and `turned` is how it is turned.
 pub struct Trial {
@@ -290,6 +338,7 @@ pub struct Trial {
     pub turned: Atomic<i64> = Atomic<i64>.new(0)
     /// Counts the questions after which Android is up.
     pub slow: Atomic<i64> = Atomic<i64>.new(0)
+    pub mood: Atomic<i64> = Atomic<i64>.new(WELL)
 
     pub fn open(): Result<Trial> {
         return Trial { server: grpc.listen("127.0.0.1", 0)? }
@@ -300,14 +349,15 @@ pub struct Trial {
         const heard = self.heard
         const turned = self.turned
         const slow = self.slow
+        const mood = self.mood
         const server = self.server.copy()
         r.unary("{AT}/getDisplayConfigurations", (q) => sizes(q))
-        r.unary("{AT}/getStatus", (q) => up(q, slow))
+        r.unary("{AT}/getStatus", (q) => up(q, slow, mood))
         r.unary("{AT}/getScreenshot", (q) => one(q, turned))
         r.unary("{AT}/sendTouch", (q) => note(q, "touch", heard))
         r.unary("{AT}/sendKey", (q) => note(q, "key", heard))
         r.unary("{AT}/setVmState", (q) => off(q, server.copy(), heard))
-        r.server_stream("{AT}/streamScreenshot", (q, out) => frames(q, out, turned, heard))
+        r.server_stream("{AT}/streamScreenshot", (q, out) => frames(q, out, turned, mood, heard))
         return await self.server.serve(r)
     }
 }
@@ -329,7 +379,10 @@ async fn sizes(q: grpc.Request): Result<List<u8>, grpc.Status> {
     return w.data.copy()
 }
 
-async fn up(q: grpc.Request, slow: Atomic<i64>): Result<List<u8>, grpc.Status> {
+async fn up(q: grpc.Request, slow: Atomic<i64>, mood: Atomic<i64>): Result<List<u8>, grpc.Status> {
+    while mood.load() == HUNG {
+        await time.sleep(5)
+    }
     const left = slow.load()
     slow.store(left - 1)
     var w = protobuf.Writer {}
@@ -354,13 +407,19 @@ async fn one(q: grpc.Request, turned: Atomic<i64>): Result<List<u8>, grpc.Status
     return an_image(405, 900, turned.load(), "a picture".bytes().to_list())
 }
 
-async fn frames(q: grpc.Request, out: grpc.Sender, turned: Atomic<i64>, heard: Mutex<List<String>>): Result<void, grpc.Status> {
+async fn frames(q: grpc.Request, out: grpc.Sender, turned: Atomic<i64>, mood: Atomic<i64>, heard: Mutex<List<String>>): Result<void, grpc.Status> {
     heard.lock().push("frames".copy())
     while true {
+        while mood.load() == STILL || mood.load() == HUNG {
+            await time.sleep(5)
+        }
         const t = turned.load()
         const w = if t % 2 == 1 { 1280 } else { 576 }
         const h = if t % 2 == 1 { 576 } else { 1280 }
         await out.send(an_image(w, h, t, List<u8>.filled(128, w * h * 4)))?
+        if mood.load() == BREAKS {
+            return Err(grpc.status(grpc.INTERNAL, "broken off"))
+        }
         await time.sleep(16)
     }
     return

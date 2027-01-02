@@ -106,6 +106,8 @@ typedef struct wish {
   @public
     pthread_mutex_t lock;
     BOOL closed, iphone;
+    /* The simulator was reached, and the line to its touch screen broke since. */
+    BOOL there, deaf;
     /* The screen: a simulator's own surface, or the last of an emulator's frames. */
     IOSurfaceRef surface;
     id<MTLTexture> ring[ROUND];
@@ -331,6 +333,22 @@ static int usage_of(unichar c, BOOL *shift) {
     return self;
 }
 
+/* What a try to reach a simulator came to. Only the thread that reaches it, or the last to hold this. */
+- (void)forget {
+    if (hid) xpc_release(hid);
+    hid = NULL;
+    [old_hid release];
+    [screen release];
+    [ports release];
+    [io release];
+    [sim release];
+    [set release];
+    [context release];
+    [mark release];
+    old_hid = screen = ports = io = sim = set = context = nil;
+    mark = nil;
+}
+
 - (void)dealloc {
     if (surface) CFRelease(surface);
     for (int i = 0; i < ROUND; i++) [ring[i] release];
@@ -340,15 +358,7 @@ static int usage_of(unichar c, BOOL *shift) {
         first = w->next;
         free(w);
     }
-    if (hid) xpc_release(hid);
-    [old_hid release];
-    [screen release];
-    [ports release];
-    [io release];
-    [sim release];
-    [set release];
-    [context release];
-    [mark release];
+    [self forget];
     dispatch_release(draws);
     dispatch_release(frames);
     dispatch_release(inputs);
@@ -435,6 +445,10 @@ static int usage_of(unichar c, BOOL *shift) {
         busy[mine] = NO;
         pthread_mutex_unlock(&lock);
     }
+    /* No room on the window just then: a screen that is still from here on would never be drawn. */
+    if (into && t && q && how && !d) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), draws, ^{
+      [self arrived];
+    });
     [how release];
     [q release];
     [t release];
@@ -626,6 +640,8 @@ static int usage_of(unichar c, BOOL *shift) {
 
 /* Reaches the simulator `udid`: its screen and its input. Why it can't be, or nil. */
 - (NSString *)reach:(NSString *)udid with:(NSString *)developer {
+    /* It may have been tried before. */
+    [self forget];
     if (!dlopen("/Library/Developer/PrivateFrameworks/CoreSimulator.framework/CoreSimulator", RTLD_NOW | RTLD_GLOBAL)) {
         return @"Xcode's simulators aren't set up on this Mac. Open Xcode once, and let it finish installing.";
     }
@@ -680,6 +696,7 @@ static int usage_of(unichar c, BOOL *shift) {
         make_key = (key_maker)dlsym(kit, "IndigoHIDMessageForKeyboardArbitrary");
         if (!old_hid || !make_touch || !make_button) return @"Pilot Code can show this simulator but not touch it: this version of Xcode takes input in a way it doesn't know.";
     }
+    if (hid) [self mind:hid];
     mark = [[NSUUID alloc] init];
     Protocol *newer = NSProtocolFromString(@"SimScreen");
     whole = newer && [screen conformsToProtocol:newer];
@@ -719,7 +736,80 @@ static int usage_of(unichar c, BOOL *shift) {
         }
     }
     [self shows:now];
+    pthread_mutex_lock(&lock);
+    there = YES;
+    BOOL late = closed;
+    pthread_mutex_unlock(&lock);
+    if (late) {
+        [self let_go];
+        return @"It was closed.";
+    }
     return nil;
+}
+
+/* The line to its touch screen can break while its picture goes on, as when the simulator's own system
+   starts over. That is noted, and mended by who asks next whether it runs. */
+- (void)mind:(xpc_connection_t)c {
+    /* The line holds this until it is cancelled, which `let_go` and `mend` do. */
+    xpc_connection_set_event_handler(c, ^(xpc_object_t event) {
+      if (xpc_get_type(event) != XPC_TYPE_ERROR) return;
+      pthread_mutex_lock(&self->lock);
+      if (!self->closed) self->deaf = YES;
+      pthread_mutex_unlock(&self->lock);
+    });
+}
+
+- (void)mend {
+    pthread_mutex_lock(&lock);
+    BOOL needed = deaf && there && !closed;
+    deaf = NO;
+    pthread_mutex_unlock(&lock);
+    if (!needed) return;
+    NSString *why = nil;
+    xpc_connection_t c = hid_reach(sim, inputs, &why);
+    if (!c) {
+        pthread_mutex_lock(&lock);
+        deaf = YES;
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    dispatch_async(inputs, ^{
+      pthread_mutex_lock(&self->lock);
+      BOOL late = self->closed;
+      pthread_mutex_unlock(&self->lock);
+      if (self->hid) {
+          xpc_connection_set_event_handler(self->hid, ^(xpc_object_t event) {
+            (void)event;
+          });
+          xpc_connection_cancel(self->hid);
+          xpc_release(self->hid);
+      }
+      self->hid = c;
+      if (late) xpc_connection_cancel(c);
+      else [self mind:c];
+    });
+}
+
+/* Ends what the simulator tells this and is told by it. Once, after it was reached. */
+- (void)let_go {
+    pthread_mutex_lock(&lock);
+    BOOL mine = there;
+    there = NO;
+    pthread_mutex_unlock(&lock);
+    if (!mine) return;
+    @try {
+        if (whole) {
+            [screen unregisterScreenCallbacksWithUUID:mark];
+        } else {
+            [screen unregisterIOSurfacesChangeCallbackWithUUID:mark];
+            [screen unregisterDamageRectanglesCallbackWithUUID:mark];
+        }
+    } @catch (NSException *e) {
+    }
+    /* After what was still to be sent: a finger that is down comes up first. */
+    dispatch_async(inputs, ^{
+      if (self->hid) xpc_connection_cancel(self->hid);
+    });
 }
 
 /* Lets go of the simulator, or the emulator's frames; the device itself runs on. */
@@ -735,22 +825,8 @@ static int usage_of(unichar c, BOOL *shift) {
       v->glass.hidden = YES;
       [v release];
     });
-    if (was) return;
-    if (screen && mark) {
-        @try {
-            if (whole) {
-                [screen unregisterScreenCallbacksWithUUID:mark];
-            } else {
-                [screen unregisterIOSurfacesChangeCallbackWithUUID:mark];
-                [screen unregisterDamageRectanglesCallbackWithUUID:mark];
-            }
-        } @catch (NSException *e) {
-        }
-    }
-    /* After what was still to be sent: a finger that is down comes up first. */
-    dispatch_async(inputs, ^{
-      if (self->hid) xpc_connection_cancel(self->hid);
-    });
+    /* One that is being reached lets go by itself when it gets there. */
+    if (!was) [self let_go];
 }
 @end
 
@@ -1144,6 +1220,7 @@ int32_t pdv_runs(int64_t id_) {
         PDDevice *d = held(id_);
         @try {
             on = d && d->sim && [d->sim state] == 3;
+            if (on) [d mend];
         } @catch (NSException *e) {
             on = 1;
         }
