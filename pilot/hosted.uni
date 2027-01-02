@@ -25,6 +25,7 @@
 //   https://docs.fireworks.ai/nexus/plans, .../auto, .../apis-and-sdks and .../open-models
 //   https://docs.fireworks.ai/api-reference/post-chatcompletions and .../guides/prompt-caching
 import crypto
+import date
 import encoding
 import file
 import fs
@@ -37,6 +38,7 @@ import pilot.fast
 import pilot.frontier
 import pilot.llm
 import pilot.llm.{Lm}
+import pilot.opencode
 import pilot.providers
 import pilot.providers.{Model, Setup, Status}
 import pilot.secrets
@@ -68,6 +70,7 @@ pub fn own_address(id: str): String {
     return match id {
         "together" => "https://api.together.ai/v1"
         "nexus" => "https://api.fireworks.ai/inference/v1"
+        "opencode" => opencode.ADDRESS
         _ => "https://openrouter.ai/api/v1"
     }.copy()
 }
@@ -77,6 +80,7 @@ pub fn key_page(id: str): String {
     return match id {
         "together" => "https://api.together.ai/settings/api-keys"
         "nexus" => "https://nexus.fireworks.ai/settings/api-keys"
+        "opencode" => opencode.KEY_PAGE
         _ => "https://openrouter.ai/settings/keys"
     }.copy()
 }
@@ -146,6 +150,11 @@ pub fn explain(id: str, key: str, why: str): String {
     const because = if rest.len > 0 { ": {rest}" } else { "" }
     if id == providers.NEXUS {
         if const own_words = explain_nexus(name, status, because) {
+            return own_words
+        }
+    }
+    if id == providers.OPENCODE {
+        if const own_words = opencode.explain(status, because) {
             return own_words
         }
     }
@@ -413,8 +422,8 @@ pub fn whole(id: str, list: [Model]): List<Model> {
 
 /// One request to a service, its answer read as JSON; an error in `explain`'s form.
 @blocking
-fn get(address: str, key: str): Result<json.Value> {
-    var h = Map<String, String>.new()
+fn get(address: str, key: str, more: Map<String, String> = Map<String, String>.new()): Result<json.Value> {
+    var h = more.copy()
     h["authorization"] = "Bearer {key}"
     h["accept"] = "application/json".copy()
     const client = http.Client { timeout_ms: LOOK_MS, total_timeout_ms: LOOK_MS }
@@ -426,9 +435,15 @@ fn get(address: str, key: str): Result<json.Value> {
 }
 
 /// Checks a key with its service and reads the models it can use. Neither costs anything. The
-/// error is `get`'s: `explain` it.
+/// error is `get`'s: `explain` it. `by` is who asks, for a service that wants to know.
 @blocking
-pub fn look(id: str, base: str, key: str): Result<List<Model>> {
+pub fn look(id: str, base: str, key: str, by: str = "pilot/1"): Result<List<Model>> {
+    if id == providers.OPENCODE {
+        // The list is open to all, so the plan is asked about first, which the key has to be of.
+        const root = opencode.root(base)
+        _ = get("{root}/v1/usage", key, opencode.headers(by, ""))?
+        return opencode.models(get("{root}/v1/models", key, opencode.headers(by, ""))?, LEAST_CONTEXT)
+    }
     if id == providers.TOGETHER {
         const list = get("{base}/models", key)?
         // The newer list is only there to say more: without it the first one does.
@@ -458,6 +473,15 @@ pub fn look(id: str, base: str, key: str): Result<List<Model>> {
     const mine = get("{base}/models/user", key).ok()
     const list = if const m = mine { m.copy() } else { get("{base}/models", key)? }
     return openrouter_models(list)
+}
+
+/// The limit of an OpenCode plan that is reached, and when it opens again; empty when none is.
+@blocking
+fn plan_limit(base: str, key: str, more: Map<String, String>): String {
+    const v = get("{opencode.root(base)}/v1/usage", key, more).ok() ?? return String.new()
+    const now = date.now_local()
+    const limit = opencode.reached(v, now.unix_ms(), now.offset_min)
+    return if limit.len > 0 { "{limit} Until then, pick another model." } else { limit }
 }
 
 // ---- The list, kept: ~/.pilot/providers/<service>.json, nothing private in it.
@@ -550,7 +574,7 @@ pub fn picked(id: str, picks: [String], list: [Model]): List<Model> {
 /// service and the list read again; without, or when the service can't be reached, the list is
 /// the one kept. `signed_in` is a key that is there and wasn't refused.
 @blocking
-pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
+pub fn status(id: str, setup: Setup, ask: bool, by: str = "pilot/1"): (Status, List<Model>) {
     var st = Status { provider: id.copy(), label: providers.label(id), installed: true }
     const key = secrets.get(providers.key_item(id)) ?? ""
     if key.len == 0 {
@@ -561,7 +585,7 @@ pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
     var list = kept_list(list_folder(), id)
     if ask || list.len == 0 {
         const got = match address(id, setup.url_of(id)) {
-            Ok(base) => look(id, base, key)
+            Ok(base) => look(id, base, key, by)
             Err(e) => error(e.message.copy())
         }
         match got {
@@ -570,11 +594,18 @@ pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
                 keep_list(list_folder(), id, list)
                 // Fireworks documents no way to ask about a key alone, and doesn't say that its list
                 // is only for one that works.
-                st.how = if id == providers.NEXUS { "Key in your keychain · {list.len} models" } else { "Your key works · {list.len} models" }
+                st.how = if id == providers.NEXUS { "Key in your keychain · {list.len} models" } else if id == providers.OPENCODE { "Your plan's key works" } else { "Your key works · {list.len} models" }
+                if id == providers.OPENCODE {
+                    st.note = plan_limit(address(id, setup.url_of(id)).ok() ?? "", key, opencode.headers(by, ""))
+                    if st.note.len > 0 {
+                        st.how = "Your plan is used up for now".copy()
+                    }
+                }
             }
             Err(e) => {
-                st.signed_in = !e.message.starts_with("the model's server answered 401")
-                st.how = if st.signed_in { "Key in your keychain, not checked".copy() } else { "The key was refused".copy() }
+                const no_plan = id == providers.OPENCODE && e.message.starts_with("the model's server answered 403")
+                st.signed_in = !no_plan && !e.message.starts_with("the model's server answered 401")
+                st.how = if no_plan { "No OpenCode Go plan with this key" } else if st.signed_in { "Key in your keychain, not checked" } else { "The key was refused" }.copy()
                 st.note = explain(id, key, e.message)
             }
         }
@@ -600,6 +631,14 @@ pub fn thinking_fields(m: Model, level: str): json.Value {
     }
     const at = takes.at(level)
     var r = json.object()
+    if m.provider == providers.OPENCODE {
+        // Those of its levels that its list names, and nothing for one it has no levels of.
+        const word = if at == "off" { "none" } else { at }
+        if m.efforts.contains(word.copy()) {
+            b.set("reasoning_effort", json.text(word))
+        }
+        return b
+    }
     if m.provider == providers.OPENROUTER {
         if at == "on" {
             r.set("enabled", json.boolean(true))
@@ -703,6 +742,7 @@ pub struct Hosted implements Brain {
                 cache_system: m.provider == providers.OPENROUTER && m.id.contains("anthropic/"),
                 // Made up, and only to keep a conversation together.
                 session: if m.provider == providers.NEXUS { encoding.hex(crypto.random_bytes(12)) } else { "" },
+                more: if m.provider == providers.OPENCODE { opencode.headers("pilot/1", encoding.hex(crypto.random_bytes(12))) } else { Map<String, String>.new() },
             },
         }
     }
@@ -728,8 +768,12 @@ pub struct Hosted implements Brain {
     }
 
     /// From now on for an agent that writes code: its replies are words and its own tools' lines
-    /// rather than a plan, and may take `ms`.
-    pub fn for_code(mut self, ms: i64) {
+    /// rather than a plan, and may take `ms`. `by` is who asks, and `session` the same words for all of one
+    /// conversation, for a service that wants them.
+    pub fn for_code(mut self, ms: i64, by: str = "", session: str = "") {
+        if self.id == providers.OPENCODE && by.len > 0 {
+            self.lm.more = opencode.headers(by, if session.len > 0 { session.copy() } else { self.lm.more["x-opencode-session"].copy() })
+        }
         self.plain = true
         self.lm.own_tools = true
         self.lm.patient(ms)
@@ -786,7 +830,15 @@ pub struct Hosted implements Brain {
 
     /// `explain`, and of a fast version also that the model itself is a switch away. Pilot doesn't go
     /// back to it by itself: that Fast is off would only be known from the bill, or not at all.
+    @blocking
     fn told(self, why: str): String {
+        if self.id == providers.OPENCODE && why.starts_with("the model's server answered 429") {
+            // Too much at once, or the plan's limit: the service says which, and when it opens again.
+            const limit = plan_limit(self.lm.base, self.key, self.lm.more)
+            if limit.len > 0 {
+                return limit
+            }
+        }
         const said = explain(self.id, self.key, why)
         const key_or_bill = why.starts_with("the model's server answered 401") || why.starts_with("the model's server answered 402") || why.starts_with("the model's server answered 412")
         if self.standard.len == 0 || key_or_bill || !why.starts_with("the model's server") {
@@ -1191,4 +1243,22 @@ test "a fast version is asked by its own id alone, and refused, it says so and n
     keep_list(dir, "nexus", [Model { provider: "nexus", id: "oak", fast: "oak-ultrafast", fast_times: 2.5 }])
     assert fast.pairs(whole("nexus", kept_list(dir, "nexus")))[0].times == "2.5"
     _ = file.remove_all(dir)
+}
+
+test "an OpenCode key is asked about its plan, and the plan's models are read" {
+    const server = http.listen(0, host: "127.0.0.1").ok() ?? panic("no port to listen on")
+    const base = "http://127.0.0.1:{server.port()}/go/openai/v1"
+    const asked = Channel<String>.new()
+    var answers: List<http.Response> = []
+    answers.push(json_answer(200, "\{\"usage\":\{\}\}"))
+    answers.push(json_answer(200, "\{\"data\":[\{\"id\":\"kimi-k3\",\"name\":\"Kimi K3\"\}]\}"))
+    answers.push(json_answer(403, "\{\"type\":\"error\",\"error\":\{\"type\":\"EntitlementError\",\"message\":\"OpenCode Go subscription required.\"\}\}"))
+    const seen = asked
+    const t = spawn(() => stand_in(server.copy(), answers.copy(), seen))
+    const all = look("opencode", base, "made-up-key", by: "pilot-code/0").ok() ?? panic("no list")
+    assert all.len == 1 && all[0].label == "Kimi K3" && all[0].provider == "opencode"
+    const why = look("opencode", base, "made-up-key").err()?.message ?? ""
+    assert explain("opencode", "made-up-key", why).starts_with("This key has no OpenCode Go plan: OpenCode Go subscription required. Check")
+    t.wait()
+    assert (asked.try_receive() ?? "").starts_with("GET /go/v1/usage\nBearer made-up-key") && (asked.try_receive() ?? "").starts_with("GET /go/v1/models\n")
 }

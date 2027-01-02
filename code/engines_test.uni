@@ -12,6 +12,7 @@ import code.plain.{Plain}
 import code.team.{Agent, Item}
 import file
 import fs
+import json
 import net
 import pilot.hosted.{Hosted}
 import pilot.providers
@@ -450,6 +451,78 @@ test "a hosted model that only thinks is asked again, and a call in its own form
     if seen != ["Said I'll look.", "Step Read a.txt", "Said It has three lines."] {
         panic(seen.join(" | "))
     }
+    clean(p)
+}
+
+/// A service on this machine that answers each request in turn with what `say` makes of its first line.
+@blocking
+fn service(l: net.Listener, all: [(String, String)], seen: Channel<String>) {
+    var say = all.iter().map((x) => x.copy()).to_list()
+    while const c = l.accept_plain_blocking(1500).ok() {
+        const on = c.with_timeout(3000)
+        var got = String.new()
+        while !got.contains("\r\n\r\n") || got.len < length_of(got) {
+            const more = on.read_blocking().ok() ?? break
+            if more.len == 0 {
+                break
+            }
+            got.push(String.from_utf8_lossy(more))
+        }
+        seen.send(got.copy())
+        for i, w in say {
+            if got.starts_with(w.0) {
+                _ = on.write_blocking("HTTP/1.1 {w.1}")
+                // Each answer to a conversation is given once; the last one of a kind stays.
+                if say.iter().filter((x) => x.0 == w.0).to_list().len > 1 {
+                    say.remove(i)
+                }
+                break
+            }
+        }
+    }
+}
+
+test "an agent on an OpenCode plan says who asks, keeps one conversation, and names the limit that is reached" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const l = net.listen("127.0.0.1", 0).ok() ?? panic("no port")
+    const base = "http://127.0.0.1:{l.port}/go/openai/v1"
+    const head = "200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    const chat = "POST /go/openai/v1/chat/completions"
+    const limit = "\{\"error\":\{\"message\":\"Limit reached\"\}\}"
+    const usage = "\{\"usage\":\{\"rolling\":\{\"status\":\"rate-limited\",\"resetsAt\":\"2040-01-02T15:00:00.000Z\"\}\}\}"
+    const plain_head = "Content-Type: application/json\r\nConnection: close\r\n"
+    var say: List<(String, String)> = []
+    for t in ["@read a.txt\n", "It has three lines."] {
+        say.push((chat.copy(), "{head}data: \{\"choices\":[\{\"delta\":\{\"content\":{json.text(t).to_json()}\},\"finish_reason\":\"stop\"\}]\}\n\ndata: [DONE]\n\n"))
+    }
+    say.push((chat.copy(), "429 Too Many Requests\r\n{plain_head}Content-Length: {limit.len}\r\n\r\n{limit}"))
+    say.push(("GET /go/v1/usage".copy(), "200 OK\r\n{plain_head}Content-Length: {usage.len}\r\n\r\n{usage}"))
+    const seen = Channel<String>.new()
+    const told = seen
+    const server = spawn(() => service(l, say, told))
+    const news = Channel<News>.new()
+    const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }, "{p}-store", news, [])
+    seat.mail.open()
+    var d = Desk { seat: seat.copy() }
+    var h = Hosted.with(providers.Model { provider: "opencode", id: "kimi-k3", label: "Kimi K3", thinks: true, always_thinks: true, efforts: ["low", "high"] }, base, "made-up-key", "off")
+    h.for_code(600000, by: "pilot-code/0", session: "made-up-talk")
+    var e = Plain { brain: Box.new(h), at: "{p}-store" }
+    assert e.turn([Letter { text: "How many lines has a.txt?" }], mut d).is_ok()
+    const why = e.turn([Letter { text: "And b.txt?" }], mut d).err()?.message ?? ""
+    d.done()
+    server.wait()
+    assert why.contains("for five hours is used up. It opens again on Monday") && why.ends_with("pick another model.") && !why.contains("made-up-key")
+    var asked = 0
+    while const q = seen.try_receive() {
+        const low = q.to_lower()
+        assert low.contains("user-agent: pilot-code/0\r\n") && !low.contains("user-agent: uni") && low.contains("x-opencode-session: made-up-talk\r\n") && low.contains("authorization: bearer made-up-key")
+        if q.starts_with("POST") {
+            asked += 1
+            assert q.contains("\"reasoning_effort\":\"low\"") && q.contains("\"model\":\"kimi-k3\"")
+        }
+    }
+    // A limit isn't asked against again and again.
+    assert asked == 3
     clean(p)
 }
 
