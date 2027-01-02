@@ -76,7 +76,7 @@ final class Files {
         }
     }
 
-    /** Opens the page: 0 photos and videos, 1 files. On the main thread. */
+    /** Opens the page: 0 photos and videos, 1 files. */
     static void pick(final Activity a, int what, final long most) {
         synchronized (lock) {
             choosing = true;
@@ -217,7 +217,7 @@ final class Files {
     }
 
     /** Keeps a file where the person says, and then shows it with the app they have for it. Another app may not
-     * read this one's files, and the copy they kept it may. On the main thread. */
+     * read this one's files, and the copy they kept it may. */
     static void show(final Activity a, final String path) {
         final File from = new File(path);
         int dot = from.getName().lastIndexOf('.');

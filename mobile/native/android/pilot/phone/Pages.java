@@ -15,12 +15,21 @@ public final class Pages extends Fragment {
     private Intent page;
     private Answer answer;
 
-    /** On the main thread. */
-    static void open(Activity over, Intent page, Answer answer) {
-        Pages p = new Pages();
-        p.page = page;
-        p.answer = answer;
-        over.getFragmentManager().beginTransaction().add(p, "pilot").commitAllowingStateLoss();
+    /** From any thread; the answer comes on the main one, and always comes. */
+    static void open(final Activity over, final Intent page, final Answer answer) {
+        over.runOnUiThread(new Runnable() {
+            public void run() {
+                Pages p = new Pages();
+                p.page = page;
+                p.answer = answer;
+                try {
+                    over.getFragmentManager().beginTransaction().add(p, "pilot").commitAllowingStateLoss();
+                } catch (RuntimeException e) {
+                    /* The activity is going away. */
+                    p.give(Activity.RESULT_CANCELED, null);
+                }
+            }
+        });
     }
 
     private void give(int result, Intent data) {

@@ -181,20 +181,11 @@ final class Keys {
         final Intent page = m.createConfirmDeviceCredentialIntent(null, why);
         if (page == null) return -1;
         final int[] got = {-2};
-        a.runOnUiThread(new Runnable() {
-            public void run() {
-                Pages.Answer answer = new Pages.Answer() {
-                    public void got(int result, Intent data) {
-                        synchronized (got) {
-                            got[0] = result == Activity.RESULT_OK ? 1 : 0;
-                            got.notifyAll();
-                        }
-                    }
-                };
-                try {
-                    Pages.open(a, page, answer);
-                } catch (RuntimeException e) {
-                    answer.got(Activity.RESULT_CANCELED, null);
+        Pages.open(a, page, new Pages.Answer() {
+            public void got(int result, Intent data) {
+                synchronized (got) {
+                    got[0] = result == Activity.RESULT_OK ? 1 : 0;
+                    got.notifyAll();
                 }
             }
         });
