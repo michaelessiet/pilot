@@ -26,7 +26,7 @@ own projects, give them a folder for what Pilot Code keeps: `scripts/uni run pil
 ## Start
 
 1. **A model.** Press ⌘, for Models and Keys. What Pilot uses is used here too. Otherwise press a service's card and give it a key,
-   or sign in to Claude Code, Codex or Grok Build in Terminal as its card says. A model on this Mac needs its app, such as LM Studio,
+   or sign in to Claude Code, Codex or Grok in Terminal as its card says. A model on this Mac needs its app, such as LM Studio,
    running.
    One project or one agent can have another model.
 2. **A project.** Add a project takes a folder that git keeps, or makes a new, empty one.
@@ -39,11 +39,13 @@ own projects, give them a folder for what Pilot Code keeps: `scripts/uni run pil
 Both can be used here, in the way each service describes for other apps. Pilot Code isn't made by xAI or OpenCode, and says to both that
 it is Pilot Code.
 
-- **Grok** (SuperGrok, X Premium Plus): through [Grok Build](https://docs.grok.com/build/cli/headless-scripting), xAI's own program for
-  coding, on your Mac. Install it, run `grok login` in Terminal, and click its card to look again. Pilot Code starts it and never reads
-  its sign-in. If Grok Build has only an API key, its card says so: that is charged by use.
+- **Grok** (SuperGrok, X Premium Plus): through Grok Build, xAI's own program for coding, on your Mac. Both plans
+  [include it, and xAI offers it for other apps to build on](https://grok.com/news/grok-build-cli). Install it
+  [as its guide says](https://docs.grok.com/build/overview), then press the Grok card: it has the line to sign in with in Terminal.
+  Pilot and Pilot Code share that sign-in, which is kept apart from your own use of Grok Build and never read by them. If the card says
+  "xAI API key", it is charged by use and not by the plan.
 - **OpenCode Go**: with [a key of your own account](https://opencode.ai/docs/console/go/), which goes in its card and is kept in the
-  keychain. OpenCode's program isn't needed. Its models are all in the menus; one that may train on what it reads says so. With
+  keychain. OpenCode's program isn't needed. Its models are all in the menus; one whose maker trains on what you send says so. With
   "Use balance" on in OpenCode's console, it goes on from your balance when the plan is used up. Pilot Code doesn't change that.
 
 When a plan's limit is reached, the agent says so and stops there; its work is kept. Give it another model, or write to it later.

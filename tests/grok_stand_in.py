@@ -62,7 +62,7 @@ def run(i, cmd):
 def begin(ways=('cached_token','grok.com')):
     while True:
         m = read(); k = m.get('method')
-        if k == 'initialize': out({'id':m['id'],'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True},'authMethods':[{'id':w,'name':w} for w in ways],'_meta':{'agentVersion':'9.9','modelState':{'currentModelId':'grok-x','availableModels':[{'modelId':'grok-x','name':'Grok X','_meta':{'supportsReasoningEffort':True,'reasoningEfforts':[{'id':'low','value':'low'},{'id':'high','value':'high'}]}},{'modelId':'grok-y','name':'Grok Y'}]}}}})
+        if k == 'initialize': out({'id':m['id'],'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True},'authMethods':[{'id':w,'name':w} for w in ways],'_meta':{'agentVersion':'9.9','defaultAuthMethodId':(ways[0] if ways[0] in ('cached_token','xai.api_key') else None),'modelState':{'currentModelId':'grok-x','availableModels':[{'modelId':'grok-x','name':'Grok X','_meta':{'supportsReasoningEffort':True,'reasoningEfforts':[{'id':'low','value':'low'},{'id':'high','value':'high'}]}},{'modelId':'grok-y','name':'Grok Y'}]}}}})
         elif k == 'authenticate': out({'id':m['id'],'result':{}})
         elif k == 'session/new': out({'id':m['id'],'result':{'sessionId':S}})
         elif k == 'session/load':

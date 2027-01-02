@@ -1,0 +1,321 @@
+// The context window: how much of a chat the model is given, from a few thousand tokens to a
+// million, and never more than the model in use takes.
+//
+// Two things set it. The size picked in Settings (`SIZES`), one for the model on this Mac and one
+// for other providers' models, as the first costs time and memory and the second money. And the
+// model's own window, as its server, its service or its program says it (`setup.Settings.window`);
+// `given` is the smaller of the two. Where a model doesn't say, no more than `UNSAID_MOST` is sent
+// until it has, and one that refuses a request as too long is asked again with less
+// (`agent.Agent.ask`).
+//
+// Everything here is counted in tokens, of which there are about four characters each in English.
+// `tokens_in` counts a text more carefully, and rather too many than too few.
+
+/// The sizes offered, in tokens; 12k is the default. Not under 8k: the system message and one
+/// screen are about 4k, and at 4k a 60-command session was compacted at 58 of them, so the server
+/// reread most of the prompt each time (66% reused, against 82% at 12k).
+pub const SIZES: [i64; 14] = [8000, 12000, 16000, 24000, 32000, 48000, 64000, 96000, 128000, 200000, 300000, 500000, 750000, 1000000]
+pub const USUAL: i64 = 12000
+/// About what a prompt holds besides the conversation (Pilot's instructions, the tools, the
+/// screen's outline), with the reply to come.
+pub const ROOM: i64 = 12000
+/// The most given to a model that doesn't say how much it takes.
+pub const UNSAID_MOST: i64 = 200000
+/// The most room left for a reply (`hosted.MOST_ROOM`).
+const REPLY_MOST: i64 = 32768
+
+/// The sizes offered: those the model's own window (`window`, 0 when nothing says) has room for,
+/// and the one `chosen`, whatever it is.
+pub fn sizes(window: i64, chosen: i64): List<i64> {
+    var out: List<i64> = []
+    var placed = false
+    for t in SIZES {
+        if !placed && chosen < t {
+            out.push(chosen)
+            placed = true
+        }
+        if t == chosen {
+            placed = true
+        }
+        if window <= 0 || t <= window || t == chosen || out.len == 0 {
+            out.push(t)
+        }
+    }
+    if !placed {
+        out.push(chosen)
+    }
+    return out
+}
+
+/// How much of a conversation a model with this window is given of the size `chosen`.
+pub fn given(window: i64, chosen: i64): i64 {
+    if window <= 0 {
+        return if chosen > UNSAID_MOST { UNSAID_MOST } else { chosen }
+    }
+    // A small one has to do with half of it.
+    const most = if window > ROOM * 2 { window - ROOM } else { window / 2 }
+    return if chosen > most { most } else { chosen }
+}
+
+/// The most tokens a prompt may have for a model with this window, with its reply still to come:
+/// a little under it, as the count is not the model's own. 0, for no limit, when nothing says.
+pub fn most_prompt(window: i64, reply: i64): i64 {
+    if window <= 0 {
+        return 0
+    }
+    const quarter = window / 4
+    const least = if reply > REPLY_MOST { REPLY_MOST } else { reply }
+    const room = if least > quarter { quarter } else { least }
+    return (window - room) * 97 / 100
+}
+
+/// How many characters of the saved chat the model is given, for a conversation of `tokens`, and
+/// whether its messages are given whole. `usual` is what it always gets, whatever the size, with
+/// each message cut (`history.History.line`). A size larger than the default gives more: three
+/// quarters of it, less what the system message takes, which leaves the rest for what is being
+/// said now.
+pub fn earlier(tokens: i64, usual: i64): (i64, bool) {
+    const most = tokens * 3 - USUAL * 2
+    return if tokens > USUAL && most > usual { (most, true) } else { (usual, false) }
+}
+
+/// How many messages a conversation may have before it is made smaller (`agent.trim`).
+pub fn messages(tokens: i64): i64 {
+    return if tokens > USUAL { 40 * tokens / USUAL } else { 40 }
+}
+
+/// How much of the files given with a message it carries, in characters: more than `usual` with a
+/// larger window, up to a quarter of it.
+pub fn files(tokens: i64, usual: i64): i64 {
+    return if tokens > usual { tokens } else { usual }
+}
+
+/// About how many tokens a text is, counted by its words, signs and letters rather than its
+/// length: a million characters of Chinese, or of numbers, are far more tokens than of English.
+pub fn tokens_in(text: str): i64 {
+    var n = 0
+    // How long the word being read is, and whether the last thing read was a space or a line's end.
+    var word = 0
+    var space = false
+    var line = false
+    for b in text.bytes() {
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) {
+            // A word is a token, and a long one another for every five letters more.
+            if word % 5 == 0 && (word == 0 || word >= 10) {
+                n += 1
+            }
+            word += 1
+            space = false
+            line = false
+            continue
+        }
+        word = 0
+        if b == 32 {
+            // One space goes with the word after it.
+            if space {
+                n += 1
+                space = false
+            } else {
+                space = true
+            }
+            line = false
+        } else if b == 10 || b == 13 {
+            if !line {
+                n += 1
+            }
+            line = true
+            space = false
+        } else {
+            // A digit or a sign, and the first byte of any other letter.
+            if b < 128 || b >= 192 {
+                n += 1
+            }
+            space = false
+            line = false
+        }
+    }
+    return n
+}
+
+/// Whether what a server, a service or a program answered says that the conversation is longer than
+/// its model takes.
+pub fn refused(why: str): bool {
+    const w = why.to_lower()
+    for sign in ["context length", "context_length", "context window", "contextwindow", "maximum context", "too many tokens", "too long", "max_prompt", "maximum prompt", "token limit", "tokens exceed", "prompt tokens", "input tokens", "exceeds the model", "exceed the model"] {
+        if w.contains(sign) {
+            // "It took too long" is about time.
+            return sign != "too long" || w.contains("prompt") || w.contains("input") || w.contains("message") || w.contains("conversation")
+        }
+    }
+    return false
+}
+
+/// How much longer than usual a request of `chars` characters may take, in milliseconds: the model
+/// has to read it before it writes a word. A model on this Mac read 2,000 tokens a second at worst
+/// (Qwen4 on an M5 Max, 10,000 tokens in 4.7 s, measured Dec 22), and is given twice that time; a
+/// service reads far faster. None for a request of the usual size.
+pub fn patience_ms(chars: i64, here: bool): i64 {
+    if chars <= 100000 {
+        return 0
+    }
+    return if here { chars / 4 } else { chars / 20 }
+}
+
+/// How many words a summary of `chars` characters of a chat may have.
+pub fn summary_words(chars: i64): i64 {
+    if chars <= 60000 {
+        return 200
+    }
+    const n = 200 + chars / 400
+    return if n > 1500 { 1500 } else { n - n % 50 }
+}
+
+/// "12k", "131k", "1M": a count of tokens, short.
+pub fn words(n: i64): String {
+    if n >= 1000000 {
+        const tenths = n / 100000
+        return if tenths % 10 == 0 { "{tenths / 10}M" } else { "{tenths / 10}.{tenths % 10}M" }
+    }
+    return if n >= 1000 { "{n / 1000}k" } else { "{n}" }
+}
+
+pub fn labels(sizes: [i64]): List<String> {
+    var out: List<String> = []
+    for t in sizes {
+        out.push(if t == USUAL { "12k tokens (default)" } else { "{words(t)} tokens" })
+    }
+    return out
+}
+
+pub fn index(sizes: [i64], tokens: i64): i64 {
+    for i, t in sizes {
+        if t == tokens {
+            return i
+        }
+    }
+    return 0
+}
+
+/// What a model takes, and how much of `chosen` it is then given when that is more: `model` as it
+/// is called, and where it runs (" on oMLX").
+fn takes(model: str, at: str, window: i64, chosen: i64): String {
+    const name = if model.len > 0 { model.copy() } else { "This model".copy() }
+    if window <= 0 {
+        return if chosen > UNSAID_MOST { " {name} hasn't said how much it takes, so Pilot gives it {words(UNSAID_MOST)} until it has." } else { String.new() }
+    }
+    const most = given(window, chosen)
+    const more = if most < chosen { ", so Pilot gives it {words(most)} of the chat, which leaves room for the screen and the reply" } else { "" }
+    return " {name} takes up to {words(window)} tokens{at}{more}."
+}
+
+/// What Settings says of the size for the model on this Mac: what it does, what the model takes on
+/// `server` (`window`; 0 when it doesn't say), and what a large one costs.
+pub fn caption_here(model: str, server: str, window: i64, chosen: i64): String {
+    var out = "How much of the chat the model is given. Past it, older messages are summarized. Larger remembers more; each answer then takes longer and more memory.".copy()
+    out.push(if window <= 0 && chosen <= UNSAID_MOST { " Keep it under your server's context window." } else { takes(model, " on {server}", window, chosen) })
+    const most = given(window, chosen)
+    if most >= 64000 {
+        const s = most / 2000
+        const long = if s < 90 { "{s} seconds" } else { "{(s + 30) / 60} minutes" }
+        out.push(" Once a chat is that long, this Mac may need {long} or more to read it the first time, before it answers; after that it reads only what is new, as long as the server keeps it.")
+    }
+    return out
+}
+
+/// The price a model's line in the list names for a million tokens read ("$0.30 in, $1.20 out per
+/// million tokens"); None for none.
+pub fn price_in(line: str): f64? {
+    const at = line.find("$") ?? return None
+    var n = String.new()
+    for ch in line[at + 1..line.len].chars() {
+        if (ch >= '0' && ch <= '9') || ch == '.' {
+            n.push_char(ch)
+        } else {
+            break
+        }
+    }
+    return f64.parse(n).ok()
+}
+
+/// An amount of dollars, to the cent, and under a cent as that.
+fn dollars(v: f64): String {
+    const cents = (v * 100.0 + 0.5) as i64
+    if cents < 1 {
+        return "under a cent".copy()
+    }
+    return "${cents / 100}.{if cents % 100 < 10 { "0" } else { "" }}{cents % 100}"
+}
+
+/// What Settings says of the size for other providers' models: what the one in use takes and what
+/// reading a full chat costs at its price (`line`, which names it, or not).
+pub fn caption_away(model: str, provider: str, window: i64, chosen: i64, line: str): String {
+    var out = "The same for a model that runs elsewhere.".copy()
+    if model.len == 0 {
+        out.push(" Every step of a task reads the chat again, which is paid for: larger costs more and answers later.")
+        return out
+    }
+    out.push(takes(model, "", window, chosen))
+    const most = given(window, chosen)
+    if const p = price_in(line) {
+        out.push(" Every step of a task reads the whole chat again. Once it is {words(most)} tokens long, that is {dollars(p * (most as f64) / 1000000.0)} a step at this model's full price, and often much less for what {provider} still has from the step before.")
+    } else if line.contains("free") {
+        out.push(" Every step of a task reads the whole chat again, so larger answers later.")
+    } else {
+        out.push(" Every step of a task reads the whole chat again, so larger answers later and uses up what you have at {provider} sooner.")
+    }
+    return out
+}
+
+test "a model is given the size picked, and never more than it takes" {
+    assert given(1048576, 1000000) == 1000000 && given(1048576, 12000) == 12000
+    assert given(131072, 1000000) == 131072 - ROOM && given(32768, 1000000) == 20768 && given(16384, 12000) == 8192
+    // One that doesn't say: what Pilot gave before, and no more.
+    assert given(0, 1000000) == UNSAID_MOST && given(0, 12000) == 12000
+    assert most_prompt(0, 600) == 0 && most_prompt(1048576, 32768) == 985333 && most_prompt(32768, 32768) == 23838
+}
+
+test "the saved chat grows with the size, and stays as it was up to the default" {
+    assert earlier(8000, 24000) == (24000, false) && earlier(12000, 24000) == (24000, false) && earlier(12000, 80000) == (80000, false)
+    assert earlier(16000, 24000) == (24000, false) && earlier(24000, 24000) == (48000, true)
+    assert earlier(1000000, 24000) == (2976000, true) && earlier(1000000, 80000) == (2976000, true)
+    assert messages(8000) == 40 && messages(12000) == 40 && messages(1000000) == 3333
+    assert files(12000, 16000) == 16000 && files(1000000, 16000) == 1000000
+}
+
+test "tokens are counted by what a text is made of" {
+    const english = "The ferry to Setubal leaves at noon, and the market by the river is open until two. ".repeat(100)
+    // About a token a word, and one a sign.
+    assert tokens_in(english) >= english.len / 5 && tokens_in(english) <= english.len / 4
+    assert tokens_in("") == 0 && tokens_in("open Slack") == 2 && tokens_in("1234567") == 7 && tokens_in("a\n\n\nb") == 3
+    // Chinese has three bytes a character and about a token.
+    assert tokens_in("你好世界") == 4
+    assert tokens_in("internationalization") == 3
+}
+
+test "a refusal for length is told from any other" {
+    for why in ["the model's server answered 400: \{\"error\":\{\"message\":\"This model's maximum context length is 131072 tokens.\"\}\}", "Claude Code: Prompt is too long", "Codex: contextWindowExceeded", "the model's server answered 400: input tokens exceed", "OpenRouter answered 400: context_length_exceeded."] {
+        assert refused(why)
+    }
+    for why in ["the model's server answered 401: bad key", "the check took too long", "the model's server answered 400: unknown field", "Together AI is busy or down (503)"] {
+        assert !refused(why)
+    }
+}
+
+test "a long request is waited for longer, a usual one as before" {
+    assert patience_ms(48000, true) == 0 && patience_ms(100000, false) == 0
+    assert patience_ms(4000000, true) == 1000000 && patience_ms(4000000, false) == 200000
+    assert summary_words(24000) == 200 && summary_words(372000) == 1100 && summary_words(5000000) == 1500
+}
+
+test "Settings says what a size costs where the model runs" {
+    const far = caption_away("DeepSeek V4.1 Flash", "Together AI", 1048576, 1000000, "1M context · no pictures · $0.30 in, $1.20 out per million tokens")
+    assert far.contains("takes up to 1M tokens.") && far.contains("that is $0.30 a step") && far.contains("Together AI still has")
+    assert caption_away("Oak", "Claude Code", 0, 1000000, "").contains("Pilot gives it 200k until it has") && caption_away("Oak", "Claude Code", 0, 12000, "").contains("uses up what you have at Claude Code")
+    assert caption_away("Oak", "Together AI", 131072, 1000000, "").contains("takes up to 131k tokens, so Pilot gives it 119k of the chat")
+    assert caption_away("", "", 0, 12000, "").contains("paid for")
+    const near = caption_here("Qwen4-35B-A3B", "oMLX", 1048576, 1000000)
+    assert near.contains("takes up to 1M tokens on oMLX.") && near.contains("may need 8 minutes or more")
+    assert !caption_here("Qwen4-35B-A3B", "oMLX", 1048576, 12000).contains("minutes") && caption_here("", "oMLX", 0, 12000).ends_with("Keep it under your server's context window.")
+    assert price_in("no pictures · $0.30 in, $1.20 out") == Some(0.3) && price_in("free") == None && dollars(0.0036) == "under a cent" && dollars(1.05) == "$1.05"
+    assert words(1048576) == "1M" && words(1500000) == "1.5M" && words(32768) == "32k" && words(900) == "900"
+}
