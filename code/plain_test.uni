@@ -1,7 +1,7 @@
 // What an agent on a plain model does, with a model that says what it is given to.
 import code.copies
 import code.desk
-import code.desk.{Desk, Letter, News, Seat}
+import code.desk.{Answer, Desk, Letter, News, Seat}
 import code.plain
 import code.plain.{Plain, Script}
 import code.team.{Agent, Item}
@@ -9,6 +9,7 @@ import file
 import fs
 import pilot.subagents
 @experimental import testing
+import time
 
 struct Tried {
     items: List<Item> = []
@@ -27,7 +28,7 @@ fn work(dir: str, a: Agent, replies: [str], letters: [str]): Tried {
         said.push(r.copy())
     }
     const asked = Channel<String>.new()
-    var p = Plain { brain: Box.new(Script { replies: said, asked: asked }), at: at.copy() }
+    var p = Plain { brain: Box.new(Script { replies: said, asked: asked }), at: at.copy(), patience: 100 }
     var d = Desk { seat: seat.copy() }
     var wrong = String.new()
     for l in letters {
@@ -89,6 +90,22 @@ test "it is asked again when the line fails, told when it did nothing, and remem
     _ = file.remove_all(p)
 }
 
+test "a command with a stray tag at its end runs, and a service's internal error is asked about again" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const a = Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }
+    const failed = "(fails) the model's server: An internal error occurred."
+    const t = work(p, a, ["I'll look.\n@run cat a.txt | head -1</arg_value></tool_call>\n", failed, failed, failed, "The first line says one. </tool_call> ends a call."], ["What is first in a.txt?", "Go on."])
+    assert t.asked[1].contains("one") && !t.asked[1].contains("parse error") && t.asked.len == 6
+    assert t.wrong == "nothing more to say"
+    const kept = fs.read_text("{p}-store/agents/1/memory.json").ok() ?? ""
+    assert kept.contains("head -1") && !kept.contains("arg_value")
+    // One that goes on failing is told, and nothing is lost.
+    const u = work(p, a, [failed, failed, failed, failed, failed, failed], ["And now?"])
+    assert u.wrong.contains("An internal error occurred.\nIt was asked 6 times.") && u.asked.len == 6
+    _ = file.remove_all("{p}-store")
+    _ = file.remove_all(p)
+}
+
 test "Stop ends a reply that is being written" {
     const p = copies.trial_project() ?? testing.skip("git isn't installed")
     const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy() }, "{p}-store", Channel<News>.new(), [])
@@ -101,6 +118,108 @@ test "Stop ends a reply that is being written" {
     var d = Desk { seat: seat }
     assert e.turn([Letter { text: "go" }], mut d).is_ok() && d.stopped()
     t.wait()
+    _ = file.remove_all("{p}-store")
+    _ = file.remove_all(p)
+}
+
+test "a file with keys is read only once you say yes, and a lead changes nothing in your project whatever it writes" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-store"
+    for (a, replies) in [(Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }, ["@read .env\n", "@run cat .env\n", "@write sub/.GIT/hooks/x\nbad\n@end write\n", "No."]), (Agent { id: 2, name: "Lead", lead: true, dir: p.copy() }, ["@write a.txt\nmine\n@end write\n", "@run rm a.txt\n", "@run npm test\n", "No."])] {
+        const seat = Seat.of(a, at, Channel<News>.new(), [])
+        const asked = Channel<String>.new()
+        const over = Atomic<bool>.new(false)
+        const other = seat.copy()
+        const ended = over
+        const you = spawn(() => {
+            var n = 0
+            var last = String.new()
+            const until = time.now_ms() + 20000
+            while !ended.load() && time.now_ms() < until {
+                const now = other.agent()
+                if now.asks.len > 0 && now.wants != last {
+                    n += 1
+                    last = now.wants.copy()
+                    other.answer(Refuse)
+                }
+                subagents.rest(5)
+            }
+            return n
+        })
+        var said: List<String> = []
+        for r in replies {
+            said.push(r.copy())
+        }
+        var e = Plain { brain: Box.new(Script { replies: said, asked: asked }), at: at.copy() }
+        var d = Desk { seat: seat.copy() }
+        assert e.turn([Letter { text: "go" }], mut d).is_ok()
+        over.store(true)
+        assert you.wait() == (if a.lead { 0 } else { 2 })
+        var told = String.new()
+        while const t = asked.try_receive() {
+            told.push(t)
+        }
+        assert !told.contains("KEY=x") && told.contains(if a.lead { "You may only read" } else { "Git's own files" })
+    }
+    assert (fs.read_text("{p}/a.txt").ok() ?? "") == "one\ntwo\nthree\n" && !fs.exists("{p}/sub")
+    _ = file.remove_all(at)
+    _ = file.remove_all(p)
+}
+
+test "an empty answer is asked for again, and is never the end of the work" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const a = Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }
+    // Nothing at all, then only thinking, then the work.
+    const t = work(p, a, ["", "<think>I should edit it.</think>\n", "@edit a.txt\n@old\ntwo\n@new\n2\n@end edit\n", "Two is 2."], ["Change two to 2 in a.txt"])
+    assert t.wrong == "" && t.asked.len == 4 && t.asked[1] == "Change two to 2 in a.txt" && t.asked[2].contains("Your last answer was empty")
+    assert t.items[t.items.len - 1].text == "Two is 2." && (fs.read_text("{p}/a.txt").ok() ?? "") == "one\n2\nthree\n"
+    // Nothing each time: it couldn't go on, and says so.
+    const u = work(p, Agent { id: 2, name: "B", dir: p.copy(), branch: "pilot/b" }, ["", " \n", "<think>Hmm."], ["Change two to 2 in a.txt"])
+    assert u.wrong.contains("empty answer 3 times") && u.items.len == 0
+    // What it did counts, when only the last word is missing.
+    const v = work(p, Agent { id: 3, name: "C", dir: p.copy(), branch: "pilot/c" }, ["@write b.txt\nx\n@end write\n", "", "", ""], ["Write b"])
+    assert v.wrong == "" && v.items[v.items.len - 1].kind == Note && v.items[v.items.len - 1].text.contains("without a word")
+    _ = file.remove_all("{p}-store")
+    _ = file.remove_all(p)
+}
+
+test "what a model says of a file before it has read it isn't said, nor is its script" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const a = Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }
+    const t = work(p, a, ["I'll look. @read a.txt 1-200</think></think>a.txt has 12 words.\nNothing is left to do.\n", "@run python3 - <<'PY' > n.txt\nones=['zero','one']\nprint(len(ones))\nPY\nThat is written.\n", "a.txt has 3 words."], ["How many words has a.txt?"])
+    const said = t.items.iter().filter((x) => x.kind == Said).map((x) => x.text.copy()).to_list()
+    assert t.wrong == "" && said == ["I'll look.", "a.txt has 3 words."]
+    assert t.asked[1].contains("lines 1 to 3 of 3") && t.asked[2].contains("exit status 0") && (fs.read_text("{p}/n.txt").ok() ?? "") == "2\n"
+    assert t.items.iter().any((x) => x.kind == Ran && x.text.contains("ones=") && x.ok)
+    _ = file.remove_all("{p}-store")
+    _ = file.remove_all(p)
+}
+
+test "it goes on by itself when the line breaks in the middle, and uses no tool twice" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const a = Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }
+    // Pieces of seven letters come before the break.
+    const t = work(p, a, ["@run echo x >> n.txt\nNow for the rest (breaks) ", "@run echo x >> n.txt\n", "It is written."], ["Add a line to n.txt"])
+    assert t.wrong == "" && t.asked.len == 3 && t.asked[1].contains("none of the tools in it were used") && (fs.read_text("{p}/n.txt").ok() ?? "") == "x\n"
+    assert t.items[t.items.len - 1].text == "It is written."
+    _ = file.remove_all("{p}-store")
+    _ = file.remove_all(p)
+}
+
+test "a model that is sent too much is asked again with less, and what was asked last stays whole" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    var long = String.new()
+    for i in 0..4000 {
+        long.push("line {i} of a long file\n")
+    }
+    _ = fs.write_text("{p}/long.txt", long)
+    const a = Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }
+    const t = work(p, a, ["@read long.txt\n", "It is long.", "(fails) the model's server answered 400: This model's maximum context length is 8192 tokens", "Done."], ["Read long.txt", "Now say done"])
+    assert t.wrong == "" && t.asked[t.asked.len - 1] == "Now say done" && t.items[t.items.len - 1].text == "Done."
+    assert (fs.read_text("{p}-store/agents/1/memory.json").ok() ?? "").contains("left out to save room")
+    // With nothing to let go of, it says what the model said.
+    const u = work(p, Agent { id: 2, name: "B", dir: p.copy(), branch: "pilot/b" }, ["(fails) prompt is too long"], ["Hello"])
+    assert u.wrong == "prompt is too long" && u.asked.len == 1
     _ = file.remove_all("{p}-store")
     _ = file.remove_all(p)
 }

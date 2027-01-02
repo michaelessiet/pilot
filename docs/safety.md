@@ -30,6 +30,10 @@ are left alone: `grep -rn "rm -rf" .`, `git commit -m "remove rm"` and `echo "th
 question (test: *words a command only prints, searches for or names aren't what it does*). A program Pilot
 doesn't know is judged by the words it is given, so `ssh host rm x` asks.
 
+Git counts as only reading when it does only that: `git branch --list` and `git remote -v` do, and `git branch -D`, `git remote
+set-url`, a setting given with `-c` (which may name a program) and `--output` don't (test: *git that only reads is told from git that
+makes, moves, deletes or runs something*).
+
 One stop is not asked about: a screen recording (`screencapture -v`) that the same task started. Pilot notes
 the recordings each `run` starts, and a line that stops only those, by their numbers or with `pkill screencapture`
 while no other recording runs, with nothing beside it but what only reads (`kill -INT 812; sleep 1; ls
