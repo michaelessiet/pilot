@@ -12,6 +12,10 @@ both sections on the iPhone simulator. What came since, and an iPhone itself, ar
 ## Try it
 
 `./uni` is the compiler this app needs, built once (`uni.rev`; some of it isn't in uni's main branch yet).
+Before this goes to Pilot's main branch these go to uni's: what [Pilot Code needs](https://github.com/michaelessiet/pilot/pull/63), and
+uni-lang's pull requests 217 (icon and Info.plist), 218 (headers of a WebSocket), 219 (typing), 221 (selecting text), 222 (VoiceOver),
+223 (larger text), 225 (the App Store's files) and 228 (a row that scrolls across), with the two commits `6995a6fe` (the
+simulator's Keychain) and `61b1707d` (VoiceOver's crash). Then `uni.rev` names a commit of uni's main branch.
 
 ```sh
 cd mobile
