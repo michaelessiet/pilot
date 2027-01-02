@@ -1,0 +1,49 @@
+# Pilot for phones: the trial
+
+A small app in uni for an iPhone: the chat with Pilot on your Mac, its questions, and the Mac's screen live.
+It answers one question, whether uni can carry the whole app. It's a program of its own beside Pilot and isn't
+part of Pilot's releases. Nothing on the Mac changes for it: it's let in and speaks as
+[the phone page](../docs/phone.md) does, through Pilot's tunnel or on your own network.
+
+**State:** tried on Linux against a made-up Pilot, as a whole and page by page. Not yet run on an iPhone.
+
+## Try it
+
+`./uni` is the compiler this app needs, built once (`uni.rev`; some of it isn't in uni's main branch yet).
+
+```sh
+cd mobile
+sh tests/check.sh                       # the whole app by touch against a made-up Pilot, on this computer
+python3 tests/picture.py /tmp/pages && ./uni run tests/pages.uni /tmp/pages      # a picture of every page
+./uni run:ios --release                 # on a simulator or an iPhone, on a Mac with Xcode: it asks which
+```
+
+The made-up Pilot (`../tests/phone_stand_in.uni`) has real keys and real pairing, and made-up chats and a
+made-up screen: `cd .. && mobile/uni run tests/phone_stand_in.uni /tmp/stand-in`.
+
+What the app takes after it: `--pair LINK`, for a simulator, which has no camera, and `--measure`, which prints
+the memory it takes and how the screen goes. `--tour` has the app write, read and watch by itself for that.
+It sends a message to the chat that is open, so give it the made-up Pilot.
+
+## How it's made
+
+| File | What it does |
+|---|---|
+| `app/app.uni` | The window, the pages before the phone is let in, and the sections. Another section is a case of `Section` |
+| `app/chat.uni`, `app/talk.uni` | The Pilot section: what it draws, and what it knows |
+| `app/screen.uni`, `app/video.uni`, `app/decode*.uni` | The Mac's screen: the panel, the asking and the order, the decoder |
+| `app/gate.uni`, `app/scan.uni`, `app/camera*.uni` | Adding the phone |
+| `app/session.uni` | What is going on with the Mac while the app is open: news, asks and answers, by name |
+| `app/line.uni` | What is said to the Mac, sealed, and being let in |
+| `app/way.uni` | How a sealed message gets there, and nothing else: a way straight to the Mac would go here |
+| `app/door.uni`, `app/keys*.uni` | The code, the pairing's proofs, and this phone's own keys |
+| `app/feed.uni` | What the Mac sends, read |
+| `app/look.uni`, `app/parts.uni`, `app/drawer.uni` | Colours and drawings, buttons, the list from the left |
+| `native/*.m` | The Secure Enclave, VideoToolbox, the camera, and a tap in the hand |
+
+A file named `x.ios.uni` stands in for `x.uni` on an iPhone. The others are what a computer has in its place,
+so that everything but the native code runs and is tested on one. Android would add `x.android.uni`.
+
+The phone's key is in the Secure Enclave. A second key there, which answers only to Face ID, Touch ID or the
+passcode, confirms that it's you as a passkey does in the phone page; an app can only use passkeys with a
+paid developer membership.

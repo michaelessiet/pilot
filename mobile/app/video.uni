@@ -1,0 +1,359 @@
+// The Mac's screen as it comes: pieces of H.264 video, asked for a few asks ahead (assets/web/screen.js
+// does the same in the phone page). Answers may come out of turn, and some may be lost; `Order` gives the
+// pieces in theirs. They are opened and decoded on a thread of their own, so that the one that draws only
+// shows what comes of it.
+@experimental import ui
+import date
+import json
+import time
+import app.decode
+import app.line
+import app.line.{Link, Sealed, ask_for}
+import app.way.{Kind}
+import pilot.seal
+
+/// How many asks wait on the Mac at once: enough that the next picture never waits for the way there.
+const LEAST = 3
+const MOST = 8
+const HEAD = 48
+/// How long after the quickest picture of the last second one is handed on, in milliseconds: room for those
+/// that come a little later, so that they keep the pace at which they were taken.
+const EVEN_MS: i64 = 14
+/// How late a picture may be past that before what waits is skipped for the newest.
+const BEHIND_MS: i64 = 34
+/// The most pictures that wait their turn; more, and the oldest go.
+const MOST_WAITING: i64 = 4
+
+/// A piece of the video: `kind` 2 says how to read what follows, 1 is a whole picture, 0 what changed.
+pub struct Piece {
+    pub kind: i64 = 0
+    pub at_ms: i64 = 0
+    pub data: List<u8> = []
+}
+
+/// The pieces in an answer.
+pub fn pieces(b: [u8]): List<Piece> {
+    var out: List<Piece> = []
+    var at = 0
+    while at + HEAD <= b.len {
+        const n = seal.number_at(b, at)
+        if n < 0 || at + HEAD + n > b.len {
+            break
+        }
+        out.push(Piece { kind: seal.number_at(b, at + 8), at_ms: seal.number_at(b, at + 24), data: b[at + HEAD..at + HEAD + n].copy() })
+        at += HEAD + n
+    }
+    return out
+}
+
+/// Puts answers in order, and starts at one that begins with a whole picture after any was lost.
+pub struct Order {
+    next: i64 = -1
+    lost: bool = true
+    waiting: Map<i64, List<u8>> = Map<i64, List<u8>>.new()
+
+    /// Answer `n` came; the pieces that can be used now, those of answers that waited for it with them.
+    pub fn take(mut self, n: i64, own bytes: List<u8>): List<Piece> {
+        if self.lost {
+            if seal.number_at(bytes, 8) != 2 {
+                return []
+            }
+            self.lost = false
+            self.next = n
+            self.waiting.clear()
+        }
+        if n < self.next {
+            return []
+        }
+        self.waiting[n] = bytes
+        var out: List<Piece> = []
+        while const b = self.waiting.remove(self.next) {
+            out.extend(pieces(b))
+            self.next += 1
+        }
+        if self.waiting.len > 20 {
+            self.lose()
+        }
+        return out
+    }
+
+    /// What was on its way is gone: nothing makes sense until a whole picture.
+    pub fn lose(mut self) {
+        self.lost = true
+        self.waiting.clear()
+    }
+
+    pub fn is_lost(self): bool {
+        return self.lost
+    }
+}
+
+/// A picture of the Mac's screen: the memory it is in (an `IOSurface` on an iPhone), when it was on the
+/// Mac's screen, by the Mac's clock, and how many bytes came for it.
+pub struct Shot {
+    pub surface: i64 = 0
+    pub n: i64 = 0
+    pub at_ms: i64 = 0
+}
+
+/// What the watching tells the view.
+pub enum Seen {
+    Shown(shot: Shot)
+    /// How it goes, once a second: pictures a second, how late the newest was, and what it takes.
+    Rate(fps: i64, late_ms: i64, kbps: i64)
+    /// How long it takes to the Mac and back.
+    Way(ms: i64)
+    /// Nothing comes just now; it is asked for again.
+    Waiting
+    /// It is over, and why.
+    Over(why: String)
+}
+
+/// What the two threads tell each other.
+struct Shared {
+    sealed: Channel<Sealed> = Channel<Sealed>.new()
+    shots: Channel<Shot> = Channel<Shot>.new()
+    /// Why it can't go on, from the thread that opens the answers.
+    why: Channel<String> = Channel<String>.new()
+    /// The next ask wants a whole picture.
+    again: Atomic<bool> = Atomic<bool>.new(false)
+    bytes: Atomic<i64> = Atomic<i64>.new(0)
+}
+
+/// Opens and decodes, until the channel closes.
+@blocking
+fn decoding(s: Shared) {
+    var order = Order {}
+    var d = decode.open()
+    var n = 0
+    while const one = s.sealed.receive_blocking() {
+        const a = match one.open() {
+            Ok(x) => x.copy()
+            Err(e) => {
+                s.why.send(e.message.copy())
+                continue
+            }
+        }
+        _ = s.bytes.fetch_add(a.bytes.len)
+        // An answer without a number: nothing moved for a while.
+        const at = a.data.as_int() ?? continue
+        for p in order.take(at, a.bytes.copy()) {
+            if p.kind == 2 {
+                if !d.set_up(p.data) {
+                    order.lose()
+                    s.again.store(true)
+                    break
+                }
+                continue
+            }
+            const surface = d.decode(p.data)
+            if surface == decode.FAILED {
+                // As after the app was away, which takes the decoder from it.
+                order.lose()
+                s.again.store(true)
+                break
+            }
+            if surface != 0 {
+                n += 1
+                s.shots.send(Shot { surface: surface, n: n, at_ms: p.at_ms })
+            }
+        }
+    }
+    d.close()
+}
+
+/// Asks for pieces, one ask after another, for as long as it is kept.
+async fn asking(l: shared mut Link, s: Shared, wait_ms: i64) {
+    if wait_ms > 0 {
+        await time.sleep(wait_ms)
+    }
+    var tries = 0
+    while true {
+        var what = ask_for("look")
+        if s.again.load() {
+            s.again.store(false)
+            what.set("again", json.boolean(true))
+        }
+        match await line.say_sealed(l, what) {
+            Ok(got) => {
+                tries = 0
+                s.sealed.send(got.copy())
+            }
+            Err(e) => {
+                if e.kind == Kind.Gone || e.kind == Kind.No {
+                    s.why.send(e.message.copy())
+                    return
+                }
+                s.again.store(true)
+                tries += 1
+                await time.sleep(if tries > 4 { 6000 } else { 400 << tries })
+            }
+        }
+    }
+}
+
+/// How far the Mac's clock is from this phone's, by the quickest of a few asks, and how long that one took.
+async fn clock(l: shared mut Link): (i64, i64)? {
+    var best: (i64, i64)? = None
+    for _ in 0..4 {
+        const from = date.unix_ms()
+        const a = (await line.say(l, ask_for("now"))).ok() ?? return best
+        const took = date.unix_ms() - from
+        const nearer = if const b = best { took < b.1 } else { true }
+        if nearer {
+            best = Some(((a.data.as_int() ?? 0) - (from + took / 2), took))
+        }
+        await time.sleep(150)
+    }
+    return best
+}
+
+/// Watches the Mac's screen until it is cancelled, handing on what there is to see.
+pub async fn watch(l: shared mut Link, out: ui.Outlet<Seen>) {
+    const s = Shared {}
+    const other = s.copy()
+    const decoder = spawn(() => decoding(other))
+    defer s.sealed.close()
+    var asks: List<Task<void>> = []
+    for k in 0..LEAST {
+        asks.push(asking(l, s, if k == 0 { 0 } else { 60 }))
+    }
+    var skew: i64? = None
+    var clock: (i64, i64)? = None
+    const clocks = Channel<(i64, i64)>.new()
+    const told = tell_clock(l, clocks)
+    var since = time.now_ms()
+    var shown = 0
+    var late: i64 = 0
+    var queue: List<Shot> = []
+    // Pictures are handed on as far apart as they were taken: each as late as the quickest of the last second
+    // (`base`, how long after it was taken, by the Mac's clock, one was handed on by this one's), and a little
+    // more. Several that came together are seen one after another, and no two taken a refresh apart are drawn
+    // in the same one, where the first would never be seen.
+    var base: i64? = None
+    var quickest: i64? = None
+    while true {
+        if queue.len == 0 {
+            select {
+                const one = await s.shots.receive() => if const x = one {
+                    queue.push(x.copy())
+                }
+                const why = await s.why.receive() => {
+                    out.send(Seen.Over((why ?? "").copy()))
+                    return
+                }
+                const c = await clocks.receive() => if const x = c {
+                    clock = Some(x.copy())
+                }
+                await time.sleep(1000) => if s.again.load() {
+                    out.send(Seen.Waiting)
+                }
+            }
+        }
+        while const more = s.shots.try_receive() {
+            queue.push(more)
+        }
+        // Read here as well: while pictures wait their turn, the select above isn't reached.
+        while const c = clocks.try_receive() {
+            clock = Some(c.copy())
+        }
+        if const x = clock {
+            skew = Some(x.0)
+            out.send(Seen.Way(x.1))
+            // The farther the Mac, the more asks are on their way to it.
+            const want = LEAST + (x.1 + 19) / 20
+            while asks.len < want && asks.len < MOST {
+                asks.push(asking(l, s, 0))
+            }
+            clock = None
+        }
+        while queue.len > MOST_WAITING {
+            _ = queue.remove(0)
+        }
+        const now = time.now_ms()
+        if now - since >= 1000 {
+            out.send(Seen.Rate(shown * 1000 / (now - since), late, s.bytes.load() * 8 / (now - since)))
+            s.bytes.store(0)
+            shown = 0
+            since = now
+            // The last second's quickest, so that the pace follows the way and the clocks as they change.
+            if quickest != None {
+                base = quickest
+                quickest = None
+            }
+        }
+        if queue.len == 0 {
+            continue
+        }
+        var next = queue.remove(0)
+        const after = time.now_ms() - next.at_ms
+        if base == None || after < (base ?? 0) {
+            base = Some(after)
+        }
+        if quickest == None || after < (quickest ?? 0) {
+            quickest = Some(after)
+        }
+        const wait = (base ?? 0) + EVEN_MS - after
+        if wait > 0 {
+            await time.sleep(wait)
+        } else if wait < -BEHIND_MS {
+            // What waits is already late: the newest is shown in its place.
+            while queue.len > 0 {
+                next = queue.remove(0)
+            }
+        }
+        if const k = skew {
+            const by = date.unix_ms() + k - next.at_ms
+            late = if by > 0 { by } else { 0 }
+        }
+        shown += 1
+        out.send(Seen.Shown(next))
+    }
+}
+
+async fn tell_clock(l: shared mut Link, to: Channel<(i64, i64)>) {
+    if const c = await clock(l) {
+        to.send(c.copy())
+    }
+}
+
+fn packed(kind: i64, at: i64, data: [u8]): List<u8> {
+    var out: List<u8> = []
+    for n in [data.len, kind, 1, at, 1920, 1200] {
+        out.extend(seal.number(n))
+    }
+    out.extend(data)
+    return out
+}
+
+test "answers out of turn are used in theirs, from a whole picture on" {
+    var o = Order {}
+    const whole = (at: i64) => {
+        var b = packed(2, at, [1, 2, 3])
+        b.extend(packed(1, at, [4]))
+        return b
+    }
+    // Nothing before a whole picture.
+    assert o.take(4, packed(0, 10, [9])).len == 0 && o.is_lost()
+    const first = o.take(5, whole(20))
+    assert first.len == 2 && first[0].kind == 2 && first[1].data == [4] && first[1].at_ms == 20
+    // 7 waits for 6, and 5 doesn't come twice.
+    assert o.take(7, packed(0, 40, [7])).len == 0
+    assert o.take(5, whole(20)).len == 0
+    const both = o.take(6, packed(0, 30, [6]))
+    assert both.len == 2 && both[0].data == [6] && both[1].data == [7]
+    o.lose()
+    assert o.take(8, packed(0, 50, [8])).len == 0 && o.take(9, whole(60)).len == 2
+    // One that never comes: after a while it is lost.
+    for k in 11..33 {
+        _ = o.take(k, packed(0, 70, [1]))
+    }
+    assert o.is_lost()
+}
+
+test "a piece cut short ends the answer, and nothing else" {
+    var b = packed(0, 1, [5, 6])
+    b.extend(packed(0, 2, [7, 8, 9])[0..49].copy())
+    const got = pieces(b)
+    assert got.len == 1 && got[0].data == [5, 6] && pieces([]).len == 0
+}
