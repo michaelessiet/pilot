@@ -1,0 +1,992 @@
+// The devices that are open in Pilot Code: an iPhone simulator or an Android emulator for a project, one
+// at a time, shown under Preview and used by you and by that project's agents alike. One that doesn't
+// run yet is started, without a window of its own. Closing one lets go of it and leaves it running, as
+// closing Simulator's window does; stopping turns it off, and so does quitting Pilot Code for the ones
+// that it started, which have no window of their own to tell that they run. Nothing here runs, and
+// nothing is loaded, until one is opened.
+import code.devices
+import code.devices.{Device, Kit, Make, Shelf}
+import code.emulator
+import code.emulator.{Emulator}
+import code.glass
+import code.glass.{Button, Phase}
+import file
+import fs
+import math
+import os
+import pilot.subagents
+import process
+import time
+@experimental import testing
+
+pub enum Stage { Shut, Starting, Live, Stopping, Failed }
+
+/// How the device of a project stands.
+pub struct Standing {
+    pub project: i64 = 0
+    /// The project's name, for one that wants the same device.
+    pub place: String = ""
+    pub device: Device = Device {}
+    pub stage: Stage = Shut
+    /// What it does as it starts, or why it isn't there.
+    pub why: String = ""
+    /// What its view is made with.
+    pub glass: i64 = 0
+    /// Pilot Code started it.
+    pub ours: bool = false
+    /// The agent that opened it; 0 for you.
+    pub by: i64 = 0
+
+    pub fn is_live(self): bool {
+        return self.stage == Live
+    }
+}
+
+/// How long an emulator may take to start.
+const START_MS = 240000
+/// How many times in a row an open emulator may not answer: a Mac under load, or one that wakes, is given
+/// time.
+const SILENT = 3
+/// How long one that should be running may not be reached before that is said.
+const REACH_MS = 30000
+/// How long an emulator may take to keep its state as it is turned off.
+const OFF_MS = 60000
+
+/// The longest side of a picture for an agent.
+const PICTURE: i64 = 1000
+
+/// Agents' touches one after another, and how long a screen has to settle before its picture is taken.
+const QUIET_MS = 180
+const SETTLES_MS = 1800
+
+/// What is open, with the way to it.
+struct Held {
+    now: Standing
+    stop: Atomic<bool> = Atomic<bool>.new(false)
+    /// Wakes its thread as it is closed.
+    ends: Channel<bool> = Channel<bool>.new()
+    android: Emulator? = None
+    /// Taken by who touches it: agents take turns.
+    hands: Channel<bool> = Channel<bool>.new()
+    touched: Atomic<i64> = Atomic<i64>.new(0)
+}
+
+struct Inside {
+    held: List<Held> = []
+    /// Devices that Pilot Code started, by name.
+    started: List<String> = []
+    /// The programs of the emulators among them.
+    children: List<(String, process.Child)> = []
+}
+
+/// A picture of a screen.
+pub struct Picture {
+    pub kind: String = "image/jpeg"
+    pub data: List<u8> = []
+}
+
+/// Copies are the same.
+pub struct Devices {
+    pub kit: Kit = Kit {}
+    /// How one stands, each time that changes.
+    pub news: Channel<Standing> = Channel<Standing>.new()
+    inside: Mutex<Inside> = Mutex.new(Inside {})
+    /// How often an emulator is asked whether it is well while it is open, and how long it has to answer.
+    ask_ms: i64 = 3000
+
+    pub fn with(kit: Kit): Devices {
+        return Devices { kit: kit.copy() }
+    }
+
+    /// All the devices of this Mac.
+    @blocking
+    pub fn look(self): Shelf {
+        return self.kit.look()
+    }
+
+    /// The device of a project; none when none is open.
+    pub fn of(self, project: i64): Standing? {
+        const h = self.held(project) ?? return None
+        return Some(h.now.copy())
+    }
+
+    fn held(self, project: i64): Held? {
+        const all = self.inside.lock().held.copy()
+        for h in all {
+            if h.now.project == project {
+                return Some(h.copy())
+            }
+        }
+        return None
+    }
+
+    /// Whether Pilot Code started this device, so that it may be stopped without a thought.
+    pub fn started(self, d: Device): bool {
+        return self.inside.lock().started.contains(named(d))
+    }
+
+    /// Opens a device for a project and waits until it can be used: starting one may take minutes. One
+    /// that is open there already is given back as it stands.
+    @blocking
+    pub fn open(self, project: i64, place: str, d: Device, by: i64 = 0): Result<Standing> {
+        if const h = self.held(project) {
+            if h.now.device.make == d.make && h.now.device.id == d.id && h.now.stage == Live {
+                return h.now.copy()
+            }
+            if h.now.stage == Stopping {
+                return error("{h.now.device.name} is being stopped. Try again in a moment.")
+            }
+            if h.now.stage == Starting && h.now.device.id == d.id {
+                return error("{d.name} is starting already.")
+            }
+            if by > 0 && h.now.stage != Failed {
+                return error("{h.now.device.name} is open in this project already. Use that one.")
+            }
+            self.let_go(h)
+        }
+        const id = glass.open()
+        if id == 0 {
+            return error("There are too many devices open. Close one first.")
+        }
+        const h = Held { now: Standing { project: project, place: place.copy(), device: d.copy(), stage: Starting, why: if d.on { "Connecting" } else { "Starting {d.name}" }, glass: id, by: by } }
+        h.hands.send(true)
+        const stop = h.stop
+        // Two may ask at once: the first one gets it.
+        const not = entered(mut self.inside.lock(), h)
+        if not.len > 0 {
+            glass.close(id)
+            return error(not)
+        }
+        self.news.send(h.now.copy())
+        const went = if d.make == IPhone { self.reach_iphone(d, id, stop) } else { self.reach_android(d, stop) }
+        const android = match went {
+            Ok(a) => a.copy()
+            Err(e) => {
+                glass.close(id)
+                if stop.load() {
+                    return error("It was closed before it was there.")
+                }
+                const why = e.message.copy()
+                // One that runs all the same can be turned off.
+                const on = self.started(d)
+                _ = self.change(project, id, (mut s) => {
+                    s.stage = Failed
+                    s.why = why.copy()
+                    s.device.on = on
+                })
+                return error(e.message.copy())
+            }
+        }
+        const ours = self.started(d)
+        const there = self.change(project, id, (mut s) => {
+            // Turned off at this very moment, it stays so.
+            if s.stage == Starting {
+                s.stage = Live
+                s.why.clear()
+                s.device.on = true
+                s.ours = ours
+            }
+        })
+        if stop.load() || there == None {
+            if const e = android {
+                e.close()
+            }
+            glass.close(id)
+            return error("It was closed before it was there.")
+        }
+        kept(mut self.inside.lock(), id, android)
+        const other = self.copy()
+        const mine = Held { now: there!.copy(), stop: stop, ends: h.ends, android: android }
+        spawn(() => other.watch(mine)).detach()
+        return there!.copy()
+    }
+
+    @blocking
+    fn reach_iphone(self, d: Device, id: i64, stop: Atomic<bool>): Result<Emulator?> {
+        if !d.on {
+            // Before it runs: one that is given up halfway may come up all the same.
+            remember(mut self.inside.lock(), named(d))
+            if const e = self.kit.start_iphone(d.id, stop).err() {
+                if !stop.load() {
+                    forget(mut self.inside.lock(), named(d))
+                }
+                return Err(e)
+            }
+        }
+        const developer = self.kit.developer()?
+        var tries = 0
+        while true {
+            const e = match glass.iphone(id, d.id, developer) {
+                Ok(_) => break
+                Err(e) => e.copy()
+            }
+            tries += 1
+            // It says that it has started a little before it takes touches.
+            if stop.load() || tries == 8 || !e.message.contains("try again") {
+                return error(e.message.copy())
+            }
+            subagents.rest(1000)
+        }
+        return None
+    }
+
+    @blocking
+    fn reach_android(self, d: Device, stop: Atomic<bool>): Result<Emulator?> {
+        const from = time.now_ms()
+        if const c = self.child(d) {
+            // One that ended meanwhile.
+            if (c.try_wait().ok() ?? None) != None {
+                forget(mut self.inside.lock(), named(d))
+            }
+        }
+        if self.kit.way(d.id) == None && self.child(d) == None {
+            const c = self.kit.start_android(d.id)?
+            remember(mut self.inside.lock(), named(d))
+            self.inside.lock().children.push((named(d), c))
+        }
+        var last = "It took too long to start.".copy()
+        // Since when it can't be reached, though it says that it runs.
+        var silent = 0
+        while !stop.load() && time.now_ms() - from < START_MS {
+            if const c = self.child(d) {
+                if const st = c.try_wait().ok() ?? None {
+                    forget(mut self.inside.lock(), named(d))
+                    return error("The emulator ended as it started ({st}). Start it once in Android Studio, which says more.")
+                }
+            }
+            if const way = self.kit.way(d.id) {
+                match Emulator.reach(way) {
+                    Ok(e) => {
+                        if e.is_up() {
+                            return Some(e)
+                        }
+                        e.close()
+                        silent = 0
+                    }
+                    Err(e) => {
+                        last = e.message.copy()
+                        if last.contains("another program") || last.contains("too old") {
+                            return error(last)
+                        }
+                        if silent == 0 {
+                            silent = time.now_ms()
+                        } else if d.on && time.now_ms() - silent > REACH_MS {
+                            return error(last)
+                        }
+                    }
+                }
+            }
+            subagents.rest(300)
+        }
+        return error(last)
+    }
+
+    /// The program of an emulator that Pilot Code started.
+    fn child(self, d: Device): process.Child? {
+        const name = named(d)
+        const all = self.inside.lock().children.copy()
+        for c in all {
+            if c.0 == name {
+                return Some(c.1.copy())
+            }
+        }
+        return None
+    }
+
+    /// The thread of an open device: shows it until it is closed or stops by itself.
+    @blocking
+    fn watch(self, h: Held) {
+        const id = h.now.glass
+        const stop = h.stop
+        if os.env("PILOT_CODE_FRAMES") != None {
+            spawn(() => tell_frames(id, stop)).detach()
+        }
+        if const e = h.android {
+            self.watch_android(h, e)
+            return
+        }
+        while !stop.load() {
+            _ = h.ends.receive_timeout_blocking(2000)
+            if !stop.load() && !glass.runs(id) {
+                self.lost(h, "The simulator stopped.", false)
+                return
+            }
+        }
+    }
+
+    /// A still screen sends no frames, and so does an emulator that hangs: it is asked now and then
+    /// whether it is well.
+    @blocking
+    fn watch_android(self, h: Held, e: Emulator) {
+        const id = h.now.glass
+        const stop = h.stop
+        const ends = h.ends
+        const a = e.copy()
+        const b = e.copy()
+        const shows = spawn(() => {
+            const went = a.show(id, stop)
+            ends.send(false)
+            return went
+        })
+        const hears = spawn(() => b.listen(id, stop))
+        var misses = 0
+        while !stop.load() && !shows.is_done() {
+            if h.ends.receive_timeout_blocking(self.ask_ms).is_ok() {
+                break
+            }
+            if e.answers(self.ask_ms) {
+                misses = 0
+                continue
+            }
+            misses += 1
+            if misses == SILENT || self.kit.way(h.now.device.id) == None {
+                break
+            }
+        }
+        if stop.load() {
+            // A finger that is down comes up before the line to it ends.
+            hears.wait()
+            e.close()
+            _ = shows.wait()
+            return
+        }
+        stop.store(true)
+        // This ends its frames too, which may be waiting for one that never comes.
+        e.close()
+        const went = shows.wait()
+        hears.wait()
+        const on = self.kit.way(h.now.device.id) != None
+        const why = if !on { "The emulator stopped." } else if misses > 0 { "The emulator doesn't answer any more." } else if const x = went.err() { x.message.copy() } else { "The emulator stopped." }
+        self.lost(h, why, on)
+    }
+
+    /// One that ended by itself, or was stopped elsewhere, or that hangs (`on`).
+    fn lost(self, h: Held, why: str, on: bool) {
+        if !on {
+            forget(mut self.inside.lock(), named(h.now.device))
+        }
+        const w = why.copy()
+        _ = self.change(h.now.project, h.now.glass, (mut s) => {
+            if s.stage == Live {
+                s.stage = Failed
+                s.device.on = on
+                s.why = w.copy()
+            }
+        })
+        glass.close(h.now.glass)
+    }
+
+    /// Changes how one stands and tells it; how it stands then, or none when it isn't there any more.
+    fn change(self, project: i64, id: i64, own how: fn(mut Standing)): Standing? {
+        var now = Standing {}
+        if changed(mut self.inside.lock(), project, id, how, mut now) {
+            self.news.send(now.copy())
+            return Some(now)
+        }
+        return None
+    }
+
+    /// Lets go of a project's device, which runs on. One that is starting is left to start.
+    pub fn close(self, project: i64) {
+        self.let_go(self.held(project) ?? return)
+    }
+
+    fn let_go(self, h: Held) {
+        h.stop.store(true)
+        h.ends.send(true)
+        glass.close(h.now.glass)
+        // Another may be there by now, which isn't this one's business.
+        if taken(mut self.inside.lock(), h.now.glass) {
+            self.news.send(Standing { project: h.now.project, device: h.now.device.copy() })
+        }
+    }
+
+    /// Turns a project's device off.
+    @blocking
+    pub fn stop(self, project: i64): Result<void> {
+        const h = self.held(project) ?? return
+        const d = h.now.device.copy()
+        if h.now.stage == Stopping {
+            return error("{d.name} is being stopped already.")
+        }
+        _ = self.change(project, h.now.glass, (mut s) => {
+            s.stage = Stopping
+            s.why = "Stopping".copy()
+        })
+        h.stop.store(true)
+        h.ends.send(true)
+        if const e = self.turn_off(d).err() {
+            const why = e.message.copy()
+            _ = self.change(project, h.now.glass, (mut s) => {
+                s.stage = Failed
+                s.device.on = true
+                s.why = why.copy()
+            })
+            glass.close(h.now.glass)
+            return Err(e)
+        }
+        forget(mut self.inside.lock(), named(d))
+        self.let_go(h)
+        return
+    }
+
+    @blocking
+    fn turn_off(self, d: Device): Result<void> {
+        if d.make == IPhone {
+            return self.kit.stop_iphone(d.id)
+        }
+        const child = self.child(d)
+        var why = String.new()
+        if const way = self.kit.way(d.id) {
+            match Emulator.reach(way) {
+                Ok(e) => {
+                    if const x = e.turn_off().err() {
+                        why = x.message.copy()
+                    }
+                    e.close()
+                }
+                Err(x) => why = x.message.copy()
+            }
+            // It keeps its state first, which takes a while.
+            const until = time.now_ms() + if why.len == 0 { OFF_MS } else { 0 }
+            while true {
+                if self.kit.way(d.id) == None {
+                    return
+                }
+                if time.now_ms() >= until {
+                    break
+                }
+                subagents.rest(200)
+            }
+        }
+        // One that is still coming up, or that hangs, is ended when it is Pilot Code's own.
+        if const c = child {
+            _ = c.terminate_blocking(5000)?
+            return
+        }
+        if self.kit.way(d.id) == None {
+            return
+        }
+        return error("It was asked to stop, and still runs{if why.len > 0 { ": {why}" } else { "." }}")
+    }
+
+    /// For when Pilot Code quits: lets go of what is open and has the devices that it started turn off.
+    /// What was running before goes on. Nothing waits for them, as an iPhone takes some seconds.
+    @blocking
+    pub fn leave(self) {
+        const all = self.inside.lock().held.copy()
+        for h in all {
+            h.stop.store(true)
+            h.ends.send(true)
+        }
+        const until = time.now_ms() + 1500
+        // What starts one ends first: it would start it all the same.
+        while time.now_ms() < until && self.inside.lock().held.iter().any((h) => h.now.stage == Starting) {
+            subagents.rest(20)
+        }
+        const names = self.inside.lock().started.copy()
+        for name in names {
+            const at = name.find(" ") ?? continue
+            const id = name[at + 1..name.len].copy()
+            if name.starts_with("iphone ") {
+                self.kit.ask_iphone_off(id)
+                continue
+            }
+            const way = self.kit.way(id)
+            const asked = if way == None { false } else { ask_off(way!) }
+            if !asked {
+                if const c = self.child(Device { make: Android, id: id }) {
+                    _ = c.signal_group(15)
+                }
+            }
+        }
+    }
+
+    // ---- What an agent does on one.
+
+    /// The project's device, when it can be used.
+    fn live(self, project: i64): Result<Held> {
+        const h = self.held(project) ?? return error("No device is open in this project.")
+        return match h.now.stage {
+            Live => h.copy()
+            Starting => error("{h.now.device.name} is still starting.")
+            _ => error("{h.now.device.name} isn't there any more: {h.now.why}")
+        }
+    }
+
+    /// The screen as it is once it has come to rest.
+    @blocking
+    pub fn picture(self, project: i64): Result<Picture> {
+        const h = self.live(project)?
+        const id = h.now.glass
+        const from = time.now_ms()
+        var came = glass.count(id).came
+        var still = math.max(from, h.touched.load())
+        while time.now_ms() - still < QUIET_MS && time.now_ms() - from < SETTLES_MS {
+            subagents.rest(30)
+            const n = glass.count(id).came
+            if n != came {
+                came = n
+                still = time.now_ms()
+            }
+        }
+        if const e = h.android {
+            return Picture { kind: "image/png", data: e.picture(PICTURE)? }
+        }
+        const data = glass.picture(id, PICTURE)
+        if data.len == 0 {
+            return error("The simulator shows nothing yet.")
+        }
+        return Picture { data: data }
+    }
+
+    /// One finger, down at the first place and up at the last; `ms` from one end to the other.
+    @blocking
+    pub fn stroke(self, project: i64, from: (f64, f64), to: (f64, f64), ms: i64): Result<void> {
+        const h = self.live(project)?
+        _ = h.hands.receive_blocking()
+        defer h.hands.send(true)
+        finger(h, from.0, from.1, Down)?
+        const began = time.now_ms()
+        while from != to {
+            const k = math.min(1.0, (time.now_ms() - began) as f64 / ms as f64)
+            if k >= 1 {
+                break
+            }
+            // Slower at the end: one that stops dead isn't thrown.
+            finger(h, from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k, Moved)?
+            subagents.rest(8)
+        }
+        if from == to {
+            subagents.rest(ms)
+        } else {
+            finger(h, to.0, to.1, Moved)?
+        }
+        // Whatever comes between, the finger comes up.
+        const up = finger(h, to.0, to.1, Up)
+        h.touched.store(time.now_ms())
+        return up
+    }
+
+    /// Types into what has the keyboard on the device.
+    @blocking
+    pub fn write(self, project: i64, text: str): Result<void> {
+        const h = self.live(project)?
+        _ = h.hands.receive_blocking()
+        defer h.hands.send(true)
+        if const e = h.android {
+            e.write(text)?
+        } else if !glass.write(h.now.glass, text) {
+            return error("A simulator's keyboard has the letters of a US one only, and some of these aren't on it.")
+        }
+        h.touched.store(time.now_ms())
+        return
+    }
+
+    /// Presses "home", "back", "lock", "enter", "backspace", "tab" or "escape".
+    @blocking
+    pub fn press(self, project: i64, key: str): Result<void> {
+        const h = self.live(project)?
+        const id = h.now.glass
+        if const e = h.android {
+            e.key(match key {
+                "home" => "GoHome"
+                "back" => "GoBack"
+                "lock" => "Power"
+                "enter" => "Enter"
+                "backspace" => "Backspace"
+                "tab" => "Tab"
+                "escape" => "Escape"
+                _ => return error("There is no key called {key}.")
+            })?
+        } else {
+            match key {
+                "home" => glass.press(id, Home)
+                "lock" => glass.press(id, Side)
+                "enter" => _ = glass.write(id, "\n")
+                "backspace" => _ = glass.write(id, "\u{7f}")
+                "tab" => _ = glass.write(id, "\t")
+                "escape" => _ = glass.write(id, "\u{1b}")
+                "back" => return error("An iPhone has no back button. Use the app's own, or swipe in from the left edge.")
+                _ => return error("There is no key called {key}.")
+            }
+        }
+        h.touched.store(time.now_ms())
+        return
+    }
+
+    /// Puts an app on it and opens it; what it is called there.
+    @blocking
+    pub fn put(self, project: i64, at: str): Result<String> {
+        const h = self.live(project)?
+        const name = self.kit.put(h.now.device, at)?
+        h.touched.store(time.now_ms())
+        return name
+    }
+}
+
+@blocking
+fn finger(h: Held, x: f64, y: f64, p: Phase): Result<void> {
+    if const e = h.android {
+        return e.touch(x, y, p)
+    }
+    glass.touch(h.now.glass, x, y, p)
+    return
+}
+
+/// For a trial that PILOT_CODE_FRAMES is set for: how many frames come and are drawn each second.
+@blocking
+fn tell_frames(id: i64, stop: Atomic<bool>) {
+    var before = glass.count(id)
+    while !stop.load() {
+        subagents.rest(1000)
+        const now = glass.count(id)
+        if now.came != before.came {
+            eprint("frames in a second: {now.came - before.came} came, {now.drawn - before.drawn} drawn, {now.width} by {now.height}")
+        }
+        before = now
+    }
+}
+
+/// What a device is known by here.
+fn named(d: Device): String {
+    return "{if d.make == IPhone { "iphone" } else { "android" }} {d.id}"
+}
+
+/// Puts one in, unless the project has one by now or the device is another's; then why not.
+fn entered(mut i: Inside, h: Held): String {
+    for x in i.held {
+        if x.now.project == h.now.project {
+            return "Another device is being opened in this project.".copy()
+        }
+        if x.now.device.make == h.now.device.make && x.now.device.id == h.now.device.id && x.now.stage != Failed {
+            return "{h.now.device.name} is open in {x.now.place}. Close it there first."
+        }
+    }
+    i.held.push(h.copy())
+    return String.new()
+}
+
+fn taken(mut i: Inside, id: i64): bool {
+    for k in 0..i.held.len {
+        if i.held[k].now.glass == id {
+            _ = i.held.remove(k)
+            return true
+        }
+    }
+    return false
+}
+
+fn kept(mut i: Inside, id: i64, e: Emulator?) {
+    for k in 0..i.held.len {
+        if i.held[k].now.glass == id {
+            i.held[k].android = e.copy()
+        }
+    }
+}
+
+/// Asks an emulator to turn itself off; whether it heard.
+@blocking
+fn ask_off(way: devices.Way): bool {
+    const e = Emulator.reach(way).ok() ?? return false
+    defer e.close()
+    return e.turn_off().is_ok()
+}
+
+fn changed(mut i: Inside, project: i64, id: i64, own how: fn(mut Standing), mut now: Standing): bool {
+    for k in 0..i.held.len {
+        if i.held[k].now.project == project && i.held[k].now.glass == id {
+            how(mut i.held[k].now)
+            now = i.held[k].now.copy()
+            return true
+        }
+    }
+    return false
+}
+
+fn remember(mut i: Inside, name: String) {
+    if !i.started.contains(name.copy()) {
+        i.started.push(name.copy())
+    }
+}
+
+fn forget(mut i: Inside, name: String) {
+    i.started = i.started.iter().filter((n) => n != name).map((n) => n.copy()).to_list()
+    i.children = i.children.iter().filter((c) => c.0 != name).map((c) => c.copy()).to_list()
+}
+
+@blocking
+fn tidy(dir: str) {
+    _ = file.remove_all(dir)
+}
+
+test "an iPhone is started, used and turned off, and belongs to one project" {
+    if !glass.is_stand_in() {
+        testing.skip("simulators are real here")
+    }
+    const dir = file.temp_dir("pilot-device-").ok() ?? panic("no folder")
+    defer tidy(dir)
+    const d = Devices.with(devices.stand_in(dir))
+    const phone = d.look().iphones[0].copy()
+    assert d.of(1) == None && d.picture(1).is_error()
+    const s = d.open(1, "Shop", phone).ok() ?? panic("it isn't there")
+    assert s.is_live() && s.ours && s.glass > 0 && d.started(phone)
+    assert (d.news.try_receive()!).stage == Starting && (d.news.try_receive()!).stage == Live
+    assert (d.open(2, "Site", phone).err()!).message == "iPhone 17 is open in Shop. Close it there first."
+    assert (d.open(1, "Shop", d.look().iphones[1], by: 7).err()!).message.contains("Use that one")
+    assert String.from_utf8_lossy((d.picture(1).ok()!).data) == "not a picture"
+    assert d.stroke(1, (0.5, 0.5), (0.5, 0.5), 40).is_ok()
+    assert d.stroke(1, (0.5, 0.8), (0.5, 0.2), 60).is_ok()
+    assert d.write(1, "hi").is_ok()
+    assert d.press(1, "home").is_ok()
+    assert d.write(1, "né").is_error() && d.press(1, "back").is_error() && d.press(1, "x").is_error()
+    assert glass.asked(s.glass) == Some(Touch(0.5, 0.5, Down)) && glass.asked(s.glass) == Some(Touch(0.5, 0.5, Up))
+    var last: glass.Wish? = None
+    var n = 0
+    while const w = glass.asked(s.glass) {
+        if w == Touch(0.5, 0.2, Up) {
+            last = Some(w.copy())
+        }
+        n += 1
+    }
+    assert last != None && n > 6
+    // Closed, it runs on, and the other project may have it.
+    d.close(1)
+    assert d.of(1) == None && d.look().iphones[0].on
+    const again = d.open(2, "Site", d.look().iphones[0]).ok() ?? panic("it isn't there")
+    assert again.ours
+    assert d.stop(2).is_ok()
+    assert d.of(2) == None && !d.look().iphones[0].on && !d.started(phone)
+    // One that can't start says why, and another may be tried.
+    assert d.open(1, "Shop", d.look().iphones[1]).is_error() && (d.of(1)!).stage == Failed
+    assert d.open(1, "Shop", d.look().iphones[0]).is_ok()
+    d.close(1)
+}
+
+test "one that is starting can be closed" {
+    if !glass.is_stand_in() {
+        testing.skip("simulators are real here")
+    }
+    const dir = file.temp_dir("pilot-device-").ok() ?? panic("no folder")
+    defer tidy(dir)
+    const d = Devices.with(devices.stand_in(dir))
+    _ = fs.write_text("{dir}/slow", "")
+    const phone = d.look().iphones[0].copy()
+    const other = d.copy()
+    const t = spawn(() => other.open(1, "Shop", phone).is_error())
+    while d.of(1) == None {
+        subagents.rest(5)
+    }
+    d.close(1)
+    assert t.wait() && d.of(1) == None
+}
+
+@blocking
+fn tried(d: Devices, t: emulator.Trial): Result<void> {
+    const pixel = d.look().androids[0].copy()
+    const s = d.open(1, "Shop", pixel, by: 3)?
+    assert s.is_live() && s.ours && s.by == 3
+    while glass.count(s.glass).came < 3 {
+        subagents.rest(5)
+    }
+    assert (d.picture(1)?).kind == "image/png"
+    d.stroke(1, (0.1, 0.5), (0.9, 0.5), 50)?
+    d.write(1, "né")?
+    d.press(1, "back")?
+    glass.press(s.glass, Home)
+    while !t.heard.lock().contains("key press GoHome") {
+        subagents.rest(5)
+    }
+    const all = t.heard.lock().copy()
+    assert all.contains("touch 108 1200 0 1024") && all.contains("touch 972 1200 0 0") && all.contains("key né") && all.contains("key press GoBack")
+    // It ends when it is turned off, and its note goes with it.
+    const dir = d.kit.running.copy()
+    const heard = t.heard
+    const gone = spawn(() => {
+        while !heard.lock().contains("off") {
+            subagents.rest(5)
+        }
+        _ = file.remove_all(dir)
+    })
+    d.stop(1)?
+    gone.wait()
+    assert d.of(1) == None && !d.started(pixel)
+    return
+}
+
+/// Runs `hung` or `vanished` beside an emulator.
+@blocking
+fn with_trial(hangs: bool) {
+    const dir = file.temp_dir("pilot-device-").ok() ?? panic("no folder")
+    defer tidy(dir)
+    const t = emulator.Trial.open().ok() ?? panic("no port")
+    var d = Devices.with(devices.stand_in(dir, t.server.port))
+    d.ask_ms = 60
+    const serves = async (u: emulator.Trial) => await u.serve()
+    const u = t.copy()
+    const other = spawn(() => {
+        const went = if hangs { hung(d, u) } else { vanished(d, u) }
+        d.leave()
+        u.server.stop()
+        return went
+    })
+    assert serves(t).wait().is_ok()
+    if const e = other.wait().err() {
+        panic(e.message)
+    }
+}
+
+/// Waits for the device of project 1 to come to this.
+@blocking
+fn comes_to(d: Devices, stage: Stage): Standing {
+    const until = time.now_ms() + 20000
+    while time.now_ms() < until {
+        const s = d.of(1) ?? Standing {}
+        if s.stage == stage {
+            return s
+        }
+        subagents.rest(5)
+    }
+    panic("it never came to that")
+}
+
+@blocking
+fn hung(d: Devices, t: emulator.Trial): Result<void> {
+    const pixel = d.look().androids[0].copy()
+    const s = d.open(1, "Shop", pixel)?
+    // A still screen is no reason to worry.
+    t.mood.store(emulator.STILL)
+    subagents.rest(700)
+    assert (d.of(1)!).is_live()
+    // Frames that break off are asked for again.
+    t.mood.store(emulator.BREAKS)
+    const came = glass.count(s.glass).came
+    while glass.count(s.glass).came < came + 3 {
+        subagents.rest(5)
+    }
+    t.mood.store(emulator.STILL)
+    subagents.rest(200)
+    // Closing doesn't wait for a frame that never comes, and the line to it ends.
+    d.close(1)
+    assert d.of(1) == None
+    _ = d.open(1, "Shop", d.look().androids[0])?
+    // It hangs: that is said, and it can still be turned off, by force as it is ours.
+    t.mood.store(emulator.HUNG)
+    const lost = comes_to(d, Failed)
+    assert lost.why == "The emulator doesn't answer any more." && lost.device.on && d.started(pixel)
+    const c = d.child(pixel)!
+    d.stop(1)?
+    assert d.of(1) == None && !d.started(pixel) && c.try_wait()? != None
+    return
+}
+
+test "an emulator that hangs is noticed, and a still one isn't taken for it" {
+    if !glass.is_stand_in() {
+        testing.skip("simulators are real here")
+    }
+    with_trial(true)
+}
+
+@blocking
+fn vanished(d: Devices, t: emulator.Trial): Result<void> {
+    const pixel = d.look().androids[0].copy()
+    _ = d.open(1, "Shop", pixel)?
+    const c = d.child(pixel)!
+    // It is ended from outside, as a crash does.
+    t.mood.store(emulator.HUNG)
+    _ = c.terminate_blocking(1000)?
+    _ = fs.write_text("{d.kit.running}/../gone", "")
+    const lost = comes_to(d, Failed)
+    assert lost.why == "The emulator stopped." && !lost.device.on && !d.started(pixel)
+    assert d.stroke(1, (0.5, 0.5), (0.5, 0.5), 20).is_error() && d.picture(1).is_error()
+    // Started again, it is there again, with a line of its own.
+    t.mood.store(emulator.WELL)
+    _ = file.remove_all("{d.kit.running}/../gone")
+    _ = file.remove_all(d.kit.running)
+    const again = d.open(1, "Shop", d.look().androids[0])?
+    assert again.ours && d.child(pixel)!.pid != c.pid
+    // Two that want it at once: one gets it.
+    d.close(1)
+    const one = d.copy()
+    const two = d.copy()
+    const on = d.look().androids[0].copy()
+    const same = on.copy()
+    const a = spawn(() => one.open(1, "Shop", same).is_ok())
+    const b = spawn(() => two.open(2, "Site", on).is_ok())
+    const first = a.wait()
+    assert first != b.wait()
+    // Quitting turns off what Pilot Code started, once.
+    d.leave()
+    assert t.heard.lock().contains("off")
+    return
+}
+
+test "an emulator that vanishes is said to have stopped, and starts again" {
+    if !glass.is_stand_in() {
+        testing.skip("simulators are real here")
+    }
+    with_trial(false)
+}
+
+test "quitting turns off the iPhones that were started here, and no other" {
+    if !glass.is_stand_in() {
+        testing.skip("simulators are real here")
+    }
+    const dir = file.temp_dir("pilot-device-").ok() ?? panic("no folder")
+    defer tidy(dir)
+    const d = Devices.with(devices.stand_in(dir))
+    const at = dir.copy()
+    const asked = () => (fs.read_text("{at}/asked").ok() ?? "").contains("simctl shutdown TRIAL-1")
+    // One that ran before.
+    _ = fs.write_text("{dir}/on", "")
+    assert d.open(1, "Shop", d.look().iphones[0]).is_ok()
+    d.leave()
+    subagents.rest(200)
+    assert !asked()
+    d.close(1)
+    _ = file.remove_all("{dir}/on")
+    // One that was started, and let go of.
+    assert d.open(1, "Shop", d.look().iphones[0]).is_ok()
+    d.close(1)
+    d.leave()
+    const until = time.now_ms() + 5000
+    while !asked() && time.now_ms() < until {
+        subagents.rest(10)
+    }
+    assert asked()
+    // One that is still starting.
+    _ = file.remove_all("{dir}/asked")
+    _ = file.remove_all("{dir}/on")
+    _ = fs.write_text("{dir}/slow", "")
+    const e = Devices.with(devices.stand_in(dir))
+    const other = e.copy()
+    const phone = e.look().iphones[0].copy()
+    const t = spawn(() => other.open(1, "Shop", phone).is_error())
+    while !(fs.read_text("{dir}/asked").ok() ?? "").contains("bootstatus") {
+        subagents.rest(5)
+    }
+    e.leave()
+    assert t.wait()
+    while !asked() && time.now_ms() < until + 5000 {
+        subagents.rest(10)
+    }
+    assert asked()
+}
+
+test "an Android device is started, used and turned off" {
+    if !glass.is_stand_in() {
+        testing.skip("simulators are real here")
+    }
+    const dir = file.temp_dir("pilot-device-").ok() ?? panic("no folder")
+    defer tidy(dir)
+    const t = emulator.Trial.open().ok() ?? panic("no port")
+    t.slow.store(2)
+    const d = Devices.with(devices.stand_in(dir, t.server.port))
+    const serves = async (u: emulator.Trial) => await u.serve()
+    const u = t.copy()
+    const other = spawn(() => tried(d, u))
+    assert serves(t).wait().is_ok()
+    if const e = other.wait().err() {
+        panic(e.message)
+    }
+}

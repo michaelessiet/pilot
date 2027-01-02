@@ -9,6 +9,7 @@ read on their publishers' pages in December 2026; go by the publisher's page if 
 | What | Licence |
 |---|---|
 | [`native/sherpa-onnx/c-api/c-api.h`](native/sherpa-onnx/c-api/c-api.h), unchanged from [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 1.13.8, © 2023 Xiaomi Corporation | Apache 2.0 |
+| [`native/pilot_device.m`](native/pilot_device.m), in part adapted from [idb](https://github.com/facebook/idb), by way of [Vitre](https://github.com/michaelessiet/vitre), © Meta Platforms, Inc. and affiliates | MIT, given in the file |
 | [`native/bearssl`](native/bearssl), the parts of [BearSSL](https://bearssl.org) 0.6 that the phone page's keys need (P-256, AES-GCM), unchanged, © 2016 Thomas Pornin | [MIT](native/bearssl/LICENSE.txt) |
 
 The icon is drawn by [`scripts/icon.swift`](scripts/icon.swift) and is Pilot's own.
@@ -26,6 +27,7 @@ Their full texts are in uni's
 |---|---|
 | uni's standard library and runtime | MIT |
 | BearSSL, in part (see above) | MIT |
+| idb, in part (see above) | MIT |
 | musl's maths functions, in part, © 2005-2020 Rich Felker, et al., © 2018 Arm Limited and © 1993, 2004 Sun Microsystems | MIT, and Sun's notice |
 | FreeType | FreeType Licence. *Portions of this software are copyright © 2026 The FreeType Project (https://freetype.org). All rights reserved.* |
 | HarfBuzz | Old MIT |

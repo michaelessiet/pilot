@@ -1,0 +1,512 @@
+// An Android emulator that runs, reached the way Android Studio reaches one: over gRPC on this Mac
+// alone, with the word it notes down in a file of yours. Its frames go to the window's view while
+// that is in sight, and touches, keys and words go to it. Nothing is filmed from its own window,
+// which it needn't have.
+import code.devices.{Way}
+import code.glass
+import code.glass.{Phase}
+@experimental import grpc
+@experimental import protobuf
+import pilot.subagents
+@experimental import testing
+import time
+
+const AT = "/android.emulation.control.EmulatorController"
+
+/// The longest side of a frame: a phone's screen in the panel, sharp on a Retina display.
+const SIDE: i64 = 1280
+/// A frame of that size, and some.
+const MOST: i64 = 16 * 1024 * 1024
+/// How long a touch or a question may take.
+const SOON_MS = 4000
+
+/// Copies are the same one.
+pub struct Emulator {
+    client: grpc.Client
+    /// Its screen in its own dots, upright, and how far it is turned now, in quarters.
+    pub width: i64 = 0
+    pub height: i64 = 0
+    turned: Atomic<i64> = Atomic<i64>.new(0)
+
+    /// Connects, and asks for the screen's size. An error while it hasn't come that far yet.
+    @blocking
+    pub fn reach(way: Way): Result<Emulator> {
+        var o = grpc.Options { max_message: MOST, window: MOST, connection_window: MOST * 2, connect_timeout_ms: SOON_MS }
+        if way.token.len > 0 {
+            o.metadata["authorization"] = "Bearer {way.token}"
+        }
+        const client = match grpc.connect_blocking("127.0.0.1", way.port, o) {
+            Ok(c) => c.copy()
+            Err(s) => return error("The emulator can't be reached: {s.message}")
+        }
+        const said = match client.unary_blocking("{AT}/getDisplayConfigurations", [], timeout_ms: SOON_MS) {
+            Ok(m) => m.copy()
+            Err(s) => {
+                client.copy().close()
+                return error(words(s))
+            }
+        }
+        // The first display is the phone's own; the others are ones an app made.
+        for f in protobuf.fields(said)? {
+            if f.number == 1 {
+                const d = protobuf.fields(f.data)?
+                var w = 0
+                var h = 0
+                var id = 0
+                for x in d {
+                    match x.number {
+                        1 => w = x.uint32()
+                        2 => h = x.uint32()
+                        5 => id = x.uint32()
+                        _ => {}
+                    }
+                }
+                if id == 0 && w > 0 && h > 0 {
+                    return Emulator { client: client, width: w, height: h }
+                }
+            }
+        }
+        client.copy().close()
+        return error("The emulator has no screen yet.")
+    }
+
+    /// Whether Android itself has come up.
+    @blocking
+    pub fn is_up(self): bool {
+        const said = self.client.unary_blocking("{AT}/getStatus", [], timeout_ms: SOON_MS).ok() ?? return false
+        for f in protobuf.fields(said).ok() ?? [] {
+            if f.number == 3 {
+                return f.boolean()
+            }
+        }
+        return false
+    }
+
+    /// Whether it is well: one that hangs says nothing.
+    @blocking
+    pub fn answers(self, ms: i64 = SOON_MS): bool {
+        return self.client.unary_blocking("{AT}/getStatus", [], timeout_ms: ms).is_ok()
+    }
+
+    pub fn is_open(self): bool {
+        return self.client.is_open()
+    }
+
+    pub fn close(self) {
+        self.client.copy().close()
+    }
+
+    /// Its frames go to the device `id` for as long as its view is in sight: while it isn't, none is asked
+    /// for. Ends with the device, or with why the emulator ended it.
+    @blocking
+    pub fn show(self, id: i64, stop: Atomic<bool>): Result<void> {
+        // How often in a row it refused.
+        var refused = 0
+        while !stop.load() {
+            if !self.is_open() {
+                return error("The emulator stopped.")
+            }
+            if !glass.seen(id) {
+                subagents.rest(100)
+                continue
+            }
+            var want = protobuf.Writer {}
+            want.int(1, 1)
+            want.uint(3, SIDE)
+            want.uint(4, SIDE)
+            const call = match self.client.server_stream_blocking("{AT}/streamScreenshot", want.data) {
+                Ok(c) => c.copy()
+                Err(s) => {
+                    refused += 1
+                    if refused > TRIES || !passes(s) {
+                        return error(words(s))
+                    }
+                    subagents.rest(200 * refused)
+                    continue
+                }
+            }
+            while true {
+                match call.next_blocking() {
+                    Ok(m) => {
+                        const image = m ?? break
+                        const now = read_image(image)?
+                        if now.width > 0 {
+                            refused = 0
+                            self.turned.store(now.turned)
+                            // The last one before a still screen has to be shown, so it waits for room.
+                            var tries = 0
+                            while !glass.frame(id, now.dots, now.width, now.height) && tries < 50 && glass.seen(id) && !stop.load() {
+                                tries += 1
+                                subagents.rest(4)
+                            }
+                        }
+                    }
+                    Err(s) => {
+                        // One broken off is asked for again, as after the Mac slept.
+                        refused += 1
+                        if refused > TRIES || !passes(s) {
+                            return error(words(s))
+                        }
+                        subagents.rest(200 * refused)
+                        break
+                    }
+                }
+                if stop.load() {
+                    call.cancel_blocking()
+                    return
+                }
+                if !glass.seen(id) {
+                    // The next one is asked for when it can be seen again.
+                    call.cancel_blocking()
+                    break
+                }
+            }
+            // One that ends its frames by itself isn't asked again at once.
+            subagents.rest(50)
+        }
+        return
+    }
+
+    /// What you do on the view of the device `id` goes to it, until the device is closed. It is looked for
+    /// as often as a screen is drawn while the view is in sight. (A wait in C would hold one of the
+    /// few threads that all of Pilot Code's work goes by, without the others knowing that it waits.)
+    @blocking
+    pub fn listen(self, id: i64, stop: Atomic<bool>) {
+        var down: (f64, f64)? = None
+        while self.is_open() && !stop.load() {
+            subagents.rest(if glass.seen(id) { 8 } else { 100 })
+            while const w = glass.asked(id) {
+                // One that gets lost isn't sent again: a late touch would land on something else.
+                match w {
+                    Touch(x, y, phase) => {
+                        down = if phase == Up { None } else { Some((x, y)) }
+                        _ = self.touch(x, y, phase)
+                    }
+                    Text(t) => _ = self.write(t)
+                    Key(k) => _ = self.key(k)
+                }
+            }
+        }
+        if const at = down {
+            _ = self.touch(at.0, at.1, Up)
+        }
+    }
+
+    /// A finger at a place on the screen as it is turned now, from 0 to 1 each way.
+    @blocking
+    pub fn touch(self, x: f64, y: f64, phase: Phase): Result<void> {
+        const aside = self.turned.load() % 2 == 1
+        const w = if aside { self.height } else { self.width }
+        const h = if aside { self.width } else { self.height }
+        var t = protobuf.Writer {}
+        t.int(1, place(x, w))
+        t.int(2, place(y, h))
+        t.int(3, 0)
+        t.int(4, if phase == Up { 0 } else { 1024 })
+        var e = protobuf.Writer {}
+        e.message(1, t.data)
+        return self.tell("sendTouch", e.data)
+    }
+
+    /// Presses a key by its name: "GoHome", "GoBack", "Enter".
+    @blocking
+    pub fn key(self, name: str): Result<void> {
+        var e = protobuf.Writer {}
+        e.int(2, 2)
+        e.text(4, name)
+        return self.tell("sendKey", e.data)
+    }
+
+    @blocking
+    pub fn write(self, text: str): Result<void> {
+        var e = protobuf.Writer {}
+        e.text(5, text)
+        return self.tell("sendKey", e.data)
+    }
+
+    /// Its screen now as a PNG, no larger than `side`.
+    @blocking
+    pub fn picture(self, side: i64): Result<List<u8>> {
+        var want = protobuf.Writer {}
+        want.uint(3, side)
+        want.uint(4, side)
+        const m = match self.client.unary_blocking("{AT}/getScreenshot", want.data, timeout_ms: 15000) {
+            Ok(m) => m.copy()
+            Err(s) => return error(words(s))
+        }
+        const now = read_image(m)?
+        self.turned.store(now.turned)
+        if now.dots.len == 0 {
+            return error("The emulator gave no picture.")
+        }
+        return now.dots.copy()
+    }
+
+    /// Turns it off, as its own button does; its state is kept for the next start.
+    @blocking
+    pub fn turn_off(self): Result<void> {
+        var e = protobuf.Writer {}
+        e.int(1, 5)
+        return self.tell("setVmState", e.data)
+    }
+
+    @blocking
+    fn tell(self, what: str, m: [u8]): Result<void> {
+        if const s = self.client.unary_blocking("{AT}/{what}", m, timeout_ms: SOON_MS).err() {
+            return error(words(s))
+        }
+        return
+    }
+}
+
+/// How many times in a row it may refuse its frames.
+const TRIES = 5
+
+/// Whether asking again may help.
+fn passes(s: grpc.Status): bool {
+    return ![grpc.UNAUTHENTICATED, grpc.PERMISSION_DENIED, grpc.UNIMPLEMENTED].contains(s.code)
+}
+
+fn place(at: f64, of: i64): i64 {
+    const n = (at * of as f64) as i64
+    return if n < 0 { 0 } else if n >= of { of - 1 } else { n }
+}
+
+/// Why it didn't, in plain words.
+fn words(s: grpc.Status): String {
+    if s.code == grpc.UNAUTHENTICATED || s.code == grpc.PERMISSION_DENIED {
+        return "The emulator was started by another program, which keeps it to itself. Stop it there, and start it here.".copy()
+    }
+    if s.code == grpc.DEADLINE_EXCEEDED {
+        return "The emulator didn't answer in time.".copy()
+    }
+    if s.code == grpc.UNIMPLEMENTED {
+        return "This emulator is too old to be shown here. Update it in Android Studio's SDK Manager.".copy()
+    }
+    if s.code == grpc.UNAVAILABLE {
+        return "The emulator stopped.".copy()
+    }
+    return "The emulator said: {s.message}"
+}
+
+struct Image {
+    width: i64 = 0
+    height: i64 = 0
+    turned: i64 = 0
+    dots: List<u8> = []
+}
+
+fn read_image(m: [u8]): Result<Image> {
+    var i = Image {}
+    for f in protobuf.fields(m)? {
+        if f.number == 1 {
+            for x in protobuf.fields(f.data)? {
+                match x.number {
+                    2 => {
+                        for r in protobuf.fields(x.data)? {
+                            if r.number == 1 {
+                                i.turned = r.uint32()
+                            }
+                        }
+                    }
+                    3 => i.width = x.uint32()
+                    4 => i.height = x.uint32()
+                    _ => {}
+                }
+            }
+        } else if f.number == 4 {
+            i.dots = f.data.copy()
+        }
+    }
+    return i
+}
+
+// ---- A stand-in, for the tests here and of `code/device.uni`.
+
+/// How the stand-in does: well, with a screen that is still, with frames that break off after one, or not
+/// answering at all.
+pub const WELL = 0
+pub const STILL = 1
+pub const BREAKS = 2
+pub const HUNG = 3
+
+/// An emulator of 1080 by 2400 that answers as one does, on a port of its own. What it is asked is noted
+/// in `heard`, and `turned` is how it is turned.
+pub struct Trial {
+    pub server: grpc.Server
+    pub heard: Mutex<List<String>> = Mutex.new([])
+    pub turned: Atomic<i64> = Atomic<i64>.new(0)
+    /// Counts the questions after which Android is up.
+    pub slow: Atomic<i64> = Atomic<i64>.new(0)
+    pub mood: Atomic<i64> = Atomic<i64>.new(WELL)
+
+    pub fn open(): Result<Trial> {
+        return Trial { server: grpc.listen("127.0.0.1", 0)? }
+    }
+
+    pub async fn serve(self): Result<void> {
+        var r = grpc.Routes {}
+        const heard = self.heard
+        const turned = self.turned
+        const slow = self.slow
+        const mood = self.mood
+        const server = self.server.copy()
+        r.unary("{AT}/getDisplayConfigurations", (q) => sizes(q))
+        r.unary("{AT}/getStatus", (q) => up(q, slow, mood))
+        r.unary("{AT}/getScreenshot", (q) => one(q, turned))
+        r.unary("{AT}/sendTouch", (q) => note(q, "touch", heard))
+        r.unary("{AT}/sendKey", (q) => note(q, "key", heard))
+        r.unary("{AT}/setVmState", (q) => off(q, server.copy(), heard))
+        r.server_stream("{AT}/streamScreenshot", (q, out) => frames(q, out, turned, mood, heard))
+        return await self.server.serve(r)
+    }
+}
+
+fn allowed(q: grpc.Request): Result<void, grpc.Status> {
+    if q.metadata.get("authorization") != Some("Bearer secret") {
+        return Err(grpc.status(grpc.UNAUTHENTICATED, "Invalid token"))
+    }
+    return
+}
+
+async fn sizes(q: grpc.Request): Result<List<u8>, grpc.Status> {
+    allowed(q)?
+    var d = protobuf.Writer {}
+    d.uint(1, 1080)
+    d.uint(2, 2400)
+    var w = protobuf.Writer {}
+    w.message(1, d.data)
+    return w.data.copy()
+}
+
+async fn up(q: grpc.Request, slow: Atomic<i64>, mood: Atomic<i64>): Result<List<u8>, grpc.Status> {
+    while mood.load() == HUNG {
+        await time.sleep(5)
+    }
+    const left = slow.load()
+    slow.store(left - 1)
+    var w = protobuf.Writer {}
+    w.boolean(3, left <= 0)
+    return w.data.copy()
+}
+
+fn an_image(w: i64, h: i64, turned: i64, own dots: List<u8>): List<u8> {
+    var r = protobuf.Writer {}
+    r.int(1, turned)
+    var f = protobuf.Writer {}
+    f.message(2, r.data)
+    f.uint(3, w)
+    f.uint(4, h)
+    var i = protobuf.Writer {}
+    i.message(1, f.data)
+    i.bytes(4, dots)
+    return i.data.copy()
+}
+
+async fn one(q: grpc.Request, turned: Atomic<i64>): Result<List<u8>, grpc.Status> {
+    return an_image(405, 900, turned.load(), "a picture".bytes().to_list())
+}
+
+async fn frames(q: grpc.Request, out: grpc.Sender, turned: Atomic<i64>, mood: Atomic<i64>, heard: Mutex<List<String>>): Result<void, grpc.Status> {
+    heard.lock().push("frames".copy())
+    while true {
+        while mood.load() == STILL || mood.load() == HUNG {
+            await time.sleep(5)
+        }
+        const t = turned.load()
+        const w = if t % 2 == 1 { 1280 } else { 576 }
+        const h = if t % 2 == 1 { 576 } else { 1280 }
+        await out.send(an_image(w, h, t, List<u8>.filled(128, w * h * 4)))?
+        if mood.load() == BREAKS {
+            return Err(grpc.status(grpc.INTERNAL, "broken off"))
+        }
+        await time.sleep(16)
+    }
+    return
+}
+
+async fn note(q: grpc.Request, what: String, heard: Mutex<List<String>>): Result<List<u8>, grpc.Status> {
+    var s = what.copy()
+    for f in protobuf.fields(q.message)? {
+        if what == "touch" {
+            for x in protobuf.fields(f.data)? {
+                s.push(" {x.int64()}")
+            }
+        } else {
+            s.push(if f.number == 2 { " press" } else { " {f.text()?}" })
+        }
+    }
+    heard.lock().push(s)
+    return []
+}
+
+async fn off(q: grpc.Request, server: grpc.Server, heard: Mutex<List<String>>): Result<List<u8>, grpc.Status> {
+    heard.lock().push("off".copy())
+    server.stop()
+    return []
+}
+
+@blocking
+fn tried(port: i64, t: Trial): Result<void> {
+    assert (Emulator.reach(Way { port: port, token: "wrong" }).err()!).message.contains("started by another program")
+    const e = Emulator.reach(Way { port: port, token: "secret" })?
+    assert e.width == 1080 && e.height == 2400 && e.is_up()
+    const id = glass.open()
+    const a = e.copy()
+    const b = e.copy()
+    const stop = Atomic<bool>.new(false)
+    const shows = spawn(() => a.show(id, stop))
+    const hears = spawn(() => b.listen(id, stop))
+    while glass.count(id).came < 20 {
+        subagents.rest(5)
+    }
+    assert glass.count(id).width == 576 && glass.count(id).height == 1280
+    // You touch the view, turn the device, and type.
+    glass.touch(id, 0.5, 0.25, Down)
+    glass.touch(id, 0.5, 0.5, Up)
+    glass.press(id, Home)
+    _ = glass.write(id, "a")
+    while t.heard.lock().len < 5 {
+        subagents.rest(5)
+    }
+    t.turned.store(1)
+    while glass.count(id).width != 1280 {
+        subagents.rest(5)
+    }
+    e.touch(0.5, 1, Down)?
+    assert t.heard.lock().copy() == ["frames", "touch 540 600 0 1024", "touch 540 1200 0 0", "key press GoHome", "key a", "touch 1200 1079 0 1024"]
+    // Out of sight no frame is asked for.
+    glass.show(id, false)
+    subagents.rest(200)
+    const came = glass.count(id).came
+    subagents.rest(150)
+    assert glass.count(id).came == came
+    glass.show(id, true)
+    while glass.count(id).came == came {
+        subagents.rest(5)
+    }
+    assert String.from_utf8_lossy(e.picture(900)?) == "a picture"
+    stop.store(true)
+    glass.close(id)
+    assert shows.wait().is_ok()
+    hears.wait()
+    e.turn_off()?
+    e.close()
+    return
+}
+
+test "an emulator shows its frames while they can be seen, and gets what you do" {
+    if !glass.is_stand_in() {
+        testing.skip("simulators are real here")
+    }
+    const t = Trial.open().ok() ?? panic("no port")
+    const serves = async (u: Trial) => await u.serve()
+    const port = t.server.port
+    const u = t.copy()
+    const other = spawn(() => tried(port, u))
+    // The server runs here until the emulator is turned off.
+    assert serves(t).wait().is_ok()
+    if const e = other.wait().err() {
+        panic(e.message)
+    }
+}
