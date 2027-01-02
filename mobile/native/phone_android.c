@@ -7,7 +7,10 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include "phone_android.h"
 
 /* uni's: the activity showing now, or NULL. */
 ANativeActivity *uni_android_app(void);
@@ -17,7 +20,7 @@ static JavaVM *vm;
 static pthread_key_t attached;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static jclass keys, files, things;
+static jclass keys, files, things, eyes;
 
 static void leave(void *env) {
     (void)env;
@@ -35,6 +38,8 @@ static JNIEnv *java(void) {
     pthread_setspecific(attached, env);
     return env;
 }
+
+static int learn(JNIEnv *env, jclass c);
 
 static void JNICALL crashed(JNIEnv *env, jclass c, jbyteArray words) {
     (void)c;
@@ -65,7 +70,8 @@ static int known(JNIEnv *env, jobject activity) {
         if (keys) files = find(env, loader, load, "pilot.phone.Files");
         if (files) t = find(env, loader, load, "pilot.phone.Things");
         JNINativeMethod m = {"crashed", "([B)V", (void *)crashed};
-        if (t && (*env)->RegisterNatives(env, t, &m, 1) == 0) things = t;
+        if (t) eyes = find(env, loader, load, "pilot.phone.Eyes");
+        if (eyes && learn(env, eyes) && (*env)->RegisterNatives(env, t, &m, 1) == 0) things = t;
         if (!things) {
             (*env)->ExceptionDescribe(env);
             (*env)->ExceptionClear(env);
@@ -332,4 +338,144 @@ int64_t ph_memory(void) {
     }
     fclose(f);
     return all * 1024;
+}
+
+/* ---- The camera (Eyes.java): its newest picture upright, in memory the window draws from, and its light for the
+   one that looks for the code (app/qr_read.uni), which takes the newest each time it is ready. */
+
+enum { OFF, STARTING, SEEING };
+
+/* `painting` is held while a picture is written, which takes some milliseconds, and `eye` only for a moment; who
+   takes both takes `painting` first. */
+static pthread_mutex_t painting = PTHREAD_MUTEX_INITIALIZER, eye = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t came = PTHREAD_COND_INITIALIZER;
+static int state;
+static int64_t run, shown;
+static ph_ring camera;
+static AHardwareBuffer *newest;
+static uint8_t *light;
+static size_t light_room;
+static int32_t light_w, light_h;
+static int light_new;
+static char code[2048];
+
+static void JNICALL became(JNIEnv *env, jclass c, jint to) {
+    (void)env, (void)c;
+    pthread_mutex_lock(&eye);
+    if (state != OFF) state = to;
+    pthread_mutex_unlock(&eye);
+}
+
+static void JNICALL seen(JNIEnv *env, jclass c, jobject y, jobject cb, jobject cr, jint y_row, jint c_row, jint c_step, jint w, jint h, jint turn) {
+    (void)c;
+    ph_planes p = {(*env)->GetDirectBufferAddress(env, y), (*env)->GetDirectBufferAddress(env, cb), (*env)->GetDirectBufferAddress(env, cr), y_row, c_row, c_step, w, h, 1};
+    if (!p.y || !p.cb || !p.cr) return;
+    pthread_mutex_lock(&painting);
+    pthread_mutex_lock(&eye);
+    int on = state != OFF, wants = on && !light_new;
+    pthread_mutex_unlock(&eye);
+    if (on) {
+        AHardwareBuffer *b = ph_ring_put(&camera, &p, turn);
+        size_t need = (size_t)w * (size_t)h;
+        /* Nobody reads the light while `light_new` is not set. */
+        if (wants && light_room < need) {
+            free(light);
+            light = malloc(need);
+            light_room = light ? need : 0;
+        }
+        if (wants && light) {
+            for (jint i = 0; i < h; i++) memcpy(light + (size_t)i * (size_t)w, p.y + (size_t)i * (size_t)y_row, (size_t)w);
+        }
+        pthread_mutex_lock(&eye);
+        if (b && state != OFF) {
+            newest = b;
+            state = SEEING;
+            shown++;
+        }
+        if (wants && light) {
+            light_w = w;
+            light_h = h;
+            light_new = 1;
+            pthread_cond_signal(&came);
+        }
+        pthread_mutex_unlock(&eye);
+    }
+    pthread_mutex_unlock(&painting);
+}
+
+static int learn(JNIEnv *env, jclass c) {
+#define BUFFER "Ljava/nio/ByteBuffer;"
+    JNINativeMethod m[] = {{"seen", "(" BUFFER BUFFER BUFFER "IIIIII)V", (void *)seen}, {"became", "(I)V", (void *)became}};
+    return (*env)->RegisterNatives(env, c, m, 2) == 0;
+}
+
+/* Starts it; the number of this time, for `ph_camera_light`. */
+int64_t ph_camera_open(void) {
+    pthread_mutex_lock(&eye);
+    int64_t mine = ++run;
+    state = STARTING;
+    code[0] = 0;
+    light_new = 0;
+    pthread_mutex_unlock(&eye);
+    call c;
+    if (!in(&c)) return mine;
+    (*c.env)->CallStaticVoidMethod(c.env, eyes, at(&c, eyes, "open", "(" ACTIVITY ")V"), c.activity);
+    out(&c);
+    return mine;
+}
+
+void ph_camera_close(void) {
+    pthread_mutex_lock(&painting);
+    pthread_mutex_lock(&eye);
+    run++;
+    state = OFF;
+    ph_ring_free(&camera);
+    newest = NULL;
+    free(light);
+    light = NULL;
+    light_room = 0;
+    light_new = 0;
+    pthread_cond_broadcast(&came);
+    pthread_mutex_unlock(&eye);
+    pthread_mutex_unlock(&painting);
+    call c;
+    if (!in(&c)) return;
+    (*c.env)->CallStaticVoidMethod(c.env, eyes, at(&c, eyes, "close", "()V"));
+    out(&c);
+}
+
+/* As an iPhone's (phone_camera.m): how it goes, the newest picture and its number, and the code's text, once. */
+int32_t ph_camera_look(int64_t *surface, int64_t *n, uint8_t *to, int64_t cap) {
+    pthread_mutex_lock(&eye);
+    int s = state;
+    *surface = s == SEEING ? (int64_t)(intptr_t)newest : 0;
+    *n = shown;
+    snprintf((char *)to, (size_t)cap, "%s", code);
+    code[0] = 0;
+    pthread_mutex_unlock(&eye);
+    return s;
+}
+
+/* Waits for the next picture's light, and gives its width with its height in `h`; 0 when the camera was closed
+   since `mine`, and -1 for one larger than `cap`. */
+int64_t ph_camera_light(int64_t mine, uint8_t *to, int64_t cap, int64_t *h) {
+    int64_t w = 0;
+    pthread_mutex_lock(&eye);
+    while (mine == run && !light_new) pthread_cond_wait(&came, &eye);
+    if (mine == run) {
+        int64_t n = (int64_t)light_w * light_h;
+        w = n <= cap ? light_w : -1;
+        *h = light_h;
+        if (n <= cap) memcpy(to, light, (size_t)n);
+        light_new = 0;
+    }
+    pthread_mutex_unlock(&eye);
+    return w;
+}
+
+/* What the code said, for `ph_camera_look`. */
+void ph_camera_read(int64_t mine, const char *words) {
+    pthread_mutex_lock(&eye);
+    if (mine == run) snprintf(code, sizeof code, "%s", words);
+    pthread_mutex_unlock(&eye);
 }

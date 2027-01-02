@@ -69,9 +69,9 @@ so that everything but the native code runs and is tested on one.
 ### Android
 
 **State: written and type-checked. The app has never run on Android**, on an emulator or a phone. What it stands on in uni has run
-on an emulator: a window, touch, typing and connections (uni-lang's pull requests 229, 230, 231 and 232).
+on an emulator: a window, touch, typing, connections and moving pictures (uni-lang's pull requests 229 to 233).
 
-A file named `x.android.uni` stands in for `x.uni` there. Three of them are links to the iPhone's (`keys`, `phone`, `pick`): both
+A file named `x.android.uni` stands in for `x.uni` there. Four of them are links to the iPhone's (`keys`, `phone`, `pick`, `decode`): both
 phones' native code has the same functions. On Android `native/phone_android.c` passes each on to Java in `native/android/pilot/phone`,
 which the app carries compiled (`native/android/classes.dex`, written by `native/android/make_dex.sh`; `--check` says whether it is
 up to date).
@@ -80,10 +80,10 @@ up to date).
 |---|---|
 | The phone's keys | In the Keystore, in the phone's secure hardware where it has some. Before Android 12 the Keystore can't agree on a key with the Mac, so that one key is in a file that only the Keystore opens |
 | Who you are | The system's own page: a fingerprint, a face or the screen lock |
-| Adding the phone | The link is pasted: there is no reader of the code yet, so the page offers that by itself |
+| Adding the phone | The camera (`Eyes.java`), and a reader of the code of Pilot's own (`app/qr_read.uni`), as Android has none for an app. Reading is tried on a computer, in pictures turned, leaning, soft and dim: `tests/qr_read.py` |
 | A file from the Mac | You choose where it is kept, and it opens from there |
 | The list of recent apps | Shows no picture of the app |
-| The Mac's screen | Not written. Its page says so |
+| The Mac's screen | The phone's own decoder (`native/phone_android_video.c`); the processor turns each picture into colours (`native/phone_rgba.h`, tried by `tests/rgba.c`), where an iPhone's decoder does that itself |
 
 `./uni build --app --target android` makes `Pilot Trial.apk`, with the Android SDK and NDK.
 
