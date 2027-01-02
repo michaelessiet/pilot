@@ -78,7 +78,8 @@ Start with `--dry-run`. It is the safest way to see what a model makes of your s
 
 The first time it starts, the voice downloads
 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)'s library and its models from that project's GitHub
-releases, about 1.8 GB, into `~/.pilot/voice` (`voice_dir` changes where). Nothing needs installing. Pilot.app
+releases, about 1.8 GB, into `~/.pilot/voice` (`voice_dir` changes where). Each file is used only if its SHA-256 is the
+one Pilot was made for. Nothing needs installing. Pilot.app
 and the voice kit are for Apple silicon: the kit has no library for Intel Macs.
 
 A recording makes a repeatable check, without a call:
