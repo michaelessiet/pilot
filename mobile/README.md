@@ -69,7 +69,7 @@ so that everything but the native code runs and is tested on one.
 ### Android
 
 **State: written and type-checked. The app has never run on Android**, on an emulator or a phone. What it stands on in uni has run
-on an emulator: a window, touch, typing, connections and moving pictures (uni-lang's pull requests 229 to 233).
+on an emulator: a window, touch, typing, connections, moving pictures and what TalkBack reads (uni-lang's pull requests 229 to 234).
 
 A file named `x.android.uni` stands in for `x.uni` there. Four of them are links to the iPhone's (`keys`, `phone`, `pick`, `decode`): both
 phones' native code has the same functions. On Android `native/phone_android.c` passes each on to Java in `native/android/pilot/phone`,
