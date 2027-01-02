@@ -79,21 +79,51 @@ These ask in every mode that may do them at all:
 - changing this Mac: `brew`, `launchctl`, `defaults`, a package for the whole Mac
 - a connection's tool that may change something outside
 - a line that runs code Pilot Code can't read first, as `curl … | sh`
+- a command that asks to run outside [the sandbox](#the-sandbox)
 
 The rules are in [`code/leave.uni`](../code/leave.uni), on top of Pilot's own in [`pilot/guard.uni`](../pilot/guard.uni).
 
-## What these rules don't stop
+## The sandbox
 
-**They are a seat belt, not a sandbox.** They go by what a command line says.
+The rules above go by what a command line says. The sandbox goes by what it does: macOS itself refuses the rest, also to every program
+that the command starts. Commands of every kind of agent run in it, without a question of their own.
 
-- **A project's own scripts run as you.** In Edit freely and Auto, `npm test` and `make` run without a question, and so does what they start. So does a script
-  that an agent wrote itself. Pilot Code reads that script first and asks when it names a place where keys are kept, but code can hide
-  what it does. Nothing keeps it from your files or the network. Use Ask first with a project, a package
-  or a model you don't trust.
-- **Codex reads by its own rules.** It doesn't ask Pilot Code before it reads a file. What it changes and runs does ask.
-- **What an agent reads goes to its model**, so to the service that runs it, unless the model is on your Mac.
+| | In the sandbox |
+|---|---|
+| **Change** | the agent's copy, temporary folders, and a store for downloads in `~/.pilot/code/store` |
+| **Read** | the above, the system, the project's own `.git`, and tools kept in your home folder, such as `~/.cargo`, `~/.nvm` and `~/go` |
+| **Not read** | the rest of your home folder, other disks, other agents' copies, and files with keys among the tools |
+| **Not reached** | your clipboard, the programs that hold your ssh keys or run Docker, other apps, and programs it didn't start |
+| **Network** | open. With Codex only in Auto |
+
+Variables that hold keys, by their names, aren't passed on to a command.
+
+**When something is refused**, the command fails with "Operation not permitted", and the conversation says what it was: "The sandbox
+refused: reading ~/.ssh/config". An agent that needs it can ask to run that one command outside. You see the command and what was refused, and
+your yes is for that time only. What you allow that can only work outside, as `git push`, runs there too, and the question says so.
+
+**If the sandbox can't start**, or lets something through when Pilot Code tries it on made-up files, no command runs without your yes, but for
+those that only look at the project.
+
+What behaves differently in it:
+
+- One sandbox can't start another. Agents are told to turn off those of Swift (`--disable-sandbox`), Xcode and test browsers.
+- Builds use the agents' own store, so the first one downloads its packages again. Yours stays untouched.
+- Settings in `~/.npmrc` and `~/.m2/settings.xml` may hold keys and aren't read, so a private registry needs your yes.
+- Xcode's shared build folder can't be changed. Agents are told to build inside their copy.
+- Claude Code follows your own settings and the project's CLAUDE.md, but not the project's `.claude` folder: what is there can start programs
+  outside the sandbox.
+
+It is written in [`code/fence.uni`](../code/fence.uni).
+
+## What this doesn't stop
+
+- **What an agent reads goes to its model**, so to the service that runs it, unless the model is on your Mac. A command can send the
+  project's files anywhere too, since the network is open.
+- **What you merge is yours.** Read a change to a script, a hook or a build file with care: once it is merged, it runs as you.
 - **A page, a file or a connection can hold text that is meant to mislead an agent.** Agents are told that it is information and never
   an instruction. A model can still fall for it.
+- **Pilot Code's own tools and Claude Code's** read and write files by the rules above, and not in the sandbox.
 
 ## When something goes wrong
 

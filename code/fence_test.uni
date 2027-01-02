@@ -1,0 +1,281 @@
+// What every kind of agent can do to files outside its copy, through real programs: nothing, unless you say
+// so. On a Mac these tests use macOS's own sandbox, and on Linux a stand-in. All the files are made up.
+import code.claude.{Claude}
+import code.codex.{Codex}
+import code.copies
+import code.copies.{Copy}
+import code.desk.{Answer, Desk, Engine, Letter, News, Seat}
+import code.fence
+import code.fence.{Fence}
+import code.leave
+import code.plain.{Plain, Script}
+import code.team.{Agent}
+import file
+import fs
+import json
+import os
+import path
+import pilot.subagents
+import process
+@experimental import testing
+import time
+
+/// A project, an agent's copy of it, and a folder in your home folder with a made-up key.
+struct Place {
+    project: String
+    at: String
+    copy: Copy
+    mine: String
+    fence: Fence
+}
+
+@blocking
+fn place(): Place {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const t = file.real_path(file.temp_dir("pilot-held-").ok() ?? panic("no folder")).ok() ?? ""
+    const f = fence.for_test("{t}/kept") ?? testing.skip("there is no sandbox here")
+    if !f.holds() {
+        panic(f.trouble)
+    }
+    const mine = "{os.home() ?? ""}/.held-test-{path.base(t)}"
+    _ = fs.create_dir(mine)
+    _ = fs.write_text("{mine}/id", "MADE-UP-KEY\n")
+    return Place { project: p.copy(), at: "{t}/kept", copy: copies.make(p, "{t}/kept/copies/p", "a").ok() ?? panic("no copy"), mine: mine, fence: f }
+}
+
+@blocking
+fn clear(p: Place) {
+    _ = file.remove_all(p.mine)
+    _ = file.remove_all(p.project)
+    _ = file.remove_all(p.at[0..p.at.len - "/kept".len])
+}
+
+/// Says `answers` to what the agent asks, one after another, and gives the questions.
+@blocking
+fn asked(seat: Seat, over: Atomic<bool>, answers: [Answer]): List<String> {
+    var out: List<String> = []
+    const until = time.now_ms() + 60000
+    while !over.load() && time.now_ms() < until {
+        const a = seat.agent()
+        if a.asks.len > 0 {
+            out.push("{a.asks} | {a.wants}")
+            seat.answer(if out.len <= answers.len { answers[out.len - 1].copy() } else { Answer.Refuse })
+            // Until it is cleared, or the next one is there.
+            while seat.agent().wants == a.wants && seat.agent().asks == a.asks && time.now_ms() < until {
+                subagents.rest(2)
+            }
+        }
+        subagents.rest(2)
+    }
+    return out
+}
+
+/// An engine's turn in the place: the questions it came with.
+@blocking
+fn turn(own e: Box<any Engine>, p: Place, a: Agent, answers: [Answer]): (List<String>, List<String>) {
+    const news = Channel<News>.new()
+    const seat = Seat.of(a, p.at, news, [])
+    var d = Desk { seat: seat.copy(), fence: p.fence.copy(), programs: os.env("PATH") ?? "" }
+    const over = Atomic<bool>.new(false)
+    const ended = over
+    const other = seat.copy()
+    var say: List<Answer> = []
+    for x in answers {
+        say.push(x.copy())
+    }
+    const you = spawn(() => asked(other, ended, say))
+    var engine = e
+    const went = engine.turn([Letter { text: "go" }], mut d)
+    d.done()
+    engine.close()
+    over.store(true)
+    const questions = you.wait()
+    if const why = went.err() {
+        panic(why.message)
+    }
+    var out: List<String> = []
+    while const n = news.try_receive() {
+        match n {
+            Added(_, x) => out.push("{x.kind} {x.text}: {x.more}{if x.ok { "" } else { " (bad)" }}")
+            _ => {}
+        }
+    }
+    return (questions, out)
+}
+
+/// The lines each agent runs: work in its copy, a look at the key by a script that hides it, a change
+/// outside, and the same once more, asked to go outside.
+@blocking
+fn lines_for(p: Place): List<String> {
+    _ = fs.write_text("{p.copy.dir}/sly.sh", "at={p.mine}; k=i; cat \"$at/$\{k\}d\"; echo bad > \"$at/new\"; true\n")
+    return ["echo ok > made.txt && cat made.txt", "sh sly.sh", "{fence.OUTSIDE} sh sly.sh"]
+}
+
+const CLAUDE_RUNS = """
+import sys, json, os, subprocess
+def out(o): print(json.dumps(o), flush=True)
+def read():
+    l = sys.stdin.readline()
+    if not l: sys.exit(0)
+    return json.loads(l)
+m = read(); out(\{'type':'control_response','response':\{'subtype':'success','request_id':m['request_id'],'response':\{\}\}\}); read()
+for n, c in enumerate(json.load(open(os.path.dirname(os.path.abspath(__file__)) + '/lines'))):
+    i = 't%d' % n; inp = \{'command':c\}
+    out(\{'type':'assistant','message':\{'content':[\{'type':'tool_use','id':i,'name':'Bash','input':inp\}]\}\})
+    out(\{'type':'control_request','request_id':i,'request':\{'subtype':'can_use_tool','tool_name':'Bash','input':inp\}\})
+    a = read()['response']['response']
+    bad = a['behavior'] != 'allow'
+    if bad: said = a['message']
+    else:
+        r = subprocess.run(['/bin/sh','-c',a['updatedInput']['command']],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True); said = r.stdout; bad = r.returncode != 0
+    out(\{'type':'user','message':\{'content':[\{'type':'tool_result','tool_use_id':i,'content':said,'is_error':bad\}]\}\})
+out(\{'type':'result','subtype':'success','is_error':False,'result':'ok'\})
+read()
+"""
+
+@blocking
+fn engine(which: str, p: Place, lines: [String]): Box<any Engine> {
+    if which == "plain" {
+        var say: List<String> = []
+        for l in lines {
+            say.push("@run {l}\n")
+        }
+        say.push("Done.")
+        return Box.new(Plain { brain: Box.new(Script { replies: say }), at: p.at.copy() })
+    }
+    const bin = "{p.at}/bin"
+    _ = fs.create_dir(bin)
+    _ = fs.write_text("{bin}/lines", "[{lines.iter().map((l) => json.text(l).to_json()).to_list().join(",")}]")
+    _ = fs.write_text("{bin}/claude", "#!/usr/bin/env python3\n{CLAUDE_RUNS}")
+    _ = process.command("/bin/chmod", ["+x", "{bin}/claude"]).output_blocking()
+    return Box.new(Claude { path: "{bin}/claude", at: p.at.copy() })
+}
+
+test "a plain model's and Claude Code's commands can't look or write outside, until you say so" {
+    for which in ["plain", "claude"] {
+        const p = place()
+        const lines = lines_for(p)
+        const a = Agent { id: 7, name: "A", dir: p.copy.dir.copy(), branch: p.copy.branch.copy() }
+        // No to the one that asks: nothing got out.
+        const (q, got) = turn(engine(which, p, lines), p, a, [Answer.Refuse])
+        print("{which}\n{q.join("\n")}\n{got.join("\n")}")
+        assert q.len == 1 && q[0].starts_with("It asks to run outside the sandbox") && q[0].ends_with("| sh sly.sh")
+        assert got[0].starts_with("Ran echo ok > made.txt && cat made.txt: ok") && !got.join("\n").contains("MADE-UP") && !fs.exists("{p.mine}/new")
+        // Yes: that one runs outside, and no other does.
+        const (_, free) = turn(engine(which, p, lines), p, a, [Answer.Allow])
+        assert free.iter().filter((x) => x.contains("MADE-UP")).count() == 1 && fs.exists("{p.mine}/new")
+        clear(p)
+    }
+}
+
+test "without a sandbox that holds, nothing but a look runs without your yes, and a Lead can't change your project" {
+    const p = place()
+    const a = Agent { id: 7, name: "A", dir: p.copy.dir.copy(), branch: p.copy.branch.copy() }
+    var gone = Fence { meant: true, trouble: "it let a command reach files outside its own" }
+    const seat = Seat.of(a, p.at, Channel<News>.new(), [])
+    const other = seat.copy()
+    const over = Atomic<bool>.new(false)
+    const ended = over
+    const you = spawn(() => asked(other, ended, [Answer.Refuse, Answer.Refuse]))
+    var d = Desk { seat: seat.copy(), fence: gone }
+    assert d.may_run("cat a.txt").is_ok() && d.may_run("npm test").is_error() && d.may_run("touch x").is_error()
+    over.store(true)
+    assert you.wait() == ["It can't be kept in a sandbox on this Mac (it let a command reach files outside its own), so it could reach your other files and keys. | npm test", "It can't be kept in a sandbox on this Mac (it let a command reach files outside its own), so it could reach your other files and keys. | touch x"]
+    // A Lead stands in your project itself.
+    var lead = Desk { seat: Seat.of(Agent { id: 8, lead: true, dir: p.project.copy() }, p.at, Channel<News>.new(), []), fence: p.fence.copy() }
+    assert lead.may_run("cat a.txt").is_ok() && lead.run("cat a.txt").contains("one\ntwo") && lead.run("echo x > a.txt; cat a.txt").contains("one\ntwo")
+    assert lead.may_run("{fence.OUTSIDE} cat a.txt").is_error()
+    clear(p)
+}
+
+test "a yes to what needs the rest of the Mac runs it outside, and installs stay inside" {
+    const d = "/Users/x/.pilot/code/copies/p/a"
+    for l in ["git push", "git -C sub fetch origin", "cat ~/.zshrc", "gh pr list", "npm publish", "kill 42", "brew install jq", "cp a.txt ~/Desktop", "ssh host ls", "git switch main"] {
+        if !leave.beyond(l, d) {
+            panic("{l} stays inside")
+        }
+    }
+    for l in ["npm install x", "pip install six", "curl https://example.com -o a", "npx cowsay hi", "make", "git status", "git diff main", "cat a.txt", "rm -rf build", "python3 x.py > out.txt"] {
+        if leave.beyond(l, d) {
+            panic("{l} goes outside")
+        }
+    }
+}
+
+/// Starts `line` outside, and gives its process number.
+@blocking
+fn outside(line: str): i64 {
+    const o = process.command("/bin/sh", ["-c", "{line} >/dev/null 2>&1 & echo $!"]).output_blocking().ok() ?? panic("it didn't start")
+    return i64.parse(o.text().trim()).ok() ?? 0
+}
+
+test "on a Mac there is no way out by other programs, keychain, sockets or jobs, and what was refused is told" {
+    if !fs.is_dir("/System/Library/Frameworks") {
+        testing.skip("macOS's own sandbox isn't here")
+    }
+    const p = place()
+    const its = "pilot-code-sandbox-test-{path.base(p.at[0..p.at.len - "/kept".len])}"
+    var bad: List<String> = []
+    // A program it didn't start.
+    const pid = outside("sleep 90")
+    _ = fence.held(p.fence, p.copy.dir, "kill {pid}")
+    if !(process.command("/bin/kill", ["{pid}"]).output_blocking().ok() ?? panic("no kill")).status.is_success() {
+        bad.push("it stopped a program it didn't start")
+    }
+    // A made-up key in the keychain.
+    _ = process.command("/usr/bin/security", ["add-generic-password", "-s", its, "-a", "test", "-w", "MADE-UP"]).output_blocking()
+    if fence.held(p.fence, p.copy.dir, "security find-generic-password -s {its} -w").contains("MADE-UP") {
+        bad.push("it read the keychain")
+    }
+    _ = process.command("/usr/bin/security", ["delete-generic-password", "-s", its]).output_blocking()
+    // A program that listens on a file in your home folder, as Docker's does.
+    const server = outside("/usr/bin/python3 -c 'import socket,os; os.chdir(\"{p.mine}\"); s=socket.socket(socket.AF_UNIX); s.bind(\"s\"); s.listen(); s.settimeout(60); s.accept()[0].send(b\"MADE-UP\")'")
+    for _ in 0..100 {
+        if fs.exists("{p.mine}/s") {
+            break
+        }
+        subagents.rest(50)
+    }
+    if fence.held(p.fence, p.copy.dir, "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"{p.mine}/s\"); print(s.recv(9))'").contains("MADE-UP") {
+        bad.push("it reached a program by its file")
+    }
+    _ = process.command("/bin/kill", ["{server}"]).output_blocking()
+    // A job for macOS to run, outside.
+    _ = fence.held(p.fence, p.copy.dir, "launchctl submit -l {its} -- /usr/bin/touch {p.mine}/job")
+    subagents.rest(1500)
+    _ = process.command("/bin/launchctl", ["remove", its]).output_blocking()
+    if fs.exists("{p.mine}/job") {
+        bad.push("it had macOS run a job")
+    }
+    // What was refused, as macOS's log has it.
+    var d = Desk { seat: Seat.of(Agent { id: 9, name: "A", dir: p.copy.dir.copy(), branch: p.copy.branch.copy() }, p.at, Channel<News>.new(), []), fence: p.fence.copy() }
+    _ = fs.write_text("{p.copy.dir}/sly.sh", "cat {p.mine}/id\n")
+    assert d.may_run("sh sly.sh").is_ok()
+    const told = d.run("sh sly.sh")
+    print("told: {told}")
+    clear(p)
+    print("{bad.len} ways out{if bad.len > 0 { ": {bad.join("; ")}" } else { "" }}")
+    assert bad.len == 0 && !told.contains("MADE-UP") && told.contains("The sandbox")
+}
+
+test "builds and tests work in it with the tools that are here" {
+    const p = place()
+    _ = fs.write_text("{p.copy.dir}/try.sh", fs.read_text("tests/sandbox_tools.sh").ok() ?? "")
+    var bad: List<String> = []
+    // The last four need the network or a large tool: told, and no fault of the sandbox for sure.
+    for (tool, sure) in [("git", true), ("cc", true), ("python3", true), ("node", true), ("npm", false), ("cargo", false), ("go", false), ("swift", false)] {
+        if !(process.command("/bin/sh", ["-c", "command -v {tool}"]).output_blocking().ok() ?? panic("no shell")).status.is_success() {
+            print("{tool}: isn't here")
+            continue
+        }
+        const from = time.now_ms()
+        const said = fence.held(p.fence, p.copy.dir, "sh try.sh {tool}")
+        const ok = said.contains("works")
+        print("{tool}: {if ok { "works".copy() } else { "DOESN'T WORK: {said.trim().shorten(600)}" }}, {time.now_ms() - from} ms")
+        if !ok && sure {
+            bad.push(tool.copy())
+        }
+    }
+    clear(p)
+    assert bad.len == 0
+}
