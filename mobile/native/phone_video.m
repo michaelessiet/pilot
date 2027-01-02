@@ -63,8 +63,10 @@ static int sets_of(const uint8_t *b, int64_t n, const uint8_t *set[2], size_t le
     return k + 3 + (int64_t)len[1] <= n && len[0] > 0 && len[1] > 0;
 }
 
-/* Takes how to read what follows. A session goes on when that is the same as before. */
-int32_t ph_video_setup(const uint8_t *b, int64_t n) {
+/* Takes how to read what follows. A session goes on when that is the same as before. The pictures' size is in it:
+   only an Android phone's decoder is told of it apart. */
+int32_t ph_video_setup(const uint8_t *b, int64_t n, int32_t w, int32_t h) {
+    (void)w, (void)h;
     @autoreleasepool {
         const uint8_t *set[2];
         size_t len[2];

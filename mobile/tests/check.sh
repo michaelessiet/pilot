@@ -50,3 +50,6 @@ for how in panic deep fault abort fine; do
 done > "$tmp/crash.out"
 diff -u "$here/tests/crash.out" "$tmp/crash.out" || exit 1
 echo "ok: the last crash is kept"
+(cd "$here" && "$uni" test app/qr_read.uni) > "$tmp/qr.out" 2>&1 || { cat "$tmp/qr.out"; exit 1; }
+echo "ok: the code on the Mac's screen is read (Android)"
+cc -O2 -I "$here/native" "$here/tests/rgba.c" -o "$tmp/rgba" && "$tmp/rgba" 2> /dev/null
