@@ -6,8 +6,8 @@ part of Pilot's releases. It has a second section for Pilot Code, which it reach
 
 It's let in and speaks as [the phone page](../docs/phone.md) does, through Pilot's tunnel or on your own network.
 
-**State:** tried on Linux against a made-up Pilot and a real Pilot Code with written replies, as a whole and page by page. Not yet run on an iPhone:
-[CHECKS.md](CHECKS.md) is the run for that.
+**State:** tried on Linux against a made-up Pilot and a real Pilot Code with written replies, as a whole and page by page, and
+both sections on the iPhone simulator. What came since, and an iPhone itself, are still to be tried: [CHECKS.md](CHECKS.md) is the run for that.
 
 ## Try it
 
@@ -44,6 +44,7 @@ It sends a message to the chat that is open, so give it the made-up Pilot.
 | `code/*.uni`, `pilot/work.uni` | Links to Pilot Code's own looks, diffs, code colours and names for things, so that both draw alike |
 | `app/screen.uni`, `app/video.uni`, `app/decode*.uni` | The Mac's screen: the panel, the asking and the order, the decoder |
 | `app/gate.uni`, `app/scan.uni`, `app/camera*.uni` | Adding the phone |
+| `app/around.uni` | A Mac made up in the app, for a look around without one: no line, no keys and nothing kept |
 | `app/guard.uni`, `app/lock.uni` | Whether the app asks who you are when it was away for 5 minutes, and the page that does |
 | `app/sheet.uni`, `app/manage.uni` | The sheet that comes up from the foot, and what it holds for a chat, for how Pilot works and for tasks |
 | `app/session.uni` | What is going on with the Mac while the app is open: news, asks and answers, by name |
@@ -53,6 +54,7 @@ It sends a message to the chat that is open, so give it the made-up Pilot.
 | `app/feed.uni` | What the Mac sends, read |
 | `app/look.uni`, `app/parts.uni`, `app/drawer.uni` | Colours and drawings, buttons, the list from the left |
 | `native/*.m` | The Secure Enclave, VideoToolbox, the camera, a tap in the hand, and the system's pages for photos and files |
+| `PrivacyInfo.xcprivacy`, `icon.png`, `icon.py` | What the App Store asks of the build: the privacy manifest, and the icon, square to its corners, with what draws it |
 
 A file named `x.ios.uni` stands in for `x.uni` on an iPhone. The others are what a computer has in its place,
 so that everything but the native code runs and is tested on one. Android would add `x.android.uni`.

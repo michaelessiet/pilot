@@ -5,6 +5,21 @@ the owner's yes to each, the real relay, Pilot and Pilot Code. One worktree, one
 running, fix what stops it, measure it, take pictures, and say whether uni can carry the full app. [README.md](README.md)
 says how the app is made.
 
+## Look at these first
+
+Written on Linux and checked there only for their types. No Apple compiler has seen them and they have never run, so expect
+small fixes here before anything else:
+
+| File | What is new in it | Checked in part 2 by |
+|---|---|---|
+| `native/phone_pick.m` | All of it: choosing photos and files, small pictures, the system's pages to look and to share | 5, 6 |
+| `native/phone_feel.m` | `ph_cover` (the app switcher), `ph_networks` (another network), `ph_say` (VoiceOver), `ph_twelve` (the clock) | 3, 8, 10, 13 |
+| `native/phone_keys.m` | `ph_owner`: Face ID on coming back | 8 |
+| uni's `std/ui/host.ios.uni` | Selection, handles and the edit menu; what VoiceOver reads; the text size | 1, 9, 10 |
+| uni's `--app` for iOS | The icon through Xcode's `actool`, and `PrivacyInfo.xcprivacy` in the bundle | 14 |
+
+A fix in the first three is this branch's. One in uni goes on a clean branch of uni-lang, as the rules below say.
+
 ## Rules
 
 - **Parts 1 to 4 use made-up chats and agents only**, beside the owner's own.
@@ -33,7 +48,7 @@ git worktree add -B claude/code-phone-app ../pilot-phone origin/claude/code-phon
 cd ../pilot-phone && export P=$PWD
 xcodebuild -version && xcrun simctl list runtimes | grep iOS
 scripts/uni --version && mobile/uni --version   # two pins, each built once; needs cargo
-sh mobile/tests/check.sh                        # four lines of ok
+sh mobile/tests/check.sh                        # five lines of ok
 for f in code/phone_test.uni code/crew_test.uni pilot/devices.uni; do scripts/uni test $f; done   # 3, 6 and 5 passed
 
 export T=$(mktemp -d) && cd "$T" && npm init -y && npm install wrangler@4 ws
@@ -60,8 +75,7 @@ cd $P/mobile && ./uni devices --ios             # choose a simulator by its whol
 SIMCTL_CHILD_UNI_UI_FPS=1 ./uni run:ios --release --device "iPhone 17 Pro" main.uni --pair "LINK" --measure --tour
 ```
 
-`--tour` adds the phone, types, sends, reads and shows the screen by itself, in about a minute. `native/phone_pick.m` and the
-changes in `phone_feel.m` and `phone_keys.m` meet a compiler here for the first time: expect small fixes.
+`--tour` adds the phone, types, sends, reads and shows the screen by itself, in about a minute.
 
 Lines to read: `BENCH fps= p99_ms=` (frames drawn while something moves), `PHONE memory mb=`, `PHONE screen fps= late_ms=
 kbps=` (`late_ms` is how old a picture is when shown), `PHONE way ms=` (to the Mac and back).
@@ -101,6 +115,16 @@ By hand or computer use:
 10. **VoiceOver** can't run on the simulator. Xcode's Accessibility Inspector, or a UI test, reads the same elements: each page's are
    named, *Message* is a text field, a sheet hides what is behind it, and `app.buttons["Send"].tap()` presses it.
 11. **Forget** on the same sheet asks and returns to the first page.
+12. **Look Around Without a Mac** on the first page, with the made-up Pilot stopped: a yellow line on every page says *Made-up Mac.
+   Nothing here is real.* Write something, answer its question, open the screen and fill the phone with it, make a channel,
+   search. Home and back: no Face ID, and it is still there. **Leave** returns to the first page, and adding a real one works after.
+13. **Clock:** Settings › General › Language & Region, 24-hour time off and on: the times in the app follow when it opens.
+14. **The bundle:** in the app under `~/.uni/cache/run`, `plutil -lint PrivacyInfo.xcprivacy Info.plist` says OK twice, `xcrun assetutil --info
+   Assets.car` names `AppIcon`, and the build printed no warning about the icon. On the Home Screen the icon fills its shape to the edge,
+   with no black corners.
+
+A UI test finds all of it by name (`app.buttons["Scan the Code"]`), since uni gives each element its
+label. That part of uni is new too: `xcrun simctl` has no tree of its own, so print `app.debugDescription` once first.
 
 ## 3. Pilot Code's section, on the simulator
 
@@ -186,7 +210,8 @@ leave out part 7.
 1. The owner presses **Forget** in the app, then in Pilot Settings › Phone › **Add a Phone**, and scans the code.
 2. Run as in part 4. The screen for a minute on **Wi-Fi**, then on **mobile data** (Wi-Fi off, the phone on its cable so that the
    lines still come; or a tap on "Live" shows the numbers).
-3. For each: `way ms`, `late_ms`, fps, kbps, and how long an answer takes to start. From the Mac alone the relay took about 290
+3. For each: `way ms`, `late_ms`, fps, kbps (the screen waits a little longer, 14 to 100 ms, when pictures come unevenly: no
+   stutter, and no faster or slower stretches), and how long an answer takes to start. From the Mac alone the relay took about 290
    ms there and back.
 
 ## 7. The real Pilot Code (ask first, and only after part 5)
