@@ -1,0 +1,323 @@
+// What Pilot's window shows of the agents' work, as it goes on: how every chat stands, and the
+// conversation that is open there, with what is being said this moment. The door (`code/door.uni`) hands it
+// out to the Pilot you let in, a piece at a time, each only once. It goes to the window alone: no tool of a
+// model's asks for it.
+import code.crew.{Crew}
+import code.desk.{News}
+import code.store
+import code.team
+import code.team.{Agent, State}
+import crypto
+import encoding
+import file
+import fs
+import json
+import math
+@experimental import testing
+
+/// The most of a conversation handed out at once, in things said and in bytes, and the most of one thing's
+/// output.
+const SOME: i64 = 60
+const MOST_TALK: i64 = 600000
+const MOST_OUT: i64 = 8000
+/// The most of all changes at once, and of one file's. What is longer is read in Pilot Code.
+const MOST_DIFFS: i64 = 1200000
+const MOST_DIFF: i64 = 300000
+/// The newest merged agents of each project that are told of.
+const MOST_DONE: i64 = 20
+/// Conversations held ready.
+const MOST_OPEN: i64 = 4
+
+/// What an agent is saying, not yet whole: `n` is another for each thing said.
+struct Saying {
+    n: i64 = 0
+    text: String = ""
+}
+
+/// A conversation as it is in its file, and how much of that was read.
+struct Talk {
+    items: List<String> = []
+    read: i64 = 0
+}
+
+/// What the window has of the conversation it shows: how many things said (-1 for none yet), which one is
+/// being said, and how much of that.
+pub struct Seen {
+    pub agent: i64 = 0
+    pub have: i64 = -1
+    pub n: i64 = 0
+    pub at: i64 = 0
+}
+
+pub struct Feed {
+    /// Where the crew keeps its conversations.
+    pub at: String = ""
+    saying: Map<i64, Saying> = Map<i64, Saying>.new()
+    said: i64 = 0
+    talks: Map<i64, Talk> = Map<i64, Talk>.new()
+
+    /// What happened, in the order it did.
+    pub fn heard(mut self, n: News) {
+        match n {
+            Added(id, x) => {
+                if x.kind == Said {
+                    self.hush(id)
+                }
+            }
+            Unsaid(id) => self.hush(id)
+            Words(id, text) => {
+                if text.len == 0 {
+                    return
+                }
+                if (self.saying.get(id) ?? Saying {}).text.len == 0 {
+                    self.said += 1
+                    self.saying[id] = Saying { n: self.said }
+                }
+                self.saying[id].text.push(text)
+            }
+            _ => {}
+        }
+    }
+
+    fn hush(mut self, id: i64) {
+        if self.saying.contains(id) {
+            self.said += 1
+            self.saying[id] = Saying { n: self.said }
+        }
+    }
+
+    /// What is new of a conversation; None when nothing is.
+    @blocking
+    pub fn more(mut self, s: Seen): json.Value? {
+        self.open(s.agent)
+        const total = self.talks[s.agent].items.len
+        const w = self.saying.get(s.agent).copy() ?? Saying {}
+        if s.have == total && w.n == s.n && w.text.len == s.at {
+            return None
+        }
+        const first = if s.have < 0 || s.have > total { math.max(0, total - SOME) } else { s.have }
+        var o = self.piece(s.agent, first, total)
+        const at = if w.n == s.n && s.at <= w.text.len { s.at } else { 0 }
+        o.set("n", json.int(w.n))
+        o.set("at", json.int(at))
+        o.set("words", json.text(w.text[at..w.text.len]))
+        return Some(o)
+    }
+
+    /// What was said before the first thing the window has.
+    @blocking
+    pub fn older(mut self, agent: i64, before: i64): json.Value {
+        self.open(agent)
+        const to = math.clamp(before, 0, self.talks[agent].items.len)
+        return self.piece(agent, math.max(0, to - SOME), to)
+    }
+
+    /// Some of a conversation, no more than goes at once: the start of it gives way.
+    fn piece(self, id: i64, from: i64, to: i64): json.Value {
+        var k = to
+        var size = 0
+        while k > from && size < MOST_TALK {
+            k -= 1
+            size += self.talks[id].items[k].len
+        }
+        var items = json.array()
+        for line in self.talks[id].items[k..to] {
+            items.push(json.parse(line).ok() ?? json.object())
+        }
+        var o = json.object()
+        o.set("agent", json.int(id))
+        o.set("from", json.int(k))
+        o.set("total", json.int(self.talks[id].items.len))
+        o.set("items", items)
+        return o
+    }
+
+    /// Reads what was added to a conversation's file since it was last looked at.
+    @blocking
+    fn open(mut self, id: i64) {
+        if !self.talks.contains(id) {
+            while self.talks.len >= MOST_OPEN {
+                var one = 0
+                for k, _ in self.talks {
+                    one = k
+                }
+                _ = self.talks.remove(one)
+            }
+            self.talks[id] = Talk {}
+        }
+        const path = store.talk_file(self.at, id)
+        const size = if const i = file.info(path).ok() { i.size } else { 0 }
+        if size < self.talks[id].read {
+            self.talks[id] = Talk {}
+        }
+        const from = self.talks[id].read
+        if size <= from {
+            return
+        }
+        const text = String.from_utf8_lossy(read_from(path, from, size - from).ok() ?? [])
+        var at = 0
+        while at < text.len {
+            // A line being written is read when it is whole.
+            const end = text[at..text.len].find("\n") ?? break
+            if const line = trimmed(text[at..at + end]) {
+                self.talks[id].items.push(line)
+            }
+            at += end + 1
+        }
+        self.talks[id].read = from + at
+    }
+}
+
+/// How every chat stands: the projects, and the agents of each with the Orchestrator first.
+pub fn board(crew: Crew): json.Value {
+    var projects = json.array()
+    var agents = json.array()
+    if const a = crew.agent(team.OVER_ALL) {
+        agents.push(face(crew, a))
+    }
+    for (p, name) in crew.named_projects() {
+        var o = json.object()
+        o.set("id", json.int(p.id))
+        o.set("name", json.text(name))
+        o.set("color", json.text(p.color))
+        o.set("branch", json.text(p.branch))
+        projects.push(o)
+        const all = crew.agents(p.id)
+        var old = all.iter().filter((a) => a.state == Done && !a.lead).map((a) => a.merged_ms).to_list()
+        old.sort_by((a, b) => a > b)
+        const since = if old.len > MOST_DONE { old[MOST_DONE - 1] } else { 0 }
+        for a in all {
+            if a.state != Done || a.lead || a.merged_ms >= since {
+                agents.push(face(crew, a))
+            }
+        }
+    }
+    var o = json.object()
+    o.set("projects", projects)
+    o.set("agents", agents)
+    return o
+}
+
+fn face(crew: Crew, a: Agent): json.Value {
+    var o = store.agent_json(a)
+    o.set("since_ms", json.int(a.since_ms))
+    if a.state == Asking {
+        o.set("question", json.int(crew.question(a.id)))
+    }
+    return o
+}
+
+/// How many wait for you, in every project.
+pub fn needs(crew: Crew): i64 {
+    var n = 0
+    if (crew.agent(team.OVER_ALL) ?? Agent {}).state == Asking {
+        n += 1
+    }
+    for (p, _) in crew.named_projects() {
+        for a in crew.agents(p.id) {
+            if a.state == Asking || a.state == Review {
+                n += 1
+            }
+        }
+    }
+    return n
+}
+
+/// What an agent changed, each file with its diff; the count of those left out for their size in `left`.
+@blocking
+pub fn changes(crew: Crew, id: i64): Result<json.Value> {
+    var files = json.array()
+    var size = 0
+    for f in crew.changes(id)? {
+        var o = json.object()
+        o.set("path", json.text(f.path))
+        o.set("state", json.text(f.state))
+        o.set("plus", json.int(f.plus))
+        o.set("minus", json.int(f.minus))
+        const whole = f.diff.len <= MOST_DIFF && size + f.diff.len <= MOST_DIFFS
+        if whole {
+            size += f.diff.len
+            o.set("diff", json.text(f.diff))
+        } else {
+            o.set("long", json.boolean(true))
+        }
+        files.push(o)
+    }
+    var out = json.object()
+    out.set("files", files)
+    return out
+}
+
+/// A short name for a text, to tell whether it is another one now.
+pub fn mark(text: str): String {
+    return encoding.hex(crypto.sha256(text.bytes().to_list())[0..8])
+}
+
+/// One line of a conversation's file as it is handed out: an output no longer than is read there, its end
+/// kept, which says how it went.
+fn trimmed(line: str): String? {
+    var v = json.parse(line).ok()?
+    const more = v.get("m").as_text() ?? ""
+    if more.len <= MOST_OUT {
+        return Some(line.copy())
+    }
+    v.set("m", json.text("…{ending(more, MOST_OUT)}"))
+    return Some(v.to_json())
+}
+
+/// The last `n` bytes of `text`, from the start of a character.
+fn ending(text: str, n: i64): str {
+    var from = text.len - n
+    while from < text.len && text[from] & 192 == 128 {
+        from += 1
+    }
+    return text[from..text.len]
+}
+
+@blocking
+fn read_from(path: str, from: i64, n: i64): Result<List<u8>> {
+    const f = file.open(path)?
+    _ = f.seek(from)?
+    var out: List<u8> = []
+    while out.len < n {
+        const some = f.read(n - out.len)?
+        if some.len == 0 {
+            break
+        }
+        out.extend(some)
+    }
+    return out
+}
+
+test "a conversation is handed out a piece at a time, each only once, with what is being said" {
+    const dir = file.temp_dir("pilot-feed-").ok() ?? panic("no folder")
+    const at = store.talk_file(dir, 7)
+    var made = dir.copy()
+    for part in at[dir.len + 1..at.len - "/talk.jsonl".len].split("/") {
+        made.push("/{part}")
+        _ = fs.create_dir(made)
+    }
+    var lines: List<String> = []
+    for k in 0..150 {
+        lines.push("\{\"k\":\"You\",\"t\":\"{k}\"\}\n")
+    }
+    _ = fs.write_text(at, lines.join(""))
+    var f = Feed { at: dir.copy() }
+    const first = f.more(Seen { agent: 7 }) ?? panic("nothing")
+    assert first.get("from").as_int() == Some(90) && first.get("total").as_int() == Some(150) && first.items_of("items").len == 60
+    assert f.more(Seen { agent: 7, have: 150 }) == None
+    const before = f.older(7, 90)
+    assert before.get("from").as_int() == Some(30) && before.items_of("items").len == 60
+    assert f.older(7, 30).get("from").as_int() == Some(0)
+    // As it is said, only what the window hasn't got.
+    f.heard(Words(7, "Hel"))
+    const a = f.more(Seen { agent: 7, have: 150 }) ?? panic("nothing")
+    f.heard(Words(7, "lo"))
+    const n = a.get("n").as_int() ?? 0
+    const b = f.more(Seen { agent: 7, have: 150, n: n, at: 3 }) ?? panic("nothing")
+    assert a.get("words").as_text() == Some("Hel") && b.get("words").as_text() == Some("lo") && b.get("at").as_int() == Some(3)
+    f.heard(Unsaid(7))
+    const c = f.more(Seen { agent: 7, have: 150, n: n, at: 5 }) ?? panic("nothing")
+    assert c.get("words").as_text() == Some("") && c.get("n").as_int() != Some(n)
+    _ = file.remove_all(dir)
+}

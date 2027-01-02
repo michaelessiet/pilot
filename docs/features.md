@@ -175,6 +175,37 @@ The first time, Pilot Code asks whether to let Pilot work with your agents. Turn
 What Pilot can't do there is in [safety.md](safety.md#pilot-codes-agents). Not yet: opening Pilot Code for you,
 picking a local model or one of Codex's by name, and an agent's own Ask or Auto.
 
+### Your coding chats
+
+**Code** in the sidebar has your coding chats and tasks in one place: Pilot Code's agents, and your Claude Code and
+Codex sessions on this Mac of the last 30 days (`codeview.uni`, `coding.uni`). **Chats** lists them under their
+program, **Tasks** by how they stand, those that need you first, and the row under that shows one program alone. Open one to
+read it and follow it as it goes on. Several steps in a row are one line, which a click folds out.
+
+| | Pilot Code | Codex | Claude Code |
+|---|---|---|---|
+| Follow it | word by word | message by message | message by message |
+| Write to it | yes | yes, while it works too: the window it is open in takes it up next | one from a terminal, when it is open nowhere |
+| Answer what it asks | Allow or Don't, under the question | in the window it is open in | in the window it is open in |
+| Stop it | yes | in its own window | one you went on with here |
+| Read its changes | yes, file by file | each edit's lines are counted | each edit's lines are counted |
+
+- **Pilot Code** tells of its agents through the door between the two apps, and only the Pilot you let in. Merging
+  stays in Pilot Code.
+- **Claude Code** says which sessions are open and what they wait on (`claude agents --json`, which it documents). What is
+  said is read from its transcripts. Their form is its own and can change with an update: lines Pilot doesn't know are
+  passed over, so after one some of a chat may be missing until Pilot learns them (`claude_chats.uni`). A session
+  belongs to the window it is open in: going on with it from a second program makes a copy of it, so an open one is
+  to read here. One that is closed goes on in the background under its own name, with your account and the permissions you set in Claude
+  Code.
+- **Codex** is asked through its own app server, which lists the sessions of its terminal, its editor extension and its
+  app (`codex_chats.uni`). When Codex's shared server runs, Pilot asks that one and sees what a session waits on;
+  without it Pilot sees what was said, not that a question is up. What you write goes into the session's queue (`codex queue`, in Codex 0.149
+  and later).
+
+The row's amber dot counts Pilot Code's agents that need you. Claude Code's and Codex's are looked at while the page is
+shown, and not otherwise.
+
 ### How the chat window moves
 
 The look and motion borrow from two design videos ("10 high craft transitions" and "10

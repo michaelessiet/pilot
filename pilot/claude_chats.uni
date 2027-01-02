@@ -1,0 +1,830 @@
+// Your Claude Code sessions on this Mac, for the Code page of Pilot's window (`pilot/coding.uni`): which there
+// are, how each one stands, what is said in them, and going on with one that is closed.
+//
+// How they stand is asked of Claude Code itself (`claude agents --json`, which it documents for programs).
+// What is said is read from its transcripts, `projects/<folder>/<session>.jsonl` in its config folder. Their
+// form is Claude Code's own and changes between its versions, so each line is taken for what it says and one
+// that says nothing known here is passed over. They are only read: nothing in Claude Code's folders is written
+// here, and its sign-in files are never opened.
+//
+// A session belongs to the program it is open in. Going on with it in a second one has Claude Code start a copy,
+// and no program but the one it waits in can answer what it asks. So an open session is for reading here, and
+// one that is open nowhere is gone on with in the background by Claude Code, under its own name.
+import code.team.{Agent, Item, Kind, State}
+import code.tools
+import date
+import file
+import fs
+import json
+import math
+import pilot.providers
+import pilot.subagents
+@experimental import testing
+import time
+
+pub const PREFIX: str = "claude-code:"
+pub const APP: str = "Claude Code"
+
+/// How old a session may be to show, and how many do.
+const OLDEST_MS = 30 * 24 * 3600 * 1000
+const MOST = 40
+/// How much of a transcript is read at a time, from its end, and how many things said are enough.
+const CHUNK = 3000000
+const ENOUGH = 40
+const MOST_BACK = 48000000
+/// The base the places of things said count from: what is before the part read has lower ones.
+pub const MIDDLE: i64 = 1000000000
+
+/// One session, as the list needs it.
+pub struct Session {
+    pub id: String = ""
+    pub title: String = ""
+    pub dir: String = ""
+    pub branch: String = ""
+    pub model: String = ""
+    pub state: State = Stopped
+    /// It is open in a program now, and in which way.
+    pub live: bool = false
+    pub background: bool = false
+    pub idle: bool = false
+    /// What it waits on, in Claude Code's words.
+    pub waits: String = ""
+    pub at_ms: i64 = 0
+    /// Where it was started: "cli", "claude-desktop", "claude-vscode", …
+    pub entry: String = ""
+    /// Pilot went on with it, and nothing else has it open.
+    pub ours: bool = false
+    /// Claude Code said which sessions are open, so that one that isn't is known to be closed.
+    pub known: bool = true
+    /// The short name `claude attach` and `claude stop` take.
+    pub short: String = ""
+    folder: String = ""
+    path: String = ""
+}
+
+struct Head {
+    size: i64 = -1
+    modified: i64 = 0
+    title: String = ""
+    first: String = ""
+    dir: String = ""
+    branch: String = ""
+    model: String = ""
+    entry: String = ""
+}
+
+/// The part of the open session that was read.
+struct Reading {
+    id: String = ""
+    path: String = ""
+    dir: String = ""
+    /// The bytes read: from `start` to `end`. What is before them may be asked for.
+    start: i64 = 0
+    end: i64 = 0
+    first: i64 = MIDDLE
+    items: List<Item> = []
+    uses: Map<String, json.Value> = Map<String, json.Value>.new()
+    /// What it does now, and what it wants to do, while that has no result.
+    doing: String = ""
+    wants: String = ""
+}
+
+pub struct Said {
+    pub from: i64 = 0
+    pub items: List<Item> = []
+    pub more: bool = false
+}
+
+pub struct Sessions {
+    /// The program, empty when it isn't on this Mac, and its config folders.
+    pub program: String = ""
+    pub folders: List<String> = []
+    heads: Map<String, Head> = Map<String, Head>.new()
+    all: List<Session> = []
+    /// The sessions Pilot went on with since it was started.
+    ours: List<String> = []
+    reading: Reading = Reading {}
+
+    /// The sessions, the newest first.
+    @blocking
+    pub fn list(mut self): List<Session> {
+        const now = time.now_ms()
+        var found: List<Session> = []
+        for folder in self.folders {
+            const said = self.live(folder)
+            const live = said ?? []
+            const top = "{folder}/projects"
+            for dir in fs.list_dir(top) ?? [] {
+                for name in fs.list_dir("{top}/{dir}") ?? [] {
+                    if !name.ends_with(".jsonl") {
+                        continue
+                    }
+                    const path = "{top}/{dir}/{name}"
+                    const about = file.info(path).ok() ?? continue
+                    if !about.is_file() || now - about.modified_ms > OLDEST_MS {
+                        continue
+                    }
+                    found.push(Session { id: name[0..name.len - 6].copy(), at_ms: about.modified_ms, known: said != None, folder: folder.copy(), path: path })
+                }
+            }
+            for v in live {
+                const id = v.get("sessionId").as_text() ?? continue
+                var k = -1
+                for i, s in found {
+                    if s.id == id && s.folder == folder {
+                        k = i
+                    }
+                }
+                if k < 0 {
+                    found.push(Session { id: id, folder: folder.copy(), at_ms: v.get("startedAt").as_int() ?? now })
+                    k = found.len - 1
+                }
+                self.stands(mut found[k], v)
+            }
+        }
+        found.sort_by((a, b) => if a.live != b.live { a.live } else { a.at_ms > b.at_ms })
+        var out: List<Session> = []
+        var heads = Map<String, Head>.new()
+        for s in found {
+            if out.len >= MOST {
+                break
+            }
+            var one = s.copy()
+            if s.path.len > 0 {
+                const about = file.info(s.path).ok() ?? continue
+                var h = self.heads.get(s.path).copy() ?? Head {}
+                if h.size != about.size || h.modified != about.modified_ms {
+                    h = head_of(s.path, about.size, h)
+                    h.size = about.size
+                    h.modified = about.modified_ms
+                }
+                heads[s.path] = h.copy()
+                // What a program ran for itself (an agent of Pilot Code's, a question of Pilot's) is no chat of yours.
+                if h.entry.starts_with("sdk") && !s.live || h.first.len == 0 && !s.live {
+                    continue
+                }
+                one.entry = h.entry.copy()
+                if h.title.len > 0 || h.first.len > 0 {
+                    one.title = if h.title.len > 0 { h.title.copy() } else { h.first.shorten(70) }
+                }
+                one.dir = if h.dir.len > 0 { h.dir.copy() } else { one.dir.copy() }
+                one.branch = h.branch.copy()
+                one.model = h.model.copy()
+            }
+            one.ours = self.ours.contains(one.id) && one.background
+            out.push(one)
+        }
+        self.heads = heads
+        self.all = out.copy()
+        return out
+    }
+
+    /// What Claude Code says is open now, or was sent to the background; None when it can't say.
+    @blocking
+    fn live(self, folder: str): List<json.Value>? {
+        if self.program.len == 0 {
+            return None
+        }
+        const o = self.claude(folder, ["agents", "--json", "--all"], 8000).ok()?
+        const v = json.parse(o.0).ok()?
+        return if o.0.trim().starts_with("[") { Some(v.items().copy()) } else { None }
+    }
+
+    fn stands(self, mut s: Session, v: json.Value) {
+        s.live = v.has("pid")
+        s.background = v.get("kind").as_text() == Some("background")
+        s.short = v.get("id").as_text() ?? ""
+        s.dir = v.get("cwd").as_text() ?? ""
+        s.title = v.get("name").as_text() ?? ""
+        const status = v.get("status").as_text() ?? ""
+        const state = v.get("state").as_text() ?? ""
+        s.waits = v.get("waitingFor").as_text() ?? ""
+        s.idle = s.live && status == "idle"
+        s.state = if status == "waiting" || (s.live && state == "blocked") {
+            State.Asking
+        } else if s.live && status == "busy" {
+            State.Working
+        } else if s.live {
+            State.Waiting
+        } else if state == "failed" {
+            State.Failed
+        } else {
+            State.Stopped
+        }
+    }
+
+    /// Its output and what it said of trouble.
+    @blocking
+    fn claude(self, folder: str, args: [String], ms: i64, dir: str = ""): Result<(String, String)> {
+        // No key of Pilot's: what you do here goes on with your own account, as it would in Claude Code.
+        var env = Map<String, String>.new()
+        if folder != "{providers.account_home()}/.claude" {
+            env["CLAUDE_CONFIG_DIR"] = folder.copy()
+        }
+        const o = providers.command(self.program, args, env).cwd(if dir.len > 0 { dir.copy() } else { providers.run_folder("claude-run") }).timeout_ms(ms).output_blocking()?
+        if !o.status.is_success() {
+            return error(if o.error_text().trim().len > 0 { o.error_text().trim().shorten(300) } else { "Claude Code couldn't do that." })
+        }
+        return (o.text(), o.error_text())
+    }
+
+    fn named(self, id: str): Session? {
+        for s in self.all {
+            if s.id == id {
+                return Some(s.copy())
+            }
+        }
+        return None
+    }
+
+    // ---- What is said.
+
+    /// What is new of the session since `have` things said, or all that is here when it wasn't the one read.
+    @blocking
+    pub fn said(mut self, id: str, have: i64): Said? {
+        if self.reading.id != id {
+            const s = self.named(id) ?? return None
+            self.reading = Reading { id: id.copy(), path: s.path.copy(), dir: s.dir.copy() }
+            if s.path.len == 0 {
+                return Some(Said { from: MIDDLE })
+            }
+            const size = (file.info(s.path).ok() ?? return None).size
+            self.reading.start = size
+            self.reading.end = size
+            while self.reading.items.len < ENOUGH && self.reading.start > 0 && size - self.reading.start < MOST_BACK {
+                self.back()
+            }
+            return Some(Said { from: self.reading.first, items: self.reading.items.copy(), more: self.reading.start > 0 })
+        }
+        if self.reading.path.len == 0 {
+            // It had said nothing yet when it was opened.
+            self.reading.path = (self.named(id) ?? return None).path.copy()
+        }
+        self.on()
+        const r = self.reading
+        const at = have - r.first
+        if at < 0 || at > r.items.len {
+            return Some(Said { from: r.first, items: r.items.copy(), more: r.start > 0 })
+        }
+        return if at < r.items.len { Some(Said { from: have, items: r.items[at..r.items.len].copy(), more: r.start > 0 }) } else { None }
+    }
+
+    /// What was said before the part that is here.
+    @blocking
+    pub fn older(mut self, id: str, before: i64): Said? {
+        if self.reading.id != id || self.reading.first != before {
+            return None
+        }
+        const had = self.reading.items.len
+        const floor = self.reading.start - MOST_BACK
+        while self.reading.items.len < had + ENOUGH && self.reading.start > math.max(0, floor) {
+            self.back()
+        }
+        const r = self.reading
+        return Some(Said { from: r.first, items: r.items[0..r.items.len - had].copy(), more: r.start > 0 })
+    }
+
+    /// What it does this moment and what it wants to, as far as it wrote that down.
+    pub fn now(self): (String, String) {
+        return (self.reading.doing.copy(), self.reading.wants.copy())
+    }
+
+    pub fn let_go(mut self) {
+        self.reading = Reading {}
+    }
+
+    /// Reads the part before the one that is here.
+    @blocking
+    fn back(mut self) {
+        const end = self.reading.start
+        var size = CHUNK
+        while true {
+            const start = math.max(0, end - size)
+            const bytes = part(self.reading.path, start, end - start)
+            var at = 0
+            if start > 0 {
+                // A line that begins before this part is for the next one.
+                while at < bytes.len && bytes[at] != 10 {
+                    at += 1
+                }
+                at += 1
+                if at >= bytes.len && size < MOST_BACK {
+                    size *= 4
+                    continue
+                }
+            }
+            var r = Reading { dir: self.reading.dir.copy() }
+            const fine = math.min(at, bytes.len)
+            take(mut r, bytes[fine..bytes.len])
+            if self.reading.items.len == 0 {
+                self.reading.uses = r.uses.copy()
+                self.reading.doing = r.doing.copy()
+                self.reading.wants = r.wants.copy()
+            }
+            self.reading.first -= r.items.len
+            var all = r.items.copy()
+            for x in self.reading.items {
+                all.push(x.copy())
+            }
+            self.reading.items = all
+            self.reading.start = if start == 0 { 0 } else { start + fine }
+            return
+        }
+    }
+
+    /// Reads what was written since.
+    @blocking
+    fn on(mut self) {
+        if self.reading.path.len == 0 {
+            return
+        }
+        const size = (file.info(self.reading.path).ok() ?? return).size
+        if size < self.reading.end {
+            // Written anew.
+            const id = self.reading.id.copy()
+            self.let_go()
+            _ = self.said(id, -1)
+            return
+        }
+        if size == self.reading.end {
+            return
+        }
+        const bytes = part(self.reading.path, self.reading.end, size - self.reading.end)
+        var n = bytes.len
+        while n > 0 && bytes[n - 1] != 10 {
+            n -= 1
+        }
+        take(mut self.reading, bytes[0..n])
+        self.reading.end += n
+    }
+
+    // ---- Going on with one.
+
+    /// Whether what you write here can go to it, or why not, and the command that opens it.
+    pub fn open_to(self, s: Session): (bool, String, String) {
+        const attach = if s.background && s.live { "claude attach {s.short}" } else { "claude --resume {s.id}" }
+        if self.program.len == 0 {
+            return (false, "Claude Code isn't on this Mac, so this is to read.".copy(), String.new())
+        }
+        if !s.known {
+            return (false, "This Claude Code doesn't say which chats are open, so this is to read. Update it to write here.".copy(), attach)
+        }
+        // Only a terminal's sessions are told of when they are open: another program may have this one open.
+        if s.entry != "cli" {
+            return (false, "This chat was last used outside a terminal. Write to it where you left it.".copy(), attach)
+        }
+        if s.live && !s.ours {
+            if s.background {
+                return (false, "It runs in the background, and takes messages in a terminal.".copy(), attach)
+            }
+            return (false, if s.state == State.Asking { "It waits for you in the terminal it's open in." } else { "It's open in a terminal. Write to it there." }.copy(), String.new())
+        }
+        if s.ours && s.state == State.Asking {
+            return (false, "It waits for your answer, which it takes in a terminal.".copy(), attach)
+        }
+        if s.ours && s.state == State.Working {
+            return (false, "It's working. Write to it when it's done, or open it in a terminal.".copy(), attach)
+        }
+        return (true, String.new(), attach)
+    }
+
+    /// Goes on with a session that is open nowhere, with what you wrote, in the background. What is open is looked
+    /// at again just before, since a second program would make it two.
+    @blocking
+    pub fn say(mut self, id: str, text: str): Result<void> {
+        _ = self.list()
+        const s = self.named(id) ?? return error("That chat isn't there any more.")
+        const (may, why, _) = self.open_to(s)
+        if !may {
+            return error(why)
+        }
+        if !fs.is_dir(s.dir) {
+            return error("Its folder, {s.dir}, isn't there any more.")
+        }
+        if s.live {
+            // Pilot's own, done with what it was asked: it is ended, which keeps the chat, and gone on with.
+            _ = self.claude(s.folder, ["stop", s.short], 15000)?
+            var waited = 0
+            while waited < 6000 && self.list().iter().any((x) => x.id == id && x.live) {
+                subagents.rest(200)
+                waited += 200
+            }
+        }
+        const (_, said) = self.claude(s.folder, ["--resume".copy(), id.copy(), "--bg".copy(), "--".copy(), text.copy()], 30000, s.dir)?
+        if const at = said.find("started a copy as ") {
+            // Opened elsewhere in that very moment: Claude Code made it two. The copy is ended.
+            const rest = said[at + "started a copy as ".len..said.len]
+            const copy = rest[0..(rest.find(".") ?? rest.len)].trim().copy()
+            _ = self.claude(s.folder, ["stop", copy], 15000)
+            return error("Claude Code began a copy of this chat, as if it were open in another window. The copy was ended, and nothing was added here.")
+        }
+        if !self.ours.contains(id) {
+            self.ours.push(id.copy())
+        }
+        return
+    }
+
+    /// Ends one Pilot went on with. The chat is kept.
+    @blocking
+    pub fn stop(mut self, id: str): Result<void> {
+        _ = self.list()
+        const s = self.named(id) ?? return error("That chat isn't there any more.")
+        if !s.ours {
+            return error("It's open in another window. Stop it there.")
+        }
+        _ = self.claude(s.folder, ["stop", s.short], 15000)?
+        return
+    }
+}
+
+/// `size` bytes of a file, from `at`.
+@blocking
+fn part(path: str, at: i64, size: i64): List<u8> {
+    var out: List<u8> = []
+    const f = match file.open(path) {
+        Ok(f) => f
+        Err(_) => return out
+    }
+    if f.seek(at).is_error() {
+        return out
+    }
+    while out.len < size {
+        const got = f.read(math.min(1000000, size - out.len)).ok() ?? return out
+        if got.len == 0 {
+            break
+        }
+        out.extend(got)
+    }
+    return out
+}
+
+/// What the list shows of a transcript, from its first lines and its last. `was` is what is known of it.
+@blocking
+fn head_of(path: str, size: i64, was: Head): Head {
+    var h = was.copy()
+    if h.first.len == 0 {
+        for v in rows(part(path, 0, math.min(size, 400000)), true) {
+            note(mut h, v)
+            if h.first.len == 0 && v.get("type").as_text() == Some("user") && !aside(v) {
+                h.first = first_line(plain(words_in(v.get("message").get("content"))))
+            }
+        }
+    }
+    if size > 400000 || was.first.len > 0 {
+        const from = math.max(0, size - 300000)
+        for v in rows(part(path, from, size - from), from == 0) {
+            note(mut h, v)
+        }
+    }
+    return h
+}
+
+fn note(mut h: Head, v: json.Value) {
+    match v.get("type").as_text() ?? "" {
+        "ai-title" => h.title = v.get("aiTitle").as_text() ?? h.title.copy()
+        "custom-title" => h.title = v.get("customTitle").as_text() ?? h.title.copy()
+        "user" | "assistant" => {
+            h.dir = v.get("cwd").as_text() ?? h.dir.copy()
+            h.branch = v.get("gitBranch").as_text() ?? h.branch.copy()
+            h.entry = v.get("entrypoint").as_text() ?? h.entry.copy()
+            const m = v.get("message").get("model").as_text() ?? ""
+            if m.starts_with("claude-") {
+                h.model = model_name(m)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// "Opus 5.6" of "claude-opus-5-6".
+pub fn model_name(id: str): String {
+    const parts = id.replace("claude-", "").split("-").to_list()
+    var name = String.new()
+    var number: List<String> = []
+    for p in parts {
+        if i64.parse(p).is_ok() {
+            if p.len < 4 {
+                number.push(p.copy())
+            }
+        } else if name.len == 0 && p.len > 0 {
+            name = "{p[0..1].to_upper()}{p[1..p.len]}"
+        }
+    }
+    return if number.len > 0 { "{name} {number.join(".")}" } else { name }
+}
+
+/// The lines that are something said or a title; the many others a transcript has (what was sent to the model,
+/// snapshots of files) are passed over unread, which is most of it.
+fn rows(bytes: [u8], whole: bool): List<json.Value> {
+    var out: List<json.Value> = []
+    var from = 0
+    var skip = !whole
+    for k in 0..bytes.len + 1 {
+        if k < bytes.len && bytes[k] != 10 {
+            continue
+        }
+        if !skip && k > from && matters(bytes[from..math.min(k, from + 220)]) {
+            if const v = json.parse(String.from_utf8_lossy(bytes[from..k])).ok() {
+                out.push(v)
+            }
+        }
+        skip = false
+        from = k + 1
+    }
+    return out
+}
+
+fn matters(start: [u8]): bool {
+    const s = String.from_utf8_lossy(start)
+    if s.starts_with("\{\"type\":\"") {
+        const t = s[9..s.len]
+        return t.starts_with("user\"") || t.starts_with("assistant\"") || t.starts_with("ai-title\"") || t.starts_with("custom-title\"")
+    }
+    return !s.contains("\"attachment\":\{") && !s.contains("\"isSidechain\":true")
+}
+
+/// Whether a row is Claude Code's own, or of a helper, and nothing you said.
+fn aside(v: json.Value): bool {
+    return (v.get("isMeta").as_bool() ?? false) || (v.get("isSidechain").as_bool() ?? false)
+}
+
+fn words_in(v: json.Value): String {
+    if const t = v.as_text() {
+        return t
+    }
+    var out: List<String> = []
+    for b in v.items() {
+        if b.get("type").as_text() == Some("text") {
+            out.push(b.get("text").as_text() ?? "")
+        } else if b.get("type").as_text() == Some("image") {
+            out.push("(a picture)".copy())
+        }
+    }
+    return out.join("\n")
+}
+
+/// The text without what Claude Code puts in it for the model.
+fn plain(text: str): String {
+    var s = text.copy()
+    for tag in ["system-reminder", "local-command-caveat", "local-command-stdout", "local-command-stderr"] {
+        while const a = s.find("<{tag}>") {
+            const end = s[a..s.len].find("</{tag}>")
+            const to = if const e = end { a + e + tag.len + 3 } else { s.len }
+            s = "{s[0..a]}{s[to..s.len]}"
+        }
+    }
+    if const a = s.find("<command-name>") {
+        const rest = s[a + 14..s.len]
+        const name = rest[0..(rest.find("</command-name>") ?? rest.len)].trim().copy()
+        var args = String.new()
+        if const b = s.find("<command-args>") {
+            const r = s[b + 14..s.len]
+            args = r[0..(r.find("</command-args>") ?? r.len)].trim().copy()
+        }
+        return "{name} {args}".trim().copy()
+    }
+    return s.trim().copy()
+}
+
+fn first_line(text: str): String {
+    for l in text.split("\n") {
+        if l.trim().len > 0 {
+            return l.trim().shorten(200)
+        }
+    }
+    return String.new()
+}
+
+fn take(mut r: Reading, bytes: [u8]) {
+    for v in rows(bytes, true) {
+        if aside(v) {
+            continue
+        }
+        const m = v.get("message")
+        if v.get("isCompactSummary").as_bool() ?? false {
+            r.items.push(Item { kind: Note, text: "What was said before was put into a summary." })
+            continue
+        }
+        match v.get("type").as_text() ?? "" {
+            "user" => {
+                for b in m.get("content").items() {
+                    if b.get("type").as_text() == Some("tool_result") {
+                        const id = b.get("tool_use_id").as_text() ?? ""
+                        if const u = r.uses.get(id).copy() {
+                            const ok = !(b.get("is_error").as_bool() ?? false)
+                            const said = words_in(b.get("content"))
+                            did(mut r, u, ok, said)
+                            _ = r.uses.remove(id)
+                            r.doing = "Thinking about it".copy()
+                            r.wants.clear()
+                        }
+                    }
+                }
+                const text = plain(words_in(m.get("content")))
+                if text.starts_with("[Request interrupted") {
+                    r.items.push(Item { kind: Note, text: "Stopped." })
+                    r.uses = Map<String, json.Value>.new()
+                    r.doing.clear()
+                    r.wants.clear()
+                } else if text.len > 0 {
+                    r.items.push(Item { kind: You, text: text })
+                    r.doing = "Thinking about it".copy()
+                }
+            }
+            "assistant" => {
+                if m.get("model").as_text() == Some("<synthetic>") {
+                    // Claude Code's own words, not Claude's: those of trouble are for you, the rest fill a gap.
+                    if v.get("isApiErrorMessage").as_bool() ?? false {
+                        r.items.push(Item { kind: Note, text: words_in(m.get("content")).shorten(600), ok: false })
+                    }
+                    continue
+                }
+                if m.get("stop_reason").as_text() == Some("end_turn") {
+                    r.doing.clear()
+                }
+                for b in m.get("content").items() {
+                    match b.get("type").as_text() ?? "" {
+                        "text" => {
+                            const t = (b.get("text").as_text() ?? "").trim().copy()
+                            if t.len > 0 && t != "(no content)" {
+                                r.items.push(Item { kind: Said, text: t })
+                            }
+                        }
+                        "tool_use" => {
+                            r.uses[b.get("id").as_text() ?? ""] = b.copy()
+                            const (doing, wants) = use_of(b, r.dir)
+                            r.doing = doing
+                            r.wants = wants
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn path_in(input: json.Value, dir: str): String {
+    const at = input.get("file_path").as_text() ?? (input.get("notebook_path").as_text() ?? (input.get("path").as_text() ?? ""))
+    return if dir.len > 0 && at.starts_with("{dir}/") { at[dir.len + 1..at.len].copy() } else { at }
+}
+
+/// What it does with a tool, in words, and all of what it wants to do with it.
+fn use_of(u: json.Value, dir: str): (String, String) {
+    const input = u.get("input")
+    const name = u.get("name").as_text() ?? ""
+    const at = path_in(input, dir)
+    return match name {
+        "Bash" => ("Running {(input.get("description").as_text() ?? (input.get("command").as_text() ?? "")).shorten(60)}", input.get("command").as_text() ?? "")
+        "Edit" | "MultiEdit" | "NotebookEdit" => ("Editing {at}", "Change {at}")
+        "Write" => ("Writing {at}", "Write {at}")
+        "Read" => ("Reading {at}", "Read {at}")
+        "Grep" | "Glob" => ("Looking for {input.get("pattern").as_text() ?? "files"}", String.new())
+        "Task" | "Agent" => ("Working with a helper", String.new())
+        "WebSearch" => ("Searching the web", "Search the web for “{input.get("query").as_text() ?? ""}”")
+        "WebFetch" => ("Reading a page", input.get("url").as_text() ?? "")
+        "AskUserQuestion" => ("Asking you", input.items_of("questions").iter().map((q) => q.get("question").as_text() ?? "").to_list().join("\n"))
+        "ExitPlanMode" => ("Waiting for your word on its plan", input.get("plan").as_text() ?? "")
+        _ => ("Using {shown(name)}", "{shown(name)} {input.to_json().shorten(600)}")
+    }
+}
+
+fn shown(name: str): String {
+    return name.replace("mcp__", "").replace("__", ": ")
+}
+
+/// It is done with a tool.
+fn did(mut r: Reading, u: json.Value, ok: bool, said: str) {
+    const input = u.get("input")
+    const name = u.get("name").as_text() ?? ""
+    const at = path_in(input, r.dir)
+    match name {
+        "Bash" => r.items.push(Item { kind: Ran, text: input.get("command").as_text() ?? "", more: tools.readable(said, 8000), ok: ok })
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+            if !ok {
+                r.items.push(Item { kind: Step, text: "Didn't change", more: at, ok: false })
+                return
+            }
+            var (plus, minus) = (0, 0)
+            var pairs: List<(String, String)> = []
+            if name == "Write" {
+                pairs.push((String.new(), input.get("content").as_text() ?? ""))
+            } else if name == "MultiEdit" {
+                for e in input.items_of("edits") {
+                    pairs.push((e.get("old_string").as_text() ?? "", e.get("new_string").as_text() ?? ""))
+                }
+            } else {
+                pairs.push((input.get("old_string").as_text() ?? "", input.get("new_string").as_text() ?? (input.get("new_source").as_text() ?? "")))
+            }
+            for (a, b) in pairs {
+                const n = tools.lines_changed(a, b)
+                plus += n.0
+                minus += n.1
+            }
+            r.items.push(Item { kind: Edited, text: at, plus: plus, minus: minus })
+        }
+        "Read" => r.items.push(Item { kind: Step, text: "Read", more: at, ok: ok })
+        "Grep" | "Glob" => r.items.push(Item { kind: Step, text: "Looked for", more: input.get("pattern").as_text() ?? "", ok: ok })
+        "WebSearch" => r.items.push(Item { kind: Step, text: "Searched the web for", more: input.get("query").as_text() ?? "", ok: ok })
+        "WebFetch" => r.items.push(Item { kind: Step, text: "Read", more: input.get("url").as_text() ?? "", ok: ok })
+        "Task" | "Agent" => r.items.push(Item { kind: Step, text: "Had a helper", more: input.get("description").as_text() ?? "", ok: ok })
+        "AskUserQuestion" => {
+            r.items.push(Item { kind: Question, text: use_of(u, r.dir).1.copy() })
+            r.items.push(Item { kind: Note, text: said.shorten(600), ok: ok })
+        }
+        "ExitPlanMode" => r.items.push(Item { kind: Said, text: input.get("plan").as_text() ?? "" })
+        "TodoWrite" | "ToolSearch" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "EnterPlanMode" => {}
+        _ => r.items.push(Item { kind: Step, text: "Used", more: shown(name), ok: ok })
+    }
+}
+
+/// Claude Code on this Mac, as Pilot's settings have it.
+@blocking
+pub fn here(setup: providers.Setup): Sessions {
+    var folders: List<String> = []
+    for f in providers.claude_folders() {
+        folders.push(if f.len == 0 { "{providers.account_home()}/.claude" } else { providers.expand(f) })
+    }
+    const set = providers.expand(setup.claude_config_dir)
+    if set.len > 0 && !folders.contains(set) {
+        folders.push(set)
+    }
+    return Sessions { program: providers.find("claude", setup.claude_path) ?? "", folders: folders }
+}
+
+test "a transcript is read for what was said and done, and nothing else" {
+    const dir = file.temp_dir("pilot-claude-").ok() ?? panic("no folder")
+    const top = "{dir}/projects/-work-tidepool"
+    _ = fs.create_dir("{dir}/projects")
+    _ = fs.create_dir(top)
+    const base = "\"isSidechain\":false,\"cwd\":\"/work/tidepool\",\"gitBranch\":\"main\",\"entrypoint\":\"cli\""
+    var lines: List<String> = [
+        "\{\"type\":\"mode\",\"mode\":\"normal\"\}",
+        "\{\"parentUuid\":null,{base},\"type\":\"user\",\"message\":\{\"role\":\"user\",\"content\":\"Add the tide table<system-reminder>not yours</system-reminder>\"\}\}",
+        "\{\"parentUuid\":\"a\",\"isSidechain\":false,\"attachment\":\{\"type\":\"date\"\},\"type\":\"attachment\"\}",
+        "\{\"parentUuid\":\"a\",\"isSidechain\":true,\"type\":\"assistant\",\"message\":\{\"content\":[\{\"type\":\"text\",\"text\":\"a helper's words\"\}]\}\}",
+        "\{\"parentUuid\":\"a\",{base},\"message\":\{\"model\":\"claude-opus-5-6\",\"content\":[\{\"type\":\"thinking\",\"thinking\":\"hm\"\},\{\"type\":\"text\",\"text\":\"I'll look.\"\},\{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":\{\"command\":\"npm test\",\"description\":\"Run the tests\"\}\}]\},\"type\":\"assistant\"\}",
+    ]
+    const path = "{top}/aaaa-bbbb.jsonl"
+    _ = fs.write_text(path, "{lines.join("\n")}\n")
+    var s = Sessions { folders: [dir.copy()] }
+    const all = s.list()
+    assert all.len == 1 && all[0].id == "aaaa-bbbb" && all[0].title == "Add the tide table" && all[0].dir == "/work/tidepool" && all[0].model == "Opus 5.6" && all[0].branch == "main"
+    const first = s.said("aaaa-bbbb", -1) ?? panic("nothing said")
+    assert first.items.len == 2 && first.items[0].kind == Kind.You && first.items[0].text == "Add the tide table" && first.items[1].text == "I'll look." && !first.more
+    // What it is at, until that has a result.
+    assert s.now() == ("Running Run the tests".copy(), "npm test".copy())
+    assert s.said("aaaa-bbbb", first.from + 2) == None
+    lines.push("\{\"parentUuid\":\"b\",{base},\"type\":\"user\",\"message\":\{\"content\":[\{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"12 passed\",\"is_error\":false\}]\}\}")
+    lines.push("\{\"type\":\"ai-title\",\"aiTitle\":\"Tide table\"\}")
+    lines.push("\{\"parentUuid\":\"c\",{base},\"message\":\{\"model\":\"<synthetic>\",\"content\":[\{\"type\":\"text\",\"text\":\"No response requested.\"\}]\},\"type\":\"assistant\"\}")
+    _ = fs.write_text(path, "{lines.join("\n")}\n\{\"parentUuid\":\"half a li")
+    const more = s.said("aaaa-bbbb", first.from + 2) ?? panic("nothing new")
+    assert more.from == first.from + 2 && more.items.len == 1 && more.items[0].kind == Kind.Ran && more.items[0].more.trim() == "12 passed" && s.now().1 == ""
+    assert s.list()[0].title == "Tide table"
+    // What a program ran for itself isn't a chat of yours.
+    _ = fs.write_text("{top}/cccc.jsonl", "{lines[1].replace("\"cli\"", "\"sdk-cli\"")}\n")
+    assert s.list().len == 1
+    _ = file.remove_all(dir)
+}
+
+test "a long transcript is read from its end, and the rest when it is asked for" {
+    const dir = file.temp_dir("pilot-claude-").ok() ?? panic("no folder")
+    const top = "{dir}/projects/p"
+    _ = fs.create_dir("{dir}/projects")
+    _ = fs.create_dir(top)
+    var text = String.new()
+    const pad = "x".repeat(20000)
+    for k in 0..400 {
+        text.push("\{\"parentUuid\":null,\"type\":\"user\",\"entrypoint\":\"cli\",\"message\":\{\"content\":\"é {k}\"\}\}\n\{\"type\":\"api-request-blob\",\"message\":\"{pad}\"\}\n")
+    }
+    _ = fs.write_text("{top}/long.jsonl", text)
+    var s = Sessions { folders: [dir.copy()] }
+    _ = s.list()
+    const end = s.said("long", -1) ?? panic("nothing said")
+    assert end.more && end.items.len >= ENOUGH && end.items.len < 400 && end.items[end.items.len - 1].text == "é 399"
+    var (from, n, more) = (end.from, end.items.len, true)
+    while more {
+        const b = s.older("long", from) ?? panic("nothing before")
+        assert b.from + b.items.len == from && b.items[0].text == "é {400 - n - b.items.len}"
+        from = b.from
+        n += b.items.len
+        more = b.more
+    }
+    assert n == 400
+    _ = file.remove_all(dir)
+}
+
+test "only a session that is open nowhere can be written to" {
+    const c = Sessions { program: "/usr/bin/claude" }
+    assert c.open_to(Session { id: "a", entry: "cli" }).0
+    assert !c.open_to(Session { id: "a", entry: "cli", live: true, state: Waiting }).0
+    assert !c.open_to(Session { id: "a", entry: "cli", known: false }).0
+    assert !c.open_to(Session { id: "a", entry: "claude-desktop" }).0 && !c.open_to(Session { id: "a", entry: "claude-vscode" }).0
+    assert c.open_to(Session { id: "a", entry: "cli", live: true, background: true, ours: true, state: Waiting }).0
+    const (may, _, how) = c.open_to(Session { id: "a", short: "ab12", entry: "cli", live: true, background: true, ours: true, state: Asking })
+    assert !may && how == "claude attach ab12"
+    assert !Sessions {}.open_to(Session { id: "a", entry: "cli" }).0
+    assert model_name("claude-haiku-5-5-20271001") == "Haiku 5.5" && plain("<command-name>/compact</command-name><command-args>keep it</command-args>") == "/compact keep it"
+}
