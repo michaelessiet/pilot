@@ -90,13 +90,17 @@ By hand or computer use:
    then press a picture in the message: it opens large, and Done returns to the chat at its place.
 6. **Under an answer:** copy, reply, the steps, and **…** with every item of its sheet; *Share the reply* opens the system's page.
    *Plan first* under **+**, then **Run This Plan**.
-7. **This phone**, the button beside *Pilot* and *Pilot Code* in the list: *Ask for Face ID* (`Features › Face ID › Enrolled` on the simulator). Away for
+7. **Chats:** the name at the top, or a finger held on a chat in the list, opens what can be done with it: rename, colour, pin, folder,
+   archive, delete and *Undo*. **+** over the list makes one. Write in a sheet's field: the sheet stays over the keyboard and under
+   the top of the screen. *Search* `day 12:` and press what it finds: the chat opens at that message.
+   **+** by the box: *Model* and *When Pilot asks*. Type half a message, end the app from the switcher, open it: it is still there.
+8. **This phone**, the button beside *Pilot* and *Pilot Code* in the list: *Ask for Face ID* (`Features › Face ID › Enrolled` on the simulator). Away for
    over 5 minutes, it asks. The app switcher never shows the chat.
-8. **Text size:** `xcrun simctl ui booted content_size accessibility-large`, and `large` to go back: every page grows at once, and
+9. **Text size:** `xcrun simctl ui booted content_size accessibility-large`, and `large` to go back: every page grows at once, and
    nothing is cut but the one-line names. Pictures of the chat, the list and a sheet.
-9. **VoiceOver** can't run on the simulator. Xcode's Accessibility Inspector, or a UI test, reads the same elements: each page's are
+10. **VoiceOver** can't run on the simulator. Xcode's Accessibility Inspector, or a UI test, reads the same elements: each page's are
    named, *Message* is a text field, a sheet hides what is behind it, and `app.buttons["Send"].tap()` presses it.
-10. **Forget** on the same sheet asks and returns to the first page.
+11. **Forget** on the same sheet asks and returns to the first page.
 
 ## 3. Pilot Code's section, on the simulator
 

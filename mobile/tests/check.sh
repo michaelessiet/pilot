@@ -1,7 +1,7 @@
 #!/bin/sh
 # The app against a made-up Pilot (tests/phone_stand_in.uni) on this computer: its words to it alone (talk.uni),
 # then the whole app by touch (whole.uni); each twice, a request for each message and all on one line as
-# through the tunnel. UNI names another compiler than the pinned one.
+# through the tunnel. `check.sh whole` runs one of them. UNI names another compiler than the pinned one.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 uni=${UNI:-"$here/uni"}
@@ -16,7 +16,7 @@ wait "$build" || { cat "$tmp/stand-in.log"; exit 1; }
 port=8811
 cp "$here/../assets/icon.png" "$tmp/shed.png"
 export PILOT_PICK="$tmp/shed.png"
-for what in talk whole; do
+for what in ${*:-talk whole}; do
     for how in "" --line; do
         dir="$tmp/mac-$what$how"
         (cd "$here/.." && exec "$tmp/stand-in" "$dir" --port "$port" $how) > "$dir.log" 2>&1 &
