@@ -4,7 +4,10 @@
 // and asks you through. What is written here is kept on disk first, then shown.
 import code.connect
 import code.connect.{Got, Plug, Pool, Reached}
+import code.fence
+import code.fence.{Fence}
 import code.leave
+import code.left.{Left}
 import code.leave.{Leave}
 import code.store
 import code.team
@@ -63,6 +66,8 @@ pub enum News {
     Made(project: Project)
     /// A command you said may always run in a project.
     Always(project: i64, key: String)
+    /// What happens now isn't kept, and why.
+    Unkept(why: String)
 }
 
 pub enum Answer { Allow, Always, Refuse }
@@ -74,6 +79,14 @@ struct Inside {
     /// You wrote to it after you stopped it, before it had come to its end: it goes on.
     again: bool = false
     always: List<String> = []
+    /// What the sandbox refused its last commands, the latest at the end.
+    refused: List<Refused> = []
+}
+
+/// What the sandbox refused a command; nothing in `what` when macOS didn't say.
+struct Refused {
+    line: String
+    what: List<String> = []
 }
 
 /// An agent's place, shared: copies are the same one.
@@ -86,9 +99,11 @@ pub struct Seat {
     pub stop: Atomic<bool> = Atomic<bool>.new(false)
     /// Ends the reply being written when you stop it.
     pub mail: steer.Mail = steer.Mail {}
+    /// What its commands leave running.
+    pub left: Left = Left {}
 
-    pub fn of(a: Agent, at: str, news: Channel<News>, always: [String]): Seat {
-        return Seat { id: a.id, at: at.copy(), news: news, inside: Mutex.new(Inside { agent: a.face(), always: always.copy() }) }
+    pub fn of(a: Agent, at: str, news: Channel<News>, always: [String], left: Left = Left {}): Seat {
+        return Seat { id: a.id, at: at.copy(), news: news, left: left.copy(), inside: Mutex.new(Inside { agent: a.face(), always: always.copy() }) }
     }
 
     pub fn agent(self): Agent {
@@ -100,7 +115,7 @@ pub struct Seat {
     pub fn change(self, own how: fn(mut Agent)) {
         var face = Agent {}
         changed(mut self.inside.lock().agent, how, mut face)
-        _ = store.keep(self.at, face)
+        self.kept(store.keep(self.at, face))
         self.news.send(News.Face(face))
     }
 
@@ -161,19 +176,51 @@ pub struct Seat {
         return self.inside.lock().at_work
     }
 
+    /// Says so when something couldn't be kept: a disk that is full, most likely.
+    pub fn kept(self, r: Result<void>) {
+        if const e = r.err() {
+            self.news.send(Unkept(e.message.copy()))
+        }
+    }
+
     /// Something for its conversation that it didn't say or do itself.
     @blocking
     pub fn note(self, text: str) {
         const x = Item { kind: Note, text: text.copy() }
-        _ = store.add(self.at, self.id, x)
+        self.kept(store.add(self.at, self.id, x))
         self.news.send(News.Added(self.id, x))
     }
 
     /// The same for a line of news.
     @blocking
     pub fn told(self, x: Item) {
-        _ = store.add(self.at, self.id, x)
+        self.kept(store.add(self.at, self.id, x))
         self.news.send(News.Added(self.id, x.copy()))
+    }
+
+    /// Keeps what was refused to `line`, for when it asks to run outside, which may be in another turn.
+    fn note_refused(self, own x: Refused) {
+        const line = x.line.copy()
+        const was = self.inside.lock().refused.copy()
+        var all = was.iter().filter((y) => y.line != line).map((y) => y.copy()).to_list()
+        all.push(x)
+        if all.len > 20 {
+            _ = all.remove(0)
+        }
+        self.inside.lock().refused = all
+    }
+
+    /// In words for you, what was refused to `line` in the sandbox, or to the command that was refused
+    /// something last.
+    fn said_refused(self, line: str): String {
+        const all = self.inside.lock().refused.copy()
+        if all.len == 0 {
+            return "Pilot Code knows of nothing that the sandbox refused it".copy()
+        }
+        const same = all.iter().find((x) => x.line == line)
+        const x = (same ?? all[all.len - 1]).copy()
+        const whom = if same != None { "it".copy() } else { "its earlier command `{first_line(x.line)}`" }
+        return if x.what.len > 0 { "The sandbox refused {whom} {x.what.join(", ")}" } else { "The sandbox may have refused {whom} something, and macOS didn't say what" }
     }
 
     /// Your answer to its question.
@@ -237,6 +284,8 @@ pub struct Desk {
     reads: List<String> = []
     /// A lead's orders for the team, for after its turn.
     pub orders: List<Call> = []
+    /// How many things it said and did, as its conversation shows them.
+    pub did: i64 = 0
     /// The last thing it said whole.
     pub last: String = ""
     /// The Orchestrator's words, until what it ordered is done or isn't (`settle_words`).
@@ -249,6 +298,12 @@ pub struct Desk {
     pub plugs: List<Plug> = []
     pub away: List<String> = []
     pool: Pool = Pool {}
+    /// What holds its commands, and whether the last one you or its mode let run goes outside it.
+    pub fence: Fence = Fence {}
+    pub loose: bool = false
+    /// When that one was let run, and which it is.
+    let_ms: i64 = 0
+    let_line: String = ""
 
     pub fn agent(self): Agent {
         return self.seat.agent()
@@ -270,6 +325,14 @@ pub struct Desk {
         }
         self.saying.push(piece)
         self.seat.news.send(News.Words(self.seat.id, piece.copy()))
+    }
+
+    /// What it was saying was only its thinking: it is taken off again.
+    pub fn unsay(mut self) {
+        if self.saying.len > 0 {
+            self.saying.clear()
+            self.seat.news.send(Unsaid(self.seat.id))
+        }
     }
 
     /// What it says is whole.
@@ -331,7 +394,10 @@ pub struct Desk {
         if x.kind != Step {
             self.read_done()
         }
-        _ = store.add(self.seat.at, self.seat.id, x)
+        if [Kind.Said, Step, Ran, Edited, Handed].contains(x.kind) {
+            self.did += 1
+        }
+        self.seat.kept(store.add(self.seat.at, self.seat.id, x))
         self.seat.news.send(News.Added(self.seat.id, x))
     }
 
@@ -417,19 +483,85 @@ pub struct Desk {
         return got
     }
 
-    /// Whether it may run `line`, after asking you when it has to; why not, in words for the model.
+    /// Whether it may run `line`, after asking you when it has to; why not, in words for the model. `inside`
+    /// when it runs in the sandbox whatever you say, as Codex has it.
     @blocking
-    pub fn may_run(mut self, line: str): Result<void> {
+    pub fn may_run(mut self, line: str, inside: bool = false): Result<void> {
         const a = self.agent()
-        const risk = guard.command_risk(line)
-        const key = if risk == None { guard.command_key(line) } else { String.new() }
-        return self.settle(leave.to_run(line, a.mode, a.dir, self.seat.always()), line, key)
+        const (out, its) = fence.asked_out(line)
+        const risk = guard.command_risk(its)
+        var key = if risk == None { guard.command_key(its) } else { String.new() }
+        const always = self.seat.always()
+        var l = leave.to_run(its, may(a), a.dir, always)
+        self.loose = false
+        if self.fence.open() {
+            // Never quietly without it.
+            if l == Yes && !guard.reads_only(its) {
+                l = Ask("It can't be kept in a sandbox on this Mac ({self.fence.trouble}), so it could reach your other files and keys.")
+                key = String.new()
+            }
+        } else if self.fence.holds() && out {
+            if may(a) == Look {
+                return error("You may only read, inside the sandbox.")
+            }
+            const more = match l {
+                No(why) => return error(why.copy())
+                Ask(why) => " {why}"
+                Yes => String.new()
+            }
+            key = if key.len > 0 { "outside {key}" } else { key }
+            const before = key.len > 0 && always.contains(key.copy()) && leave.only(its, key["outside ".len..key.len])
+            l = if before { Leave.Yes } else { Leave.Ask("It asks to run outside the sandbox, where it can reach your other files and keys. {self.seat.said_refused(its)}.{more}") }
+            self.loose = true
+        } else if self.fence.holds() && !inside && leave.beyond(its, a.dir) {
+            match l {
+                Ask(why) => {
+                    l = Ask("{why} It runs outside the sandbox.")
+                    self.loose = true
+                }
+                Yes => self.loose = key.len > 0 && always.contains(key.copy())
+                No(_) => {}
+            }
+        }
+        const r = self.settle(l, its, key)
+        self.let_ms = time.now_ms()
+        self.let_line = its.copy()
+        return r
+    }
+
+    /// The line an engine that runs commands itself is to run in place of `line`, which it may: the same one,
+    /// held, unless it goes outside.
+    @blocking
+    pub fn held(self, line: str): String {
+        const its = fence.asked_out(line).1
+        const a = self.agent()
+        return if self.fence.holds() && !self.loose { fence.as_line(self.fence.around(a.dir, its, may(a) != Look, "{a.id}")) } else { its.copy() }
+    }
+
+    /// What the sandbox refused the command that has just ended, as a line to show under it, or "". One that
+    /// ended well is asked about only when it printed that something was refused: a script may go on after.
+    @blocking
+    pub fn refusals(mut self, out: str, ok: bool = false): String {
+        if !self.fence.holds() || self.loose || (ok && !says_refused(out)) {
+            return String.new()
+        }
+        var all = self.fence.refused("{self.agent().id}", time.now_ms() - self.let_ms)
+        if all.len > 4 {
+            const n = all.len - 4
+            all = all[0..4].copy()
+            all.push("{n} more")
+        }
+        if all.len == 0 && (ok || !says_refused(out)) {
+            return String.new()
+        }
+        self.seat.note_refused(Refused { line: self.let_line.copy(), what: all.copy() })
+        return if all.len > 0 { "The sandbox refused: {all.join(", ")}" } else { "The sandbox may have refused this." }
     }
 
     @blocking
     pub fn may_change(mut self, at: str): Result<void> {
         const a = self.agent()
-        return self.settle(leave.to_change(at, a.mode, a.dir), at, "")
+        return self.settle(leave.to_change(at, may(a), a.dir), at, "")
     }
 
     @blocking
@@ -541,35 +673,59 @@ pub struct Desk {
     @blocking
     pub fn run(mut self, line: str): String {
         self.done()
-        self.doing("Running {first_line(line)}")
-        const r = match tools.run(self.agent().dir, line, self.programs, self.seat.stop) {
+        const its = fence.asked_out(line).1
+        self.doing("Running {first_line(its)}")
+        const a = self.agent()
+        const around = if self.fence.holds() && !self.loose { self.fence.around(a.dir, its, may(a) != Look, "{a.id}") } else { [] }
+        const r = match tools.run(a.dir, its, self.programs, self.seat.stop, around: around, left: self.seat.left, agent: a.id) {
             Ok(r) => r
             Err(e) => {
-                self.add(Item { kind: Ran, text: line.copy(), more: e.message.copy(), ok: false })
+                self.add(Item { kind: Ran, text: its.copy(), more: e.message.copy(), ok: false })
                 return "It couldn't be started: {e.message}"
             }
         }
         const how = if r.stopped { "Stopped".copy() } else if r.timed_out { "Stopped after ten minutes: it hadn't ended".copy() } else { String.new() }
         const shown = tools.readable(r.out, 4000)
-        self.add(Item { kind: Ran, text: line.copy(), more: if how.len > 0 { "{shown}\n{how}".trim().copy() } else { shown }, ok: r.code == 0 })
+        const no = if r.stopped { String.new() } else { self.refusals(r.out, ok: r.code == 0) }
+        self.add(Item { kind: Ran, text: its.copy(), more: [shown, how.copy(), no.copy()].iter().filter((x) => x.len > 0).to_list().join("\n"), ok: r.code == 0 })
         const told = tools.readable(r.out, 12000)
-        return "{if how.len > 0 { "{how}." } else { "It ended with exit status {r.code}." }}{if told.len > 0 { "\n{told}" } else { " It printed nothing." }}"
+        return "{if no.len > 0 { "{no}{if no.ends_with(".") { "" } else { "." }} " } else { "" }}{if how.len > 0 { "{how}." } else { "It ended with exit status {r.code}." }}{if told.len > 0 { "\n{told}" } else { " It printed nothing." }}"
     }
 }
 
-/// A tool's arguments as you read them before you say yes: a name and a value on each line, whole.
+/// What an agent may do at most. A lead works in the project itself, and changes nothing there, whatever
+/// its model writes.
+fn may(a: Agent): Mode {
+    return if a.lead || a.over_all { Look } else { a.mode.copy() }
+}
+
+/// Names of arguments that say where something goes: shown first.
+const WHERE_TO: [str; 15] = ["to", "recipient", "recipients", "email", "cc", "bcc", "channel", "channel_id", "user", "assignee", "chat", "phone", "url", "repo", "project"]
+
+/// A tool's arguments as you read them before you say yes: a name and a value on each line, whole, and
+/// whom it goes to before what.
 fn shown(args: json.Value): String {
     var out = String.new()
     match args {
         Object(fields) => {
-            for k in fields.keys().to_list() {
-                const v = fields[k].copy()
-                out.push("\n{k}: {v.as_text() ?? v.to_json()}")
+            for first in [true, false] {
+                for k in fields.keys().to_list() {
+                    if WHERE_TO.contains(k.to_lower()) == first {
+                        const v = fields[k].copy()
+                        out.push("\n{k}: {v.as_text() ?? v.to_json()}")
+                    }
+                }
             }
         }
         _ => {}
     }
     return out
+}
+
+/// Whether what a command printed is what one says that macOS refused something.
+fn says_refused(out: str): bool {
+    const t = out.to_lower()
+    return t.contains("operation not permitted") || t.contains("eperm")
 }
 
 fn first_line(t: str): String {

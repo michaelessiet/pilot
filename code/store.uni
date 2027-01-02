@@ -9,10 +9,73 @@ import fs
 import json
 import os
 @experimental import testing
+import time
+
+/// This build's version; scripts/pilot-code puts it in the app.
+pub const VERSION = "0.1.0"
 
 /// Where it is kept. PILOT_CODE_HOME names another folder, for a trial.
 pub fn home(): String {
     return os.env("PILOT_CODE_HOME") ?? "{os.home() ?? "/tmp"}/.pilot/code"
+}
+
+/// How what is kept is laid out. One more each time an older Pilot Code would read it wrongly.
+const LAID_OUT = 1
+
+/// Makes `at` ready to be read: what was told goes on, and nothing that can't be read is written over. An
+/// error when this Pilot Code must leave it alone.
+@blocking
+pub fn prepare(at: str): Result<List<String>> {
+    var notes: List<String> = []
+    fs.create_dir(at)?
+    const marked = "{at}/version"
+    const its = if fs.exists(marked) { i64.parse(fs.read_text(marked)?.trim()).ok() ?? LAID_OUT } else { 0 }
+    if its > LAID_OUT {
+        return error("A newer Pilot Code kept your projects here, and this one would lose some of what it wrote. Open that one, or update this.")
+    }
+    const list = "{at}/projects.json"
+    if fs.exists(list) && json.parse(fs.read_text(list)?).is_error() {
+        var at_ms = time.now_ms()
+        while fs.exists("{list}.damaged-{at_ms}") {
+            at_ms += 1
+        }
+        const aside = "{list}.damaged-{at_ms}"
+        fs.rename(list, aside)?
+        const before = fs.read_text("{list}.before").ok() ?? ""
+        if json.parse(before).is_ok() {
+            fs.write_text(list, before)?
+            notes.push("The list of your projects was damaged. It is back as it was before the last change to it.".copy())
+        } else {
+            notes.push("The list of your projects was damaged, and is kept aside as {aside}. Add your projects again: their folders are as they were.")
+        }
+    }
+    if its < LAID_OUT {
+        fs.write_text(marked, "{LAID_OUT}\n")?
+    }
+    return notes
+}
+
+/// Keeps a second Pilot Code out of `at` for as long as what is given is held: two would write over each
+/// other.
+@blocking
+pub fn hold(at: str): Result<file.File> {
+    fs.create_dir(at)?
+    const f = file.append("{at}/open")?
+    if !f.try_lock()? {
+        return error("Pilot Code is open already, and two would get in each other's way. Use the window that is there.")
+    }
+    return f
+}
+
+/// The highest number an agent ever had that is still on the disk, readable or not.
+@blocking
+pub fn last(at: str): i64 {
+    var n = 0
+    for name in fs.list_dir("{at}/agents").ok() ?? [] {
+        const id = i64.parse(name).ok() ?? continue
+        n = if id > n { id } else { n }
+    }
+    return n
 }
 
 fn kind_word(k: Kind): str {
@@ -181,7 +244,13 @@ pub fn keep_memory(at: str, id: i64, v: json.Value): Result<void> {
 @blocking
 pub fn talk(at: str, id: i64): List<Item> {
     var out: List<Item> = []
-    for l in (fs.read_text("{folder(at, id)}/talk.jsonl").ok() ?? "").split("\n") {
+    const where = "{folder(at, id)}/talk.jsonl"
+    const all = fs.read_text(where).ok() ?? ""
+    if all.len > 0 && !all.ends_with("\n") {
+        // Cut off: what comes next starts a line of its own.
+        _ = fs.append_text(where, "\n")
+    }
+    for l in all.split("\n") {
         if l.len > 0 {
             // A line cut off as the Mac lost power is left out.
             out.push(item_of(json.parse(l).ok() ?? continue))
@@ -210,10 +279,15 @@ pub fn keep_projects(at: str, list: [Project]): Result<void> {
     }
     fs.create_dir(at)?
     _ = file.set_mode(at, 0o700)
-    return fs.write_text("{at}/projects.json", a.pretty())
+    const where = "{at}/projects.json"
+    if fs.exists(where) {
+        _ = file.copy(where, "{where}.before")
+    }
+    return fs.write_text(where, a.pretty())
 }
 
-/// Everything that was kept. An agent that was at work when Pilot Code closed is stopped: it goes on
+/// Everything that was kept, but of the conversations only the leads', whose last words show beside their
+/// projects: after weeks of work the others would fill the memory, and are read as they are opened. An agent that was at work when Pilot Code closed is stopped: it goes on
 /// when you say so, as going on may cost money.
 @blocking
 pub fn load(at: str): List<Project> {
@@ -228,7 +302,7 @@ pub fn load(at: str): List<Project> {
     }
     ids.sort()
     for id in ids {
-        const a = agent(at, id) ?? continue
+        const a = agent(at, id, whole: false) ?? continue
         for i in 0..out.len {
             if out[i].id == a.project {
                 out[i].agents.push(a.copy())
@@ -238,9 +312,9 @@ pub fn load(at: str): List<Project> {
     return out
 }
 
-/// One agent as it was kept, with its conversation.
+/// One agent as it was kept, with its conversation when it is a lead or `whole` is asked for.
 @blocking
-pub fn agent(at: str, id: i64): Agent? {
+pub fn agent(at: str, id: i64, whole: bool = true): Agent? {
     var a = agent_of(json.parse(fs.read_text("{folder(at, id)}/agent.json").ok()?).ok()?)
     if a.state == Working || a.state == Asking {
         a.state = Stopped
@@ -248,7 +322,11 @@ pub fn agent(at: str, id: i64): Agent? {
         a.asks = String.new()
         a.wants = String.new()
     }
-    a.items = talk(at, id)
+    if whole || a.lead || a.over_all {
+        a.items = talk(at, id)
+    } else {
+        a.unread = true
+    }
     return Some(a)
 }
 
@@ -273,8 +351,48 @@ test "what is kept comes back, and an agent cut off in its work is stopped" {
     assert ps[0].agents.len == 2 && ps[0].agents[0].lead
     const b = ps[0].agents[1]
     assert b.name == a.name && b.state == Stopped && b.mode == Auto && b.queued == ["then this"] && b.aside == ["and that"] && b.plugs == ["-slack"] && b.led && b.session == "s1" && b.made_ms == 99
-    assert b.items.len == 3 && b.items[0].text == "do it\nnow" && !b.items[1].ok && b.items[2].plus == 3
+    assert b.unread && b.items.len == 0
+    const its = talk(at, 7)
+    assert its.len == 3 && its[0].text == "do it\nnow" && !its[1].ok && its[2].plus == 3
     forget(at, 7)
     assert load(at)[0].agents.len == 1
+    _ = file.remove_all(at)
+}
+
+test "a damaged list of projects is never written over, and comes back as it was before" {
+    const at = file.temp_dir("pilot-store-").ok() ?? panic("no folder")
+    assert prepare(at).ok() == Some([]) && load(at).len == 0
+    assert keep_projects(at, [Project { id: 1, name: "One" }]).is_ok() && keep_projects(at, [Project { id: 1, name: "One" }, Project { id: 2, name: "Two" }]).is_ok()
+    assert keep(at, Agent { id: 9, project: 1, name: "Nine" }).is_ok() && last(at) == 9
+    _ = fs.write_text("{at}/projects.json", "[\{\"id\": 1, \"na")
+    const notes = prepare(at).ok() ?? panic("not ready")
+    assert notes.len == 1 && notes[0].contains("before") && load(at).len == 1 && load(at)[0].agents.len == 1
+    _ = fs.write_text("{at}/projects.json", "")
+    _ = fs.write_text("{at}/projects.json.before", "")
+    assert (prepare(at).ok() ?? [])[0].contains("damaged-") && load(at).len == 0
+    assert (fs.list_dir(at).ok() ?? []).iter().filter((n) => n.contains("damaged")).count() == 2
+    // An agent that can't be read keeps its number, or another would go on in its conversation.
+    _ = fs.write_text("{at}/agents/9/agent.json", "")
+    assert last(at) == 9
+    _ = file.remove_all(at)
+}
+
+test "what a newer Pilot Code kept is left alone, and two never share a folder" {
+    const at = file.temp_dir("pilot-store-").ok() ?? panic("no folder")
+    const mine = hold(at)
+    assert mine.is_ok() && hold(at).is_error()
+    _ = fs.write_text("{at}/version", "{LAID_OUT + 1}\n")
+    _ = fs.write_text("{at}/projects.json", "something else")
+    assert (prepare(at).err() ?? panic("read it")).message.contains("newer") && (fs.read_text("{at}/projects.json").ok() ?? "") == "something else"
+    _ = file.remove_all(at)
+}
+
+test "a conversation cut off in the middle of a line goes on in a line of its own" {
+    const at = file.temp_dir("pilot-store-").ok() ?? panic("no folder")
+    _ = add(at, 1, Item { text: "one" })
+    _ = fs.append_text("{at}/agents/1/talk.jsonl", "\{\"k\":\"sa")
+    assert talk(at, 1).len == 1 && add(at, 1, Item { text: "two" }).is_ok()
+    const all = talk(at, 1)
+    assert all.len == 2 && all[1].text == "two"
     _ = file.remove_all(at)
 }

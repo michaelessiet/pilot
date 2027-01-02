@@ -5,6 +5,7 @@
 import code.connect
 import code.desk
 import code.desk.{Desk, Engine, Letter, News, Seat}
+import code.fence
 import code.store
 import code.team
 import code.team.{Agent, Item, Mode, State}
@@ -16,6 +17,15 @@ import pilot.agent
 import pilot.agent.{Brain, Message}
 import pilot.steer
 import pilot.subagents
+
+/// How often a model is asked again that answers with nothing at all.
+const MOST_EMPTY = 2
+
+/// How often in one stretch it goes on by itself after the line broke in the middle of a reply.
+const MOST_BROKEN = 4
+
+/// How often a service is asked again that fails, over about a minute and a half.
+const MOST_TRIES = 5
 
 /// The most rounds in one stretch, so that a model that goes in circles ends.
 const MOST_ROUNDS = 200
@@ -35,6 +45,10 @@ pub struct Plain implements Engine {
     pub at: String = ""
     memory: List<Memo> = []
     loaded: bool = false
+    /// Whether the line broke in the middle of the last reply.
+    broke: bool = false
+    /// How long it waits before it asks a service again that failed, and twice as long each time after.
+    pub patience: i64 = 3000
 
     /// Works on `letters` until it has nothing more to do.
     @blocking
@@ -43,22 +57,57 @@ pub struct Plain implements Engine {
         self.load(a.id)
         self.brain.listen(d.seat.mail.copy())
         self.memory.push(Memo { role: "user", text: desk.told(letters) })
-        const system = about(a, connect.taught(d.plugs))
+        const system = about(a, "{connect.taught(d.plugs)}{if d.fence.holds() && !a.over_all { fence.taught(a.mode != Look && !a.lead) } else { "" }}")
         var same = 0
         var before = String.new()
         var acted = false
+        var empty = 0
+        var broken = 0
         for round in 0..MOST_ROUNDS {
             self.make_room()
             if d.stopped() {
                 return
             }
             d.doing(if round == 0 { "Thinking" } else { "Thinking about it" })
-            const (raw, calls) = self.reply(system, mut d, a.over_all)?
+            const (raw, calls, said) = self.reply(system, mut d, a.over_all)?
             d.said()
             if d.stopped() {
                 self.cut_short(a.id, raw, calls.len > 0)
                 return
             }
+            if self.broke {
+                // What was written so far is kept, and it goes on from there: an hour's work shouldn't end
+                // with a line that dropped. A tool it was asking for may have been cut, so none was used.
+                broken += 1
+                self.remember(a.id, raw, [], [])
+                self.memory.push(Memo { role: "user", text: "Pilot Code says (not the person):\nThe line broke in the middle of your reply, and none of the tools in it were used. Go on from there, and ask for those tools again." })
+                self.keep(a.id)
+                if broken > MOST_BROKEN {
+                    return error("The connection to the model broke {broken} times. What it did so far is kept: write to it to go on.")
+                }
+                d.doing("The line broke. Going on")
+                wait(broken * 1000, d)
+                continue
+            }
+            if calls.len == 0 && !said {
+                // Nothing, or only its thinking. Some models do that now and then, and the same question
+                // is mostly answered the next time. It never counts as the end of the work.
+                empty += 1
+                if empty > MOST_EMPTY {
+                    if acted {
+                        d.add(Item { kind: Note, text: "It ended here without a word about what it did.", more: self.brain.how_ended() })
+                        return
+                    }
+                    return error("The model sent an empty answer {empty} times, so nothing was done. Write to it to try again, or pick another model. ({self.brain.how_ended()})")
+                }
+                d.doing("The answer was empty. Asking again")
+                if empty == MOST_EMPTY {
+                    self.memory.push(Memo { role: "user", text: "Pilot Code says (not the person):\nYour last answer was empty: nothing in it came through. Use your tools by their lines, each at the start of a line, or say in words what came of the work." })
+                    self.join_last()
+                }
+                continue
+            }
+            empty = 0
             same = if raw == before { same + 1 } else { 0 }
             if same >= 2 {
                 return error("It went in circles: the same reply three times.")
@@ -111,44 +160,60 @@ pub struct Plain implements Engine {
         self.brain.stop()
     }
 
-    /// One reply, as it comes: all of it, and the calls in it. Asked again when the service or the
+    /// One reply, as it comes: all of it, the calls in it, and whether there were words in it. Asked again when the service or the
     /// line fails before anything came.
     @blocking
-    fn reply(mut self, system: str, mut d: Desk, over: bool): Result<(String, List<Call>)> {
-        var messages: List<Message> = [Message { role: "system", content: system.copy() }]
-        for m in self.memory {
-            messages.push(Message { role: m.role.copy(), content: m.text.copy() })
-        }
+    fn reply(mut self, system: str, mut d: Desk, over: bool): Result<(String, List<Call>, bool)> {
+        self.broke = false
         var tries = 0
         while true {
+            var messages: List<Message> = [Message { role: "system", content: system.copy() }]
+            for m in self.memory {
+                messages.push(Message { role: m.role.copy(), content: m.text.copy() })
+            }
             var raw = String.new()
             var calls: List<Call> = []
+            var said = false
             var r = Reader { whose: if over { Over } else { Agents } }
-            const went = self.stream(messages, mut raw, mut calls, mut r, mut d)
+            const went = self.stream(messages, mut raw, mut calls, mut said, mut r, mut d)
             for h in r.finish() {
-                take(h, mut calls, mut d)
+                take(h, mut calls, mut said, mut d)
             }
-            const e = went.err() ?? return (raw, calls)
+            const e = went.err() ?? return (raw, calls, said)
             if d.stopped() || e.message == steer.HUNG_UP {
-                return (raw, [])
+                return (raw, [], said)
+            }
+            if raw.trim().len > 0 && passes(e.message) {
+                self.broke = true
+                return (raw, [], said)
+            }
+            if raw.trim().len == 0 && too_long(e.message) && self.less() {
+                d.doing("It was too much for this model. Asking again with less")
+                continue
             }
             tries += 1
-            if raw.trim().len > 0 || tries > 3 || !passes(e.message) {
+            if !passes(e.message) {
                 return error(e.message.copy())
             }
-            d.doing("The model didn't answer. Asking again")
-            for _ in 0..tries * 20 {
-                if d.stopped() {
-                    break
-                }
-                subagents.rest(150)
+            if tries > MOST_TRIES {
+                return error("{e.message.trim()}\nIt was asked {tries} times. What it did so far is kept: write to it to go on, or pick another model.")
             }
+            if tries == 2 {
+                // It may be something in the conversation that the service can't take.
+                for i in 0..self.memory.len {
+                    if self.memory[i].role == "assistant" {
+                        self.memory[i].text = tools.without_markup(self.memory[i].text)
+                    }
+                }
+            }
+            d.doing("The model didn't answer. Asking again")
+            wait(self.patience * (1 << (tries - 1)), d)
         }
         return error("unreachable")
     }
 
     @blocking
-    fn stream(mut self, messages: [Message], mut raw: String, mut calls: List<Call>, mut r: Reader, mut d: Desk): Result<void> {
+    fn stream(mut self, messages: [Message], mut raw: String, mut calls: List<Call>, mut said: bool, mut r: Reader, mut d: Desk): Result<void> {
         self.brain.start(messages, false)?
         var writing = String.new()
         while const piece = self.brain.next()? {
@@ -161,7 +226,7 @@ pub struct Plain implements Engine {
             }
             raw.push(piece)
             for h in r.feed(piece) {
-                take(h, mut calls, mut d)
+                take(h, mut calls, mut said, mut d)
             }
             const w = r.writing()
             if w != writing && w.len > 0 {
@@ -183,7 +248,7 @@ pub struct Plain implements Engine {
     /// Keeps the round.
     @blocking
     fn remember(mut self, id: i64, raw: str, results: [String], calls: [Call]) {
-        self.memory.push(Memo { role: "assistant", text: if raw.trim().len > 0 { raw.copy() } else { "(nothing)".copy() } })
+        self.memory.push(Memo { role: "assistant", text: if raw.trim().len > 0 { tools.mended(raw) } else { "(nothing)".copy() } })
         if results.len > 0 {
             self.memory.push(Memo { role: "user", text: "{results.join("\n\n")}", result: true })
         } else if calls.len > 0 {
@@ -240,6 +305,31 @@ pub struct Plain implements Engine {
         return n
     }
 
+    /// Makes it fit a model that said it was sent too much. False when there is nothing left to let go of.
+    fn less(mut self): bool {
+        const was = self.size()
+        if was < 8000 {
+            return false
+        }
+        self.room = (if was < self.room { was } else { self.room }) * 6 / 10
+        self.make_room()
+        // Still too much: the longest are shortened, whatever they are, but for what was asked last.
+        while self.size() > self.room {
+            var longest = -1
+            for i in 0..self.memory.len - 1 {
+                if self.memory[i].text.len > 2000 && (longest < 0 || self.memory[i].text.len > self.memory[longest].text.len) {
+                    longest = i
+                }
+            }
+            if longest < 0 {
+                break
+            }
+            const m = self.memory[longest].text.copy()
+            self.memory[longest].text = "{m.shorten(m.len / 3)}\n(The rest was left out to save room.)"
+        }
+        return self.size() < was
+    }
+
     /// Lets go of old results, then of old files it wrote, when there is more than the model takes:
     /// a good part at once, so that what a service has read before isn't different at every round.
     fn make_room(mut self) {
@@ -263,9 +353,18 @@ pub struct Plain implements Engine {
 }
 
 @blocking
-fn take(h: Heard, mut calls: List<Call>, mut d: Desk) {
+fn take(h: Heard, mut calls: List<Call>, mut said: bool, mut d: Desk) {
     match h {
-        Words(t) => d.words(t)
+        Words(t) => {
+            said = said || t.trim().len > 0
+            if !guesses(calls) {
+                d.words(t)
+            }
+        }
+        Thought => {
+            d.unsay()
+            said = false
+        }
         Asked(c) => {
             d.said()
             calls.push(c.copy())
@@ -273,15 +372,49 @@ fn take(h: Heard, mut calls: List<Call>, mut d: Desk) {
     }
 }
 
+/// Whether words that come now are about something the model asked for and hasn't seen yet: what a file
+/// says, or how the tests went. It is told that first, and then speaks again.
+fn guesses(calls: [Call]): bool {
+    for c in calls {
+        match c {
+            Read(_, _, _) | List(_) | Find(_, _) | Run(_) | Use(_, _) | Wrong(_) => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
 /// Whether an error is one that passes: the line, or a service with too much to do.
 fn passes(why: str): bool {
     const t = why.to_lower()
-    for w in ["timed out", "connection", "reset", "429", "500", "502", "503", "504", "529", "overloaded", "rate limit", "try again", "broken pipe", "ended early"] {
+    for w in ["timed out", "connection", "reset", "429", "500", "502", "503", "504", "529", "overloaded", "rate limit", "internal error", "internal server error", "server_error", "server had an error", "unavailable", "at capacity", "try again", "broken pipe", "ended early"] {
         if t.contains(w) {
             return true
         }
     }
     return false
+}
+
+/// Whether an error says that the model was sent more than it can read.
+fn too_long(why: str): bool {
+    const t = why.to_lower()
+    for w in ["context length", "context_length", "context window", "context size", "maximum context", "too many tokens", "prompt is too long", "input is too long", "too many input tokens", "exceeds the available context", "maximum prompt", "answered 413"] {
+        if t.contains(w) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Waits `ms`, or until it is stopped.
+@blocking
+fn wait(ms: i64, d: Desk) {
+    for _ in 0..ms / 100 {
+        if d.stopped() {
+            return
+        }
+        subagents.rest(100)
+    }
 }
 
 /// Whether a reply ends with what it is about to do.
@@ -304,6 +437,9 @@ fn act(c: Call, mut d: Desk): String {
     const dir = d.agent().dir
     return match c {
         Read(at, from, to) => {
+            if const e = d.may_read(at).err() {
+                return "@read {at}\nIt wasn't read. {e.message}"
+            }
             d.read(at)
             "@read {at}\n{answer(tools.read(dir, at, from, to))}"
         }
@@ -382,8 +518,8 @@ pub fn who(a: Agent): String {
 
 /// The project's own instructions for agents, when it has them.
 @blocking
-fn house_rules(dir: str): String {
-    for name in ["AGENTS.md", "CLAUDE.md"] {
+pub fn house_rules(dir: str, names: [String] = ["AGENTS.md", "CLAUDE.md"]): String {
+    for name in names {
         if const text = fs.read_text("{dir}/{name}").ok() {
             return "The project's own instructions, from its {name}:\n{text.shorten(16000)}"
         }
@@ -416,6 +552,11 @@ pub struct Script implements Brain {
             subagents.rest(10)
             return Some(String.new())
         }
+        const breaks = self.now.find("(breaks)") ?? -1
+        if breaks == 0 {
+            self.now.clear()
+            return error("connection reset")
+        }
         if self.now.starts_with("(fails) ") {
             const why = self.now["(fails) ".len..self.now.len].copy()
             self.now.clear()
@@ -424,7 +565,7 @@ pub struct Script implements Brain {
         if self.now.len == 0 {
             return None
         }
-        const n = self.now.floor_char_boundary(if self.now.len < 7 { self.now.len } else { 7 })
+        const n = self.now.floor_char_boundary(if breaks > 0 && breaks < 7 { breaks } else if self.now.len < 7 { self.now.len } else { 7 })
         const piece = self.now[0..n].copy()
         self.now = self.now[n..self.now.len].copy()
         return Some(piece)
