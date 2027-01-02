@@ -48,6 +48,8 @@ A fix in the first three is this branch's. One in uni goes on a clean branch of 
 - Commit small, as the owner's GitHub noreply address, on this branch, and never force a push. Keep apart the fixes to
   Pilot's section, the line and `native/` (also picked onto `claude/pilot-mobile`, #68), and those to `code/`, `pilot/` and
   `relay/` (also onto `claude/code-phone`, #69). A fix in uni goes on a clean branch of uni-lang's own.
+- **Build the app and the Mac's two programs from the same commit.** Since 2 January they make their keys another way, and an app
+  from before doesn't connect to a Mac from after, or the other way round. Add the phone anew if it was added before.
 - Report what you saw, with numbers, and what you couldn't try.
 
 ## 1. Get ready
@@ -66,6 +68,7 @@ for f in code/phone_test.uni code/crew_test.uni pilot/devices.uni; do scripts/un
 export T=$(mktemp -d) && cd "$T" && npm init -y && npm install wrangler@4 ws
 node "$P/relay/test.mjs"                        # the relay on this Mac: lines of ok
 node "$P/mobile/tests/code_check.mjs"           # Pilot Code's section by touch, 15 lines
+node "$P/mobile/tests/attack.mjs"               # a thief between the phone and the Mac, 56 lines that say ok
 ```
 
 Nothing of this reaches Cloudflare. No Xcode or iOS runtime: stop and say so, since installing one is the owner's to decide. If the

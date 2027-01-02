@@ -5,6 +5,7 @@
 // A visit's keys are agreed on each time the app opens, from this phone's lasting key (`keys`), the
 // Mac's, and one each made for the occasion. How a sealed message gets to the Mac is `way`'s business.
 import crypto
+import encoding
 import json
 import time
 import app.door
@@ -18,6 +19,10 @@ import pilot.seal
 /// for the Mac's owner or for a large piece of a file.
 const QUICK = ["now", "messages", "search", "drop", "path", "look-away"]
 
+/// Said when a no doesn't show that it is the Mac's.
+const UNPROVEN = "Your Mac can’t be reached. Something on the way says that this phone was removed, and your Mac doesn’t confirm it. If you removed it yourself, forget this Mac under This phone."
+
+const ANOTHER = "Something that isn’t your Mac answered. Nothing was sent to it."
 const NOT_THE_MAC = "That isn’t your Mac. Nothing was sent. Show a new code and try again."
 
 /// What the Mac answered: its words, and the bytes after them.
@@ -36,14 +41,14 @@ pub struct Sealed {
 
     pub fn open(self): Result<Answer, Refusal> {
         if self.box.len < 28 || seal.number_at(self.box, 0) != self.n {
-            return Err(refusal(No, CHANGED))
+            return Err(refusal(Away, CHANGED))
         }
-        const data = seal.open(self.key, self.n, self.visit, self.box[8..self.box.len].copy()) ?? return Err(refusal(No, CHANGED))
+        const data = seal.open(self.key, self.n, self.visit, self.box[8..self.box.len].copy()) ?? return Err(refusal(Away, CHANGED))
         const len = size_at(data, 0)
         if data.len < 4 + len {
-            return Err(refusal(No, CHANGED))
+            return Err(refusal(Away, CHANGED))
         }
-        const said = json.parse(String.from_utf8_lossy(data[4..4 + len])).ok() ?? return Err(refusal(No, CHANGED))
+        const said = json.parse(String.from_utf8_lossy(data[4..4 + len])).ok() ?? return Err(refusal(Away, CHANGED))
         if said.get("status").as_text() != Some("ok".copy()) {
             return Err(refusal(No, said.get("data").as_text() ?? "That didn’t work."))
         }
@@ -58,12 +63,16 @@ struct Visit {
     up: List<u8> = []
     down: List<u8> = []
     n: i64 = 0
+    /// When the Mac's answer to it came.
+    made_ms: i64 = 0
 }
 
 pub struct Link {
     pub mac: Mac
     keys: Keys
     way: shared mut Way
+    /// Which program it talks to, in the keys too: the tunnel can't pass one off as the other.
+    to: String = "web"
     at: Visit? = None
     opening: bool = false
     opened: List<Channel<bool>> = []
@@ -74,7 +83,7 @@ pub struct Link {
 /// The phone's own line to a Mac that let it in. `under` is the path of another app there that takes the same
 /// phone, as `/code`: two lines may be open at once, each with a visit of its own.
 pub fn link(mac: Mac, keys: Keys, under: str = ""): shared mut Link {
-    return shared mut Link { mac: mac.copy(), keys: keys.copy(), way: way.to(mac.origin, under) }
+    return shared mut Link { mac: mac.copy(), keys: keys.copy(), way: way.to(mac.origin, under), to: if under == "/code" { "code" } else { "web" } }
 }
 
 /// Opens a visit: the keys for it, from the lasting ones and a pair made for it. The Mac's word, sealed
@@ -87,14 +96,20 @@ async fn open(l: shared mut Link): Result<Visit, Refusal> {
     o.set("device", json.text(m.id))
     o.set("key", b64(m.mine))
     o.set("once", b64(once.open))
+    // Should it turn this phone away, it shows that it is the Mac that does.
+    o.set("proof", json.boolean(true))
     const a = match await way.ask(l.way, "/visit".copy(), o) {
         Ok(v) => v.copy()
-        Err(e) => return Err(e.copy())
+        Err(e) => {
+            const no = e.copy()
+            return Err(if no.kind == Kind.Gone { await spawn(() => turned_away(m, keys, once.copy(), no.copy())) } else { unsealed(no) })
+        }
     }
     const id = bytes_of(a, "visit")
     const theirs = bytes_of(a, "once")
-    const bad = refusal(No, NOT_THE_MAC)
-    const w = await spawn(() => meet(m, keys, once.copy(), id.copy(), theirs.copy()))
+    const bad = refusal(Away, ANOTHER)
+    const to = l.to.copy()
+    const w = await spawn(() => meet(m, keys, once.copy(), id.copy(), theirs.copy(), to))
     const v = (w ?? return Err(bad)).copy()
     const word = seal.open(v.down, 0, v.id, bytes_of(a, "word")) ?? return Err(bad)
     if String.from_utf8_lossy(word) != "welcome" {
@@ -105,13 +120,46 @@ async fn open(l: shared mut Link): Result<Visit, Refusal> {
 }
 
 @blocking
-fn meet(m: Mac, keys: Keys, once: seal.Pair, id: List<u8>, theirs: List<u8>): Visit? {
+fn meet(m: Mac, keys: Keys, once: seal.Pair, id: List<u8>, theirs: List<u8>, to: str): Visit? {
     if id.len != 16 {
         return None
     }
     const agreed = joined([seal.agree(once.secret, theirs) ?? return None, keys.agree(theirs) ?? return None, seal.agree(once.secret, m.key) ?? return None, keys.agree(m.key) ?? return None])
     const salt = crypto.sha256(joined([plain(m.id), id, m.mine, m.key, once.open, theirs]))
-    return Some(Visit { id: id.copy(), up: seal.derive(agreed, salt, "pilot web 1 up", 32), down: seal.derive(agreed, salt, "pilot web 1 down", 32) })
+    return Some(Visit { id: id.copy(), up: seal.derive(agreed, salt, "pilot {to} 1 up", 32), down: seal.derive(agreed, salt, "pilot {to} 1 down", 32), made_ms: time.now_ms() })
+}
+
+/// A no that came outside the seal, in this app's own words: anybody on the way could have written it, and could
+/// have passed on what was said all the same. So it is never taken for "that wasn't done", and what it says is
+/// never shown.
+fn unsealed(e: Refusal): Refusal {
+    const why = match e.status {
+        0 => e.message.copy()
+        429 => "That was too many tries at once. Wait a minute.".copy()
+        410 => "Your Mac didn’t answer in time.".copy()
+        _ => way.AWAY.copy()
+    }
+    return refusal(Away, why, status: e.status)
+}
+
+/// The no of who says that this phone isn't let in any more. Only the Mac can show that it is its own
+/// (`gone_mark` in pilot/devices.uni): then this phone forgets it. Anybody on the way could say as much, and is
+/// told apart: nothing is forgotten, and the Mac counts as one that can't be reached.
+@blocking
+fn turned_away(m: Mac, keys: Keys, once: seal.Pair, e: Refusal): Refusal {
+    const said = e.message.split("\n").to_list()
+    if said.len == 2 {
+        if const agreed = keys.agree(m.key) {
+            if crypto.equal(plain(said[1]), plain(gone_mark(agreed, m.id, once.open, said[0]))) {
+                return refusal(Gone, said[0], status: e.status)
+            }
+        }
+    }
+    return refusal(Away, UNPROVEN)
+}
+
+fn gone_mark(agreed: List<u8>, id: str, once: [u8], why: str): String {
+    return encoding.base64url(crypto.hmac_sha256(seal.derive(agreed, once, "pilot gone 1", 32), plain("{id}\n{why}")))
 }
 
 /// Makes sure there is a visit; several that ask at once share one.
@@ -143,8 +191,6 @@ fn done_opening(l: shared mut Link) {
 
 /// Says something, with bytes after it when there are any; the answer, still sealed.
 pub async fn say_sealed(l: shared mut Link, own what: json.Value, own blob: List<u8> = [], soon: bool = false): Result<Sealed, Refusal> {
-    const head = plain(what.to_json())
-    const message = joined([size(head.len), head, blob])
     const asks = what.get("do").as_text() ?? ""
     const looks = asks == "look"
     const most_ms = if soon || QUICK.contains(asks) { way.SOON_MS } else { way.ANSWER_MS }
@@ -157,15 +203,20 @@ pub async fn say_sealed(l: shared mut Link, own what: json.Value, own blob: List
         var v = l.at.copy() ?? continue
         v.n += 1
         l.at = Some(v.copy())
-        const sealed = joined([v.id, seal.number(v.n), seal.seal(v.up, v.n, v.id, message.copy())])
+        // How long the visit has lasted, so that the Mac knows what was held up on its way.
+        what.set("t", json.int(time.now_ms() - v.made_ms))
+        const head = plain(what.to_json())
+        const message = joined([size(head.len), head, blob])
+        const sealed = joined([v.id, seal.number(v.n), seal.seal(v.up, v.n, v.id, message)])
         const answer = await way.send(l.way, sealed, looks, most_ms)
         match answer {
             Ok(b) => return Ok(Sealed { key: v.down.copy(), visit: v.id.copy(), n: v.n, box: b.copy() })
             Err(e) => {
                 // The visit is over (the phone slept, Pilot started again): a new one. The Mac took nothing
                 // of a message it answers so.
-                if e.status != 401 || tries >= 2 {
-                    return Err(e.copy())
+                // A no to this phone is asked for again that way too: there the Mac shows that it is its own.
+                if (e.status != 401 && e.kind != Kind.Gone) || tries >= 2 {
+                    return Err(if e.kind == Kind.Gone { refusal(Away, UNPROVEN) } else if e.status > 0 { unsealed(e) } else { e.copy() })
                 }
                 tries += 1
                 if (l.at ?? Visit {}).id == v.id {
