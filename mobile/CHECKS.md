@@ -84,7 +84,11 @@ Pictures with `xcrun simctl io booted screenshot X.png`, light and dark (`xcrun 
 phone (run without `--pair`), chat, list of chats, question, screen in the panel, screen filling the phone, keyboard up,
 phone on its side.
 
-By hand or computer use:
+By touch, with Xcode's UI tests: [`tests/ui/`](tests/ui/README.md) has steps for much of this list. `typing`, `chat` and `screen` go by
+places and are older than the new pages, so a place may have moved; `around`, `sheets` and `away` go by name. Once that works, a step by
+name is the better one to write for the rest. `sh tests/steps.sh` tries the names on any computer first.
+
+By those, by hand or with computer use:
 
 1. **Typing**, hardware keyboard off: `teh weather is niec` gets corrected, and predictions show. Delete, move the caret by a
    tap and by holding space, write five lines. Send, then type again: no letters of the sent message come back. Compose a
@@ -123,8 +127,7 @@ By hand or computer use:
    Assets.car` names `AppIcon`, and the build printed no warning about the icon. On the Home Screen the icon fills its shape to the edge,
    with no black corners.
 
-A UI test finds all of it by name (`app.buttons["Scan the Code"]`), since uni gives each element its
-label. That part of uni is new too: `xcrun simctl` has no tree of its own, so print `app.debugDescription` once first.
+That a test finds things by name is new in uni too, and has never run: print the step `tree` once first.
 
 ## 3. Pilot Code's section, on the simulator
 
