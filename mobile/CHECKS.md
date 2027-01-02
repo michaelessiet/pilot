@@ -7,13 +7,13 @@ says how the app is made.
 
 ## Look at these first
 
-Written on Linux and checked there only for their types. No Apple compiler has seen them and they have never run, so expect
-small fixes here before anything else:
+Written on Linux and checked there only for their types. They have never run, and Apple's compiler has seen only some of them
+(`phone_pick.m` since af1305c), so expect small fixes here before anything else:
 
 | File | What is new in it | Checked in part 2 by |
 |---|---|---|
 | `native/phone_pick.m` | All of it: choosing photos and files, small pictures, the system's pages to look and to share | 5, 6 |
-| `native/phone_feel.m` | `ph_cover` (the app switcher), `ph_networks` (another network), `ph_say` (VoiceOver), `ph_twelve` (the clock) | 3, 8, 10, 13 |
+| `native/phone_feel.m` | `ph_cover` (the app switcher), `ph_networks` (another network), `ph_say` (VoiceOver), `ph_twelve` (the clock), `ph_stays` (no backup of what is written) | 3, 7, 8, 10, 13 |
 | `native/phone_keys.m` | `ph_owner`: Face ID on coming back | 8 |
 | uni's `std/ui/host.ios.uni` | Selection, handles and the edit menu; what VoiceOver reads; the text size | 1, 9, 10 |
 | uni's `--app` for iOS | The icon through Xcode's `actool`, and `PrivacyInfo.xcprivacy` in the bundle | 14 |

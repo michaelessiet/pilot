@@ -26,6 +26,14 @@ void ph_feel(int32_t kind) {
     }
 }
 
+/* Keeps a file out of the phone's backups. */
+void ph_stays(const char *path) {
+    @autoreleasepool {
+        NSURL *u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path] ?: @""];
+        [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL];
+    }
+}
+
 /* Whether Settings has the time in twelve hours; asked again when the region or that switch changes. */
 int32_t ph_twelve(void) {
     static int known, twelve;
