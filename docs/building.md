@@ -7,6 +7,8 @@ Anyway step that [the download](../README.md#get-it) needs, and you need no Appl
 ([uni-lang](https://github.com/michaelessiet/uni-lang)). You don't install uni or need to know it: a script in this repository
 fetches the exact version of its compiler that Pilot needs, builds it, and keeps it in the project's folder.
 
+This makes Pilot. [Pilot Code](pilot-code.md), the app for coding agents, is built from the same folder with `scripts/pilot-code`.
+
 ## 1. Install two things
 
 Open Terminal. Each line says whether you have it already.
