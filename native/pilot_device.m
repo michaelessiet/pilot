@@ -43,6 +43,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
+#include <math.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
@@ -1044,7 +1045,7 @@ static int usage_of(unichar c, BOOL *shift) {
         return;
     }
     if (fit.size.width <= 0) return;
-    double much = event.hasPreciseScrollingDeltas ? 1 : 20;
+    double much = event.hasPreciseScrollingDeltas ? 1 : 32;
     double dx = event.scrollingDeltaX * much / fit.size.width, dy = event.scrollingDeltaY * much / fit.size.height;
     if (dx == 0 && dy == 0) return;
     CGPoint p;
@@ -1068,14 +1069,26 @@ static int usage_of(unichar c, BOOL *shift) {
     }
     if (!moving) {
         moving = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-          self->moving = NO;
-          if (!self->scrolling) return;
-          self->at = self->to;
-          [self->device touch:self->at.x y:self->at.y phase:MOVED];
-        });
+        [self go_on:!event.hasPreciseScrollingDeltas];
     }
     [self lift_after:event];
+}
+
+/* The finger goes to where the scrolling is by now. From a wheel, whose turns are far apart, in some
+   steps: a device counts a drag from its first move, so that one alone would move nothing. */
+- (void)go_on:(BOOL)steps {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      self->moving = NO;
+      if (!self->scrolling) return;
+      double dx = self->to.x - self->at.x, dy = self->to.y - self->at.y;
+      BOOL more = steps && fabs(dx) + fabs(dy) > .004;
+      self->at = more ? CGPointMake(self->at.x + dx * .4, self->at.y + dy * .4) : self->to;
+      [self->device touch:self->at.x y:self->at.y phase:MOVED];
+      if (more) {
+          self->moving = YES;
+          [self go_on:YES];
+      }
+    });
 }
 
 /* A wheel doesn't tell when it is done: with no more of it for a moment the finger is lifted, also one
