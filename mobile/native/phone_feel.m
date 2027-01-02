@@ -122,6 +122,24 @@ int64_t ph_networks(void) {
     return atomic_load(&turns);
 }
 
+/* An exception of the system's that nobody takes ends the app: what it says is kept with the last crash
+   (phone_crash.c), and the system's own way with it goes on. */
+void ph_crashed(const char *words);
+static NSUncaughtExceptionHandler *took_before;
+
+static void taken(NSException *e) {
+    @autoreleasepool {
+        NSString *all = [NSString stringWithFormat:@"%@: %@\n  %@", e.name, e.reason, [e.callStackSymbols componentsJoinedByString:@"\n  "]];
+        ph_crashed(all.UTF8String);
+    }
+    if (took_before) took_before(e);
+}
+
+void ph_exceptions(void) {
+    took_before = NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(taken);
+}
+
 /* iOS keeps a picture of an app that is left, for the app switcher, and takes it once the app is in the
    background. A plain view lies over the window by then, and goes a moment after the app is back: what was
    asked of its owner in between is drawn first. */

@@ -45,6 +45,7 @@ It sends a message to the chat that is open, so give it the made-up Pilot.
 | `app/screen.uni`, `app/video.uni`, `app/decode*.uni` | The Mac's screen: the panel, the asking and the order, the decoder |
 | `app/gate.uni`, `app/scan.uni`, `app/camera*.uni` | Adding the phone |
 | `app/around.uni` | A Mac made up in the app, for a look around without one: no line, no keys and nothing kept |
+| `app/crash.uni`, `native/phone_crash.c` | The last time the app ended by itself, kept on the phone and read under This phone. Nothing sends it |
 | `app/guard.uni`, `app/lock.uni` | Whether the app asks who you are when it was away for 5 minutes, and the page that does |
 | `app/sheet.uni`, `app/manage.uni` | The sheet that comes up from the foot, and what it holds for a chat, for how Pilot works and for tasks |
 | `app/session.uni` | What is going on with the Mac while the app is open: news, asks and answers, by name |

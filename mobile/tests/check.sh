@@ -43,3 +43,10 @@ echo "ok: around, no Mac"
 "$tmp/code_around" > "$tmp/code_around.out" 2>&1 || true
 diff -u "$here/tests/code_around.out" "$tmp/code_around.out" || exit 1
 echo "ok: around Pilot Code, no Mac"
+(cd "$here" && "$uni" build tests/crash.uni -o "$tmp/crash") > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
+for how in panic deep fault abort fine; do
+    (ulimit -c 0; "$tmp/crash" "$tmp/last" $how) > /dev/null 2>&1 || true
+    echo "$how: $("$tmp/crash" "$tmp/last" read | tr '\n' ' ' | sed 's/ at 0x[0-9a-f]*//')"
+done > "$tmp/crash.out"
+diff -u "$here/tests/crash.out" "$tmp/crash.out" || exit 1
+echo "ok: the last crash is kept"
