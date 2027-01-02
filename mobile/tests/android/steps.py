@@ -79,8 +79,8 @@ def type_text(words):
             shell(f"input text '{quoted}'")
 
 
-def play(screen, script, name):
-    """Plays a script; whether every step went."""
+def play(screen, script, name, tell=None):
+    """Plays a script; whether every step went. `tell` hears what a step `tell` says."""
     print(f"\n== {name}")
     for raw in script.splitlines():
         line = raw.strip()
@@ -123,6 +123,8 @@ def play(screen, script, name):
             print(screen.ask(f"clip {rest}"))
         elif word == "tree":
             print("\n".join(screen.ask("tree")))
+        elif word == "tell":
+            tell(rest)
         elif word == "shot":
             picture(rest)
         elif word == "wait":
