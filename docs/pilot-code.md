@@ -26,12 +26,29 @@ own projects, give them a folder for what Pilot Code keeps: `scripts/uni run pil
 ## Start
 
 1. **A model.** Press ⌘, for Models and Keys. What Pilot uses is used here too. Otherwise press a service's card and give it a key,
-   or sign in to Claude Code or Codex in Terminal as its card says. A model on this Mac needs its app, such as LM Studio, running.
+   or sign in to Claude Code, Codex or Grok in Terminal as its card says. A model on this Mac needs its app, such as LM Studio,
+   running.
    One project or one agent can have another model.
 2. **A project.** Add a project takes a folder that git keeps, or makes a new, empty one.
 3. **Write to its Lead.** The Lead splits the work among agents. You can also start an agent yourself, or write to several projects
    at once from the Orchestrator.
 4. **Review.** When an agent is done, read its changes, then merge them or send them back. Only you merge.
+
+## A Grok or OpenCode subscription
+
+Both can be used here, in the way each service describes for other apps. Pilot Code isn't made by xAI or OpenCode, and says to both that
+it is Pilot Code.
+
+- **Grok** (SuperGrok, X Premium Plus): through Grok Build, xAI's own program for coding, on your Mac. Both plans
+  [include it, and xAI offers it for other apps to build on](https://grok.com/news/grok-build-cli). Install it
+  [as its guide says](https://docs.grok.com/build/overview), then press the Grok card: it has the line to sign in with in Terminal.
+  Pilot and Pilot Code share that sign-in, which is kept apart from your own use of Grok Build and never read by them. If the card says
+  "xAI API key", it is charged by use and not by the plan.
+- **OpenCode Go**: with [a key of your own account](https://opencode.ai/docs/console/go/), which goes in its card and is kept in the
+  keychain. OpenCode's program isn't needed. Its models are all in the menus; one whose maker trains on what you send says so. With
+  "Use balance" on in OpenCode's console, it goes on from your balance when the plan is used up. Pilot Code doesn't change that.
+
+When a plan's limit is reached, the agent says so and stops there; its work is kept. Give it another model, or write to it later.
 
 ## Where your work is
 
@@ -119,6 +136,9 @@ What behaves differently in it:
 
 It is written in [`code/fence.uni`](../code/fence.uni).
 
+- Grok Build asks Pilot Code for each file and command, so the same rules hold for it, and its commands run
+  in the same sandbox. Its web search runs at xAI.
+
 ## What this doesn't stop
 
 - **What an agent reads goes to its model**, so to the service that runs it, unless the model is on your Mac. A command can send the
@@ -128,7 +148,7 @@ It is written in [`code/fence.uni`](../code/fence.uni).
   an instruction. A model can still fall for it.
 - **Temporary folders are shared** with your other programs, so a command could change what they keep there. A project that you added
   to Pilot Code is safe there too; one that it doesn't know isn't.
-- **Pilot Code's own tools and Claude Code's** read and write files by the rules above, and not in the sandbox.
+- **Pilot Code's own tools, Claude Code's and Grok Build's** read and write files by the rules above, and not in the sandbox.
 
 ## While you do something else
 
