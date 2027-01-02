@@ -1,0 +1,239 @@
+// Agents and the project's simulator, with stand-ins for Xcode's commands and a model that says what it
+// is given to.
+@experimental import ui
+@experimental import ui.testing
+import code.bridge
+import code.bridge.{Bridge}
+import code.copies
+import code.crew.{Crew, Trial}
+import code.desk
+import code.desk.{Answer, Desk, Letter, News, Seat}
+import code.device.{Devices}
+import code.device_tools
+import code.device_tools.{Hands}
+import code.devices
+import code.glass
+import code.plain.{Plain}
+import code.team.{Agent, Item, State}
+import code.window
+import code.window.{Code}
+import code.window_test
+import code.work.{Work}
+import file
+import fs
+import json
+import pilot.agent.{Brain, Message}
+import pilot.mcp
+import pilot.setup.{Settings}
+import pilot.steer
+import pilot.subagents
+@experimental import testing
+
+/// A model that says what it is given to, and notes the pictures each message brought.
+struct Eyes implements Brain {
+    replies: List<String>
+    saw: Channel<String>
+    next_: String? = None
+
+    @blocking
+    fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        self.saw.send(messages.iter().map((m) => "{m.images.len}").to_list().join(" "))
+        self.next_ = Some(if self.replies.len > 0 { self.replies.remove(0) } else { "Done.".copy() })
+        return
+    }
+
+    @blocking
+    fn next(mut self): Result<String?> {
+        const now = self.next_.copy()
+        self.next_ = None
+        return now
+    }
+
+    @blocking
+    fn stop(mut self) {}
+
+    fn roomy(mut self) {}
+
+    fn listen(mut self, mail: steer.Mail) {}
+
+    @blocking
+    fn warm(mut self, messages: [Message]) {}
+
+    fn prefetch(mut self, messages: [Message]) {}
+
+    fn who(self, quick: bool): String {
+        return "eyes".copy()
+    }
+
+    fn stats(self): String {
+        return String.new()
+    }
+
+    fn how_ended(self): String {
+        return String.new()
+    }
+
+    fn thought_so_far(self): String {
+        return String.new()
+    }
+}
+
+@blocking
+fn tidy(dirs: [str]) {
+    for d in dirs {
+        _ = file.remove_all(d)
+    }
+}
+
+test "a model is shown the screen it looked at, and only the last one" {
+    const dir = file.temp_dir("pilot-device-test-").ok() ?? panic("no folder")
+    defer tidy([dir])
+    const news = Channel<News>.new()
+    const seat = Seat.of(Agent { id: 1, name: "A", dir: dir.copy(), mode: Edit }, "{dir}/store", news, [])
+    const saw = Channel<String>.new()
+    var p = Plain { brain: Box.new(Eyes { replies: ["@use device.open \{\}\n", "@use device.look \{\}\n", "@use device.tap \{\"x\": 0.5, \"y\": 0.5\}\n", "@use device.look \{\}\n@use device.nothing \{\}\n", "It works."], saw: saw }), at: "{dir}/store" }
+    var d = Desk { seat: seat.copy(), hands: Some(Hands { devices: Devices.with(devices.stand_in(dir)), project: 1, place: "Shop" }), plugs: device_tools.plugs() }
+    assert p.turn([Letter { text: "Try the app" }], mut d).is_ok()
+    d.done()
+    var all: List<String> = []
+    while const s = saw.try_receive() {
+        all.push(s)
+    }
+    print(all.join("\n"))
+    assert all == ["0 0", "0 0 0 0", "0 0 0 0 0 1", "0 0 0 0 0 1 0 0", "0 0 0 0 0 0 0 0 0 1"]
+    var items: List<String> = []
+    while const n = news.try_receive() {
+        match n {
+            Added(_, x) => items.push("{x.text} {x.more}{if x.ok { "" } else { " (no)" }}")
+            _ => {}
+        }
+    }
+    print(items.join("\n"))
+    assert items.contains("Used Open iPhone 17, iOS 26.4") && items.contains("Used Tap on iPhone 17") && !items.join("").contains("(no)")
+}
+
+test "Claude Code and Codex get the picture as MCP has it" {
+    const dir = file.temp_dir("pilot-device-test-").ok() ?? panic("no folder")
+    defer tidy([dir])
+    const seat = Seat.of(Agent { id: 1, name: "A", dir: dir.copy(), mode: Ask }, "{dir}/store", Channel<News>.new(), [])
+    var d = Desk { seat: seat.copy(), hands: Some(Hands { devices: Devices.with(devices.stand_in(dir)), project: 1, place: "Shop" }), plugs: device_tools.plugs() }
+    const b = Bridge.open(d.plugs).ok() ?? panic("no bridge")
+    const port = b.port
+    const word = b.word.copy()
+    const t = spawn(() => {
+        var s = mcp.Session { wire: Box.new(mcp.Http { url: "http://127.0.0.1:{port}/mcp", auth: "Bearer {word}" }) }
+        _ = s.start()
+        var out: List<String> = []
+        for (name, args) in [("device_open", "\{\}"), ("device_look", "\{\}"), ("device_tap", "\{\"x\":0.1,\"y\":0.1\}")] {
+            out.push(match s.call(name, json.parse(args).ok() ?? json.object()) { Ok(c) => "{c.failed} {c.text}", Err(e) => "broke: {e.message}" })
+        }
+        return out
+    })
+    const other = seat.copy()
+    const you = spawn(() => {
+        while other.agent().asks.len == 0 {
+            subagents.rest(5)
+        }
+        const asked = "{other.agent().asks} {other.agent().wants}"
+        other.answer(Allow)
+        return asked
+    })
+    while !t.is_done() {
+        b.serve(mut d)
+        subagents.rest(5)
+    }
+    const got = t.wait()
+    print(got.join("\n"))
+    // One yes for opening it is the yes for using it.
+    assert you.wait() == "It wants to start iPhone 17 and use it. Open iPhone 17, iOS 26.4"
+    assert got[0].starts_with("false iPhone 17") && got[1].starts_with("false iPhone 17, iOS 26.4, as it is now.") && got[2] == "false Tapped."
+    b.close()
+    // The picture is beside the words.
+    const c = Bridge.open(d.plugs).ok() ?? panic("no bridge")
+    const at = c.port
+    const key = c.word.copy()
+    const u = spawn(() => bridge.posted(at, key, "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"device_look\"\}\}"))
+    while !u.is_done() {
+        c.serve(mut d)
+        subagents.rest(5)
+    }
+    const raw = u.wait()
+    assert raw.contains("\"type\":\"image\",\"data\":\"bm90IGEgcGljdHVyZQ==\",\"mimeType\":\"image/jpeg\"")
+    c.close()
+}
+
+test "a project's agents share its simulator, which you can close under them" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    defer tidy([p, at])
+    _ = fs.create_dir("{at}/kit")
+    var (c, _) = Crew.open(at, Settings { file: "{at}/none.toml", provider: "local", model: "m" })
+    c.devices = Devices.with(devices.stand_in("{at}/kit"))
+    const led = Channel<String>.new()
+    for r in ["@use device.open \{\}\n", "@use device.look \{\}\n", "The start page looks right."] {
+        led.send(r.copy())
+    }
+    c.trial = Some(Trial { lead: Channel<String>.new(), led: led })
+    const project = c.add_project(p).ok() ?? panic("no project")
+    assert project.plugs.len == 0
+    c.plug_project(project.id, device_tools.ID, true)
+    const id = c.start(project.id, "See how the start page looks", Edit)
+    for _ in 0..400 {
+        if (c.agent(id) ?? Agent {}).state != Working && !c.busy(id) {
+            break
+        }
+        subagents.rest(20)
+    }
+    const now = c.devices.of(project.id) ?? panic("no device")
+    assert now.is_live() && now.by == id && now.place == project.name
+    c.devices.close(project.id)
+    assert c.devices.of(project.id) == None && glass.count(now.glass).came == 0
+}
+
+test "you start a simulator beside the conversation, use it, close it and turn it off" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    defer tidy([p, at])
+    _ = fs.create_dir("{at}/kit")
+    var (c, _) = Crew.open(at, Settings { file: "{at}/none.toml", provider: "local", model: "m" })
+    c.devices = Devices.with(devices.stand_in("{at}/kit"))
+    var t = ui.testing.start(Code { work: Work.of(c) }, width: 1360, height: 860)
+    t.root.work.add_project(p)
+    assert window_test.until(mut t, (r) => r.project > 0)
+    const id = t.root.project
+    // Nothing is looked for before Preview is opened.
+    assert t.root.work.shelf == None && !fs.exists("{at}/kit/asked")
+    t.click(text: "Preview")
+    assert window_test.until(mut t, (r) => r.work.shelf != None)
+    assert t.exists(text: "iPhone 16") && t.exists(text: "Pixel 9") && t.native_views().len == 0
+    t.click(label: "Start iPhone 17, iOS 26.4")
+    assert window_test.until(mut t, (r) => r.work.device_of(id).is_live())
+    t.advance(900)
+    const views = t.native_views()
+    assert views.len == 1 && !views[0].hidden && views[0].frame.width > 300 && views[0].frame.height > 500
+    assert t.root.work.projects[0].plugs == [device_tools.ID.copy()]
+    const now = t.root.work.device_of(id)
+    t.click(label: "Lock")
+    assert glass.asked(now.glass) == Some(Key("Power")) && !t.exists(label: "Back")
+    // Out of sight the view goes, and the device stays.
+    t.click(text: "Team")
+    t.advance(900)
+    assert t.native_views().len == 0 && c.devices.of(id) != None
+    t.click(text: "Preview")
+    t.advance(900)
+    assert t.native_views().len == 1
+    // Its agents may use it, until you say they may not, also of the next one.
+    t.click(label: "Agents here can use it")
+    assert t.root.work.projects[0].plugs.len == 0
+    t.click(label: "Close iPhone 17, which goes on running")
+    assert window_test.until(mut t, (r) => r.work.device_of(id).stage == Shut && r.work.shelf!.iphones[0].on)
+    t.click(label: "Show iPhone 17, iOS 26.4")
+    assert window_test.until(mut t, (r) => r.work.device_of(id).is_live()) && t.root.work.projects[0].plugs.len == 0
+    t.advance(900)
+    t.click(Button, "Turn off")
+    assert window_test.until(mut t, (r) => r.work.device_of(id).stage == Shut && !r.work.shelf!.iphones[0].on)
+    // One that can't start says why where the list is, and nowhere else.
+    t.click(label: "Start iPhone 16, iOS 18.5")
+    assert window_test.until(mut t, (r) => r.work.device_of(id).stage == Failed)
+    assert t.exists(text: "iPhone 16: The iOS it runs isn't on this Mac any more. In Xcode, open Settings, then Components, and get it.") && t.root.work.trouble == ""
+}

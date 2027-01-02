@@ -59,6 +59,42 @@ If the work can't be kept, because the disk is full for example, the agent isn't
 
 If the list of projects is ever damaged, it is set aside beside the others and the one before it is used.
 
+## Simulators
+
+**Preview**, in the panel at the right, runs a phone's app beside the conversation: on an iPhone simulator, or on an Android emulator. Pick one
+from the list and it starts, without a window of its own. Click, drag, scroll and type on its screen as on a phone; ⌘ and its keys stay
+Pilot Code's. Nothing of it is looked for or loaded until you open Preview.
+
+| You need | For | It comes with |
+|---|---|---|
+| Xcode, with an iOS under Settings, Components | iPhone and iPad simulators | the App Store |
+| Android Studio, with a device under Tools, Device Manager | Android emulators | [developer.android.com/studio](https://developer.android.com/studio) |
+
+What is missing is said in the list. Pilot Code doesn't install anything or make devices.
+
+- **One device for a project**, shared by you and its agents. A device that is open in one project can't be opened in another.
+- **The ✕ lets go of it**, and it goes on running, as it does when you close Pilot Code. **Turn off** shuts it down.
+- An emulator that Android Studio started in its own window may keep itself to that window. Stop it there, and start it here.
+
+**Your agents can use it too**: open a device, look at the screen, tap, swipe, type, and open the app they built. That is on for a
+project once you open a device there, or from the start when its folder looks like a phone app's. The switch under the screen turns it off, and
+so does Simulators in the message box's list of connections, for a project or for one agent. Leads only look at the project, and use none.
+
+| | Look at the screen | Start and use a device | Open the app it built |
+|---|---|---|---|
+| **Look only** | yes | no | no |
+| **Ask first** | yes | asks once for each piece of work | asks |
+| **Edit freely**, **Auto** | yes | yes | asks once on an iPhone simulator |
+
+Two things ask in every mode: a device that was running before and that Pilot Code didn't start, since something else may be using it, and
+turning off one that the agent didn't start.
+
+An app on an iPhone simulator is a program of your Mac: it can read your files, which [the sandbox](#the-sandbox) keeps from an
+agent's commands. That is why opening one asks. An Android emulator is a computer of its own, and its apps don't reach your Mac.
+
+The iPhone's screen and touches go by way of parts of Xcode that Apple doesn't document, so a new Xcode may need a newer Pilot Code. A picture that
+an agent takes of the screen goes to its model.
+
 ## What an agent may do without asking
 
 Each agent is in one of four modes; the list beside the message box changes it.
@@ -135,5 +171,5 @@ It is written in [`code/fence.uni`](../code/fence.uni).
 
 ## Not there yet
 
-The live preview of a site, routines, and talking to your agents. The app that other people could download isn't made either: that one
+The live preview of a site, sound and turning in a simulator, routines, and talking to your agents. The app that other people could download isn't made either: that one
 needs a Developer ID and Apple's check, as [Pilot's](releasing.md) does.
