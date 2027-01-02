@@ -4,8 +4,8 @@ Say or type what you want done, and Pilot does it in the app in front: it reads 
 Mac write a short plan, and clicks, types and runs commands. It asks you first before it sends, deletes, posts or pays.
 
 Pilot runs without internet access once its model and voice are on your Mac. It goes online only for what needs it: a web
-search, a connector such as Slack's, a daily look for a new version, or Claude, Codex, OpenRouter, Together AI or Fireworks
-Nexus if you pick one of them for the model. [Privacy](#privacy) lists every case.
+search, a connector such as Slack's, a daily look for a new version, or Claude, Codex, Grok, OpenRouter, Together AI, Fireworks
+Nexus or OpenCode Go if you pick one of them for the model. [Privacy](#privacy) lists every case.
 
 It is written in [**uni**](https://github.com/michaelessiet/uni-lang), a small language that compiles to C: the agent,
 the windows and the tests. [A tour of the code](docs/uni-tour.md) is a good way to meet it.
@@ -79,11 +79,11 @@ made-up Mac with a scripted model. It needs no model and no permission, and touc
     server (Python with `mlx-lm` and `mlx-vlm`), or anything that speaks OpenAI's chat API. The one Pilot is developed
     with, Qwen4-35B-A3B in 4 bits, has taken up to 33 GB of memory. Smaller models run too, but how well they do hasn't
     been measured
-  - **Claude Code or Codex**, installed and signed in. What you say and what is on your screen then goes to Anthropic or
-    OpenAI
-  - **an API key for [OpenRouter](https://openrouter.ai), [Together AI](https://www.together.ai) or
-    [Fireworks Nexus](https://nexus.fireworks.ai)**, which charge you for what you use or by a plan. What you say and what is on
-    your screen then goes to them, from OpenRouter to a company that runs the model, and from Nexus Auto to Anthropic or
+  - **Claude Code, Codex or [Grok](https://docs.grok.com/build/overview)**, installed and signed in. What you say and what is on
+    your screen then goes to Anthropic, OpenAI or xAI
+  - **an API key for [OpenRouter](https://openrouter.ai), [Together AI](https://www.together.ai),
+    [Fireworks Nexus](https://nexus.fireworks.ai) or [OpenCode Go](https://opencode.ai/docs/console/go)**, which charge you for what you use or by a plan. What you say and what is on
+    your screen then goes to them, from OpenRouter and OpenCode to a company that runs the model, and from Nexus Auto to Anthropic or
     OpenAI for some turns if you connected an account there with Nexus
 
   The one you pick does everything Pilot asks of a model. With one of the last two, no model on your Mac is loaded, asked or
@@ -199,10 +199,10 @@ those requests; subagents and watches use Pilot's.
 
 | What | Where to | When |
 |---|---|---|
-| What you say, the window's outline, and its picture when the model gets one; the names of the apps open and of the files touched lately, and the titles of the windows you can see. A window out of sight (minimized, behind another, on another Space) is told by its app alone, unless you name it or ask about your windows. A window you left out in the floating chat isn't told at all, and a browser's private window only after your yes | Anthropic or OpenAI | Only if you pick Claude or Codex, for Pilot or for a channel |
+| What you say, the window's outline, and its picture when the model gets one; the names of the apps open and of the files touched lately, and the titles of the windows you can see. A window out of sight (minimized, behind another, on another Space) is told by its app alone, unless you name it or ask about your windows. A window you left out in the floating chat isn't told at all, and a browser's private window only after your yes | Anthropic, OpenAI or xAI | Only if you pick Claude, Codex or Grok, for Pilot or for a channel |
 | Parts of the chat, and of earlier ones that touch on what you ask (not of a channel you gave a model on your Mac), what Pilot remembers about you, and what a watched connector answered, for the short requests above | The same | The same: after a command, and when a watch finds something new. Settings › Memory and Automation turn off remembering, learning and watches |
-| All of that | OpenRouter, which passes it to a company that runs the model; Together AI; or Fireworks, whose Nexus Auto passes some turns to Anthropic or OpenAI if you connected an account there with Nexus | Only if you pick one of their models, for Pilot or for a channel |
-| Your API key, to check it and list the models | OpenRouter, Together AI or Fireworks | Only once you keep a key for them: when you save it, open Settings › Providers, or start Pilot with no list kept |
+| All of that | OpenRouter or OpenCode, which pass it to a company that runs the model; Together AI; or Fireworks, whose Nexus Auto passes some turns to Anthropic or OpenAI if you connected an account there with Nexus | Only if you pick one of their models, for Pilot or for a channel |
+| Your API key, to check it and list the models | OpenRouter, Together AI, Fireworks or OpenCode | Only once you keep a key for them: when you save it, open Settings › Providers, or start Pilot with no list kept |
 | Search words, and the addresses of pages it reads | DuckDuckGo (or Brave, or your own SearXNG), and those sites | When a command needs the web, or a research does. **On by default**; `web = false` turns both off, `research = false` only the browsing |
 | What a connector's tool is called with | That service | When a command uses a connector, and on its own for connected mail, calendars and chats, which Pilot checks for news (`watch = false` turns that off) |
 | What you look for in the connector library | The MCP Registry and GitHub's | When you open it |
