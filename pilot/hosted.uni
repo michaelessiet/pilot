@@ -1,6 +1,6 @@
-// Hosted models: OpenRouter, Together AI and Fireworks Nexus, web services that run many makers'
-// models and are asked with the user's own API key. All speak OpenAI's chat completions API, as the
-// servers on this Mac do, so the asking is `llm.Lm`'s; what differs is here:
+// Hosted models: OpenRouter, Together AI, Fireworks Nexus and OpenCode Go, web services that run
+// many makers' models and are asked with the user's own API key. All speak OpenAI's chat completions
+// API, as the servers on this Mac do, so the asking is `llm.Lm`'s; what differs is here:
 //
 // - The key. It is kept in the login keychain (`providers.key_item`) and goes only to the
 //   service's own address, as `Authorization: Bearer`. It is never in the settings file, the
@@ -19,11 +19,19 @@
 // picking one for each turn. Which one is only known from its answer, so Pilot calls it Nexus Auto
 // before (`who`), and names the model under the reply and in the log.
 //
-// The services' documentation, as read in December 2026:
+// OpenCode Go is a plan rather than credit: "designed for OpenCode and other coding agents that
+// produce similar types of requests", with general agents (Hermes, OpenClaw) and a chat app
+// (Raycast) among those it documents. What it asks of an app, Pilot does: what it sends is an
+// agent's own work, under Pilot's own name (`my_name`), with a session for each conversation. It
+// watches for use that slows others down, so an agent that is always on is better on credit: the
+// same key works at https://opencode.ai/inference/openai/v1 for that (`opencode_url`).
+//
+// The services' documentation, as read in December 2026 and, for OpenCode Go, January 2, 2027:
 //   https://openrouter.ai/docs/api_reference/models and .../guides/best-practices/reasoning-tokens
 //   https://docs.together.ai/docs/inference/openai-compatibility and ... fs
 //   https://docs.fireworks.ai/nexus/plans, .../auto, .../apis-and-sdks and .../open-models
 //   https://docs.fireworks.ai/api-reference/post-chatcompletions and .../guides/prompt-caching
+//   https://opencode.ai/docs/console/go, .../harnesses and .../api/models
 import crypto
 import encoding
 import file
@@ -43,6 +51,7 @@ import pilot.secrets
 import pilot.spots
 import pilot.steer
 import pilot.thinking
+import pilot.update
 
 /// The least a model must read, in tokens: Pilot's instructions, a screen, the conversation and
 /// the reply don't fit in less. A model the service says reads less isn't listed.
@@ -63,11 +72,17 @@ const ASIDE_ROOM: i64 = 2048
 /// How long the key check and the list may take, each request.
 const LOOK_MS: i64 = 15000
 
+/// What Pilot calls itself to a service that asks an app to (OpenCode Go).
+pub fn my_name(): String {
+    return "Pilot/{update.VERSION}"
+}
+
 /// Each service's own address, up to where `/chat/completions` goes.
 pub fn own_address(id: str): String {
     return match id {
         "together" => "https://api.together.ai/v1"
         "nexus" => "https://api.fireworks.ai/inference/v1"
+        "opencode" => "https://opencode.ai/inference/go/openai/v1"
         _ => "https://openrouter.ai/api/v1"
     }.copy()
 }
@@ -77,6 +92,7 @@ pub fn key_page(id: str): String {
     return match id {
         "together" => "https://api.together.ai/settings/api-keys"
         "nexus" => "https://nexus.fireworks.ai/settings/api-keys"
+        "opencode" => "https://opencode.ai/console"
         _ => "https://openrouter.ai/settings/keys"
     }.copy()
 }
@@ -149,6 +165,11 @@ pub fn explain(id: str, key: str, why: str): String {
             return own_words
         }
     }
+    if id == providers.OPENCODE {
+        if const own_words = explain_go(name, status, because) {
+            return own_words
+        }
+    }
     if status == 401 {
         return "{name} refused the API key{because}. Put a working one in Settings, Providers."
     }
@@ -182,6 +203,18 @@ fn explain_nexus(name: str, status: i64, because: str): String? {
         403 => Some("{name} didn't allow this{because}. Your plan or your key may not have this model: try Nexus Auto, and a key made on Nexus's own site.")
         412 => Some("{name} has put your account on hold{because}. Look at Billing on its site, or pick another provider's model.")
         429 => Some("{name} is getting too many requests, or what your plan includes is used up for now{because}. Try again in a moment. If it is your plan, it goes on when the limit resets, which its site shows; until then, pick another provider's model.")
+        _ => None
+    }
+}
+
+/// `explain` where OpenCode Go means something of its own: a plan that a key has or hasn't, models
+/// that a workspace has to allow, and limits that open again by themselves.
+fn explain_go(name: str, status: i64, because: str): String? {
+    return match status {
+        401 => Some("{name} refused the API key{because}. Put a working one in Settings, Providers: one made in OpenCode's Console.")
+        402 => Some("{name} says your plan or balance doesn't cover this{because}. Look at Go subscription in OpenCode's Console, or pick another provider's model.")
+        403 => Some("{name} didn't allow this{because}. The key may have no Go plan, or your workspace's privacy settings there may leave this model out: look in OpenCode's Console, or pick another model.")
+        429 => Some("{name} is getting too many requests, or what your plan includes is used up for now{because}. Settings, Providers shows how much is used and when it opens again; until then, pick another provider's model.")
         _ => None
     }
 }
@@ -242,6 +275,9 @@ pub fn detail(m: Model): String {
     }
     if providers.auto(m.provider, m.id) {
         parts.push("picks a model for each turn")
+    }
+    if m.note.len > 0 {
+        parts.push(m.note.copy())
     }
     if m.standard.len > 0 && m.price.len == 0 {
         parts.push("costs more than the standard one")
@@ -401,6 +437,84 @@ pub fn nexus_models(v: json.Value): List<Model> {
     return out
 }
 
+/// OpenCode Go's list (`/v1/models`): those that write text and that a plan runs for any app, which
+/// its free ones aren't. At times it has only their names: what a model takes is then tried. The prices are what a request counts towards the plan's allowance.
+pub fn opencode_models(v: json.Value): List<Model> {
+    var out: List<Model> = []
+    for m in v.items_of("data") {
+        const id = m.get("id").as_text() ?? continue
+        const context = m.get("limit").get("context").as_int() ?? 0
+        if (m.get("type").as_text() ?? "chat") != "chat" || id.ends_with("-free") || (context > 0 && context < LEAST_CONTEXT) {
+            continue
+        }
+        const takes = m.get("capabilities").get("reasoning")
+        var model = Model { provider: providers.OPENCODE.copy(), id: id.copy(), label: (m.get("name").as_text() ?? id).copy(), images: !m.has("modalities"), context: context, thinks: takes.get("supported").as_bool() ?? !m.has("capabilities") }
+        for kind in m.get("modalities").items_of("input") {
+            if (kind.as_text() ?? "").starts_with("image") {
+                model.images = true
+            }
+        }
+        var off = takes.get("toggle").as_bool() ?? false
+        for e in takes.items_of("effort") {
+            const level = e.as_text() ?? continue
+            if level == "none" {
+                off = true
+            } else {
+                model.efforts.push(level.copy())
+            }
+        }
+        if off && model.efforts.len == 0 {
+            model.efforts.push("on")
+        }
+        // One with neither levels nor a switch is asked as any model is, and again without if it refuses.
+        model.always_thinks = model.thinks && !off && model.efforts.len > 0
+        const cost = m.get("cost").get("text")
+        if cost.get("input").has("price") {
+            model.price = price_words(amount(cost.get("input").get("price")), amount(cost.get("output").get("price")))
+        }
+        if m.get("go").get("training").as_bool() ?? false {
+            model.note = "its maker trains on what you send".copy()
+        }
+        out.push(model)
+    }
+    return out
+}
+
+/// What is used of a Go plan, from its `/v1/usage`: the limit that is nearest to used up, or the
+/// one that is, and when it opens again. Empty when it doesn't say.
+pub fn go_use(v: json.Value): String {
+    var most = -1
+    var words = String.new()
+    for (name, called) in [("rolling", "5-hour"), ("weekly", "weekly"), ("monthly", "monthly")] {
+        const meter = v.get("usage").get(name)
+        const used = if meter.get("status").as_text() == Some("rate-limited") { 100 } else { meter.get("percent").as_int() ?? continue }
+        if used > most {
+            most = used
+            words = if used >= 100 { "{called} limit used up, opens {opens(meter.get("resetsAt").as_text() ?? "")}" } else { "{used}% of the {called} limit used" }
+        }
+    }
+    return words
+}
+
+/// "on Nov 23 at 00:00 UTC", from "2026-11-23T00:00:00.000Z"; "later" for anything else.
+fn opens(at: str): String {
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    if at.len < 16 || at[10..11] != "T" || !at.ends_with("Z") {
+        return "later".copy()
+    }
+    const month = i64.parse(at[5..7]) ?? 0
+    const day = i64.parse(at[8..10]) ?? 0
+    if month < 1 || month > 12 || day < 1 {
+        return "later".copy()
+    }
+    return "on {months[month - 1]} {day} at {at[11..16]} UTC"
+}
+
+/// OpenCode's address for what isn't a question to a model: the base without its API's part.
+fn go_root(base: str): String {
+    return (if base.ends_with("/openai/v1") { base[0..base.len - "/openai/v1".len] } else if base.ends_with("/v1") { base[0..base.len - 3] } else { base }).copy()
+}
+
 /// A service's list with what it leaves out: Nexus Auto, first, also while the list couldn't be
 /// read; and which model is the fast version of which (`fast`).
 pub fn whole(id: str, list: [Model]): List<Model> {
@@ -414,10 +528,13 @@ pub fn whole(id: str, list: [Model]): List<Model> {
 
 /// One request to a service, its answer read as JSON; an error in `explain`'s form.
 @blocking
-fn get(address: str, key: str): Result<json.Value> {
+fn get(address: str, key: str, agent: str = ""): Result<json.Value> {
     var h = Map<String, String>.new()
     h["authorization"] = "Bearer {key}"
     h["accept"] = "application/json".copy()
+    if agent.len > 0 {
+        h["user-agent"] = agent.copy()
+    }
     const client = http.Client { timeout_ms: LOOK_MS, total_timeout_ms: LOOK_MS }
     const r = client.send_blocking("GET", address, h, List<u8>.new())?
     if !r.is_success() {
@@ -426,8 +543,16 @@ fn get(address: str, key: str): Result<json.Value> {
     return r.json()
 }
 
-/// Checks a key with its service and reads the models it can use. Neither costs anything. The
-/// error is `get`'s: `explain` it.
+/// Checks a key with OpenCode Go and says how much of the plan is used (`go_use`), which costs
+/// nothing. Empty at its pay-as-you-go address, which Settings can name and has no such page.
+@blocking
+pub fn go_usage(base: str, key: str): Result<String> {
+    const root = go_root(base)
+    return if root.ends_with("/go") { go_use(get("{root}/v1/usage", key, agent: my_name())?) } else { String.new() }
+}
+
+/// Checks a key with its service and reads the models it can use (OpenCode's list is open to all:
+/// `go_usage` checks its keys). Neither costs anything. The error is `get`'s: `explain` it.
 @blocking
 pub fn look(id: str, base: str, key: str): Result<List<Model>> {
     if id == providers.TOGETHER {
@@ -453,6 +578,9 @@ pub fn look(id: str, base: str, key: str): Result<List<Model>> {
         const root = if base.ends_with("/inference/v1") { base[0..base.len - "/inference/v1".len] } else if base.ends_with("/v1") { base[0..base.len - 3] } else { base }
         return nexus_models(get("{root}/v1/serverless/models?use_cases=coding", key)?)
     }
+    if id == providers.OPENCODE {
+        return opencode_models(get("{go_root(base)}/v1/models", key, agent: my_name())?)
+    }
     // OpenRouter's list is open to all, so the key is asked about by itself.
     _ = get("{base}/key", key)?
     // The models this account can use, as its privacy settings leave them; else all.
@@ -477,6 +605,9 @@ fn to_json(m: Model): json.Value {
     o.set("thinks", json.boolean(m.thinks))
     o.set("always_thinks", json.boolean(m.always_thinks))
     o.set("price", json.text(m.price))
+    if m.note.len > 0 {
+        o.set("note", json.text(m.note))
+    }
     if m.fast.len > 0 {
         o.set("fast", json.text(m.fast))
         o.set("fast_times", json.number(m.fast_times))
@@ -499,6 +630,7 @@ fn from_json(id: str, v: json.Value): Model? {
         thinks: v.get("thinks").as_bool() ?? true,
         always_thinks: v.get("always_thinks").as_bool() ?? false,
         price: v.get("price").as_text() ?? "",
+        note: v.get("note").as_text() ?? "",
         fast: v.get("fast").as_text() ?? "",
         fast_times: v.get("fast_times").as_number() ?? 0.0,
     }
@@ -572,8 +704,15 @@ pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
     st.how = "Key in your keychain".copy()
     var list = kept_list(list_folder(), id)
     if ask || list.len == 0 {
+        var used = String.new()
         const got = match address(id, setup.url_of(id)) {
-            Ok(base) => look(id, base, key)
+            Ok(base) => match if id == providers.OPENCODE { go_usage(base, key) } else { Ok(String.new()) } {
+                Ok(words) => {
+                    used = words.copy()
+                    look(id, base, key)
+                }
+                Err(e) => error(e.message.copy())
+            }
             Err(e) => error(e.message.copy())
         }
         match got {
@@ -582,11 +721,12 @@ pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
                 keep_list(list_folder(), id, list)
                 // Fireworks documents no way to ask about a key alone, and doesn't say that its list
                 // is only for one that works.
-                st.how = if id == providers.NEXUS { "Key in your keychain · {list.len} models" } else { "Your key works · {list.len} models" }
+                st.how = if id == providers.NEXUS { "Key in your keychain · {list.len} models" } else { "Your key works · {list.len} models{if used.len > 0 { " · {used}" } else { "" }}" }
             }
             Err(e) => {
                 st.signed_in = !e.message.starts_with("the model's server answered 401")
-                st.how = if st.signed_in { "Key in your keychain, not checked".copy() } else { "The key was refused".copy() }
+                const no_plan = id == providers.OPENCODE && e.message.contains("EntitlementError")
+                st.how = if no_plan { "Your key has no Go plan".copy() } else if st.signed_in { "Key in your keychain, not checked".copy() } else { "The key was refused".copy() }
                 st.note = explain(id, key, e.message)
             }
         }
@@ -604,6 +744,16 @@ pub fn status(id: str, setup: Setup, ask: bool): (Status, List<Model>) {
 pub fn thinking_fields(m: Model, level: str): json.Value {
     if m.provider == providers.NEXUS {
         return nexus_thinking(m, level)
+    }
+    if m.provider == providers.OPENCODE {
+        // OpenAI's one field, which its Console turns into what each maker's model takes. "on" is a
+        // switch with no levels: left as it is, it thinks.
+        var g = json.object()
+        const goes = providers.takes(m).at(level)
+        if !providers.takes(m).never() && goes != "on" {
+            g.set("reasoning_effort", json.text(if goes == "off" { "none" } else { goes }))
+        }
+        return g
     }
     var b = json.object()
     const takes = providers.takes(m)
@@ -714,7 +864,9 @@ pub struct Hosted implements Brain {
                 thinking_fields: Some(thinking_fields(m, reasoning)),
                 cache_system: m.provider == providers.OPENROUTER && m.id.contains("anthropic/"),
                 // Made up, and only to keep a conversation together.
-                session: if m.provider == providers.NEXUS { encoding.hex(crypto.random_bytes(12)) } else { "" },
+                session_header: if m.provider == providers.OPENCODE { "x-opencode-session" } else { "x-session-affinity" },
+                agent: if m.provider == providers.OPENCODE { my_name() } else { "" },
+                session: if m.provider == providers.NEXUS || m.provider == providers.OPENCODE { encoding.hex(crypto.random_bytes(12)) } else { "" },
             },
         }
     }
@@ -1198,4 +1350,102 @@ test "a fast version is asked by its own id alone, and refused, it says so and n
     keep_list(dir, "nexus", [Model { provider: "nexus", id: "oak", fast: "oak-ultrafast", fast_times: 2.5 }])
     assert fast.pairs(whole("nexus", kept_list(dir, "nexus")))[0].times == "2.5"
     _ = file.remove_all(dir)
+}
+
+/// A model as OpenCode's list has it.
+fn go_model(id: str, more: str): String {
+    return "\{\"id\":\"{id}\",\"object\":\"model\",\"name\":\"Model {id}\",{more}\}"
+}
+
+test "OpenCode Go's list becomes the models a plan runs for Pilot, with what each takes, costs and does with what it is sent" {
+    const rows = [
+        go_model("deep-1", "\"type\":\"chat\",\"limit\":\{\"context\":1000000\},\"modalities\":\{\"input\":[\"text\",\"image/png\"]\},\"capabilities\":\{\"reasoning\":\{\"supported\":true,\"effort\":[\"low\",\"high\",\"max\"]\}\},\"cost\":\{\"text\":\{\"input\":\{\"price\":0.14\},\"output\":\{\"price\":0.28\}\}\},\"go\":\{\"training\":false\}"),
+        go_model("none-1", "\"type\":\"chat\",\"modalities\":\{\"input\":[\"text\"]\},\"capabilities\":\{\"reasoning\":\{\"supported\":true,\"effort\":[\"none\",\"low\",\"high\"]\}\}"),
+        go_model("switch-1", "\"type\":\"chat\",\"capabilities\":\{\"reasoning\":\{\"supported\":true,\"toggle\":true\}\},\"go\":\{\"training\":true\}"),
+        go_model("plain-1", "\"type\":\"chat\",\"capabilities\":\{\"reasoning\":\{\"supported\":false\}\}"),
+        go_model("jev-1", "\"type\":\"decision\""),
+        go_model("vectors-1", "\"type\":\"embedding\""),
+        go_model("small-1", "\"type\":\"chat\",\"limit\":\{\"context\":8000\}"),
+        go_model("oak-free", "\"type\":\"chat\""),
+        "\{\"id\":\"name-only\",\"object\":\"model\",\"name\":\"name-only\"\}".copy(),
+    ]
+    const list = opencode_models(json.parse("\{\"object\":\"list\",\"data\":[{rows.join(",")}]\}").ok() ?? json.object())
+    assert list.iter().map((m) => m.id.copy()).to_list() == ["deep-1", "none-1", "switch-1", "plain-1", "name-only"]
+    assert detail(list[0]) == "1M context · sees pictures · $0.14 in, $0.28 out per million tokens" && list[0].label == "Model deep-1"
+    assert !list[1].images && detail(list[2]).ends_with("its maker trains on what you send")
+    const these = list.copy()
+    const words = (i: i64, level: str) => thinking_fields(these[i], level).to_json()
+    // One that always thinks is asked for its least; one with "none", or a switch, can be off.
+    assert words(0, "off") == "\{\"reasoning_effort\":\"low\"\}" && words(0, "max") == "\{\"reasoning_effort\":\"max\"\}"
+    assert words(1, "off") == "\{\"reasoning_effort\":\"none\"\}" && words(1, "medium") == "\{\"reasoning_effort\":\"high\"\}"
+    assert words(2, "off") == "\{\"reasoning_effort\":\"none\"\}" && words(2, "high") == "\{\}" && words(3, "high") == "\{\}"
+    // Of one with only a name, all is tried.
+    assert list[4].images && words(4, "high") == "\{\"reasoning_effort\":\"high\"\}"
+    // What is known of it is kept with the list.
+    assert detail(from_json("opencode", to_json(list[2])) ?? Model {}) == detail(list[2])
+}
+
+test "how much of a Go plan is used is the limit nearest to used up, and when it opens" {
+    const use = (rolling: str, weekly: str, monthly: str) => go_use(json.parse("\{\"usage\":\{\"rolling\":{rolling},\"weekly\":{weekly},\"monthly\":{monthly}\}\}").ok() ?? json.object())
+    const at = (status: str, percent: i64) => "\{\"status\":\"{status}\",\"percent\":{percent},\"resetsAt\":\"2026-11-23T00:00:00.000Z\"\}"
+    assert use(at("ok", 30), at("ok", 12), at("ok", 5)) == "30% of the 5-hour limit used"
+    assert use(at("ok", 30), at("rate-limited", 100), at("ok", 50)) == "weekly limit used up, opens on Nov 23 at 00:00 UTC"
+    assert use(at("ok", 0), at("ok", 0), at("ok", 0)) == "0% of the 5-hour limit used"
+    assert go_use(json.object()) == "" && opens("soon") == "later" && opens("2026-13-01T00:00:00Z") == "later"
+}
+
+test "OpenCode Go is told who asks and which conversation it is of, and its key is checked for nothing" {
+    const server = http.listen(0, host: "127.0.0.1").ok() ?? panic("no port to listen on")
+    const root = "http://127.0.0.1:{server.port()}/inference/go"
+    const base = "{root}/openai/v1"
+    const asked = Channel<String>.new()
+    const said = http.respond(200, "data: \{\"model\":\"deep-1\",\"choices\":[\{\"delta\":\{\"content\":\"done\\n\"\},\"finish_reason\":\"stop\"\}]\}\n\ndata: [DONE]\n\n", content_type: "text/event-stream")
+    const answers: List<http.Response> = [
+        json_answer(403, "\{\"type\":\"error\",\"error\":\{\"type\":\"EntitlementError\",\"message\":\"OpenCode Go subscription required.\"\}\}"),
+        json_answer(200, "\{\"usage\":\{\"rolling\":\{\"status\":\"ok\",\"percent\":30\}\}\}"),
+        json_answer(200, "\{\"data\":[{go_model("deep-1", "\"type\":\"chat\"")}]\}"),
+        said.copy(),
+        said.copy(),
+    ]
+    const seen = asked
+    const t = spawn(() => {
+        for a in answers {
+            var closing = a.copy()
+            closing.set_header("connection", "close")
+            const answer = closing.copy()
+            _ = server.handle_one_blocking((req) => {
+                seen.send("{req.method} {req.target}\n{req.header("authorization") ?? ""}\n{req.header("user-agent") ?? ""}\n{req.header("x-opencode-session") ?? ""}\n{req.header("x-session-affinity") ?? ""}\n{req.text()}")
+                return answer.copy()
+            })
+        }
+    })
+    const why = go_usage(base, "oc_sk_secret1").err()?.message ?? ""
+    assert explain("opencode", "oc_sk_secret1", why) == "OpenCode Go didn't allow this: OpenCode Go subscription required. The key may have no Go plan, or your workspace's privacy settings there may leave this model out: look in OpenCode's Console, or pick another model."
+    assert go_usage(base, "oc_sk_secret1").ok() == Some("30% of the 5-hour limit used")
+    const list = look("opencode", base, "oc_sk_secret1").ok() ?? []
+    assert list.len == 1
+    var h = Hosted.with(list[0], base, "oc_sk_secret1", "off")
+    assert h.who(false) == "Model deep-1 (deep-1), through OpenCode Go's API"
+    for _ in 0..2 {
+        assert h.start([Message { role: "user", content: "Command: open Mail" }], false).is_ok() && all_of(mut h).ok() == Some("done\n")
+    }
+    t.wait()
+    var got: List<List<String>> = []
+    while const a = asked.try_receive() {
+        got.push(a.split("\n").map((l) => l.copy()).to_list())
+    }
+    assert got[0][0] == "GET /inference/go/v1/usage" && got[2][0] == "GET /inference/go/v1/models" && got[3][0] == "POST /inference/go/openai/v1/chat/completions"
+    for g in got {
+        // By its own name, and no other program's.
+        assert g[1] == "Bearer oc_sk_secret1" && g[2] == my_name() && g[2].starts_with("Pilot/") && g[4] == ""
+    }
+    assert got[3][3].len == 24 && got[3][3] == got[4][3]
+    // Another conversation is another session, and no other service is told of one in this way.
+    assert Hosted.with(list[0], base, "k", "off").lm.session != h.lm.session
+    assert (Hosted.with(Model { provider: "together", id: "m/x" }, base, "k", "off")).lm.agent == ""
+    // At its pay-as-you-go address the plan isn't asked about.
+    assert go_usage("https://opencode.ai/inference/openai/v1", "k").ok() == Some("") && go_root("https://opencode.ai/inference/go/openai/v1") == "https://opencode.ai/inference/go"
+    const no = (status: i64) => explain("opencode", "k", "the model's server answered {status}: \{\}")
+    assert no(429).contains("when it opens again") && no(401).contains("OpenCode's Console") && no(503).contains("is busy or down (503)")
+    assert key_page("opencode") == "https://opencode.ai/console" && address("opencode", "").ok() == Some("https://opencode.ai/inference/go/openai/v1")
 }

@@ -161,7 +161,7 @@ it is no yes and no no. Meanwhile the agent rests. Its question is on the Agents
 phone, and in a notification.
 
 **What it may use.** Each agent works at most 4 hours a day, and its requests cost at most $2 a day: a guess on the
-high side, from the length of what is sent and the listed price. Where Pilot knows no price (Claude, Codex and Nexus, whatever
+high side, from the length of what is sent and the listed price. Where Pilot knows no price (Claude, Codex, Grok and Nexus, whatever
 your plan there), it counts $3 and $15 per million tokens, so that there is always a limit. Thinking that a
 provider doesn't show isn't in it, nor is what its watch over a connected service asks, which rests while a question or a limit
 holds the agent. A request that would pass the
@@ -533,9 +533,9 @@ model (`pilot/watch.uni`), and in the window's tests. No real connector, no real
 real login have run them yet, and how well a small model picks the right read-only tools is
 unknown.
 
-## Frontier models: Claude and Codex
+## Frontier models: Claude, Codex and Grok
 
-Pilot can plan with Claude or Codex instead of the model on this Mac, the way T3 Code does it:
+Pilot can plan with Claude, Codex or Grok instead of the model on this Mac, the way T3 Code does it:
 it drives the agent programs already installed and signed in on this Mac, so your own
 subscription is used. The model on this Mac stays the default.
 
@@ -561,32 +561,47 @@ when you open Settings › Model. App skills and saved commands need no model of
 - **Codex** runs through `codex app-server` (JSON-RPC on its standard input and output), one
   server for as long as Codex plans, an ephemeral thread each round. The CLI owns its sign-in
   (`codex login`, `auth.json`); Settings can point at another `CODEX_HOME`.
+- **Grok** runs through xAI's own `grok`, as `grok agent stdio` (the Agent Client Protocol, which xAI
+  [documents](https://docs.grok.com/build/overview) for use in other apps). What Pilot asks counts towards your Grok plan. An
+  `XAI_API_KEY` of yours isn't passed on.
+  - *A sign-in kept for Pilot.* Your own Grok's hooks, plugins, MCP servers and rules can't all be switched off, so Pilot's
+    runs in a home of its own, `~/.pilot/grok`, where you sign in once more: `GROK_HOME="$HOME/.pilot/grok" grok login`, which
+    Settings › Providers has a button to copy. `grok_home`, there too, can name another, such as `~/.grok` to use the sign-in
+    you have; what you set up in that home then runs with it.
+  - *What it keeps.* Grok writes every session and a history of what it was sent to its home, with no way to turn that off.
+    Pilot has it delete each session as the reply ends, and deletes that history. It also asks a small model for a title of
+    each session, which can't be turned off either.
+  - *Speed.* The program stays running, and the next session is opened as a reply ends, which asks no model anything.
 - **The planner only writes the plan.** Claude Code runs with no tools (`--tools ""`), no MCP
   servers, no settings, skills or CLAUDE.md, in a folder of its own. Codex runs with its shell,
   code mode, browser and computer use, apps, plugins, hooks and every MCP server in its config
-  off, and any approval it asks for is declined. What is done on the Mac is done by Pilot,
-  through its plan and its confirm policy, as with the model on this Mac.
+  off, and any approval it asks for is declined. Grok is given an agent with no tools. It says which
+  tools a session has: with any, or when it uses one, Pilot ends the program and the reply with it.
+  What is done on the Mac is done by Pilot, through its plan and its confirm policy, as with the model on this Mac.
 - **Status checks are passive**: they never open a session, start an MCP server or a login.
   Claude is asked `auth status`; Codex's app-server `account/read` and `model/list` (not
-  `mcpServerStatus/list`, which starts the MCP servers). Sign-in is yours, in Terminal; Settings
+  `mcpServerStatus/list`, which starts the MCP servers); Grok says both as it starts. Sign-in is yours, in Terminal; Settings
   › Providers says which command to run.
 - **One model picker**: the chat's model menu lists the models on this Mac, Claude's (Opus,
-  Sonnet, Haiku: Claude Code's names for the newest of each) and Codex's (from `model/list`),
-  each with what it takes. Pilot's reasoning level becomes the model's effort, by the levels Codex
-  lists for each of its models, and Claude Code's five, none of which is off.
+  Sonnet, Haiku: Claude Code's names for the newest of each), Codex's (from `model/list`) and Grok's,
+  each with what it takes. Pilot's reasoning level becomes the model's effort, by the levels Codex and
+  Grok list for each of their models, and Claude Code's five, none of which is off.
 - The programs run with the account's own home folder (`dscl`), whatever `HOME` Pilot has: their
   sign-in is in the login keychain, which macOS finds through it.
 - `--providers` prints what Settings shows, from Terminal.
 
-With Claude or Codex, what Pilot reads of your screen and what you say go to Anthropic or
-OpenAI; Settings › Providers says so.
+With Claude, Codex or Grok, what Pilot reads of your screen and what you say go to Anthropic,
+OpenAI or xAI; Settings › Providers says so.
 
-## Hosted models: OpenRouter, Together AI and Fireworks Nexus
+Grok has only been tried with a stand-in ([`tests/grok_stand_in.py`](../tests/grok_stand_in.py)), written from its published
+source of 29 September 2026: not yet with the real program.
+
+## Hosted models: OpenRouter, Together AI, Fireworks Nexus and OpenCode Go
 
 Pilot can also plan with a model that [OpenRouter](https://openrouter.ai),
-[Together AI](https://www.together.ai) or [Fireworks Nexus](https://nexus.fireworks.ai) runs, asked
-with your own API key. The first two charge your account for what you use; Nexus has monthly plans
-with limits. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
+[Together AI](https://www.together.ai), [Fireworks Nexus](https://nexus.fireworks.ai) or
+[OpenCode Go](https://opencode.ai/docs/console/go) runs, asked with your own API key. The first two charge your account
+for what you use; Nexus and OpenCode Go have monthly plans with limits. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
 
 1. In Settings › Providers, press **Get a Key…**, make one on their site, paste it and press
    **Save**. Pilot checks it with the service, which costs nothing, and says whether it works.
@@ -608,7 +623,7 @@ with limits. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
   asks nothing.
 - **Nothing is sent ahead.** A model on this Mac reads your screen while you still speak, so that
   it answers sooner. Here you would pay for that, so it isn't done, and answers start later.
-- **The planner only writes the plan**, as with Claude and Codex: it is given no tools.
+- **The planner only writes the plan**, as with Claude, Codex and Grok: it is given no tools.
 - **Thinking** follows Pilot's own setting, at the nearest level the model has. A model that always
   thinks gets its least when it is off. OpenRouter lists each model's levels. Together AI's list
   only says whether a model thinks, so the levels of those its documentation names are in
@@ -626,8 +641,8 @@ with limits. The code is [`pilot/hosted.uni`](../pilot/hosted.uni).
   from the second request on.
 - A model that reads less than 24,000 tokens isn't listed: Pilot's instructions, a screen and the
   conversation don't fit.
-- `openrouter_url`, `together_url` and `nexus_url` in `settings.toml` are for an address of theirs for one region,
-  such as `https://eu.openrouter.ai/api/v1`. Your key goes there, so it has to be https.
+- `openrouter_url`, `together_url`, `nexus_url` and `opencode_url` in `settings.toml` are for another address of theirs, for one
+  region (`https://eu.openrouter.ai/api/v1`) or another way to pay. Your key goes there, so it has to be https.
 
 ### Fast
 
@@ -670,10 +685,27 @@ its cost on it, in the floating chat as a bolt. It is in the model's menu too. T
 - Pilot's requests carry a made-up number (`x-session-affinity`), by which Fireworks can send a conversation to
   where it has read it before.
 
+**OpenCode Go** differs too, by its documentation as read on 2 January 2027:
+
+- **What the plan is for**: "OpenCode and other coding agents that produce similar types of requests". The programs it documents
+  a setup for include general agents (Hermes, OpenClaw) and a chat app (Raycast). It asks an app to send an agent's own kind of
+  requests, to give its own name and to mark each conversation, and watches for use that slows others down. Pilot's commands and the short
+  requests after them are that kind of work, sent as `Pilot/` and its version, with a made-up number for each conversation
+  (`x-opencode-session`). Pilot isn't on its list of programs it has checked.
+- **An agent that is always on** is where that line is least clear: many requests, day and night, that nobody waits for. For those the
+  same account's pay-as-you-go credit is the surer fit: `opencode_url = "https://opencode.ai/inference/openai/v1"`.
+- **The key** is made in OpenCode's [Console](https://opencode.ai/console). Pilot never reads the one that OpenCode itself keeps. Checking
+  it also says how much of the plan's nearest limit is used (5 hours, a week or a month) and when it opens again.
+- **The prices** are what a request counts towards the plan's allowance, not a charge.
+- **Models that train on what you send** say so in the list. Those that are free only inside OpenCode aren't listed.
+- **Thinking** is asked for as `reasoning_effort`, by the levels its list names. A model with only a switch is told "none" for off, and
+  asked again without should it refuse that.
+
 Tested with a stand-in for each service, written from their documentation (Nexus's is
 [`tests/nexus_stand_in.py`](../tests/nexus_stand_in.py), Together AI's
-[`tests/together_stand_in.py`](../tests/together_stand_in.py)). Fast has only been tried with those. Together AI and Fireworks Nexus have also been
-used with a real key; OpenRouter hasn't been tried with one. How well these models plan hasn't
+[`tests/together_stand_in.py`](../tests/together_stand_in.py), OpenCode Go's
+[`tests/opencode_stand_in.py`](../tests/opencode_stand_in.py)). Fast has only been tried with those. Together AI and Fireworks Nexus have also been
+used with a real key; OpenRouter and OpenCode Go haven't been tried with one. How well these models plan hasn't
 been measured.
 
 ## App skills
@@ -780,7 +812,7 @@ Settings › Model › Conversation has a **Context window** setting:
   chat isn't lost halfway.
 - **Never more than the model takes.** Pilot reads the window of the model in use from its server
   (`servers.context_of`: oMLX's per-model setting or the model's own, LM Studio's loaded window, `max_model_len`
-  elsewhere), its service's list, or what Claude Code and Codex say with an answer. Sizes past it aren't offered,
+  elsewhere), its service's list, or what Claude Code, Codex and Grok say. Sizes past it aren't offered,
   and each request is counted before it goes and made shorter to fit (`agent.fit`): old screens first, then
   the oldest messages. A model that doesn't say gets 200k at most, and one that still refuses is asked
   again with less, which costs nothing.

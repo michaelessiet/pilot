@@ -188,7 +188,8 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | **Models** | |
 | [`llm.uni`](../pilot/llm.uni), [`servers.uni`](../pilot/servers.uni), [`models.uni`](../pilot/models.uni) | The model server, streamed; which servers there are; the model library |
 | [`providers.uni`](../pilot/providers.uni), [`frontier.uni`](../pilot/frontier.uni) | Claude Code and Codex as the planner |
-| [`hosted.uni`](../pilot/hosted.uni) | OpenRouter, Together AI and Fireworks Nexus as the planner, with the user's key |
+| [`grok.uni`](../pilot/grok.uni) | Grok as the planner, through its own program |
+| [`hosted.uni`](../pilot/hosted.uni) | OpenRouter, Together AI, Fireworks Nexus and OpenCode Go as the planner, with the user's key |
 | [`fast.uni`](../pilot/fast.uni) | Which of their models are also run faster, and what that costs |
 | [`steer.uni`](../pilot/steer.uni) | What you send while it works: where it waits, and how the model is told |
 | **What it remembers** | |

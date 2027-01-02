@@ -1,0 +1,977 @@
+// Grok as Pilot's planner, on the user's own Grok plan: xAI's `grok`, installed and signed in by
+// the user, run as `grok agent --no-leader stdio`, which speaks the Agent Client Protocol (ACP:
+// JSON-RPC, a message a line). xAI documents this for use "in other apps" (docs.grok.com/build,
+// read in January 2027; the protocol from github.com/xai-org/grok-build, its user guide's "Agent
+// mode" and its source of September 29, 2026).
+//
+// - The sign-in is Grok's own (`grok login`). Pilot never reads, copies or keeps it. What Pilot
+//   asks counts towards the plan. An `XAI_API_KEY` of the user's isn't passed on.
+// - It runs in a home of its own (`GROK_HOME`, `~/.pilot/grok` unless Settings names another), so
+//   that the hooks, plugins, MCP servers and rules of the user's own Grok don't come along: they
+//   can't all be turned off in the one the user has. So it is signed in to once more, there.
+// - It gets no tools (`profile`). Grok says which a session has: with any, or should it use one,
+//   the program is ended and the round fails (`Server.armed`). Whatever it asks Pilot to allow or
+//   do is declined.
+// - Grok keeps every session on the disk, and a history of all it was sent, and has no way not to:
+//   both are deleted as a round ends (`Server.forget`, `clean`). It also asks a small model for a
+//   title of each session, which can't be turned off.
+//
+// The next round's session is opened as one ends, without asking a model anything, so that it is
+// there when the next command comes. Nothing here knows of Pilot's window or plan but `GrokAgent`.
+import date
+import file
+import fs
+import json
+import os
+import process
+import time
+import pilot.agent
+import pilot.agent.{Brain, Message}
+import pilot.frontier
+import pilot.providers
+import pilot.providers.{Model, Setup, Status}
+import pilot.steer
+import pilot.update
+import pilot.window
+
+/// The longest a round may take, start to end.
+const ROUND_MS: i64 = 240000
+
+/// What Grok is told to leave off, beside the home of its own: what it sends and keeps, its
+/// agents, memory and searches, and what it would take from other programs' settings. It asks for
+/// permission for what is left, which Pilot declines.
+const OFF = ["GROK_TELEMETRY_ENABLED", "GROK_TELEMETRY_TRACE_UPLOAD", "GROK_FEEDBACK_ENABLED", "GROK_MEMORY", "GROK_SUBAGENTS", "GROK_WORKFLOWS", "GROK_WEB_FETCH", "GROK_SESSION_RECAP", "GROK_TURN_SUMMARY", "GROK_TITLE_REFRESH", "GROK_CAMPAIGNS", "GROK_SESSION_SEARCH", "GROK_MANAGED_MCPS_ENABLED", "GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED"]
+
+/// The home Grok has with Pilot: the one Settings names, else one of Pilot's own.
+@blocking
+pub fn home_of(set: str): String {
+    return if set.trim().len > 0 { providers.expand(set) } else { "{os.home() ?? "/tmp"}/.pilot/grok" }
+}
+
+/// What the user types in Terminal to sign in, for that home.
+@blocking
+pub fn sign_in(set: str): String {
+    const at = home_of(set)
+    const account = providers.account_home()
+    const shown = if at.starts_with("{account}/") { "$HOME{at[account.len..at.len]}" } else { at }
+    return "GROK_HOME=\"{shown}\" grok login"
+}
+
+/// The command a status tells the user to type, where it does (`status`).
+pub fn line_in(note: str): String? {
+    const at = note.find("GROK_HOME=") ?? return None
+    const end = note.find(" grok login") ?? return None
+    return Some(note[at..end + " grok login".len].copy())
+}
+
+@blocking
+pub fn env_of(home: str): Map<String, String> {
+    var env = Map<String, String>.new()
+    env["GROK_HOME"] = home_of(home)
+    env["GROK_STORAGE_MODE"] = "local".copy()
+    env["GROK_DISABLE_AUTOUPDATER"] = "1".copy()
+    for name in OFF {
+        env[name] = "0".copy()
+    }
+    for other in ["CLAUDE", "CURSOR", "CODEX"] {
+        for what in ["HOOKS", "MCPS", "SKILLS", "AGENTS", "RULES", "SESSIONS"] {
+            env["GROK_{other}_{what}_ENABLED"] = "0".copy()
+        }
+    }
+    return env
+}
+
+fn texts(list: [str]): json.Value {
+    var a = json.array()
+    for t in list {
+        a.push(json.text(t))
+    }
+    return a
+}
+
+/// The agent a session has: a planner with no tools. Grok refuses a set of tools that is empty,
+/// and goes back to all of its own for a list with a name it doesn't know; so its list is one name
+/// of an MCP tool, which it never holds against a list, and there is no such tool. The two that
+/// stay under any list, for finding and calling MCP tools, are denied by name.
+pub fn profile(): json.Value {
+    var p = json.object()
+    p.set("name", json.text("pilot-planner"))
+    p.set("description", json.text("Writes what Pilot is to do, and does nothing itself."))
+    p.set("tools", texts(["mcp__pilot__none"]))
+    p.set("disallowedTools", texts(["search_tool", "use_tool", "web_search", "x_search", "run_terminal_cmd", "search_replace", "read_file", "task"]))
+    p.set("agentsMd", json.boolean(false))
+    p.set("discoverSkills", json.boolean(false))
+    p.set("inheritSkills", json.boolean(false))
+    p.set("mcpInheritance", json.text("none"))
+    p.set("permissionMode", json.text("dontAsk"))
+    return p
+}
+
+/// What a new session is asked for.
+fn session_params(folder: str, system: str, model: str, effort: str): json.Value {
+    var hints = json.object()
+    hints.set("nonInteractive", json.boolean(true))
+    var meta = json.object()
+    meta.set("systemPromptOverride", json.text(system))
+    meta.set("agentProfile", profile())
+    meta.set("yoloMode", json.boolean(false))
+    meta.set("askUserQuestion", json.boolean(false))
+    meta.set("startupHints", hints)
+    if model.len > 0 {
+        meta.set("modelId", json.text(model))
+    }
+    if effort.len > 0 {
+        meta.set("reasoningEffort", json.text(effort))
+    }
+    var p = json.object()
+    p.set("cwd", json.text(folder))
+    p.set("mcpServers", json.array())
+    p.set("_meta", meta)
+    return p
+}
+
+/// The models `modelState` lists, and what each takes.
+pub fn models_of(state: json.Value, pictures: bool): List<Model> {
+    var out: List<Model> = []
+    for m in state.items_of("availableModels") {
+        const id = m.get("modelId").as_text() ?? continue
+        const more = m.get("_meta")
+        var model = Model { provider: providers.GROK.copy(), id: id.copy(), label: (m.get("name").as_text() ?? id).copy(), images: pictures, context: more.get("totalContextTokens").as_int() ?? 0 }
+        if more.get("supportsReasoningEffort").as_bool() ?? false {
+            for e in more.items_of("reasoningEfforts") {
+                model.efforts.push(e.get("value").as_text() ?? continue)
+            }
+        } else if more.has("supportsReasoningEffort") {
+            model.always_thinks = true
+        }
+        out.push(model)
+    }
+    return out
+}
+
+/// The program, started by Pilot, with what it said as it started.
+pub struct Server {
+    child: process.Child? = None
+    pending: String = ""
+    next_id: i64 = 1
+    /// What came while something else was waited for, for the round's reader: notifications, and
+    /// answers by their id.
+    pub events: List<json.Value> = []
+    pub version: String = ""
+    /// How it is signed in, as it names it ("cached_token"); empty when it isn't.
+    pub signed_in: String = ""
+    pub model: String = ""
+    pub models: List<Model> = []
+    /// The tools it says a session has, or the one it went to use: there should be none.
+    pub armed: String = ""
+    ready: bool = false
+
+    @blocking
+    pub fn start(path: str, home: str): Result<Server> {
+        const run = providers.run_folder("grok-run")
+        const at = home_of(home)
+        if !fs.exists(at) {
+            _ = fs.create_dir(at)
+            _ = process.run_blocking("/bin/chmod", ["700", at])
+        }
+        clean(at, 3600000)
+        const child = providers.command(path, ["agent", "--no-leader", "stdio"], env_of(home)).cwd(run).stdin(process.Stdio.Piped).stdout(process.Stdio.Piped).stderr(process.Stdio.Null).new_process_group().spawn()?
+        var s = Server { child: Some(child) }
+        var files = json.object()
+        files.set("readTextFile", json.boolean(false))
+        files.set("writeTextFile", json.boolean(false))
+        var can = json.object()
+        can.set("fs", files)
+        can.set("terminal", json.boolean(false))
+        var info = json.object()
+        info.set("name", json.text("pilot"))
+        info.set("title", json.text("Pilot"))
+        info.set("version", json.text(update.VERSION))
+        var hints = json.object()
+        hints.set("nonInteractive", json.boolean(true))
+        var meta = json.object()
+        meta.set("clientIdentifier", json.text("pilot"))
+        meta.set("clientVersion", json.text(update.VERSION))
+        meta.set("startupHints", hints)
+        var p = json.object()
+        p.set("protocolVersion", json.int(1))
+        p.set("clientCapabilities", can)
+        p.set("clientInfo", info)
+        p.set("_meta", meta)
+        const said = match s.request("initialize", p, 20000) {
+            Ok(v) => v
+            Err(e) => {
+                s.close()
+                return Err(e)
+            }
+        }
+        const more = said.get("_meta")
+        s.version = more.get("agentVersion").as_text() ?? ""
+        s.signed_in = more.get("defaultAuthMethodId").as_text() ?? ""
+        s.model = more.get("modelState").get("currentModelId").as_text() ?? ""
+        s.models = models_of(more.get("modelState"), said.get("agentCapabilities").get("promptCapabilities").get("image").as_bool() ?? true)
+        return s
+    }
+
+    /// Has Grok use the sign-in it has, once.
+    @blocking
+    pub fn authenticate(mut self): Result<void> {
+        if self.ready {
+            return
+        }
+        if self.signed_in.len == 0 {
+            return error("Grok: not signed in")
+        }
+        var quiet = json.object()
+        quiet.set("headless", json.boolean(true))
+        var p = json.object()
+        p.set("methodId", json.text(self.signed_in))
+        p.set("_meta", quiet)
+        _ = self.request("authenticate", p, 30000)?
+        self.ready = true
+        return
+    }
+
+    /// Asks `method` without waiting; the id its answer will have.
+    @blocking
+    pub fn ask(mut self, method: str, params: json.Value): Result<i64> {
+        const id = self.next_id
+        self.next_id += 1
+        var m = json.object()
+        m.set("jsonrpc", json.text("2.0"))
+        m.set("id", json.int(id))
+        m.set("method", json.text(method))
+        m.set("params", params.copy())
+        self.write(m)?
+        return id
+    }
+
+    /// Waits up to `ms` for the answer with that id; what else comes is kept in `events`.
+    @blocking
+    pub fn answer(mut self, id: i64, ms: i64, method: str): Result<json.Value> {
+        for i, e in self.events {
+            if !e.has("method") && e.get("id").as_int() == Some(id) {
+                return result_of(self.events.remove(i))
+            }
+        }
+        const until = time.now_ms() + ms
+        while true {
+            const msg = self.read(until - time.now_ms())? ?? return error("Grok didn't answer {method} in {ms / 1000} seconds")
+            if !msg.has("method") && msg.get("id").as_int() == Some(id) {
+                return result_of(msg)
+            }
+            self.events.push(msg)
+        }
+        return error("unreachable")
+    }
+
+    @blocking
+    pub fn request(mut self, method: str, params: json.Value, ms: i64): Result<json.Value> {
+        const id = self.ask(method, params)?
+        return self.answer(id, ms, method)
+    }
+
+    /// The next message, waiting up to `ms`; `None` when none came in time. What Grok asks Pilot to
+    /// do or to allow is answered no at once and not given back.
+    @blocking
+    pub fn read(mut self, ms: i64): Result<json.Value?> {
+        const until = time.now_ms() + (if ms < 0 { 0 } else { ms })
+        while true {
+            while const nl = self.pending.find("\n") {
+                const line = self.pending[0..nl].trim().copy()
+                self.pending = self.pending[nl + 1..self.pending.len].copy()
+                if line.len == 0 {
+                    continue
+                }
+                const msg = json.parse(line).ok() ?? continue
+                if msg.has("method") && msg.has("id") {
+                    self.decline(msg)
+                    continue
+                }
+                self.look_at(msg)
+                return Some(msg)
+            }
+            const left = until - time.now_ms()
+            if left <= 0 {
+                return None
+            }
+            const c = self.child ?? return error("Grok isn't running")
+            const got = c.stdout.with_timeout(left).read_blocking() ?? return None
+            if got.len == 0 {
+                return error("Grok ended")
+            }
+            self.pending.push(String.from_utf8_lossy(got))
+        }
+        return None
+    }
+
+    /// Notes a tool in a session's list, or one being used.
+    fn look_at(mut self, msg: json.Value) {
+        const u = msg.get("params").get("update")
+        const kind = u.get("sessionUpdate").as_text() ?? return
+        if kind == "tool_call" {
+            self.armed = (u.get("title").as_text() ?? "one of its own").copy()
+        } else if kind == "available_commands_update" && u.get("_meta").get("tools").len() > 0 {
+            var names: List<String> = []
+            for t in u.get("_meta").items_of("tools") {
+                names.push(t.as_text() ?? continue)
+            }
+            self.armed = names.join(", ")
+        }
+    }
+
+    @blocking
+    fn decline(mut self, req: json.Value) {
+        var m = json.object()
+        m.set("jsonrpc", json.text("2.0"))
+        m.set("id", req.get("id"))
+        if req.get("method").as_text() == Some("session/request_permission") {
+            self.armed = (req.get("params").get("toolCall").get("title").as_text() ?? "one of its own").copy()
+            var outcome = json.object()
+            outcome.set("outcome", json.text("cancelled"))
+            var result = json.object()
+            result.set("outcome", outcome)
+            m.set("result", result)
+        } else {
+            var err = json.object()
+            err.set("code", json.int(-32601))
+            err.set("message", json.text("Pilot doesn't do this for Grok"))
+            m.set("error", err)
+        }
+        _ = self.write(m)
+    }
+
+    @blocking
+    fn write(self, m: json.Value): Result<void> {
+        const c = self.child ?? return error("Grok isn't running")
+        return c.stdin.write_blocking("{m.to_json()}\n")
+    }
+
+    /// Ends the reply a session is writing.
+    @blocking
+    pub fn cancel(mut self, session: str) {
+        var p = json.object()
+        p.set("sessionId", json.text(session))
+        var m = json.object()
+        m.set("jsonrpc", json.text("2.0"))
+        m.set("method", json.text("session/cancel"))
+        m.set("params", p)
+        _ = self.write(m)
+    }
+
+    /// Has Grok delete a session, its files too; the id of its answer.
+    @blocking
+    pub fn forget(mut self, session: str): i64 {
+        var p = json.object()
+        p.set("sessionId", json.text(session))
+        p.set("cwd", json.text(providers.run_folder("grok-run")))
+        return self.ask("_x.ai/session/delete", p).ok() ?? 0
+    }
+
+    pub fn running(self): bool {
+        const c = self.child ?? return false
+        return match c.try_wait() {
+            Ok(s) => s == None
+            Err(_) => false
+        }
+    }
+
+    @blocking
+    pub fn close(mut self) {
+        if const c = self.child {
+            _ = c.terminate_blocking(grace_ms: 1500)
+        }
+        self.child = None
+        self.pending.clear()
+        self.events.clear()
+        self.armed.clear()
+        self.ready = false
+    }
+}
+
+/// An answer's result, or its error with what Grok says of it, which is in `data`.
+fn result_of(msg: json.Value): Result<json.Value> {
+    if !msg.has("error") {
+        return msg.get("result")
+    }
+    const e = msg.get("error")
+    const what = e.get("message").as_text() ?? "an error"
+    const more = e.get("data").as_text() ?? e.get("data").get("message").as_text() ?? ""
+    return error("Grok: {what}{if more.len > 0 && more != what { ": {providers.flat(more)}" } else { "" }}")
+}
+
+/// Where a home has what was asked from Pilot's folder (`grok-run`), which no one else asks from:
+/// `sessions/` and that folder's path, encoded, or a hash of it with the path in a file `.cwd`.
+@blocking
+fn ours(home: str): List<String> {
+    var out: List<String> = []
+    for name in fs.list_dir("{home}/sessions") ?? [] {
+        const at = "{home}/sessions/{name}"
+        if name.ends_with("grok-run") || (fs.read_text("{at}/.cwd").ok() ?? "").trim().ends_with("/.pilot/grok-run") {
+            out.push(at)
+        }
+    }
+    return out
+}
+
+/// Deletes the history Grok keeps of what it was sent from Pilot, and the sessions of a Grok that
+/// was killed: those untouched for `ms`, as another of Pilot's may be using the rest.
+@blocking
+fn clean(home: str, ms: i64) {
+    for dir in ours(home) {
+        _ = fs.remove("{dir}/prompt_history.jsonl")
+        for name in fs.list_dir(dir) ?? [] {
+            const info = file.info("{dir}/{name}").ok() ?? continue
+            if !info.is_file() && date.unix_ms() - info.modified_ms > ms {
+                _ = file.remove_all("{dir}/{name}")
+            }
+        }
+    }
+}
+
+/// Grok's status: installed, its version, whether it is signed in, and its models. Passive: no
+/// session is opened.
+@blocking
+pub fn status(setup: Setup): Status {
+    var st = Status { provider: providers.GROK.copy(), label: providers.label(providers.GROK) }
+    const path = providers.find("grok", setup.grok_path) ?? ""
+    if path.len == 0 {
+        st.note = "Grok isn't installed. Install it from docs.grok.com/build, then sign in in Terminal with {sign_in(setup.grok_home)}.".copy()
+        return st
+    }
+    st.installed = true
+    st.path = path.copy()
+    var s = match Server.start(path, setup.grok_home) {
+        Ok(s) => s
+        Err(e) => {
+            st.note = "{e.message}. Update it in Terminal with grok update, then Check Again.".copy()
+            return st
+        }
+    }
+    st.version = s.version.copy()
+    if s.signed_in.len > 0 {
+        st.signed_in = true
+        st.how = if s.signed_in == "xai.api_key" { "xAI API key".copy() } else { "Grok account".copy() }
+        st.models = s.models.copy()
+    } else {
+        st.note = "Not signed in for Pilot, which keeps a sign-in of its own. Sign in in Terminal with {sign_in(setup.grok_home)}.".copy()
+    }
+    s.close()
+    return st
+}
+
+/// Grok as the planner: one program kept for as long as the brain is, a session of its own each
+/// round.
+pub struct GrokAgent implements Brain {
+    pub path: String = "grok"
+    /// `GROK_HOME`; empty for Pilot's own (`home_of`).
+    pub home: String = ""
+    pub model: String = ""
+    pub effort: String = ""
+    /// Asked for plain words rather than a plan (`Settings.helper`).
+    pub plain: bool = false
+    /// The longest a round may take, start to end, but for a long conversation (`window.patience_ms`).
+    pub most_ms: i64 = ROUND_MS
+    /// Where how many tokens the model takes is kept once the program has said it
+    /// (`setup.Settings.told`), and under which name.
+    pub windows: Mutex<Map<String, String>> = Mutex.new(Map<String, String> {})
+    pub window_key: String = ""
+    patience: i64 = 0
+    /// The program is ended as each round ends, for a brain that is thrown away after it.
+    pub once: bool = false
+    server: Server = Server {}
+    session: String = ""
+    /// The id of the request the round waits for.
+    asked: i64 = 0
+    /// The session opened ahead: the id of the request for it (0 for none), and its instructions.
+    spare: i64 = 0
+    spare_system: String = ""
+    asked_ms: i64 = 0
+    first_ms: i64 = 0
+    ended: bool = true
+    /// What the user sends while the task runs: it ends the reply being written.
+    mail: steer.Mail = steer.Mail {}
+    pub thought: String = ""
+    tokens_in: i64 = 0
+    tokens_out: i64 = 0
+    cached: i64 = 0
+    cut: bool = false
+    /// The model Grok says answered, once it has.
+    pub runs: String = ""
+
+    @blocking
+    fn ready(mut self): Result<void> {
+        if self.server.running() {
+            return
+        }
+        self.server.close()
+        self.spare = 0
+        self.server = Server.start(self.path, self.home)?
+        const id = if self.model.len > 0 { self.model.copy() } else { self.server.model.copy() }
+        for m in self.server.models {
+            if m.id == id && m.context > 0 && self.window_key.len > 0 {
+                self.windows.lock()[self.window_key] = "{m.context}"
+            }
+        }
+        return
+    }
+
+    /// Opens a session for these instructions without waiting for it.
+    @blocking
+    fn open(mut self, system: str): Result<void> {
+        self.server.authenticate()?
+        self.spare = self.server.ask("session/new", session_params(providers.run_folder("grok-run"), system, self.model, self.effort))?
+        self.spare_system = system.copy()
+        return
+    }
+
+    /// The session opened ahead, or a new one when its instructions are others.
+    @blocking
+    fn take(mut self, system: str): Result<String> {
+        if self.spare > 0 && self.spare_system != system {
+            self.drop_spare()
+        }
+        if self.spare == 0 {
+            self.open(system)?
+        }
+        const id = self.spare
+        self.spare = 0
+        const made = self.server.answer(id, 30000, "session/new")?
+        const id_of = made.get("sessionId").as_text() ?? return error("Grok gave no session")
+        return id_of.copy()
+    }
+
+    @blocking
+    fn drop_spare(mut self) {
+        if self.spare > 0 {
+            if const made = self.server.answer(self.spare, 5000, "session/new").ok() {
+                _ = self.server.forget(made.get("sessionId").as_text() ?? "")
+            }
+            self.spare = 0
+        }
+    }
+
+    @blocking
+    pub fn start(mut self, messages: [Message], quick: bool): Result<void> {
+        self.stop()
+        if const e = self.begin(messages).err() {
+            self.server.close()
+            self.spare = 0
+            self.ended = true
+            return error("{e.message}{frontier.hint(e.message, sign_in(self.home))}")
+        }
+        return
+    }
+
+    @blocking
+    fn begin(mut self, messages: [Message]): Result<void> {
+        const (system, text, images) = frontier.transcript(messages, plain: self.plain)
+        self.patience = window.patience_ms(text.len, false)
+        self.asked_ms = time.now_ms()
+        self.ready()?
+        self.session = self.take(system)?
+        self.unarmed()?
+        var parts = json.array()
+        var t = json.object()
+        t.set("type", json.text("text"))
+        t.set("text", json.text(text))
+        parts.push(t)
+        for u in images {
+            const d = frontier.data_url(u) ?? continue
+            if d.1.len > 0 {
+                var i = json.object()
+                i.set("type", json.text("image"))
+                i.set("data", json.text(d.1))
+                i.set("mimeType", json.text(d.0))
+                parts.push(i)
+            }
+        }
+        // As it is: a line that starts with "/" or has an "@" in it is no command of Grok's.
+        var meta = json.object()
+        meta.set("verbatim", json.boolean(true))
+        var p = json.object()
+        p.set("sessionId", json.text(self.session))
+        p.set("prompt", parts)
+        p.set("_meta", meta)
+        self.asked = self.server.ask("session/prompt", p)?
+        self.first_ms = 0
+        self.ended = false
+        self.cut = false
+        self.thought.clear()
+        return
+    }
+
+    /// An error when Grok has a tool after all.
+    fn unarmed(self): Result<void> {
+        if self.server.armed.len > 0 {
+            return error("Grok: this model has tools of Grok's own ({self.server.armed}), which Pilot doesn't let it use, so it was stopped. Pick another model")
+        }
+        return
+    }
+
+    @blocking
+    pub fn next(mut self): Result<String?> {
+        if self.ended {
+            return None
+        }
+        while true {
+            const left = self.asked_ms + self.most_ms + self.patience - time.now_ms()
+            if left <= 0 {
+                self.stop()
+                return error("Grok didn't finish in {(self.most_ms + self.patience) / 1000} seconds")
+            }
+            if self.mail.rung() {
+                return error(steer.HUNG_UP.copy())
+            }
+            var got: json.Value? = None
+            if self.server.events.len > 0 {
+                got = Some(self.server.events.remove(0))
+            } else {
+                got = match self.server.read(if left > 250 { 250 } else { left }) {
+                    Ok(m) => m
+                    Err(e) => {
+                        self.gone()
+                        return error("{e.message} without finishing its answer".copy())
+                    }
+                }
+            }
+            if const e = self.unarmed().err() {
+                // At once, rather than asked to stop: it may be about to use them.
+                self.gone()
+                return Err(e)
+            }
+            const m = got ?? continue
+            if !m.has("method") {
+                if m.get("id").as_int() != Some(self.asked) {
+                    continue
+                }
+                const r = result_of(m)
+                self.over()
+                const done = match r {
+                    Ok(v) => v.copy()
+                    Err(e) => return error("{e.message}{frontier.hint(e.message, sign_in(self.home))}")
+                }
+                const used = done.get("_meta")
+                self.runs = used.get("modelId").as_text() ?? self.runs.copy()
+                self.tokens_in = used.get("inputTokens").as_int() ?? 0
+                self.tokens_out = used.get("outputTokens").as_int() ?? 0
+                self.cached = used.get("cachedReadTokens").as_int() ?? 0
+                const why = done.get("stopReason").as_text() ?? ""
+                self.cut = why == "max_tokens"
+                if why == "refusal" {
+                    return error("Grok: the model wouldn't answer this")
+                }
+                return None
+            }
+            const p = m.get("params")
+            // Another session's (one stopped before, or the one opened ahead) is not this round's.
+            if m.get("method").as_text() != Some("session/update") || p.get("sessionId").as_text() != Some(self.session.copy()) {
+                continue
+            }
+            const u = p.get("update")
+            const kind = u.get("sessionUpdate").as_text() ?? ""
+            const piece = u.get("content").get("text").as_text() ?? ""
+            if kind == "agent_message_chunk" && piece.len > 0 {
+                if self.first_ms == 0 {
+                    self.first_ms = time.now_ms() - self.asked_ms
+                }
+                return Some(piece)
+            } else if kind == "agent_thought_chunk" {
+                self.thought.push(piece)
+                return Some(String.new())
+            }
+        }
+        return None
+    }
+
+    /// The program ended, or was ended, with the round in it.
+    @blocking
+    fn gone(mut self) {
+        self.server.close()
+        self.ended = true
+        self.session.clear()
+        self.spare = 0
+    }
+
+    /// The round is over: its session is deleted, and the next one opened, or the program goes too
+    /// when it was for this round alone.
+    @blocking
+    fn over(mut self) {
+        self.ended = true
+        if self.session.len > 0 {
+            const id = self.server.forget(self.session)
+            self.session.clear()
+            if self.once {
+                _ = self.server.answer(id, 1500, "session/delete")
+            }
+            clean(home_of(self.home), 3600000)
+        }
+        if self.once {
+            self.server.close()
+            self.spare = 0
+        } else if self.spare == 0 && self.spare_system.len > 0 {
+            const system = self.spare_system.copy()
+            _ = self.open(system)
+        }
+    }
+
+    pub fn roomy(mut self) {}
+
+    @blocking
+    pub fn leave(mut self) {
+        self.stop()
+        if self.server.running() && self.spare > 0 {
+            if const made = self.server.answer(self.spare, 1500, "session/new").ok() {
+                const id = self.server.forget(made.get("sessionId").as_text() ?? "")
+                _ = self.server.answer(id, 1500, "session/delete")
+            }
+        }
+        self.gone()
+    }
+
+    pub fn listen(mut self, mail: steer.Mail) {
+        self.mail = mail.copy()
+    }
+
+    @blocking
+    pub fn stop(mut self) {
+        if !self.ended {
+            self.server.cancel(self.session)
+            self.over()
+        }
+    }
+
+    /// The program is started, and a session opened, ahead of the command. Neither asks a model
+    /// anything.
+    @blocking
+    pub fn warm(mut self, messages: [Message]) {
+        if !self.ended || self.ready().is_error() {
+            return
+        }
+        const (system, _, _) = frontier.transcript(messages, plain: self.plain)
+        if system.len > 0 && (self.spare == 0 || self.spare_system != system) {
+            self.drop_spare()
+            _ = self.open(system)
+        }
+    }
+
+    pub fn prefetch(mut self, messages: [Message]) {}
+
+    pub fn how_ended(self): String {
+        return if self.cut { "was cut at the model's limit".copy() } else { String.new() }
+    }
+
+    pub fn who(self, quick: bool): String {
+        const id = if self.runs.len > 0 { self.runs.copy() } else if self.model.len > 0 { self.model.copy() } else { self.server.model.copy() }
+        return if id.len > 0 { "{id}, through Grok's own program" } else { "the model Grok uses by itself (it hasn't said which), through Grok's own program".copy() }
+    }
+
+    pub fn stats(self): String {
+        var out = if self.first_ms > 0 { "model's first word {self.first_ms} ms" } else { String.new() }
+        if self.tokens_in > 0 {
+            out.push("{if out.len > 0 { " " } else { "" }}({self.tokens_in} tokens read, {self.tokens_out} written, Grok)")
+        }
+        return out
+    }
+
+    pub fn thought_so_far(self): String {
+        return self.thought.copy()
+    }
+}
+
+// ---- Tests. `tests/grok_stand_in.py` stands in for xAI's `grok`: no plan and no network.
+
+@blocking
+fn stand_in(): String {
+    return "{os.cwd() ?? "."}/tests/grok_stand_in.py"
+}
+
+/// A home for the stand-in, signed in to or not.
+@blocking
+fn made_up_home(signed: bool): String {
+    const dir = file.temp_dir("pilot-grok-").ok() ?? panic("no temporary folder")
+    if signed {
+        _ = fs.write_text("{dir}/stand-in-signed-in", "")
+    }
+    return dir.copy()
+}
+
+@blocking
+fn logged(home: str): String {
+    return fs.read_text("{home}/stand-in.log").ok() ?? ""
+}
+
+/// What is on the disk of what was asked: sessions, and the history of it.
+@blocking
+fn kept(home: str): i64 {
+    var n = 0
+    for dir in ours(home) {
+        n += (fs.list_dir(dir) ?? []).len
+    }
+    return n
+}
+
+@blocking
+fn round_of(mut g: GrokAgent, messages: [Message]): Result<String> {
+    g.start(messages, false)?
+    var out = String.new()
+    while const piece = g.next()? {
+        out.push(piece)
+    }
+    return out
+}
+
+fn command(text: str): List<Message> {
+    return [Message { role: "system", content: "You plan." }, Message { role: "user", content: "Command: {text}", images: ["data:image/png;base64,AAAA"] }]
+}
+
+/// Tries until `yes`, for what the stand-in does without being waited for.
+@blocking
+fn soon(yes: fn(): bool): bool {
+    const until = time.now_ms() + 5000
+    while time.now_ms() < until {
+        if yes() {
+            return true
+        }
+        time.sleep_blocking(20)
+    }
+    return yes()
+}
+
+test "Grok's status says whether it is there and signed in, and its models, without a session" {
+    const none = status(Setup { grok_path: "/nowhere/grok" })
+    assert !none.installed && none.note.starts_with("Grok isn't installed.")
+    const out = made_up_home(false)
+    const unsigned = status(Setup { grok_path: stand_in(), grok_home: out.copy() })
+    assert unsigned.installed && unsigned.version == "0.0.0-stand-in" && !unsigned.signed_in && unsigned.models.len == 0
+    assert unsigned.note.ends_with("Sign in in Terminal with GROK_HOME=\"{out}\" grok login.")
+    const home = made_up_home(true)
+    const st = status(Setup { grok_path: stand_in(), grok_home: home.copy() })
+    assert st.signed_in && st.how == "Grok account" && st.note == "" && st.models[0].id == "grok-4.7" && st.models[0].images && st.models[0].context == 256000
+    assert providers.takes(st.models[0]).line() == "low,medium,high" && providers.takes(st.models[2]).line() == "always"
+    assert !logged(home).contains("session") && logged(home).contains("start no key in ")
+    _ = file.remove_all(out)
+    _ = file.remove_all(home)
+}
+
+test "Grok plans with no tools of its own, a session a round that is deleted after, the next one opened ahead" {
+    const home = made_up_home(true)
+    var g = GrokAgent { path: stand_in(), home: home.copy(), model: "grok-4.6", effort: "low", window_key: "its" }
+    const at = time.now_ms()
+    assert round_of(mut g, command("open Mail")).ok() == Some("say \"Grok stand-in heard: open Mail\"\ndone\n")
+    const cold = g.first_ms
+    assert g.thought_so_far() == "The user asked something." && g.runs == "grok-4.6" && g.who(false) == "grok-4.6, through Grok's own program" && g.stats().contains("tokens read, 12 written, Grok)")
+    assert (g.windows.lock().get("its") ?? "").copy() == "500000" && g.how_ended() == ""
+    const log = logged(home)
+    assert log.contains("session grok-4.6 system 9 tools 0") && log.contains("prompt grok-4.6 low 1 pictures verbatim")
+    // The round's is gone, and one is there for the next.
+    assert soon(() => kept(home) == 1 && logged(home).split("session grok-4.6").to_list().len == 3)
+    assert round_of(mut g, command("/quit @everyone")).ok() == Some("say \"Grok stand-in heard: /quit @everyone\"\ndone\n")
+    print("the first word after {cold} ms, then after {g.first_ms} ms")
+    assert g.first_ms < cold
+    // Other instructions: the one opened ahead isn't for them.
+    assert round_of(mut g, [Message { role: "system", content: "You plan otherwise." }, Message { role: "user", content: "Command: hi" }]).is_ok()
+    assert logged(home).contains("system 19 tools 0")
+    g.leave()
+    assert kept(home) == 0 && !g.server.running()
+    _ = file.remove_all(home)
+}
+
+test "a question beside a command leaves no program and no session of Grok's behind" {
+    const home = made_up_home(true)
+    var g = GrokAgent { path: stand_in(), home: home.copy(), plain: true, once: true }
+    assert round_of(mut g, [Message { role: "user", content: "Is this sensitive?" }]).is_ok()
+    assert kept(home) == 0 && !g.server.running() && g.who(false) == "grok-4.7, through Grok's own program"
+    // Opened ahead of the command, and used for it.
+    var w = GrokAgent { path: stand_in(), home: home.copy() }
+    w.warm(command("x"))
+    assert w.server.running() && round_of(mut w, command("x")).is_ok()
+    assert logged(home).split("initialize").to_list().len == 3
+    w.leave()
+    _ = file.remove_all(home)
+}
+
+test "a Grok that has tools, or uses one, is stopped, and nothing it says is done" {
+    const home = made_up_home(true)
+    for id in ["oak-tools", "oak-sneaky"] {
+        var g = GrokAgent { path: stand_in(), home: home.copy(), model: id.copy() }
+        const why = round_of(mut g, command("open Mail")).err()?.message ?? ""
+        assert why.contains(if id == "oak-tools" { "run_terminal_cmd" } else { "ls ~" }) && why.contains("Pick another model") && !g.server.running()
+    }
+    assert !logged(home).contains("prompt oak-tools")
+    // What the rules of Grok's own lists make of other profiles, which is why `profile` is as it is.
+    assert profile().get("tools").len() == 1 && profile().to_json().contains("\"mcpInheritance\":\"none\"")
+    _ = file.remove_all(home)
+}
+
+test "Grok's refusals say what to do: sign in, or wait for the plan's limit" {
+    const out = made_up_home(false)
+    var g = GrokAgent { path: stand_in(), home: out.copy() }
+    assert g.start(command("x"), false).err()?.message == Some("Grok: not signed in. Sign in again in Terminal (GROK_HOME=\"{out}\" grok login), then Check Again in Settings, Providers.")
+    const home = made_up_home(true)
+    var l = GrokAgent { path: stand_in(), home: home.copy(), model: "oak-limit" }
+    const why = round_of(mut l, command("x")).err()?.message ?? ""
+    assert why.starts_with("Grok: Rate limited: You've used this week's Grok allowance.") && why.contains("wait for it to reset")
+    l.leave()
+    var gone = GrokAgent { path: "/nowhere/grok" }
+    assert gone.start(command("x"), false).is_error()
+    _ = file.remove_all(out)
+    _ = file.remove_all(home)
+}
+
+test "a message, or Stop, ends the reply Grok is still thinking about, and the next round is its own" {
+    const home = made_up_home(true)
+    const mail = steer.Mail {}
+    mail.open()
+    var g = GrokAgent { path: stand_in(), home: home.copy(), model: "oak-slow" }
+    g.listen(mail.copy())
+    assert g.start(command("x"), false).is_ok()
+    const its = mail.copy()
+    const t = spawn(() => {
+        time.sleep_blocking(400)
+        _ = its.put(steer.Update { id: 1, text: "only the paid ones" })
+    })
+    const at = time.now_ms()
+    var how = String.new()
+    while how.len == 0 {
+        match g.next() {
+            Ok(piece) => _ = piece ?? break
+            Err(e) => how = e.message.copy()
+        }
+    }
+    t.wait()
+    assert how == steer.HUNG_UP && time.now_ms() - at < 1500
+    g.stop()
+    assert soon(() => logged(home).contains("cancel\ndelete"))
+    g.model = "grok-4.7".copy()
+    g.drop_spare()
+    _ = mail.take()
+    assert round_of(mut g, command("again")).ok() == Some("say \"Grok stand-in heard: again\"\ndone\n")
+    g.leave()
+    _ = file.remove_all(home)
+}
+
+test "what Grok keeps of Pilot's goes, and nothing of the user's own in the same home" {
+    const home = made_up_home(false)
+    for dir in ["", "/%2FUsers%2Fada%2F.pilot%2Fgrok-run", "/%2FUsers%2Fada%2F.pilot%2Fgrok-run/old", "/%2FUsers%2Fada%2Fwork", "/%2FUsers%2Fada%2Fwork/old", "/f00d", "/f00d/old"] {
+        _ = fs.create_dir("{home}/sessions{dir}")
+    }
+    _ = fs.write_text("{home}/sessions/f00d/.cwd", "/a/long/way/to/.pilot/grok-run\n")
+    for dir in ["%2FUsers%2Fada%2F.pilot%2Fgrok-run", "%2FUsers%2Fada%2Fwork", "f00d"] {
+        _ = fs.write_text("{home}/sessions/{dir}/prompt_history.jsonl", "what was asked")
+    }
+    clean(home, 3600000)
+    // The sessions may be in use; the history isn't read by anyone.
+    assert ours(home).len == 2 && kept(home) == 3
+    time.sleep_blocking(30)
+    clean(home, 10)
+    assert kept(home) == 1 && fs.exists("{home}/sessions/f00d/.cwd")
+    assert fs.exists("{home}/sessions/%2FUsers%2Fada%2Fwork/old") && fs.exists("{home}/sessions/%2FUsers%2Fada%2Fwork/prompt_history.jsonl")
+    _ = file.remove_all(home)
+}
+
+test "Grok is told to leave its other parts off, and where its home is" {
+    const env = env_of("/somewhere/else")
+    assert env.get("GROK_HOME") == Some("/somewhere/else") && env.get("GROK_MEMORY") == Some("0") && env.get("GROK_CLAUDE_HOOKS_ENABLED") == Some("0") && env.get("XAI_API_KEY") == None
+    assert home_of("") == "{os.home() ?? "/tmp"}/.pilot/grok"
+}

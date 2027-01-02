@@ -27,9 +27,10 @@ A change to what people see or what Pilot does on a Mac also needs trying on one
 (`scripts/uni build --release --app .`), try the commands it affects, and add a picture of any window that changed. Say
 plainly what you couldn't try.
 
-A copy you try with a made-up service (`tests/nexus_stand_in.py`, `tests/together_stand_in.py`) needs `PILOT_KEYCHAIN=trial` beside
+A copy you try with a made-up service (`tests/nexus_stand_in.py`, `tests/together_stand_in.py`, `tests/opencode_stand_in.py`) needs `PILOT_KEYCHAIN=trial` beside
 a `HOME` of its own. The keychain is your real one whatever `HOME` is, and with that word the copy keeps its keys under
-other names, so that it neither sends yours to the stand-in nor writes over them.
+other names, so that it neither sends yours to the stand-in nor writes over them. `tests/grok_stand_in.py` stands in for the `grok`
+program (`grok_path`), and keeps its made-up sign-in in the folder it is given.
 
 ## Changes
 

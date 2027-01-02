@@ -219,9 +219,10 @@ an agent that reads it. Give one a goal that you would leave to a stranger with 
   about (test: *Pilot never runs a command as root, or one that changes macOS's permissions*). There is one
   exception, a delete you said yes to that only an administrator may do: macOS then asks you for Touch ID or your
   password in its own window, and nothing is deleted without it.
-- **Give Claude, Codex or a hosted model its hands.** Used as the planner, they only write the plan. Claude Code runs with no
-  tools (test: *Claude Code is run with no tools, MCP servers or settings of its own*). A model from OpenRouter,
-  Together AI or Fireworks Nexus isn't given any either (test: *a hosted model is sent the conversation, never a tool, and Claude's is told
+- **Give Claude, Codex, Grok or a hosted model its hands.** Used as the planner, they only write the plan. Claude Code runs with no
+  tools (test: *Claude Code is run with no tools, MCP servers or settings of its own*). Grok is given none, and one that says it has a tool, or uses one, is ended at once
+  (test: *a Grok that has tools, or uses one, is stopped, and nothing it says is done*). A model from OpenRouter,
+  Together AI, Fireworks Nexus or OpenCode Go isn't given any either (test: *a hosted model is sent the conversation, never a tool, and Claude's is told
   where to cache*).
   A model that writes a tool call in its own tags all the same gets no more than a plan line would: the same questions,
   and the same refusals (test: *a step written as a call in tags asks first exactly as its plan line does*).

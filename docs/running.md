@@ -5,7 +5,7 @@ voice, and what to look at when something goes wrong.
 
 ## The model's server
 
-This is for a model on your Mac. With Claude, Codex, OpenRouter, Together AI or Fireworks Nexus picked in Settings › Providers,
+This is for a model on your Mac. With Claude, Codex, Grok, OpenRouter, Together AI, Fireworks Nexus or OpenCode Go picked in Settings › Providers,
 Pilot starts none of these servers and sends them nothing, and `--check` doesn't ask for one.
 
 Pilot asks a model on your Mac over OpenAI's chat API. Pick the server and the model in
@@ -32,9 +32,9 @@ Pilot is developed with Qwen4-35B-A3B in 4 bits, on a Mac with 64 GB of memory. 
 33 GB there. A smaller model speaks the same plan language, but how well one plans has not been measured;
 Settings › Model library says whether a model fits your Mac's memory.
 
-Planning with Claude or Codex instead is described in
-[features.md](features.md#frontier-models-claude-and-codex), and with a model from OpenRouter, Together AI or
-Fireworks Nexus [after it](features.md#hosted-models-openrouter-together-ai-and-fireworks-nexus).
+Planning with Claude, Codex or Grok instead is described in
+[features.md](features.md#frontier-models-claude-codex-and-grok), and with a model from OpenRouter, Together AI,
+Fireworks Nexus or OpenCode Go [after it](features.md#hosted-models-openrouter-together-ai-fireworks-nexus-and-opencode-go).
 
 ## Settings and permissions
 
@@ -62,7 +62,7 @@ them on from its Settings › Permissions.
 | `scripts/uni run tests/cursor_check.uni` | Counts which of Pilot's clicks land, and whether your pointer comes back, on a page and a folder of its own; with `--hand`, while you use the mouse |
 | `scripts/uni run tests/agents_check.uni` | Quits and force-quits Pilot's always-on agents in the middle of a job and looks that nothing was done twice, with a made-up model and a folder of its own; `--idle` counts what one that rests costs, `--freeze` holds the process still for two and a half minutes, as sleep does; `--hang` has the model never answer the first time; `--two` opens two with one home; `--model` is only the made-up model, to try the app itself with. Runs on Linux too |
 | `python3 -I tests/plan_server.py` | A made-up online model that does what the message says (`do: type "ls" ;; key return`) and writes down what it was sent: to try what Pilot asks about, and what it keeps on the Mac. `--home DIR` writes the HOME for a test copy |
-| `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in, and whether your keys for OpenRouter, Together AI and Fireworks Nexus work, and which of their models have a fast version |
+| `scripts/uni run . --providers` | Whether Claude Code, Codex and Grok are installed and signed in, and whether your keys for OpenRouter, Together AI, Fireworks Nexus and OpenCode Go work, and which of their models have a fast version |
 | `scripts/uni run . --bench` | Times each model server with Pilot's prompts (`--bench pilot,omlx` for only those) |
 | `scripts/uni run . --look-check 5` | Reads the screen five times, times each read, and counts the tiles and icon buttons it found names for, and the buttons left without one |
 | `scripts/uni run . --picture-check 25` | Takes 25 pictures of the screen, five a second, times each, and leaves the last in `picture.png`: what a command that needs one waits, and whether an animation elsewhere keeps its frame rate meanwhile |

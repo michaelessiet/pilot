@@ -56,5 +56,5 @@ Already known, and welcome as ordinary issues or pull requests: another command 
   exceptions for that library, the microphone and AppleScript (`assets/pilot.entitlements`).
 - With `PILOT_TEST_INJECT=1` in its environment, Pilot takes test speech and a pressed hotkey from files in `/tmp`.
   Don't set it outside tests.
-- The OpenRouter, Together AI and Fireworks Nexus keys typed into Settings are in the login keychain too. Any program you
+- The OpenRouter, Together AI, Fireworks Nexus and OpenCode Go keys typed into Settings are in the login keychain too. Any program you
   run as yourself can ask macOS's `security` tool for them, as Pilot does.
