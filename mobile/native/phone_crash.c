@@ -4,7 +4,11 @@
    (tests/crash.uni). What iOS ends from outside, for its memory or for hanging, leaves nothing. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#ifdef __ANDROID__
+#include <unwind.h>
+#else
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -13,6 +17,23 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef __ANDROID__
+/* Android has `backtrace` from Android 13 on; this is what it is made of. */
+struct calls { void **to; int n, cap; };
+static _Unwind_Reason_Code one_call(struct _Unwind_Context *at, void *to) {
+    struct calls *c = to;
+    uintptr_t pc = _Unwind_GetIP(at);
+    if (c->n >= c->cap) return _URC_END_OF_STACK;
+    if (pc) c->to[c->n++] = (void *)pc;
+    return _URC_NO_REASON;
+}
+static int backtrace(void **to, int cap) {
+    struct calls c = {to, 0, cap};
+    _Unwind_Backtrace(one_call, &c);
+    return c.n;
+}
+#endif
 
 static char path[1024], head[200];
 static int file = -1;
