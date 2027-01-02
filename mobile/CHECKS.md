@@ -8,7 +8,7 @@ says how the app is made.
 ## After the run of 2 January that began at fb1a239
 
 Start from `claude/code-phone-app-next`: it is `claude/code-phone-app` with a newer uni (`claude/pilot-mobile-code-uni-next`)
-and two fixes that only a simulator can show:
+and what only a simulator can show:
 
 Steps for both: `tests/ui/steps/keyboard.steps`.
 
@@ -16,6 +16,10 @@ Steps for both: `tests/ui/steps/keyboard.steps`.
   away when it closes. The same with the sheets, and in Pilot Code's section. In the list, *Search* still brings it up.
 - **The first capital:** in an empty *Message*, ten times each, with the keyboard's own keys (`keys hi`, not `type`): after opening the app and
   tapping the box, after Send, after changing to another empty chat, and from *Search* to *Message*. Each begins with `H`.
+- **The last crash:** with the app open, `kill -SEGV` its process, which `xcrun simctl spawn booted launchctl list | grep pilot`
+  numbers. Open it again: under *This phone*, *Pilot closed by itself*
+  shows when and where, *Copy* copies it, *Remove* takes it away for good.
+- **A file from the Mac** opens under its own name, and a second channel of the same name opens as the numbered one.
 
 ## Look at these first
 
@@ -25,7 +29,9 @@ Written on Linux and checked there only for their types. They have never run, an
 | File | What is new in it | Checked in part 2 by |
 |---|---|---|
 | `native/phone_pick.m` | All of it: choosing photos and files, small pictures, the system's pages to look and to share | 5, 6 |
-| `native/phone_feel.m` | `ph_cover` (the app switcher), `ph_networks` (another network), `ph_say` (VoiceOver), `ph_twelve` (the clock), `ph_stays` (no backup of what is written) | 3, 7, 8, 10, 13 |
+| `native/phone_feel.m` | `ph_cover` (the app switcher), `ph_networks` (another network), `ph_say` (VoiceOver), `ph_twelve` (the clock), `ph_stays` (no backup of what is written), `ph_exceptions` (an Objective-C crash, kept with the others) | 3, 7, 8, 10, 13 |
+| `native/phone_crash.c` | The last crash, kept on the phone. It runs on Linux in `tests/crash.uni`; on iOS never | the last crash, above |
+| `native/phone_pick.m` on `-next` | `PilotShown`: a file's own name on the system's page | above |
 | `native/phone_keys.m` | `ph_owner`: Face ID on coming back | 8 |
 | uni's `std/ui/host.ios.uni` | Selection, handles and the edit menu; what VoiceOver reads; the text size | 1, 9, 10 |
 | uni's `--app` for iOS | The icon through Xcode's `actool`, and `PrivacyInfo.xcprivacy` in the bundle | 14 |
