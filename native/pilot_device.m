@@ -148,7 +148,7 @@ typedef struct wish {
     NSRect fit;
     BOOL seen;
     BOOL touching, scrolling, moving;
-    CGPoint at, to;
+    CGPoint at, to, from;
     uint64_t turn;
 }
 - (void)place;
@@ -1050,13 +1050,17 @@ static int usage_of(unichar c, BOOL *shift) {
     CGPoint p;
     if (!scrolling) {
         if (![self at:event into:&p]) return;
+        from = p;
         [self set_down:p];
     }
     to.x += dx;
     to.y += dy;
     if (to.x < .04 || to.x > .96 || to.y < .06 || to.y > .94) {
-        /* At the edge of the screen: another stroke, from where there is room. */
-        CGPoint room = CGPointMake(to.x < .04 ? .85 : to.x > .96 ? .15 : to.x, to.y < .06 ? .85 : to.y > .94 ? .15 : to.y);
+        /* At the edge of the screen: another stroke from where it began, or from about the middle when
+           that leaves too little room. Never from further down by itself: a phone's keyboard may be
+           there, and would type the key it was put down on. */
+        CGPoint room = CGPointMake(to.x < .04 ? MAX(from.x, .8) : to.x > .96 ? MIN(from.x, .2) : from.x,
+                                   to.y < .06 ? MAX(from.y, .56) : to.y > .94 ? MIN(from.y, .3) : from.y);
         [device touch:at.x y:at.y phase:UP];
         [self set_down:room];
         return;
