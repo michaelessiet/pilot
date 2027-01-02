@@ -70,6 +70,12 @@ Edit menu, a command line (tests: *a saved password is read out only after a yes
 nowhere without a yes*, *keys are taken out of a text, and nothing else is*). Keys are known by their shape and by the names beside them, so a
 password with neither gets through.
 
+**Open menus.** The items of a menu that is open aren't in what Pilot reads of the window. So while a secret is on the
+clipboard, any choice in an open menu asks: a click, Return or Space, letters typed there. In a menu that Pilot opened itself,
+such as with a right-click, a choice it can't put a name to asks too, in Auto as well: it may be Move to Trash. A menu that you
+opened, with nothing secret copied, is used as before (tests: *nothing is chosen in an open menu unasked…*, *what Pilot would
+choose in a menu it opened itself…*).
+
 **Pilot's own settings** aren't the model's to change: a line that writes to Pilot's settings, schedules or connectors is
 refused. You change them in Settings.
 

@@ -110,3 +110,20 @@ int32_t po_clip_hidden(void) {
         return 0;
     }
 }
+
+/* Whether a menu is open over the screen, of any program but Pilot: its window stands at the level
+   macOS keeps for menus. The window server tells any program the levels and the owners. */
+int32_t po_menu_open(void) {
+    @autoreleasepool {
+        NSArray *all = [(NSArray *)CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) autorelease];
+        NSString *mine = NSProcessInfo.processInfo.processName;
+        int level = CGWindowLevelForKey(kCGPopUpMenuWindowLevelKey);
+        for (NSDictionary *w in all) {
+            int pid = [w[(NSString *)kCGWindowOwnerPID] intValue];
+            if ([w[(NSString *)kCGWindowLayer] intValue] != level || [w[(NSString *)kCGWindowAlpha] doubleValue] < 0.05) continue;
+            if (pid == getpid() || pid == getppid() || [w[(NSString *)kCGWindowOwnerName] isEqual:mine]) continue;
+            return 1;
+        }
+        return 0;
+    }
+}
