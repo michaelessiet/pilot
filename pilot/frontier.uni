@@ -17,6 +17,7 @@ import pilot.agent.{Brain, Message}
 import pilot.providers
 import pilot.providers.{Codex}
 import pilot.steer
+import pilot.window
 
 /// Said after the conversation: a frontier model answered a first question in plain words,
 /// not as a plan, and was asked three times more.
@@ -104,8 +105,14 @@ pub struct ClaudeCode implements Brain {
     pub effort: String = ""
     /// Asked for plain words rather than a plan (`Settings.helper`).
     pub plain: bool = false
-    /// The longest a round may take, start to end.
+    /// The longest a round may take, start to end, but for a long conversation (`window.patience_ms`).
     pub most_ms: i64 = ROUND_MS
+    /// Where how many tokens the model takes is kept once the program has said it
+    /// (`setup.Settings.told`), and under which name.
+    pub windows: Mutex<Map<String, String>> = Mutex.new(Map<String, String> {})
+    pub window_key: String = ""
+    /// What the conversation being answered adds to `most_ms`.
+    patience: i64 = 0
     child: process.Child? = None
     pending: String = ""
     asked_ms: i64 = 0
@@ -165,6 +172,7 @@ pub struct ClaudeCode implements Brain {
         child.stdin.write_blocking("{line.to_json()}\n")?
         child.stdin.close()
         self.child = Some(child)
+        self.patience = window.patience_ms(text.len, false)
         self.pending.clear()
         self.thought.clear()
         self.asked_ms = time.now_ms()
@@ -227,6 +235,20 @@ pub struct ClaudeCode implements Brain {
                     const u = m.get("usage")
                     self.tokens_in = (u.get("input_tokens").as_int() ?? 0) + (u.get("cache_read_input_tokens").as_int() ?? 0) + (u.get("cache_creation_input_tokens").as_int() ?? 0)
                     self.tokens_out = u.get("output_tokens").as_int() ?? 0
+                    // By the model's name, each with its window: the largest is the one asked.
+                    var takes = 0
+                    match m.get("modelUsage") {
+                        Object(named) => {
+                            for _, used in named {
+                                const n = used.get("contextWindow").as_int() ?? 0
+                                takes = if n > takes { n } else { takes }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if takes > 0 && self.window_key.len > 0 {
+                        self.windows.lock()[self.window_key] = "{takes}"
+                    }
                     if m.get("is_error").as_bool() ?? false {
                         const why = m.get("result").as_text() ?? (m.get("subtype").as_text() ?? "an error")
                         self.last_error = why.copy()
@@ -237,10 +259,10 @@ pub struct ClaudeCode implements Brain {
                     return None
                 }
             }
-            const left = self.asked_ms + self.most_ms - time.now_ms()
+            const left = self.asked_ms + self.most_ms + self.patience - time.now_ms()
             if left <= 0 {
                 self.stop()
-                return error("Claude Code didn't finish in {self.most_ms / 1000} seconds")
+                return error("Claude Code didn't finish in {(self.most_ms + self.patience) / 1000} seconds")
             }
             // Ended for a message or Stop (`steer`): looked for four times a second.
             if self.mail.rung() {
@@ -271,6 +293,9 @@ pub struct ClaudeCode implements Brain {
     }
 
     pub fn roomy(mut self) {}
+
+    @blocking
+    pub fn leave(mut self) {}
 
     pub fn listen(mut self, mail: steer.Mail) {
         self.mail = mail.copy()
@@ -319,8 +344,14 @@ pub struct CodexAgent implements Brain {
     pub effort: String = ""
     /// Asked for plain words rather than a plan (`Settings.helper`).
     pub plain: bool = false
-    /// The longest a round may take, start to end.
+    /// The longest a round may take, start to end, but for a long conversation (`window.patience_ms`).
     pub most_ms: i64 = ROUND_MS
+    /// Where how many tokens the model takes is kept once the program has said it
+    /// (`setup.Settings.told`), and under which name.
+    pub windows: Mutex<Map<String, String>> = Mutex.new(Map<String, String> {})
+    pub window_key: String = ""
+    /// What the conversation being answered adds to `most_ms`.
+    patience: i64 = 0
     /// The app-server is closed as each round ends, for a brain that is thrown away after it.
     pub once: bool = false
     server: Codex = Codex {}
@@ -415,6 +446,7 @@ pub struct CodexAgent implements Brain {
         if self.effort.len > 0 {
             tp.set("effort", json.text(self.effort))
         }
+        self.patience = window.patience_ms(text.len, false)
         self.asked_ms = time.now_ms()
         const turn = self.server.request("turn/start", tp, 30000)?
         self.turn = turn.get("turn").get("id").as_text() ?? ""
@@ -430,10 +462,10 @@ pub struct CodexAgent implements Brain {
             return None
         }
         while true {
-            const left = self.asked_ms + self.most_ms - time.now_ms()
+            const left = self.asked_ms + self.most_ms + self.patience - time.now_ms()
             if left <= 0 {
                 self.stop()
-                return error("Codex didn't finish in {self.most_ms / 1000} seconds")
+                return error("Codex didn't finish in {(self.most_ms + self.patience) / 1000} seconds")
             }
             if self.mail.rung() {
                 return error(steer.HUNG_UP.copy())
@@ -475,6 +507,11 @@ pub struct CodexAgent implements Brain {
                 const u = p.get("tokenUsage").get("last")
                 self.tokens_in = u.get("inputTokens").as_int() ?? self.tokens_in
                 self.tokens_out = u.get("outputTokens").as_int() ?? self.tokens_out
+                if const takes = p.get("tokenUsage").get("modelContextWindow").as_int() {
+                    if takes > 0 && self.window_key.len > 0 {
+                        self.windows.lock()[self.window_key] = "{takes}"
+                    }
+                }
             } else if method == "error" {
                 if !(p.get("willRetry").as_bool() ?? false) {
                     self.ended = true
@@ -497,6 +534,13 @@ pub struct CodexAgent implements Brain {
     }
 
     pub fn roomy(mut self) {}
+
+    @blocking
+    pub fn leave(mut self) {
+        self.server.close()
+        self.thread = String.new()
+        self.turn = String.new()
+    }
 
     pub fn listen(mut self, mail: steer.Mail) {
         self.mail = mail.copy()
@@ -605,15 +649,18 @@ test "Claude and Codex are named by the model picked, then by the one their prog
     const msgs = [Message { role: "system", content: "You plan." }, Message { role: "user", content: "Command: which model are you" }]
     var c = ClaudeCode { model: "sonnet" }
     assert c.who(false) == "Claude Sonnet (sonnet), through Claude Code"
-    c.path = stand_in_program(dir, "claude", "cat > /dev/null\necho '\{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-x-1\"\}'\necho '\{\"type\":\"assistant\",\"message\":\{\"content\":[\{\"type\":\"text\",\"text\":\"done\"\}]\}\}'\necho '\{\"type\":\"result\",\"usage\":\{\}\}'\n")
-    assert round_of(mut c, msgs).ok() == Some("done")
+    c.path = stand_in_program(dir, "claude", "cat > /dev/null\necho '\{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-x-1\"\}'\necho '\{\"type\":\"assistant\",\"message\":\{\"content\":[\{\"type\":\"text\",\"text\":\"done\"\}]\}\}'\necho '\{\"type\":\"result\",\"usage\":\{\},\"modelUsage\":\{\"claude-small-1\":\{\"contextWindow\":200000\},\"claude-sonnet-x-1\":\{\"contextWindow\":1000000\}\}\}'\n")
+    // How much the model takes is kept as the program says it.
+    c.window_key = "claude's".copy()
+    assert round_of(mut c, msgs).ok() == Some("done") && (c.windows.lock().get("claude's") ?? "").copy() == "1000000"
     assert c.who(false) == "Claude Sonnet (claude-sonnet-x-1), through Claude Code"
     assert (ClaudeCode { model: "claude-other-1" }).who(false) == "claude-other-1, through Claude Code"
     // Codex with no model picked uses one of its own.
     var x = CodexAgent {}
     assert x.who(false).ends_with(", through Codex") && (CodexAgent { model: "gpt-x" }).who(false) == "gpt-x, through Codex"
-    x.path = stand_in_program(dir, "codex", "while read -r line; do case \"$line\" in\n*'\"initialize\"'*) echo '\{\"id\":1,\"result\":\{\}\}';;\n*'\"thread/start\"'*) echo '\{\"id\":2,\"result\":\{\"thread\":\{\"id\":\"t1\"\},\"model\":\"gpt-own\"\}\}';;\n*'\"turn/start\"'*) echo '\{\"id\":3,\"result\":\{\"turn\":\{\"id\":\"u1\"\}\}\}'; echo '\{\"method\":\"item/agentMessage/delta\",\"params\":\{\"threadId\":\"t1\",\"delta\":\"done\"\}\}'; echo '\{\"method\":\"turn/completed\",\"params\":\{\"threadId\":\"t1\",\"turn\":\{\"status\":\"completed\"\}\}\}';;\nesac; done\n")
-    assert round_of(mut x, msgs).ok() == Some("done")
+    x.path = stand_in_program(dir, "codex", "while read -r line; do case \"$line\" in\n*'\"initialize\"'*) echo '\{\"id\":1,\"result\":\{\}\}';;\n*'\"thread/start\"'*) echo '\{\"id\":2,\"result\":\{\"thread\":\{\"id\":\"t1\"\},\"model\":\"gpt-own\"\}\}';;\n*'\"turn/start\"'*) echo '\{\"id\":3,\"result\":\{\"turn\":\{\"id\":\"u1\"\}\}\}'; echo '\{\"method\":\"item/agentMessage/delta\",\"params\":\{\"threadId\":\"t1\",\"delta\":\"done\"\}\}'; echo '\{\"method\":\"thread/tokenUsage/updated\",\"params\":\{\"threadId\":\"t1\",\"tokenUsage\":\{\"last\":\{\"inputTokens\":9\},\"modelContextWindow\":272000\}\}\}'; echo '\{\"method\":\"turn/completed\",\"params\":\{\"threadId\":\"t1\",\"turn\":\{\"status\":\"completed\"\}\}\}';;\nesac; done\n")
+    x.window_key = "codex's".copy()
+    assert round_of(mut x, msgs).ok() == Some("done") && (x.windows.lock().get("codex's") ?? "").copy() == "272000"
     assert x.who(false) == "gpt-own, through Codex"
     x.server.close()
     _ = file.remove_all(dir)

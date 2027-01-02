@@ -60,6 +60,8 @@ them on from its Settings › Permissions.
 | `scripts/uni run . --dry-run --once "open a new tab"` | Reads the screen and asks the model, but only prints what it would do |
 | `scripts/uni run . --listen` | Talk at the terminal |
 | `scripts/uni run tests/cursor_check.uni` | Counts which of Pilot's clicks land, and whether your pointer comes back, on a page and a folder of its own; with `--hand`, while you use the mouse |
+| `scripts/uni run tests/agents_check.uni` | Quits and force-quits Pilot's always-on agents in the middle of a job and looks that nothing was done twice, with a made-up model and a folder of its own; `--idle` counts what one that rests costs, `--freeze` holds the process still for two and a half minutes, as sleep does; `--hang` has the model never answer the first time; `--two` opens two with one home; `--model` is only the made-up model, to try the app itself with. Runs on Linux too |
+| `python3 -I tests/plan_server.py` | A made-up online model that does what the message says (`do: type "ls" ;; key return`) and writes down what it was sent: to try what Pilot asks about, and what it keeps on the Mac. `--home DIR` writes the HOME for a test copy |
 | `scripts/uni run . --providers` | Whether Claude Code and Codex are installed and signed in, and whether your keys for OpenRouter, Together AI and Fireworks Nexus work, and which of their models have a fast version |
 | `scripts/uni run . --bench` | Times each model server with Pilot's prompts (`--bench pilot,omlx` for only those) |
 | `scripts/uni run . --look-check 5` | Reads the screen five times, times each read, and counts the tiles and icon buttons it found names for, and the buttons left without one |
@@ -76,7 +78,8 @@ Start with `--dry-run`. It is the safest way to see what a model makes of your s
 
 The first time it starts, the voice downloads
 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)'s library and its models from that project's GitHub
-releases, about 1.8 GB, into `~/.pilot/voice` (`voice_dir` changes where). Nothing needs installing. Pilot.app
+releases, about 1.8 GB, into `~/.pilot/voice` (`voice_dir` changes where). Each file is used only if its SHA-256 is the
+one Pilot was made for. Nothing needs installing. Pilot.app
 and the voice kit are for Apple silicon: the kit has no library for Intel Macs.
 
 A recording makes a repeatable check, without a call:

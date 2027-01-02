@@ -45,7 +45,7 @@ opens it. Typed and spoken commands go to the same chats.
   the conversation*). They live in `~/.pilot/memory.md`, which you can edit.
 - **The model sees the whole chat:** every command, what Pilot did and said, and what its
   subagents sent back, up to the size set in Settings (see *The context window*). Past it the
-  oldest commands are folded into a line each, only while nobody is speaking and no command runs.
+  oldest messages are summarized, only while nobody is speaking and no command runs.
 - **Speed:** the chat goes at the start of the message, before the screen, and only grows
   from one command to the next, so the model's server keeps it in its cache; your memory is in
   the system message, which changes only when a fact does. Hello, thanks, the memory and chat
@@ -118,6 +118,70 @@ There is one screen, one mouse and one model server, so they are shared (`subage
 
 Not yet: subagents don't stop when you move the mouse (Stop in the window stops them), and
 they read files and web pages only through the screen, as Pilot does, apart from research:
+
+### Always-on agents
+
+A subagent does one piece of work and is over. An always-on agent is kept until you remove it: something
+wakes it, it works, it says what it found in its chat, and it rests until the next time. The **Agents** page,
+in the chat window's list, shows them all: what each is for, what wakes it, what it does now or when it is next
+due, what it said last, and a question when it needs you. The list has an amber dot while one does.
+
+**To make one**, press *New Agent* and say what it is for and what wakes it, write it in the box
+(`/agent weekdays at 9 read what is new in my mail`), or ask for it in a chat ("keep an eye on that build and
+fix what breaks"): the model then makes one (`agent "when" "goal"`), and Pilot asks you first when the words
+came from a page or a mail it read. What can wake one:
+
+| | |
+|---|---|
+| **Until it's done** | It starts now and goes on, through quits and sleep, until its goal is reached |
+| **At a time** | `weekdays at 9:00`, `every 30m`, `tomorrow at 5pm`, as scheduled tasks take them |
+| **When a folder changes** | `when ~/Downloads changes, …`: a file that is still being written is waited for. What the agent itself writes there wakes it once more at most |
+| **When there's news** | `when Ana writes in Slack, …`: a watch on a connected service ([below](#pilot-in-the-background)), which asks the model only when something changed |
+
+It can also ask to be woken once more by itself ("look again in an hour").
+
+**It carries on** when the chat window is closed, when Pilot quits, updates or crashes, and when the Mac slept.
+Each step that changes something is written down before it is done (`~/.pilot/agents/ID/log.jsonl`, in
+`pilot/standing.uni`). When it was cut off in the middle of one, it is told so, and the same step again is held
+back until it has looked whether it happened (tests: *after a force quit it goes on where it was, and looks before it does a step again*;
+`scripts/uni run tests/agents_check.uni` kills one for real). A time that passed while it couldn't work wakes it once, not once for each time it missed, and it
+is told how late it is. Two Pilots open at once don't both do the work: the first has the agents, and the other takes over
+when it is gone (`tests/agents_check.uni --two`). A damaged list of agents is put aside and the last good one used, and
+Pilot tells you. When Pilot closed three times in a row in the middle of its work, it asks you whether to go on.
+
+**What it can't do:** work while the Mac is asleep, its lid is closed, or Pilot isn't open. No app can: macOS
+stops them all. While an agent works, Pilot keeps the Mac from falling asleep by itself if it is plugged in
+(a switch on the Agents page, `caffeinate -s`): not on battery, nor while an agent rests or waits for your
+answer, and a closed lid always wins. Turn on
+*Open Pilot when I log in* so that they go on after a restart.
+
+**It asks, and waits.** Before it sends, pays or deletes anything it asks, in Auto too
+([safety.md](safety.md#always-on-agents)). A question waits for you as long as it takes, also through a quit:
+it is no yes and no no. Meanwhile the agent rests. Its question is on the Agents page, in the task panel, on your
+phone, and in a notification.
+
+**What it may use.** Each agent works at most 4 hours a day, and its requests cost at most $2 a day: a guess on the
+high side, from the length of what is sent and the listed price. Where Pilot knows no price (Claude, Codex and Nexus, whatever
+your plan there), it counts $3 and $15 per million tokens, so that there is always a limit. Thinking that a
+provider doesn't show isn't in it, nor is what its watch over a connected service asks, which rests while a question or a limit
+holds the agent. A request that would pass the
+limit isn't sent, and with a large context window picked an agent is given only what leaves it about forty requests in its
+day's dollars (test: *how much of a chat the model is given goes by where it runs…*). Sleep and waiting for you don't count. At a limit it
+stops and asks whether to go on that day; the next day it goes on by itself. Both are set on the
+Agents page. At most three agents work at once on a hosted model, one on the model on this Mac. One that rests has no thread and asks the
+model nothing: Pilot looks at the clock and the folders twice a minute, and only while there is an agent to
+wake. When the model lets it wait for half a minute, its row says so. A model that says nothing for two minutes is
+given up on, and it tries again at the next look, then after 1, 2, 5, 15 and then every 30 minutes, with the same
+model (`scripts/uni run tests/agents_check.uni --hang` leaves one hanging for real).
+
+It works with whatever provider and model Pilot uses, with command lines and connected tools where it can, and
+takes the screen in turns as a subagent does. Between two times it remembers what it wrote down for itself
+(*What it keeps in mind*, on its own page) and its last answers. Write to it there, or from your phone, and it
+goes on with your words.
+
+With `history = false` nothing is kept on the disk, and an agent ends when Pilot quits.
+
+Checked on a Mac with a made-up model only, and not with real sleep. Not there yet: an agent can't start another one, and each uses the model Pilot uses.
 
 ### Research in the background
 
@@ -455,11 +519,13 @@ and without a schedule of yours.
 - **Scheduled tasks know more times**: `weekdays at 9 …`, `every monday and thursday at
   17:30 …`, and for once only `tomorrow at 5pm …`, `on 2026-12-24 at 9:00 …`, `in 20
   minutes …`. The model can schedule one when you ask for something at a time (`schedule`).
+- **An [always-on agent](#always-on-agents)** does more than a scheduled task, which runs a command once at its
+  time, as if you had typed it: it remembers the last times, goes on after a quit, and can wait for your answer.
 - **Open Pilot when I log in** (*Settings › General*, off by default): a launch agent in
   `~/Library/LaunchAgents` that opens Pilot.app at login, so all of this goes on without you
   starting it. Only for Pilot.app, not a run from the terminal.
 
-Watches and scheduled tasks run while Pilot is open; with the login switch on, that is
+Watches, scheduled tasks and agents run while Pilot is open; with the login switch on, that is
 whenever you are logged in.
 
 Not yet checked on a real Mac: the watches are tested with a made-up mailbox and a scripted
@@ -632,6 +698,9 @@ off. When it's on, it takes the place of saved commands.
   becomes the skill. A question is never answered from memory: the steps run (a command line,
   say), then the model answers from what they print. A follow-up whose words lean on the one
   before ("open the second one") isn't kept or replayed.
+- **Only what was finished.** A command is kept only when its steps did every part of it
+  (`pilot/finish.uni`): "open chat and ask Sam" isn't kept after the opening alone, and a skill kept that
+  way by an older Pilot is passed over.
 - **Rules.** When a step failed and another worked after it, the app keeps
   "Click “Search” didn't work (nothing on the screen says "Search"); Type “uni” in Address did.",
   and the model is told it with the map.
@@ -698,20 +767,38 @@ shown under the reply with Forget.
 
 Settings › Model › Conversation has a **Context window** setting:
 
-- **Up to 200k**, in ten steps from 8k (12k is still the default). It is how much of the
-  conversation the model is given before Pilot folds the oldest commands into a line each.
-- **It says what the model takes.** Pilot reads the window of the model in use from its
-  server (`servers.context_of`: oMLX's per-model setting or the model's own, LM Studio's
-  loaded window, `max_model_len` elsewhere) and says it under the setting: "Qwen4-35B-A3B
-  takes up to 1M tokens on oMLX". Sizes past the model's window aren't offered.
-- **It warns when there is too little room.** A prompt also holds Pilot's instructions, the
-  tools, the screen's outline and the reply, about 12k tokens: a choice that leaves the
-  server less than that is said to risk a refusal.
+- **Up to 1M tokens**, in steps from 8k (12k is still the default). It is how much of the
+  conversation the model is given before Pilot summarizes the oldest messages.
+- **One size for this Mac, one for other providers** (`compact_at` and `compact_at_away`), once a provider
+  is set up. On a Mac a long chat costs time and memory, elsewhere money. Until you pick one, the
+  second is the same as the first.
+- **With more than the default, the saved chat is given whole.** At the default the model gets about
+  6,000 tokens of older messages (20,000 with another provider), their answers cut to 600 characters. A larger size
+  gives three quarters of itself to them, each as it is kept, from the first message on for as long as they fit.
+  The rest is for what is said now: the screens, what commands print, the files you give.
+- **It starts again from the saved chat** when what is being said now has outgrown the size, so a long
+  chat isn't lost halfway.
+- **Never more than the model takes.** Pilot reads the window of the model in use from its server
+  (`servers.context_of`: oMLX's per-model setting or the model's own, LM Studio's loaded window, `max_model_len`
+  elsewhere), its service's list, or what Claude Code and Codex say with an answer. Sizes past it aren't offered,
+  and each request is counted before it goes and made shorter to fit (`agent.fit`): old screens first, then
+  the oldest messages. A model that doesn't say gets 200k at most, and one that still refuses is asked
+  again with less, which costs nothing.
+- **Files** you give with a message come whole up to a quarter of the window, when it is over 16k.
+- A reply may take longer: a request with a long chat is waited for longer, in step with its size.
 
-A larger window costs time and memory on a local model, not only the model's limit: on the
-64 GB Mac it was built on, oMLX turned away prompts of 9k tokens at a moment when its memory
-was nearly full. LM Studio's fields were written from its documentation and not tried against a
-running LM Studio.
+**What a large one costs.** Every step of a task sends the whole conversation again. Settings says what a full
+one is at the price of the model in use: at Together AI's price for DeepSeek V4.1 Flash on January 1, 2027, $0.30
+for a million tokens read, and $0.006 for those it still has from the step before. What is given only grows at its
+end, so that most of it can be such. On a Mac, reading is slower: Qwen4 on an M5 Max read 10,000 tokens in 4.7
+seconds (December 22), so a full million would take 8 minutes or more the first time, if the server has the
+memory for it: on the 64 GB Mac it was built on, oMLX turned away prompts of 9k tokens at a moment when its
+memory was nearly full. Pilot then asks with half.
+
+Tested with a made-up service that refuses what is too long (`tests/long_chat.uni`): 700 messages,
+2.9 million characters, whose first is answered from. Tokens are counted by words, signs and letters, not by each
+model's own rules. No real model has been given a million tokens by Pilot yet, and LM Studio's fields were written
+from its documentation and not tried against a running LM Studio.
 
 ## Nemotron for your words as you speak (`live_words`)
 

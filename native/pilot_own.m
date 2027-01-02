@@ -99,3 +99,14 @@ int32_t po_holds(void) {
 int64_t po_kept_out(void) {
     return kept_out;
 }
+
+/* Whether what is on the clipboard is marked as a secret, as password managers mark what they copy
+   (nspasteboard.org): only its types are read, never what it holds. */
+int32_t po_clip_hidden(void) {
+    @autoreleasepool {
+        for (NSPasteboardType t in NSPasteboard.generalPasteboard.types) {
+            if ([t isEqualToString:@"org.nspasteboard.ConcealedType"] || [t isEqualToString:@"com.agilebits.onepassword"]) return 1;
+        }
+        return 0;
+    }
+}

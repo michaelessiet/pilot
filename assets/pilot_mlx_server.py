@@ -490,6 +490,15 @@ def thinking(body):
     return False
 
 
+def leave_with(parent, server):
+    """Stops the server once the Pilot that started it is gone: the model holds many GB."""
+    while parent > 1 and os.getppid() == parent:
+        time.sleep(2)
+    if parent > 1:
+        log("Pilot is gone, so this stops too")
+        os._exit(0)
+
+
 def main():
     p = argparse.ArgumentParser(description="Pilot's own MLX server")
     p.add_argument("--model", required=True, help="the model's folder")
@@ -519,6 +528,7 @@ def main():
     server.daemon_threads = True
     log(f"ready on http://{args.host}:{args.port}/v1")
     print(f"ready http://{args.host}:{args.port}/v1", flush=True)
+    threading.Thread(target=leave_with, args=(os.getppid(), server), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

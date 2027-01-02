@@ -68,6 +68,8 @@ import pilot.demo
 import pilot.devices
 import pilot.browser
 import pilot.browser.{Browser}
+import pilot.standing
+import pilot.standing.{Keeps, Wake}
 import pilot.subagents.{Answer, Board, Sub, SubEvent, Turns, rest}
 import pilot.mac
 import pilot.mac.{Mac}
@@ -101,8 +103,10 @@ import pilot.steer.{Update}
 import pilot.thinking
 import pilot.thinking.{Takes}
 import pilot.tunnel
+import pilot.window
 import pilot.update
 import pilot.watch
+import pilot.intact
 import pilot.work
 @experimental import signal
 import time
@@ -251,6 +255,8 @@ pub struct Job {
     /// Typed in the floating panel: the app it was called over and the text selected there,
     /// for the model to be told (`context.aside`).
     pub aside: String = ""
+    /// The app whose window was left out of it there, with the x.
+    pub left_out: String = ""
     /// It was sent to the command before it, and came too late for that one.
     pub follows: bool = false
     /// For work beside a command (`suggest`, `notice`, `rule`): the model of the channel it is
@@ -597,12 +603,30 @@ const QUIET_MS = 45000
 /// The settings both workers use, behind a lock.
 struct Shared {
     s: setup.Settings
+    /// What `assist` set since Pilot started, by key (`put_back`).
+    beside: Map<String, String> = Map<String, String> {}
     /// What Pilot remembers about you: the worker's, and the memory keeper's, which forgets
     /// what the Memory page deletes at once (`keep_memory`).
     mem: Memory = Memory {}
     /// What Pilot learned from use (`learn`): the worker's, which keeps how commands went,
     /// and the reader's (`keep_noticing`), which keeps the rules in what you corrected.
     learned: learn.Learned = learn.Learned {}
+
+    /// Sets one setting from beside `manage`, which may have set others since.
+    fn set_beside(mut self, key: str, value: str) {
+        _ = extras.apply(mut self.s, key, value)
+        self.beside[key] = value.copy()
+    }
+
+    /// Keeps the settings as a job of `manage` leaves them, with what was set beside it meanwhile
+    /// (`assist`): a job that loads a model takes minutes, and had put back what you changed then.
+    fn put_back(mut self, s: setup.Settings) {
+        var t = s.copy()
+        for key, value in self.beside {
+            _ = extras.apply(mut t, key, value)
+        }
+        self.s = t
+    }
 
     /// What a command asked of Pilot's memory, done, and what Pilot says of it.
     @blocking
@@ -957,9 +981,31 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         }
     })
     const got_ready = (pr: Progress) => events.send(Note { kind: "loading", text: if pr.stage == "done" { "" } else { pr.line() }, part: pr.fraction() })
+    // Its first download is over a gigabyte: beside the rest, so that what you type meanwhile is
+    // done. The voice starts once it is there ("voice_ready").
+    var fetching = false
+    if const k = v.to_download() {
+        fetching = true
+        const back = jobs
+        const at = log.path()
+        _ = spawn(() => {
+            const got = kit.fetch(k, (pr: Progress) => events.send(Note { kind: "loading", text: if pr.stage == "done" { "" } else { pr.line() }, part: pr.fraction() }))
+            events.send(Note { kind: "loading" })
+            if const e = got.err() {
+                log.line(at, "voice", "not downloaded: {e.message}")
+                events.send(Note { kind: "note", text: "voice: {e.message}. Pilot tries again when it next starts; you can type to it" })
+            }
+            if !ending.load() {
+                back.send(Job { action: if got.is_ok() { "voice_ready" } else { "voice_failed" } })
+            }
+        })
+    }
+    v.coming = fetching
     match v.start_live(got_ready) {
         Ok(_) => {
-            events.send(Note { kind: "loading" })
+            if !fetching {
+                events.send(Note { kind: "loading" })
+            }
             const n = v.live_note()
             if n.len > 0 {
                 log.line(log.path(), "voice", n)
@@ -1062,6 +1108,24 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             v.speak(PREVIEW, cut: true)
             continue
         }
+        if job.action == "voice_failed" {
+            // The slower recorder is used, as before.
+            fetching = false
+            continue
+        }
+        if job.action == "voice_ready" {
+            // Downloaded: it starts, and Pilot hears and speaks with it from here on.
+            fetching = false
+            v.coming = false
+            if const e = v.start_live(got_ready).err() {
+                log.line(log_file, "voice", "not live: {e.message}")
+                events.send(Note { kind: "note", text: "voice: {e.message}; using the slower recorder" })
+            }
+            events.send(Note { kind: "loading" })
+            hush_voice.lock() = v.copy()
+            seen = -1
+            continue
+        }
         if job.action == "forget_voice" {
             v.forget_voice()
             log.line(log_file, "voice", "forgot your voice")
@@ -1101,8 +1165,10 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             }
             a.earlier = told(past, s)
             a.since = if s.history { past.since(model_began, model_entry) } else { String.new() }
-            a.past = if s.history { past.past() } else { [] }
+            a.past = if s.history { past.past(goes_out: a.goes_out) } else { [] }
             a.set_memory(memory_text(past, common))
+            a.leave = Some(crew.leave.copy())
+            a.left_out = String.new()
             a.warm()
             continue
         }
@@ -1110,7 +1176,12 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             // A subagent's result, kept in the chat it works for.
             if s.history {
                 if const e = history.entry_from(job.text) {
-                    past.add_to(job.value, e)
+                    if e.agent && !past.finds(job.value) {
+                        // The chat of an always-on agent is gone; what it found isn't.
+                        past.add_to(history.MAIN, e)
+                    } else {
+                        past.add_to(job.value, e)
+                    }
                     events.send(conversation_note(past))
                     events.send(history_note(past))
                     events.send(tasks_note(past))
@@ -1202,6 +1273,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                     log.line(log_file, "conversation", "renamed {job.value} to {named}")
                     // Its scheduled tasks post in it under its new name.
                     crew.side.send(Job { action: "auto_renamed", value: job.value.copy(), text: named.copy() })
+                    crew.board.send(SubEvent { kind: "renamed", chat: job.value.copy(), text: named.copy() })
                 }
             } else if job.action == "paint" {
                 past.paint(job.value, job.text)
@@ -1267,6 +1339,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             seen = version.load()
             s = common.lock().s.copy()
             see_screen(s.see_screen, log.path())
+            a.leave_models()
             a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, "")
             brain_for.clear()
             events.send(apps_note(a))
@@ -1274,6 +1347,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         // The channel's own model, or the app's again.
         const model_here = past.channel().model.copy()
         if model_here != brain_for {
+            a.leave_models()
             plan_with(mut a, s.with_model(model_here), crew.turns, crew.mail)
             brain_for = model_here.copy()
         }
@@ -1284,22 +1358,27 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             log.line(log_file, "model", planner)
             logged = planner
         }
-        // How much of the conversation is given: more to the other providers than to the model on
-        // this Mac, which slows past about 24,000 characters. The rest, and the other chats,
-        // `recall` looks back in.
-        const frontier = if model_here.len > 0 { !model_here.starts_with("local") } else { s.provider != "local" }
-        past.most_context = if frontier { history.FRONTIER_CONTEXT } else { history.MOST_CONTEXT }
+        // How much of the conversation is given, by the size picked and what the model takes, which
+        // may be known only since its last answer. The rest, and the other chats, `recall` looks
+        // back in.
+        const asking = s.with_model(model_here)
+        setup.size_up(mut a, asking)
+        const (most_given, whole) = asking.earlier()
+        past.most_context = most_given
+        past.whole = whole
         a.archive.clear()
         if s.history {
-            a.archive.push(Box.new(past.shelf()))
+            a.archive.push(Box.new(past.shelf(a.goes_out)))
         }
         // What the model is told of this conversation: before listening, so that the warm-up
         // while you speak has the server read it too.
         a.earlier = told(past, s)
         a.since = if s.history { past.since(model_began, model_entry) } else { String.new() }
-        a.past = if s.history { past.past() } else { [] }
+        a.past = if s.history { past.past(goes_out: a.goes_out) } else { [] }
         a.set_memory(memory_text(past, common))
         teach(mut a, common)
+        a.left_out = job.left_out.copy()
+        a.leave = Some(crew.leave.copy())
         var command = job.text.copy()
         var heard_voice = -1.0
         spoken.store(job.listen || over)
@@ -1361,13 +1440,14 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                         if v.restart_live() {
                             hush_voice.lock() = v.copy()
                             // Pilot speaks with the voice that was started again.
+                            a.leave_models()
                             a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, brain_for)
                         }
                         rest(if missed < 5 { 300 * missed } else { 1500 })
                         continue
                     }
                     missed = 0
-                    events.send(Note { kind: "done", text: e.message.copy(), ok: false })
+                    events.send(Note { kind: "done", text: if fetching { "Pilot's voice is still downloading. Type to it meanwhile.".copy() } else { e.message.copy() }, ok: false })
                     continue
                 }
             }
@@ -1406,10 +1486,18 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
             a.heard_note = if a.heard_note.len > 0 { "{a.heard_note}\n{told}" } else { told }
             log.line(log_file, "reply", "to {q.whose()} at {q.at_ms}")
         }
+        a.left_out = job.left_out.copy()
         // From the floating panel: the app it was called over, and what was selected there.
         if job.aside.len > 0 {
             a.heard_note = if a.heard_note.len > 0 { "{a.heard_note}\n{job.aside}" } else { job.aside.copy() }
             log.line(log_file, "panel", "with what was in front ({job.aside.len} characters)")
+        }
+        // "How are my agents doing?": how each stands, which Pilot knows and the screen needn't show.
+        if command.to_lower().contains("agent") {
+            const told = crew.kept.lock().copy()
+            if told.len > 0 {
+                a.heard_note = if a.heard_note.len > 0 { "{a.heard_note}\n{told}" } else { told }
+            }
         }
         // What Pilot remembers now: a fact may have been deleted while it listened.
         a.set_memory(memory_text(past, common))
@@ -1478,7 +1566,7 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         // A Stop pressed before this command is not for it.
         crew.stop.store(false)
         // What was given with it: its files, and what it names with an @.
-        const given = extras.gather(job.files, command, past, common.lock().mem.text(), shrink)
+        const given = extras.gather(job.files, command, past, common.lock().mem.text(), shrink, budget: window.files(asking.context_size(), attach.BUDGET))
         a.attached_text = given.text.copy()
         a.attached_images = given.images.copy()
         if given.files.len > 0 {
@@ -1523,15 +1611,17 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 if back.len == 0 {
                     seen = version.load()
                     s = common.lock().s.copy()
+                    a.leave_models()
                     a = pilot_agent(s, Bridge { voice: v.copy(), events: events, answers: answers, spoken: spoken, log: log.path(), shots: crew.shots, stop: crew.stop, mode: crew.speak_mode, chat: chat_cmd, quiet: quiet_cmd, mail: crew.mail.copy(), replies: replies, calling: calling }, crew.turns, crew.lent, brain_for)
                     a.earlier = told(past, s)
                     a.since = if s.history { past.since(model_began, model_entry) } else { String.new() }
-                    a.past = if s.history { past.past() } else { [] }
+                    a.past = if s.history { past.past(goes_out: a.goes_out) } else { [] }
                     // As it was for the first try: it had every step ask.
                     a.leave = Some(crew.leave.copy())
                     a.away = job.unattended
                     a.approved = job.approved.copy()
                     a.talk = talk_before(past)
+                    a.left_out = job.left_out.copy()
                     log.line(log_file, "model", "reconnected; trying again")
                     o = a.run(command)
                 } else {
@@ -1580,6 +1670,10 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
         // Work the model handed to subagents of this chat.
         for h in a.handed {
             crew.board.send(SubEvent { kind: "new", chat: past.name.copy(), text: h.0.copy(), ok: h.1, behalf: h.2.copy() })
+        }
+        // The agents it keeps on a goal from now on.
+        for h in a.keeping {
+            crew.board.send(SubEvent { kind: "keep", chat: past.name.copy(), how: h.0.copy(), text: h.1.copy(), behalf: h.2.copy() })
         }
         // And what it left to research.
         for task in a.researching {
@@ -1673,6 +1767,10 @@ fn serve(common: Mutex<Shared>, version: Atomic<i64>, ending: Atomic<bool>, jobs
                 events.send(conversation_note(past))
                 events.send(history_note(past))
                 events.send(tasks_note(past))
+            }
+            // Claude Code and Codex say how much their model takes with an answer.
+            if asking.provider == providers.CLAUDE || asking.provider == providers.CODEX {
+                events.send(Note { kind: "window", text: "{asking.provider}\t{asking.provider_model}", items: ["{asking.window()}"] })
             }
             // What the model asked to remember about you.
             const here = past.channel()
@@ -2033,7 +2131,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
         events.send(Note { kind: "model_note", text: "Starting {h.name()}…", ok: true })
         match bring_up(mut h, mut s, false) {
             Ok(did) => {
-                common.lock().s = s
+                common.lock().put_back(s)
                 _ = version.fetch_add(1)
                 events.send(Note { kind: "model_note", text: did, ok: false })
             }
@@ -2142,7 +2240,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                     }
                 }
                 changed = true
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 tell_providers(common, events, true)
                 if failed {
                     events.send(Note { kind: "hosted_failed", text: said.copy(), items: [job.text.copy()] })
@@ -2152,14 +2250,14 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 s.claude_config_dir = job.value.trim().copy()
                 keep(s, "claude_config_dir", setup.quoted(s.claude_config_dir))
                 changed = true
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 tell_providers(common, events, false)
             }
             "codex_home" => {
                 s.codex_home = job.value.trim().copy()
                 keep(s, "codex_home", setup.quoted(s.codex_home))
                 changed = true
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 tell_providers(common, events, false)
             }
             "claude_key" => {
@@ -2279,7 +2377,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                     keep(s, "live_words", setup.quoted(s.live_words))
                     said = "Pilot writes your words with {if s.live_words == "nemotron" { "Nemotron" } else { "Parakeet" }} from its next start."
                 }
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 events.send(models_note(s))
                 events.send(Note { kind: "model_note", text: said, ok: false })
                 continue
@@ -2329,26 +2427,32 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                 s.compact_at = i64.parse(job.value) ?? 12000
                 keep(s, "compact_at", "{s.compact_at}")
                 changed = true
-                said = "The model is given up to {tokens_words(s.compact_at)} tokens of the conversation; past that, Pilot folds the oldest commands away."
+                said = "The model is given up to {window.words(s.compact_at)} tokens of the conversation; past that, Pilot summarizes the oldest messages."
+            }
+            "compact_at_away" => {
+                s.compact_at_away = i64.parse(job.value) ?? 0
+                keep(s, "compact_at_away", "{s.compact_at_away}")
+                changed = true
+                said = "Another provider's model is given up to {window.words(if s.compact_at_away > 0 { s.compact_at_away } else { s.compact_at })} tokens of the conversation, if it takes as many."
             }
             // The voice reads these when it starts: they apply from Pilot's next start.
             "live_words" => {
                 s.live_words = job.value.copy()
                 keep(s, "live_words", setup.quoted(s.live_words))
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 said = "Pilot writes your words with {if s.live_words == "nemotron" { "Nemotron" } else { "Parakeet" }} from its next start."
             }
             "speech" => {
                 s.speech = if job.value == "caramel" { "caramel".copy() } else { "kokoro".copy() }
                 keep(s, "speech", setup.quoted(s.speech))
                 // Kept for the other jobs too (the model library's "In use"), not only the file.
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 said = if s.speech == "caramel" { "Caramel-2 speaks from Pilot's next start." } else { "Kokoro speaks from Pilot's next start." }
             }
             "caramel_voice" => {
                 s.caramel_voice = caramel.voice_of(job.value)
                 keep(s, "caramel_voice", setup.quoted(s.caramel_voice))
-                common.lock().s = s.copy()
+                common.lock().put_back(s)
                 said = "Caramel-2 speaks in its {if s.caramel_voice == "caramel-2-male" { "male" } else { "female" }} voice from Pilot's next start."
             }
             "web" => {
@@ -2434,7 +2538,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
                         }
                         // The command worker makes its agent again from these, with the key
                         // read afresh, as soon as it hears back: so they are set first.
-                        common.lock().s = s.copy()
+                        common.lock().put_back(s)
                         _ = version.fetch_add(1)
                         reconnected.send("")
                     }
@@ -2448,7 +2552,7 @@ fn manage(common: Mutex<Shared>, version: Atomic<i64>, jobs: Channel<Job>, event
             _ => {}
         }
         if changed {
-            common.lock().s = s
+            common.lock().put_back(s)
             _ = version.fetch_add(1)
         }
         events.send(Note { kind: "model_note", text: said, ok: false, items: if failed { ["failed".copy()] } else { [] } })
@@ -2506,7 +2610,9 @@ fn summarize_quietly(common: Mutex<Shared>, quiet: Quiet, log_file: String) {
                 rest(500)
             }
             const s = common.lock().s.with_model(job.model)
-            var brain = s.helper(SUMMARY_MS, s.max_tokens, s.temperature)
+            // A long stretch's summary is longer, at about two tokens a word with room to spare.
+            const room = window.summary_words(job.text.len) * 2
+            var brain = s.helper(SUMMARY_MS, if room > s.max_tokens && room > 400 { room } else { s.max_tokens }, s.temperature)
             const stop = gives_way(s, quiet.busy)
             if s.frontier() {
                 // Each try may be charged.
@@ -2853,7 +2959,11 @@ fn permissions_note(): Note {
 @blocking
 fn keep(s: setup.Settings, key: str, value: str) {
     if s.file.len > 0 {
-        _ = setup.save(s.file, key, value)
+        // One at a time: each reads the file and writes it whole.
+        const saved = s.writing.lock().save(s.file, key, value)
+        if const e = saved.err() {
+            log.line(log.path(), "settings", "{key} not saved: {e.message}")
+        }
     }
 }
 
@@ -2937,9 +3047,11 @@ fn tell_models(common: Mutex<Shared>, events: Channel<Note>, quiet: bool, ask: b
                 items.push("{r.id}\t{if r.loaded { "1" } else { "0" }}\t{mtp}\t{r.mtp_note}\t{r.context}\t{r.takes}")
                 // The command worker asks for a level the model has.
                 s.told.lock()["{providers.LOCAL}\t{r.id}"] = r.takes.copy()
+                s.told.lock()[setup.window_key(providers.LOCAL, r.id)] = "{r.context}"
                 if r.loaded && !named {
                     // With no model picked, the server uses this one.
                     named = true
+                    s.told.lock()[setup.window_key(providers.LOCAL, "")] = "{r.context}"
                     s.told.lock()["{providers.LOCAL}\t"] = if r.takes.len > 0 { r.takes.copy() } else { thinking.here(h.kind, r.id).line() }
                 }
             }
@@ -3551,7 +3663,54 @@ fn sub_tone(s: subagents.Sub): Tone {
         "working" => Working
         "failed" => Failed
         "stopped" => Stopped
+        "resting" => if (s.keeps ?? Keeps {}).paused { Stopped } else { Resting }
         _ => Done
+    }
+}
+
+/// A subagent's state in a word. An always-on agent that is stopped is only paused.
+fn sub_word(s: subagents.Sub): String {
+    const tone = sub_tone(s)
+    return if s.keeps != None && tone == Stopped { "Paused".copy() } else { tone_word(tone) }
+}
+
+/// The limits Settings offers for an always-on agent's day; 0 is no limit.
+const HOURS: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 12.0, 0.0]
+const DOLLARS: [f64; 7] = [1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 0.0]
+
+fn limit_labels(values: [f64], before: str, after: str): List<String> {
+    var out: List<String> = []
+    for v in values {
+        out.push(if v == 0.0 { "No limit".copy() } else { "{before}{v as i64}{after}" })
+    }
+    return out
+}
+
+/// Which of `values` is shown for `v`, which settings.toml may have set to anything.
+fn nearest(values: [f64], v: f64): i64 {
+    var at = values.len - 1
+    if v <= 0.0 {
+        return at
+    }
+    var off = 1000000.0
+    for i in 0..values.len {
+        const d = math.abs(values[i] - v)
+        if values[i] > 0.0 && d < off {
+            at = i
+            off = d
+        }
+    }
+    return at
+}
+
+/// What is offered where there is no always-on agent yet: what wakes it, its words, its goal.
+const AGENT_IDEAS: [[str; 3]; 3] = [["time", "weekdays at 9:00", "Read what is new in my mail and tell me what needs an answer"], ["folder", "~/Downloads", "Move new invoices to ~/Documents/Invoices and name them by month"], ["now", "", "Go through ~/Pictures/Scans and write a list of what each one shows"]]
+
+/// What woke an always-on agent, where your words would be.
+fn woken_line(text: str): ui.View<Pilot> {
+    return Row(gap: 6, align: Center, padding_x: 4) {
+        Canvas("", paint: (mut p) => glyph(mut p, "agents", ui.Color.Muted), width: 11, height: 11)
+        Text(text, style: Caption, color: Muted, grow: 1, width: 0)
     }
 }
 
@@ -3568,6 +3727,9 @@ fn sub_detail(s: subagents.Sub): String {
     }
     if s.steps.len > 0 {
         return "Working · step {s.steps.len}"
+    }
+    if s.slow {
+        return "Working · the model is slow to answer".copy()
     }
     return "Working · {if s.web { "looking it up" } else if s.reads { "reading" } else { "planning" }}"
 }
@@ -3593,6 +3755,9 @@ fn after_word(detail: str): String {
 fn sub_row(s: subagents.Sub, offset_min: i64): TaskRow {
     const now = history.now()
     const at = if s.ended_ms > 0 { s.ended_ms } else { s.started_ms }
+    if s.keeps != None && !s.busy() {
+        return TaskRow { key: 50000 + s.id, sub: s.id, title: s.name.copy(), tone: sub_tone(s), summary: s.stands(now, offset_min), at_ms: at, group: "Always on".copy(), chat: s.chat.copy() }
+    }
     return TaskRow { key: 50000 + s.id, sub: s.id, web: s.web, title: s.name.copy(), tone: sub_tone(s), summary: if s.busy() { after_word(sub_detail(s)) } else { first_line(s.result()) }, at_ms: at, group: if s.busy() { "Now".copy() } else { history.age_group(at, now, offset_min) }, chat: s.chat.copy() }
 }
 
@@ -3673,7 +3838,8 @@ fn section_label(text: str): ui.View<Pilot> {
 }
 
 /// How a task stands, as its ring shows it.
-pub enum Tone { Working, Asking, Waiting, Done, Failed, Stopped }
+/// `Resting` is an always-on agent's between two stretches of work.
+pub enum Tone { Working, Asking, Waiting, Done, Failed, Stopped, Resting }
 
 fn tone_color(t: Tone): ui.Color {
     return match t {
@@ -3683,6 +3849,7 @@ fn tone_color(t: Tone): ui.Color {
         Done => ui.Color.Success
         Failed => ui.Color.Danger
         Stopped => ui.Color.Muted
+        Resting => ui.Color.Muted
     }
 }
 
@@ -3699,6 +3866,7 @@ fn tone_word(t: Tone): String {
         Done => "Done".copy()
         Failed => "Didn't finish".copy()
         Stopped => "Stopped".copy()
+        Resting => "Resting".copy()
     }
 }
 
@@ -3732,6 +3900,11 @@ fn ring(mut p: ui.Painter, t: Tone, beat: i64) {
         Stopped => {
             p.circle(cx, cy, r, c, stroke: w)
             p.rect(cx - r * 0.38, cy - r * 0.38, r * 0.76, r * 0.76, c, radius: 0.8)
+        }
+        Resting => {
+            // A clock: its time comes.
+            p.circle(cx, cy, r, c, stroke: w)
+            p.polyline([cx, cy - r * 0.55, cx, cy, cx + r * 0.42, cy + r * 0.2], c, width: w * 0.85)
         }
         Working => {
             p.circle(cx, cy, r, c, stroke: w, opacity: 0.25)
@@ -3878,82 +4051,6 @@ fn oauth_redirect(): String {
 
 /// The most models of a hosted provider listed at once in Settings: it has hundreds.
 const HOSTED_SHOWN = 6
-
-/// The sizes a conversation may be compacted at, in tokens; 12k is the default. Not under 8k:
-/// the system message and one screen are about 4k, and at 4k a 60-command session compacted
-/// at 58 of them, so the server reread most of the prompt each time (66% reused, against 82%
-/// at 12k).
-/// The context windows to choose among, in tokens: how much of the conversation the model
-/// is given before its oldest commands are folded away.
-const COMPACT_AT: [i64; 10] = [8000, 12000, 16000, 24000, 32000, 48000, 64000, 96000, 128000, 200000]
-/// About what a prompt holds besides the conversation (Pilot's instructions, the tools, the
-/// screen's outline) with the reply to come: a context window must leave the server this.
-const CONTEXT_ROOM: i64 = 12000
-
-/// The windows offered: those the model's own (`window`, 0 when the server doesn't say) has
-/// room for, and the one `chosen`, whatever it is.
-fn compact_sizes(window: i64, chosen: i64): List<i64> {
-    var out: List<i64> = []
-    var placed = false
-    for t in COMPACT_AT {
-        if !placed && chosen < t {
-            out.push(chosen)
-            placed = true
-        }
-        if t == chosen {
-            placed = true
-        }
-        if window <= 0 || t <= window || t == chosen || out.len == 0 {
-            out.push(t)
-        }
-    }
-    if !placed {
-        out.push(chosen)
-    }
-    return out
-}
-
-fn compact_labels(sizes: [i64]): List<String> {
-    var out: List<String> = []
-    for t in sizes {
-        out.push(if t == 12000 { "12k tokens (default)" } else { "{tokens_words(t)} tokens" })
-    }
-    return out
-}
-
-fn compact_index(sizes: [i64], tokens: i64): i64 {
-    for i, t in sizes {
-        if t == tokens {
-            return i
-        }
-    }
-    return 0
-}
-
-/// "12k", "131k", "1M": a count of tokens, short.
-fn tokens_words(n: i64): String {
-    if n >= 1000000 {
-        const tenths = n / 100000
-        return if tenths % 10 == 0 { "{tenths / 10}M" } else { "{tenths / 10}.{tenths % 10}M" }
-    }
-    return if n >= 1000 { "{n / 1000}k" } else { "{n}" }
-}
-
-/// What Settings says under "Context window": what it does, the most the model in use takes
-/// (`window`; 0 when its server doesn't say), and when the choice leaves the server too little
-/// room.
-fn context_caption(model: str, server: str, window: i64, chosen: i64): String {
-    var out = "How much of the conversation the model is given. Past it, Pilot folds the oldest commands into a line each. Larger remembers more; each answer then takes longer and more memory.".copy()
-    if window <= 0 {
-        out.push(" Keep it under your server's context window.")
-        return out
-    }
-    out.push(" {if model.len > 0 { model_label(model) } else { "This model".copy() }} takes up to {tokens_words(window)} tokens on {server}.")
-    if chosen + CONTEXT_ROOM > window {
-        out.push(" That is too little for {tokens_words(chosen)} of conversation with the screen and the reply (about {tokens_words(CONTEXT_ROOM)} more): {server} may refuse a long one.")
-    }
-    return out
-}
 
 /// A section's title, large, and a line about it.
 fn settings_title(title: str, line: str): ui.View<Pilot> {
@@ -4198,6 +4295,12 @@ fn glyph(mut p: ui.Painter, kind: str, c: ui.Color) {
             p.polyline([8 * s, 2 * s, 14 * s, 5 * s, 8 * s, 8 * s, 2 * s, 5 * s, 8 * s, 2 * s], c, width: w)
             p.polyline([2 * s, 8 * s, 8 * s, 11 * s, 14 * s, 8 * s], c, width: w)
             p.polyline([2 * s, 11 * s, 8 * s, 14 * s, 14 * s, 11 * s], c, width: w)
+        }
+        "agents" => {
+            // A clock with a turn round it: what goes on by itself.
+            p.polyline([8 * s, 4.6 * s, 8 * s, 8.2 * s, 10.6 * s, 9.6 * s], c, width: w)
+            arc(mut p, 8 * s, 8 * s, 6 * s, 0.0 - math.PI * 0.32, math.PI * 1.68, c, w)
+            p.polyline([12.9 * s, 0.9 * s, 11.4 * s, 3.3 * s, 14 * s, 4.1 * s], c, width: w)
         }
         "tasks" => {
             p.polyline([2 * s, 4 * s, 3.5 * s, 5.5 * s, 6 * s, 2.5 * s], c, width: w)
@@ -4970,6 +5073,23 @@ pub struct Pilot implements ui.Component {
     /// whether the chat's box hands its message to a subagent.
     @state pub sub_windows: List<i64> = []
     @state pub sub_draft: String = ""
+    /// The form for an always-on agent: a new one, or the one being changed (`agent_id`); what wakes
+    /// it is `now` (nothing does), `time`, `folder` or `news`, in the words of `agent_when`, which
+    /// were `agent_was` before.
+    @state pub agent_form: bool = false
+    @state pub agent_id: i64 = 0
+    @state pub agent_goal: String = ""
+    @state pub agent_kind: String = "now"
+    @state pub agent_when: String = ""
+    @state pub agent_was: String = ""
+    @state pub agent_folder: bool = false
+    @state pub agent_folder_n: i64 = 0
+    /// The one whose Remove was pressed: it is asked about once more.
+    @state pub agent_leaving: i64 = 0
+    /// How long one may work in a day, and what its requests may cost at most; 0 for no limit.
+    @state pub agent_hours: f64 = 4.0
+    @state pub agent_dollars: f64 = 2.0
+    @state pub agents_awake: bool = true
     @state pub to_sub: bool = false
     /// Whether that subagent researches on websites, in Pilot's own browser.
     @state pub to_web: bool = false
@@ -5008,6 +5128,10 @@ pub struct Pilot implements ui.Component {
     lent_until_ms: i64 = 0
     /// What the command being sent from the panel tells the model (`float_send`).
     float_aside: String = ""
+    /// The app in front that was left out of what is written there, until the panel is called again.
+    float_left: String = ""
+    /// That app, while a message written there is sent.
+    float_out: String = ""
     /// Kokoro's voice that Pilot speaks in.
     @state pub voice: String = "af_heart"
     /// The model that writes your words as you speak (`parakeet` or `nemotron`), and whether
@@ -5037,6 +5161,10 @@ pub struct Pilot implements ui.Component {
     @state pub perms: List<String> = []
     /// When a conversation is compacted, in tokens (`setup.Settings.compact_at`).
     @state pub compact_at: i64 = 12000
+    /// The same for another provider's model (`compact_at_away`; 0 for the same), and how many
+    /// tokens Claude Code's and Codex's take once they have said it ("provider\tmodel\ttokens").
+    @state pub compact_at_away: i64 = 0
+    @state pub windows: List<String> = []
     @state pub see_screen: bool = true
     /// The connectors and skills, as the worker says (`Hub.states`): a line each.
     @state pub connectors: List<String> = []
@@ -5328,6 +5456,10 @@ pub struct Pilot implements ui.Component {
     @state pub side_ok: bool = true
     /// Whether the word at the foot of the chat says something went wrong (`say_trouble`).
     @state pub toast_trouble: bool = false
+    /// Files of Pilot's that were damaged and put aside, to say; the first shows until OK.
+    lost_notes: List<String> = []
+    /// Whether another Pilot that is open looks after the always-on agents.
+    agents_elsewhere: bool = false
     /// 0 for Now, 1 for Saved, 2 for Model.
     /// True for a moment when the hotkey asks for the window to come to the front.
     @state pub quitting: bool = false
@@ -5628,6 +5760,7 @@ pub struct Pilot implements ui.Component {
         self.float_raise = true
         self.page = "chat".copy()
         self.float_app = String.new()
+        self.leaves_out("")
         self.float_selected = String.new()
         if over {
             self.side.send(Job { action: "front" })
@@ -5639,6 +5772,8 @@ pub struct Pilot implements ui.Component {
     /// stays in the box, and Pilot goes on with what it was doing.
     pub fn hide_float(mut self) {
         self.float_open = false
+        // What runs keeps to it (`agent.kept`); what is sent from the chat window next doesn't.
+        self.leaves_out("")
         self.float_raise = false
         self.float_active = false
         self.drop_dialogs()
@@ -5767,8 +5902,10 @@ pub struct Pilot implements ui.Component {
         // Sent from the panel with its keys: it keeps them while Pilot answers and works.
         self.float_hold = self.float_active
         self.float_aside = context.aside(self.float_app, self.float_selected)
+        self.float_out = self.float_left.copy()
         self.chat_send()
         self.float_aside = String.new()
+        self.float_out = String.new()
         if self.draft.trim().len == 0 {
             self.float_selected = String.new()
         }
@@ -6043,7 +6180,7 @@ pub struct Pilot implements ui.Component {
     fn channel_tasks(self, name: str): (i64, i64) {
         var running = if self.busy() && self.running_in == name { 1 } else { 0 }
         for s in self.subs {
-            if s.chat == name && s.busy() {
+            if s.chat == name && s.keeps == None && s.busy() {
                 running += 1
             }
         }
@@ -6069,6 +6206,13 @@ pub struct Pilot implements ui.Component {
         }
         if scheduled > 0 {
             parts.push("{scheduled} scheduled {if scheduled == 1 { "task" } else { "tasks" }}")
+        }
+        var agents = 0
+        for s in self.subs {
+            agents += if s.chat == name && s.keeps != None { 1 } else { 0 }
+        }
+        if agents > 0 {
+            parts.push("{agents} always-on {if agents == 1 { "agent" } else { "agents" }}")
         }
         return parts.join(" and ")
     }
@@ -6597,10 +6741,10 @@ pub struct Pilot implements ui.Component {
             const at = self.edit_at
             self.edit_at = 0
             self.take_back(at)
-            self.start(Job { text: text, action: "resend", at: at, files: files, plan: plan, reply: reply, aside: self.float_aside.copy() })
+            self.start(Job { text: text, action: "resend", at: at, files: files, plan: plan, reply: reply, aside: self.float_aside.copy(), left_out: self.float_out.copy() })
             return
         }
-        self.start(Job { text: text, files: files, plan: plan, reply: reply, aside: self.float_aside.copy() })
+        self.start(Job { text: text, files: files, plan: plan, reply: reply, aside: self.float_aside.copy(), left_out: self.float_out.copy() })
     }
 
     /// Reply to a message: yours (`mine`) or Pilot's, in the turn at `i`. Its quote shows over
@@ -6925,6 +7069,7 @@ pub struct Pilot implements ui.Component {
                     if !finding {
                         self.nav_row(0, "everything", "Everything", self.page == "chat" && self.conversation == MAIN, main_unread || self.channel_state(MAIN) != None)
                         self.nav_row(1, "tasks", "Tasks", false, self.needs_you() > 0)
+                        self.nav_row(5, "agents", "Agents", self.page == "agents", self.agents_asking())
                         self.nav_row(2, "saved", "Saved", self.page == "saved", false)
                         self.nav_row(3, "memory", "Memory", self.page == "memory", false)
                         self.nav_row(4, "workspace", "Workspace", self.page == "workspace", false)
@@ -7023,12 +7168,12 @@ pub struct Pilot implements ui.Component {
         }
     }
 
-    /// Everything, Tasks, Saved, Memory.
+    /// Everything, Tasks, Agents, Saved, Memory, Workspace.
     fn nav_row(self, i: i64, kind: str, title: str, on: bool, dot: bool): ui.View<Pilot> {
         const k = kind.copy()
         const drawn = kind.copy()
         const everything = kind == "everything"
-        const waits = kind == "tasks"
+        const waits = kind == "tasks" || kind == "agents"
         return Pressable(on_click: (mut me) => me.go(k), selected: on, padding_x: 10, radius: 8, key: 2900 + i) {
             Row(height: 32, gap: 10, align: Center) {
                 if kind == "memory" {
@@ -7042,7 +7187,7 @@ pub struct Pilot implements ui.Component {
                 Text(title, weight: if on || dot { Medium } else { Regular }, color: self.ink(if on || dot { 1 } else { SOFT }), grow: 1)
                 if dot {
                     // Amber where it waits on you, as everywhere else.
-                    Canvas(if waits { "A task needs you" } else { "New" }, paint: (mut p) => p.circle(p.width / 2, p.height / 2, p.width / 2, if waits { ui.Color.Warning } else { ui.Color.Hex("#5b8def") }), width: 7, height: 7)
+                    Canvas(if kind == "agents" { "An agent needs you" } else if waits { "A task needs you" } else { "New" }, paint: (mut p) => p.circle(p.width / 2, p.height / 2, p.width / 2, if waits { ui.Color.Warning } else { ui.Color.Hex("#5b8def") }), width: 7, height: 7)
                 }
             }
         }
@@ -7122,7 +7267,8 @@ pub struct Pilot implements ui.Component {
             }
         }
         for s in self.subs {
-            if !s.busy() && now - s.ended_ms < 6 * 3600000 {
+            // An always-on agent between two stretches of work is on the Agents page.
+            if !s.busy() && s.keeps == None && now - s.ended_ms < 6 * 3600000 {
                 out.push(Running { sub: s.id, title: s.name.copy(), tone: sub_tone(s), detail: "{tone_word(sub_tone(s))} · {age(s.ended_ms, now)}", ended: true })
             }
         }
@@ -7212,6 +7358,8 @@ pub struct Pilot implements ui.Component {
                 self.saved_page()
             } else if self.page == "workspace" {
                 self.workspace_page()
+            } else if self.page == "agents" {
+                self.agents_page()
             } else if self.messages.len == 0 && !self.live_turn() {
                 self.chat_empty()
             } else {
@@ -7390,7 +7538,19 @@ pub struct Pilot implements ui.Component {
         self.refocus_box()
     }
 
+    /// The app whose window the x left out, for every command from now on, whichever window it is
+    /// sent from: the chat window may be open beside the panel, with the same box. Empty for none.
+    fn leaves_out(mut self, app: str) {
+        self.float_left = app.copy()
+        self.leave.out.lock() = app.copy()
+    }
+
     fn float_forget(mut self) {
+        // Pressed twice, it is left out as it was.
+        if self.float_app.len == 0 {
+            return
+        }
+        self.leaves_out(self.float_app.copy())
         self.float_app = String.new()
         self.float_selected = String.new()
     }
@@ -7441,7 +7601,7 @@ pub struct Pilot implements ui.Component {
 
     /// Pilot's orb, the chat's name (a menu), what Pilot is doing, a call, and the panel.
     fn chat_top(self): ui.View<Pilot> {
-        const title = if self.page == "memory" { "Memory" } else if self.page == "saved" { "Saved" } else if self.page == "workspace" { "Workspace" } else if self.conversation == MAIN { "Everything" } else { self.conversation.copy() }
+        const title = if self.page == "memory" { "Memory" } else if self.page == "agents" { "Agents" } else if self.page == "saved" { "Saved" } else if self.page == "workspace" { "Workspace" } else if self.conversation == MAIN { "Everything" } else { self.conversation.copy() }
         const phase = self.phase
         const quiet_chat = self.chat_speak() == "outside_chat"
         const beat = self.chat_beat
@@ -7649,7 +7809,7 @@ pub struct Pilot implements ui.Component {
                 } else if e.from.len > 0 {
                     Row(gap: 6, align: Center, padding_x: 4) {
                         Icon(Bot, label: "", color: Muted, size: 13)
-                        Text("Subagent “{e.from}” {if e.ok { "finished" } else { "couldn't finish" }}", style: Caption, color: Muted)
+                        Text("{if e.agent { "Agent" } else { "Subagent" }} “{e.from}” {if e.agent && e.ok { "has news" } else if e.ok { "finished" } else { "couldn't finish" }}", style: Caption, color: Muted)
                     }
                 } else {
                     if const q = e.reply {
@@ -7931,6 +8091,9 @@ pub struct Pilot implements ui.Component {
                             }
                         }
                     }
+                        // What a command wrote is over it until the next step or the answer:
+                        // what is under goes up into its place, and doesn't jump there.
+                        .animated(curve: Smooth)
                 }
                 for x in self.added {
                     if x.state == "waiting" || x.state == "next" {
@@ -8346,6 +8509,359 @@ pub struct Pilot implements ui.Component {
             .transition(Fade)
     }
 
+    // ---- The always-on agents.
+
+    fn agents(self): List<subagents.Sub> {
+        var out: List<subagents.Sub> = []
+        for want in 0..3 {
+            for s in self.subs {
+                const at = if s.state == "asking" { 0 } else if s.busy() { 1 } else { 2 }
+                if s.keeps != None && at == want {
+                    out.push(s.copy())
+                }
+            }
+        }
+        return out
+    }
+
+    fn agents_asking(self): bool {
+        for s in self.subs {
+            if s.keeps != None && s.state == "asking" {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The agents Pilot keeps: those that need you first, then those at work, then the others.
+    fn agents_page(self): ui.View<Pilot> {
+        const mine = self.agents()
+        return Scroll(grow: 1, key: 93) {
+            Row(justify: Center, padding_x: 28) {
+                Column(max_width: COLUMN, width: 0, grow: 1, gap: 14, padding_y: 12) {
+                    Row(gap: 14, align: Center) {
+                        Text("Agents that Pilot keeps at a goal: they wake at a time or when something happens, do their work, and rest until the next time.", color: Muted, grow: 1, width: 0)
+                        if !self.agent_form && mine.len > 0 {
+                            Button("New Agent", on_click: (mut me) => me.new_agent("now", "", ""), style: Primary, size: Small, radius: 14, key: 9400)
+                        }
+                    }
+                    if self.agents_elsewhere {
+                        Row(gap: 8, align: Center, padding_x: 12, padding_y: 9, radius: 12, background: Elevated, border: Warning, key: 9399) {
+                            Icon(TriangleAlert, label: "", color: Warning, size: 14)
+                            Text("Another Pilot that is open looks after your agents. Quit that one to make or change them here.", wrap: true, grow: 1, width: 0)
+                        }
+                            .transition(Fade)
+                    }
+                    if self.agent_form {
+                        self.agent_form_view()
+                            .transition(Scale)
+                    }
+                    for s in mine {
+                        self.agent_card(s)
+                    }
+                    if mine.len == 0 && !self.agent_form {
+                        Column(radius: 12, background: Elevated, border: Border, key: 9401) {
+                            for i, idea in AGENT_IDEAS {
+                                const (kind, when, goal) = (idea[0].copy(), idea[1].copy(), idea[2].copy())
+                                if i > 0 {
+                                    Divider(key: 9405 + i)
+                                }
+                                Pressable(on_click: (mut me) => me.new_agent(kind, when, goal), padding_x: 14, padding_y: 11, key: 9410 + i) {
+                                    Row(gap: 12, align: Center) {
+                                        Column(grow: 1, width: 0, gap: 2) {
+                                            Text(idea[2].copy(), weight: Medium)
+                                            Text(if idea[0] == "time" { "Every weekday at 09:00".copy() } else if idea[0] == "folder" { "When {idea[1]} changes" } else { "Until it's done".copy() }, style: Caption, color: Muted)
+                                        }
+                                        Icon(ChevronRight, label: "", color: Muted, size: 13)
+                                    }
+                                }
+                            }
+                        }
+                        Row() {
+                            Button("New Agent", on_click: (mut me) => me.new_agent("now", "", ""), style: Primary, size: Small, radius: 14, key: 9400)
+                        }
+                    }
+                    self.agents_foot(mine.len > 0)
+                }
+            }
+        }
+            .transition(Fade)
+    }
+
+    /// What an agent can't do, said where it is made: nothing runs while the Mac sleeps.
+    fn agents_foot(self, some: bool): ui.View<Pilot> {
+        return Column(gap: 10, padding_y: 4, key: 9420) {
+            Text("They work while Pilot is open and this Mac is on and awake. While it sleeps or its lid is closed they wait, and they go on when it wakes. Before they send, pay or delete anything they ask you, in Auto too, and wait for your answer.", style: Caption, color: Muted, wrap: true)
+            if some {
+                settings_card(8770) {
+                    setting_row("At most this long a day", "How long each may work in a day. At its limit one asks you whether to go on, and goes on by itself the next day.") {
+                        Select(nearest(HOURS, self.agent_hours), options: limit_labels(HOURS, "", " h"), label: "How long an agent may work in a day", on_change: (mut me, i) => me.set_number("agent_hours", HOURS[i]), width: 130, key: 8771)
+                    }
+                    Divider()
+                    setting_row("At most this much a day", "What each one's requests may cost in a day. Pilot counts on the high side, and takes a model whose price it doesn't know for $3 and $15 per million tokens. The model on this Mac costs nothing.") {
+                        Select(nearest(DOLLARS, self.agent_dollars), options: limit_labels(DOLLARS, "$", ""), label: "What an agent may cost in a day", on_change: (mut me, i) => me.set_number("agent_dollars", DOLLARS[i]), width: 130, key: 8772)
+                    }
+                    Divider()
+                    setting_row("Keep this Mac awake while they work", "Only while one works, and only on power. Closing the lid still puts it to sleep.") {
+                        self.switch(self.agents_awake, "Keep this Mac awake while they work", "agents_awake", false, 8773)
+                    }
+                    if self.login_can && !self.login_on {
+                        Divider()
+                        setting_row("Open Pilot when I log in", "So that they go on after a restart without you opening it.") {
+                            self.switch(false, "Open Pilot when I log in", "login", false, 8774)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn agent_card(self, s: subagents.Sub): ui.View<Pilot> {
+        const id = s.id
+        const k = s.keeps ?? Keeps {}
+        const now = history.now()
+        const tone = sub_tone(s)
+        const last = first_line(s.result())
+        return Column(gap: 10, padding_x: 14, padding_y: 12, radius: 12, background: Elevated, border: if tone == Tone.Asking { Warning } else { Border }, key: 9500 + id) {
+            Row(gap: 10, align: Start) {
+                Row(height: 20, align: Center) {
+                    Canvas(sub_word(s), animated: tone == Tone.Working && !self.calm, paint: (mut p) => ring(mut p, tone, p.time as i64), width: 16, height: 16)
+                }
+                Pressable(on_click: (mut me) => me.open_sub(id), grow: 1, width: 0, radius: 6, label: "Show {s.name}") {
+                    Column(gap: 2) {
+                        Text(s.name.copy(), weight: Medium, wrap: false, lines: 1)
+                        Text("{k.when_words()} · {s.stands(now, self.offset_min)}", style: Caption, color: if tone == Tone.Asking { Warning } else { Muted }, wrap: true)
+                    }
+                }
+                self.agent_buttons(s, 9600 + id * 10)
+            }
+            const trouble = self.agent_trouble(s, k)
+            if trouble.len > 0 {
+                Row(gap: 6, align: Center) {
+                    Icon(TriangleAlert, label: "Problem", color: Warning, size: 12)
+                    Text(trouble, style: Caption, color: Foreground, wrap: true, grow: 1, width: 0)
+                }
+            }
+            if s.state == "asking" && s.asking.len > 0 {
+                self.sub_question(s, 9700 + id, framed: false)
+            } else if s.state == "asking" {
+                Column(gap: 8) {
+                    Text(last.copy(), wrap: true)
+                    Row() {
+                        Button("Answer…", on_click: (mut me) => me.open_sub(id), style: Primary, size: Small, radius: 14)
+                    }
+                }
+            } else if s.busy() && s.steps.len > 0 {
+                Text(s.steps[s.steps.len - 1].copy(), style: Caption, color: Muted, wrap: false, lines: 1)
+            } else if last.len > 0 {
+                const told = s.told_ms()
+                Text("{history.day_label(told, now, self.offset_min)}, {history.clock(told, self.offset_min)} · {last}", style: Caption, color: Muted, lines: 2)
+            }
+        }
+            .animated(curve: Snappy)
+    }
+
+    /// Stop while it works; otherwise Work Now, and Pause or Resume; and its menu.
+    fn agent_buttons(self, s: subagents.Sub, key: i64): ui.View<Pilot> {
+        const id = s.id
+        const k = s.keeps ?? Keeps {}
+        const whole = s.copy()
+        const at_it = s.at_hand() && s.state != "asking"
+        const leaving = self.agent_leaving == id
+        return Row(gap: 6, align: Center, key: if key > 0 { key } else { 446 }) {
+            if leaving {
+                Button("Keep", on_click: (mut me) => me.agent_leaving = 0, size: Small, radius: 12)
+                Button("Remove It", on_click: (mut me) => me.remove_agent(id), style: Danger, size: Small, radius: 12)
+            } else {
+                if at_it {
+                    Button("Stop", on_click: (mut me) => me.sub_send(id, "stop", "", false), style: Outline, size: Small, radius: 12)
+                } else if k.paused || k.finished {
+                    Button(if k.finished && !k.paused { "Start Again" } else { "Resume" }, on_click: (mut me) => me.sub_send(id, "pause", "", true), style: Outline, size: Small, radius: 12)
+                } else if s.state != "asking" {
+                    Button("Work Now", on_click: (mut me) => me.sub_send(id, "wake", "", true), style: Outline, size: Small, radius: 12)
+                }
+                MenuButton("", icon: Ellipsis, style: Ghost, size: Small, name: "More for {s.name}") {
+                    MenuItem("Change…", on_click: (mut me) => me.change_agent(whole.copy()))
+                    if !k.paused && !k.finished {
+                        MenuItem("Pause", on_click: (mut me) => me.sub_send(id, if at_it { "stop" } else { "pause" }, "", false))
+                    }
+                    Divider()
+                    MenuItem("Remove…", on_click: (mut me) => me.agent_leaving = id)
+                }
+            }
+        }
+    }
+
+    /// What keeps an always-on agent from its work, in a line; empty when nothing does.
+    fn agent_trouble(self, s: subagents.Sub, k: Keeps): String {
+        if k.paused || k.finished {
+            return String.new()
+        }
+        if k.wakes.len > 0 && k.wakes[0].kind == "news" && !self.watch_on {
+            return "Nothing wakes it: “Keep an eye on what I connect” is off in Settings › Automation.".copy()
+        }
+        return k.trouble.copy()
+    }
+
+    /// At the top of an always-on agent's own page: its goal, what wakes it, how it stands, what it
+    /// used today, and what it wants to know the next time.
+    fn agent_facts(self, s: subagents.Sub, k: Keeps): ui.View<Pilot> {
+        const now = history.now()
+        const trouble = self.agent_trouble(s, k)
+        const today = (now + self.offset_min * 60000) / 86400000 == k.day && k.worked_ms > 0
+        return Column(gap: 8, padding: 12, radius: 12, background: Elevated, border: Border, key: 445) {
+            Text(s.task.copy(), wrap: true)
+                .selectable()
+            Text("{k.when_words()} · {s.stands(now, self.offset_min)}", style: Caption, color: Muted, wrap: true)
+            if trouble.len > 0 {
+                Text(trouble, style: Caption, color: Warning, wrap: true)
+            }
+            if today {
+                Text("Today: worked {standing.span_words(k.worked_ms / 60000)}{if k.spent > 0 { ", {standing.dollars(k.spent)} at most" } else { "" }}", style: Caption, color: Muted, wrap: true)
+            }
+            if k.notes.len > 0 {
+                Divider()
+                Text("What it keeps in mind", style: Caption, weight: Medium, color: Muted)
+                Text(k.notes.copy(), style: Caption, wrap: true, lines: 12)
+                    .selectable()
+            }
+        }
+    }
+
+    /// A subagent's question, with its yes and no.
+    fn sub_question(self, s: subagents.Sub, key: i64, framed: bool = true): ui.View<Pilot> {
+        const id = s.id
+        const ask_n = s.ask_n
+        return Column(gap: 10, padding: if framed { 12 } else { 0 }, radius: 14, background: if framed { Elevated } else { None }, border: if framed { Warning } else { None }, key: key) {
+            Text(s.asking.copy(), weight: Medium)
+            Row(gap: 8) {
+                Button("Do it", on_click: (mut me) => me.sub_send(id, "answer", "", true, n: ask_n), style: Primary, size: Small, radius: 14)
+                Button("Don't", on_click: (mut me) => me.sub_send(id, "answer", "", false, n: ask_n), style: Outline, size: Small, radius: 14)
+            }
+        }
+            .transition(Scale)
+    }
+
+    fn agent_form_view(self): ui.View<Pilot> {
+        const hint = match self.agent_how() {
+            Ok(how) => (self.agent_words(how), false)
+            Err(e) => (if self.agent_when.trim().len == 0 { String.new() } else { sentence(e.message) }, true)
+        }
+        const ready = self.agent_goal.trim().len > 0 && !hint.1
+        return Column(gap: 12, padding: 14, radius: 12, background: Elevated, border: Border, key: 9430) {
+            Text(if self.agent_id > 0 { "Change the agent" } else { "A new agent" }, weight: Semibold)
+            TextArea(self.agent_goal, on_change: (mut me, t) => me.agent_goal = t, label: "What it is for", placeholder: "What should it do? Say it as you would to a person.", rows: 6, min_rows: 2, autofocus: true, key: 9431)
+            self.segmented(["now", "time", "folder", "news"], ["Until it's done", "At a time", "When a folder changes", "When there's news"], self.agent_kind, 9432, "agent_kind")
+            if self.agent_kind != "now" {
+                Row(gap: 8, align: Center) {
+                    TextField(self.agent_when, on_change: (mut me, t) => me.agent_when = t, label: "What wakes it", placeholder: match self.agent_kind {
+                        "time" => "weekdays at 9:00  ·  every 30m  ·  tomorrow at 5pm"
+                        "folder" => "~/Downloads"
+                        _ => "mail from Ana  ·  the #launch channel in Slack"
+                    }, on_submit: (mut me) => me.keep_it(), radius: 10, grow: 1, width: 0, key: 9433)
+                    if self.agent_kind == "folder" {
+                        Button("Choose…", on_click: (mut me) => me.pick_agent_folder(), size: Small, height: 28)
+                    }
+                }
+            }
+            Row(gap: 8, align: Center) {
+                Text(hint.0, style: Caption, color: if hint.1 { Warning } else { Muted }, wrap: true, grow: 1, width: 0)
+                Button("Cancel", on_click: (mut me) => me.agent_form = false, size: Small, radius: 14)
+                Button(if self.agent_id > 0 { "Save" } else { "Start" }, on_click: (mut me) => me.keep_it(), style: Primary, size: Small, radius: 14, disabled: !ready || self.agents_elsewhere, key: 9434)
+            }
+        }
+    }
+
+    /// What the form's agent is woken by, as the board takes it (`standing.parse_when`); an error
+    /// says what can be written. `same` when nothing of that was changed.
+    fn agent_how(self): Result<String> {
+        const w = self.agent_when.trim()
+        if self.agent_id > 0 && "{self.agent_kind}{w}" == self.agent_was {
+            return "same".copy()
+        }
+        const how = match self.agent_kind {
+            "now" => return "now".copy()
+            "time" => w.copy()
+            "folder" => "when {w} changes"
+            _ => if w.len > 0 { "when {w}" } else { return error("say what to look out for") }
+        }
+        const wake = standing.parse_when(how, history.now(), self.offset_min)?
+        if const got = wake {
+            if got.kind == self.agent_kind {
+                return how
+            }
+        }
+        return error(if self.agent_kind == "folder" { "write the folder from its start, as ~/Downloads" } else if self.agent_kind == "time" { "write weekdays at 9:00, every 30m or tomorrow at 5pm" } else { "say what to look out for" })
+    }
+
+    /// Under the form, what the agent will do by what is written.
+    fn agent_words(self, how: str): String {
+        if how == "now" || (how == "same" && self.agent_kind == "now") {
+            return "It starts now and works until it is done.".copy()
+        }
+        if how == "same" {
+            return self.agent_when.copy()
+        }
+        const w = standing.parse_when(how, history.now(), self.offset_min).ok() ?? return String.new()
+        const wake = w ?? return String.new()
+        const next = wake.next(self.offset_min)
+        return if const at = next { "{wake.words()} · {standing.next_words(at, history.now(), self.offset_min)}" } else if wake.kind == "news" { "{wake.words()}. Pilot looks at what you connected every so often." } else { wake.words() }
+    }
+
+    pub fn new_agent(mut self, kind: str, when: str, goal: str) {
+        self.agent_form = true
+        self.agent_id = 0
+        self.agent_kind = kind.copy()
+        self.agent_when = when.copy()
+        self.agent_goal = goal.copy()
+        self.agent_was = String.new()
+    }
+
+    pub fn change_agent(mut self, own s: subagents.Sub) {
+        const k = s.keeps ?? return
+        self.new_agent("now", "", s.task)
+        self.agent_id = s.id
+        if k.wakes.len > 0 {
+            const w = k.wakes[0]
+            self.agent_kind = w.kind.copy()
+            self.agent_when = if w.kind == "time" { w.words() } else { w.what.copy() }
+        }
+        self.agent_was = "{self.agent_kind}{self.agent_when.trim()}"
+        self.page = "agents".copy()
+    }
+
+    /// Makes the form's agent, or changes the one it is about.
+    pub fn keep_it(mut self) {
+        if self.agents_elsewhere {
+            // Said on the page, and what was written stays in the form.
+            return
+        }
+        const goal = self.agent_goal.trim().copy()
+        const how = self.agent_how().ok() ?? return
+        if goal.len == 0 {
+            return
+        }
+        self.board.send(SubEvent { id: self.agent_id, kind: if self.agent_id > 0 { "edit" } else { "keep" }, chat: self.conversation.copy(), text: goal, how: how })
+        self.agent_form = false
+    }
+
+    fn remove_agent(mut self, id: i64) {
+        self.agent_leaving = 0
+        self.sub_send(id, "remove", "", false)
+    }
+
+    fn pick_agent_folder(mut self) {
+        self.agent_folder = true
+        self.agent_folder_n += 1
+    }
+
+    fn picked_agent_folder(mut self, own paths: List<String>) {
+        self.agent_folder = false
+        if paths.len > 0 {
+            self.agent_when = paths[0].copy()
+        }
+    }
+
     // ---- The task panel.
 
     fn task_panel(self): ui.View<Pilot> {
@@ -8694,15 +9210,17 @@ pub struct Pilot implements ui.Component {
                         Canvas("", animated: tone == Tone.Working && !self.calm, paint: (mut p) => ring(mut p, tone, p.time as i64), width: 12, height: 12)
                         // "Needs you" and "Didn't finish" on one line: in the panel they
                         // broke in two, and the chat's name beside them is what gives way.
-                        Text(tone_word(tone), style: Caption, weight: if tone == Tone.Asking { Medium } else { Regular }, color: tone_color(tone), wrap: false)
-                        Text("· {if s.web { "on the web · " } else if s.reads { "reads only · " } else { "" }}in {if s.chat == MAIN { "Everything" } else { s.chat }}", style: Caption, color: Muted, wrap: false, lines: 1, grow: 1, width: 0)
+                        Text(sub_word(s), style: Caption, weight: if tone == Tone.Asking { Medium } else { Regular }, color: tone_color(tone), wrap: false)
+                        Text("· {if s.keeps != None { "always on · " } else if s.web { "on the web · " } else if s.reads { "reads only · " } else { "" }}in {if s.chat == MAIN { "Everything" } else { s.chat }}", style: Caption, color: Muted, wrap: false, lines: 1, grow: 1, width: 0)
                     }
                 }
                 if s.busy() && s.page {
                     IconButton(ExternalLink, label: "Show Page", on_click: (mut me) => me.sub_send(id, "show", "", false), size: 26)
                         .tooltip("Opens the page it is on, for you to look, sign in or help; it waits until you give it back")
                 }
-                if s.busy() {
+                if s.keeps != None {
+                    self.agent_buttons(s, 0)
+                } else if s.busy() {
                     Button("Stop", on_click: (mut me) => me.sub_send(id, "stop", "", false), style: Outline, size: Small, radius: 12)
                 } else {
                     IconButton(Trash, label: "Remove the subagent", on_click: (mut me) => me.sub_send(id, "remove", "", false), size: 26)
@@ -8710,10 +9228,18 @@ pub struct Pilot implements ui.Component {
             }
             Scroll(grow: 1, key: 441) {
                 Column(gap: 10, padding_x: 18, padding_y: 8) {
+                    if const keeps = s.keeps {
+                        self.agent_facts(s, keeps)
+                    }
                     for k, e in s.entries {
                         Column(gap: 6, key: 6300 + k) {
-                            Row(justify: End) {
-                                Text(e.said.copy(), size: SAID * self.scale(), color: Hex(ink), padding_x: 12, padding_y: 7, radius: 14, background: Primary, max_width: bubble)
+                            if s.keeps != None && e.from.len > 0 {
+                                // Nobody wrote this: something woke it.
+                                woken_line("{history.day_label(e.at_ms, history.now(), self.offset_min)}, {history.clock(e.at_ms, self.offset_min)} · {standing.woken_words(e.from)}")
+                            } else {
+                                Row(justify: End) {
+                                    Text(e.said.copy(), size: SAID * self.scale(), color: Hex(ink), padding_x: 12, padding_y: 7, radius: 14, background: Primary, max_width: bubble)
+                                }
                             }
                             for x in e.added {
                                 self.sub_added(x, ink, bubble, false)
@@ -8737,7 +9263,7 @@ pub struct Pilot implements ui.Component {
                             }
                         }
                     }
-                    if !s.busy() && s.entries.len == 0 {
+                    if !s.busy() && s.entries.len == 0 && s.keeps == None {
                         // One Pilot stopped by quitting never answered: its task and the steps
                         // it got through, and what to do, rather than nothing at all.
                         Column(gap: 6, key: 6380) {
@@ -8755,7 +9281,9 @@ pub struct Pilot implements ui.Component {
                     }
                     if s.busy() {
                         Column(gap: 6, key: 6390) {
-                            if s.doing.len > 0 && (s.entries.len == 0 || s.entries[s.entries.len - 1].said != s.doing) {
+                            if s.keeps != None && s.doing == s.task {
+                                // It works on its goal, which is above; your words to it are yours.
+                            } else if s.doing.len > 0 && (s.entries.len == 0 || s.entries[s.entries.len - 1].said != s.doing) {
                                 Row(justify: End) {
                                     Text(s.doing.copy(), size: SAID * self.scale(), color: Hex(ink), padding_x: 12, padding_y: 7, radius: 14, background: Primary, max_width: bubble)
                                 }
@@ -8792,15 +9320,10 @@ pub struct Pilot implements ui.Component {
                                     .transition(Fade)
                             }
                             if s.asking.len > 0 {
-                                const ask_n = s.ask_n
-                                Column(gap: 10, padding: 12, radius: 14, background: Elevated, border: Warning, key: 6490) {
-                                    Text(s.asking.copy(), weight: Medium)
-                                    Row(gap: 8) {
-                                        Button("Do it", on_click: (mut me) => me.sub_send(id, "answer", "", true, n: ask_n), style: Primary, size: Small, radius: 14)
-                                        Button("Don't", on_click: (mut me) => me.sub_send(id, "answer", "", false, n: ask_n), style: Outline, size: Small, radius: 14)
-                                    }
-                                }
-                                    .transition(Scale)
+                                self.sub_question(s, 6490)
+                            } else if s.keeps != None && s.state == "asking" {
+                                // What it asks in words is its last answer, above.
+                                Text("Answer it below.", style: Caption, color: Warning, padding_x: 4)
                             } else if s.reply.len > 0 {
                                 Row() {
                                     Column(max_width: bubble + 40, padding_x: 12, padding_y: 8, radius: 14, background: Subtle, key: 6495) {
@@ -8827,7 +9350,7 @@ pub struct Pilot implements ui.Component {
             }
             Row(padding_x: 14, padding_y: 10) {
                 Row(grow: 1, gap: 4, padding_x: 10, padding_y: 5, align: Center, radius: 18, background: Elevated, border: Border) {
-                    TextField(self.sub_draft, on_change: (mut me, t) => me.sub_typing(t), label: "Message {s.name}", placeholder: "Message this subagent", bordered: false, on_submit: (mut me) => me.sub_write(id), grow: 1, width: 0, key: 442)
+                    TextField(self.sub_draft, on_change: (mut me, t) => me.sub_typing(t), label: "Message {s.name}", placeholder: if s.keeps != None { "Message this agent" } else { "Message this subagent" }, bordered: false, on_submit: (mut me) => me.sub_write(id), grow: 1, width: 0, key: 442)
                     // The button sends when Return does: whenever there is something written.
                     // What is sent to one at work joins its task at the next step.
                     if self.sub_draft.trim().len > 0 {
@@ -8980,7 +9503,7 @@ pub struct Pilot implements ui.Component {
             settings_title("General", "How Pilot shows itself, and the key that calls it.")
             settings_card(8110) {
                 setting_row("Look", if self.look == "window" { "The chat window: your conversations, what Pilot is doing, and the box to type in. Pilot works on while you use your Mac; Stop or Esc twice stops it." } else if self.overlay_kind == "voice" { "Voice only: the shortcut starts a call, and a bar at the foot of the screen shows what Pilot hears and does. Moving the mouse stops Pilot." } else { "Text chat: the shortcut opens a floating chat over any app, ready to type; what Pilot does and asks shows in it. The microphone stays off until you press Talk." }) {
-                    self.segmented(["window", "text", "voice"], ["Window", "Text Chat Overlay", "Voice Only Overlay"], self.look_choice(), 8111, "look")
+                    self.segmented(["window", "text", "voice"], ["Window", "Text Overlay", "Voice Overlay"], self.look_choice(), 8111, "look")
                 }
                 Divider()
                 setting_row("Pilot's cursor", "Shows where Pilot clicks, types and scrolls, over any app. When a click needs your mouse pointer, you get it back a moment later. Off, the pointer stays where Pilot clicked.") {
@@ -9138,8 +9661,15 @@ pub struct Pilot implements ui.Component {
             }
             settings_section_label("Conversation")
             settings_card(8240) {
-                setting_stack("Context window", context_caption(self.current_model(), self.server_name, self.model_window(), self.compact_at)) {
-                    Select(compact_index(self.compact_sizes(), self.compact_at), options: compact_labels(self.compact_sizes()), label: "Context window", on_change: (mut me, i) => me.choose_compact(i), width: 170, key: 8241)
+                const away = self.other_providers()
+                setting_stack(if away { "Context window on this Mac" } else { "Context window" }, window.caption_here(model_label(self.current_model()), self.server_name, self.model_window(), self.compact_at)) {
+                    Select(window.index(self.compact_sizes(), self.compact_at), options: window.labels(self.compact_sizes()), label: "Context window on this Mac", on_change: (mut me, i) => me.choose_compact(i), width: 210, key: 8241)
+                }
+                if away {
+                    Divider()
+                    setting_stack("Context window for other providers", self.away_caption()) {
+                        Select(if self.compact_at_away == 0 { 0 } else { window.index(self.away_sizes(), self.compact_at_away) + 1 }, options: self.away_labels(), label: "Context window for other providers", on_change: (mut me, i) => me.choose_away(i), width: 210, key: 8242)
+                    }
                 }
             }
             settings_section_label("Screen")
@@ -10607,6 +11137,9 @@ pub struct Pilot implements ui.Component {
         } else if setting == "watch" {
             self.watch_on = !self.watch_on
             self.set("watch", if self.watch_on { "true" } else { "false" })
+        } else if setting == "agents_awake" {
+            self.agents_awake = !self.agents_awake
+            self.set("agents_awake", if self.agents_awake { "true" } else { "false" })
         } else if setting == "auto_update" {
             self.auto_update = !self.auto_update
             self.set("auto_update", if self.auto_update { "true" } else { "false" })
@@ -10657,6 +11190,11 @@ pub struct Pilot implements ui.Component {
             if value != self.density {
                 self.density = value.copy()
                 self.set("density", value)
+            }
+        } else if setting == "agent_kind" {
+            if value != self.agent_kind {
+                self.agent_kind = value.copy()
+                self.agent_when = String.new()
             }
         } else if setting == "hook_event" {
             self.hook_event = value.copy()
@@ -10730,7 +11268,82 @@ pub struct Pilot implements ui.Component {
 
     /// The context windows Settings offers for the model in use.
     pub fn compact_sizes(self): List<i64> {
-        return compact_sizes(self.model_window(), self.compact_at)
+        return window.sizes(self.model_window(), self.compact_at)
+    }
+
+    /// Whether a model of another provider may be used, so that its context window is asked about.
+    fn other_providers(self): bool {
+        return self.provider != "local" || self.hosted_keys.len > 0 || self.frontier_models.len > 0
+    }
+
+    /// How many tokens a model takes, "provider\tmodel"; 0 when nothing says.
+    fn window_of(self, model: str): i64 {
+        if model.starts_with("local\t") {
+            const id = model["local\t".len..model.len]
+            for row in self.models {
+                const f = fields(row)
+                if f[0] == id {
+                    return i64.parse(f[4]) ?? 0
+                }
+            }
+            return 0
+        }
+        // Claude's and Codex's as they said it, and a hosted one's from its service's list, last.
+        for rows in [self.windows.copy(), self.hosted_models.copy()] {
+            for row in rows {
+                if row.starts_with("{model}\t") {
+                    return i64.parse(tab_fields(row).last() ?? "") ?? 0
+                }
+            }
+        }
+        return 0
+    }
+
+    /// The context windows Settings offers for the other provider's model in use, and for any when
+    /// none is.
+    pub fn away_sizes(self): List<i64> {
+        return window.sizes(if self.provider != "local" { self.window_of(self.app_model()) } else { 0 }, if self.compact_at_away > 0 { self.compact_at_away } else { window.USUAL })
+    }
+
+    fn away_labels(self): List<String> {
+        var out: List<String> = ["Same as this Mac ({window.words(self.compact_at)})"]
+        for t in self.away_sizes() {
+            out.push("{window.words(t)} tokens")
+        }
+        return out
+    }
+
+    fn away_caption(self): String {
+        const chosen = if self.compact_at_away > 0 { self.compact_at_away } else { self.compact_at }
+        if self.provider == "local" {
+            return window.caption_away("", "", 0, chosen, "")
+        }
+        var price = String.new()
+        for row in self.hosted_models {
+            const f = tab_fields(row)
+            if f.len > 5 && row.starts_with("{self.app_model()}\t") {
+                price = f[5].copy()
+            }
+        }
+        return window.caption_away(self.app_model_label(), providers.label(self.provider), self.window_of(self.app_model()), chosen, price)
+    }
+
+    /// The first is the same as on this Mac.
+    pub fn choose_away(mut self, i: i64) {
+        const sizes = self.away_sizes()
+        const tokens = if i <= 0 || i > sizes.len { 0 } else { sizes[i - 1] }
+        if tokens != self.compact_at_away {
+            self.compact_at_away = tokens
+            self.model_jobs.send(Job { action: "compact_at_away", value: "{tokens}" })
+        }
+    }
+
+    /// How much of the chat in view its model is given, in tokens.
+    fn context_here(self): i64 {
+        const own_model = self.channel_here().model
+        const model = if own_model.len > 0 { own_model.copy() } else { self.app_model() }
+        const away = !model.starts_with("local\t") && self.compact_at_away > 0
+        return window.given(self.window_of(model), if away { self.compact_at_away } else { self.compact_at })
     }
 
     pub fn choose_compact(mut self, i: i64) {
@@ -10988,6 +11601,7 @@ pub struct Pilot implements ui.Component {
                 self.panel_view = "list".copy()
                 self.panel_tab = 0
             }
+            "agents" => self.page = "agents".copy()
             "saved" => self.page = "saved".copy()
             "memory" => self.page = "memory".copy()
             "workspace" => {
@@ -11168,7 +11782,8 @@ pub struct Pilot implements ui.Component {
                     ended.push(row)
                 }
             }
-            ended.sort_by((x, y) => x.at_ms > y.at_ms)
+            // The always-on agents that rest, then what is over.
+            ended.sort_by((x, y) => if (x.group == "Always on") != (y.group == "Always on") { x.group == "Always on" } else { x.at_ms > y.at_ms })
             for r in ended {
                 out.push(r.copy())
             }
@@ -11456,6 +12071,9 @@ pub struct Pilot implements ui.Component {
         var j = job.copy()
         if !j.listen {
             j.chat = true
+        }
+        if j.left_out.len == 0 && self.float_open {
+            j.left_out = self.float_left.copy()
         }
         self.clear_command()
         self.heard = if j.listen { String.new() } else { j.text.copy() }
@@ -12080,8 +12698,21 @@ pub struct Pilot implements ui.Component {
                         }
                     }
                 }
+                for s in list {
+                    // A question of an always-on agent: it waits for you, and says so once.
+                    if s.keeps != None && s.state == "asking" {
+                        const was = self.sub_of(s.id)
+                        if const w = was {
+                            if w.state != "asking" {
+                                self.tell("{s.name} needs you", if s.asking.len > 0 { s.asking.copy() } else { first_line(s.result()) })
+                            }
+                        }
+                    }
+                }
                 self.subs = list
             }
+            "agent_kept" => self.say_toast("Always on: {n.text} · {if n.items.len > 1 { n.items[1].copy() } else { String.new() }}")
+            "agent_told" => self.tell(if n.ok { n.text.copy() } else { "{n.text} got stuck" }, if n.items.len > 0 { n.items[0].copy() } else { String.new() })
             "screens" => {
                 self.live_pics.clear()
                 // Shown large, the picture goes with them, or the next command's would open.
@@ -12215,13 +12846,23 @@ pub struct Pilot implements ui.Component {
                 self.model_note = n.text
                 self.model_busy = n.ok
             }
+            "window" => {
+                self.windows.retain((row) => !row.starts_with("{n.text}\t"))
+                if n.items.len > 0 && n.items[0] != "0" {
+                    self.windows.push("{n.text}\t{n.items[0]}")
+                }
+            }
             "machine" => self.ram = i64.parse(n.text) ?? 0
             "offers" => {
                 self.path_offers = n.items
                 self.path_for = n.text
             }
             "front" => {
+                if n.text.len > 0 && n.text == self.float_left {
+                    return
+                }
                 self.float_app = n.text
+                self.leaves_out("")
                 self.float_selected = if n.items.len > 0 { n.items[0].copy() } else { String.new() }
             }
             "automation" => self.auto_lines = n.items
@@ -12263,6 +12904,9 @@ pub struct Pilot implements ui.Component {
                 self.ws_ran = if n.items.len > 0 { n.items[0].copy() } else { String.new() }
                 self.ws_busy = false
             }
+            "agents_elsewhere" => self.agents_elsewhere = n.ok
+            // A file that was damaged, put aside: said until you have seen it, whenever a window opens.
+            "lost" => self.lost_notes.push(n.text)
             "side_note" => {
                 if n.ok {
                     self.say_toast(n.text)
@@ -12559,6 +13203,12 @@ pub struct Pilot implements ui.Component {
     }
 
     /// As `say_toast`, for what could not be done: it is marked as trouble and stays longer.
+    fn seen_lost(mut self) {
+        if self.lost_notes.len > 0 {
+            _ = self.lost_notes.remove(0)
+        }
+    }
+
     fn say_trouble(mut self, text: str) {
         self.say_toast(text)
         self.toast_trouble = true
@@ -12620,6 +13270,7 @@ pub struct Pilot implements ui.Component {
     fn drop_dialogs(mut self) {
         self.pick_open = false
         self.folder_open = false
+        self.agent_folder = false
         self.export_open = false
     }
 
@@ -12824,6 +13475,13 @@ pub struct Pilot implements ui.Component {
                     self.watching.send(Job { action: "watch_add", value: "you", text: rest.copy() })
                 } else {
                     self.open_settings("automation")
+                }
+            }
+            "agent" => {
+                if rest.len > 0 {
+                    self.board.send(SubEvent { kind: "keep_line", chat: self.conversation.copy(), text: rest.copy() })
+                } else {
+                    self.go("agents")
                 }
             }
             "memory" => self.go("memory")
@@ -13353,8 +14011,8 @@ pub struct Pilot implements ui.Component {
         var next = json.object()
         next.set("chat", json.text(self.conversation))
         const chars = self.context_chars()
-        next.set("share", json.int((extras.context_share(chars, self.compact_at) * 100.0) as i64))
-        next.set("context", json.text(extras.context_words(chars, self.compact_at)))
+        next.set("share", json.int((extras.context_share(chars, self.context_here()) * 100.0) as i64))
+        next.set("context", json.text(extras.context_words(chars, self.context_here())))
         const f = self.suggested_for.split("\t").to_list()
         next.set("ideas_for", json.text(f[0]))
         next.set("ideas_at", json.int(if f.len > 1 { i64.parse(f[1]) ?? 0 } else { 0 }))
@@ -13380,7 +14038,7 @@ pub struct Pilot implements ui.Component {
         out["tasks".copy()] = phone.list_json(tasks)
         var subs: List<json.Value> = []
         for s in self.subs {
-            subs.push(s.to_json(most: 20))
+            subs.push(self.sub_for_phone(s))
         }
         out["subs".copy()] = phone.list_json(subs)
         return out
@@ -13637,6 +14295,12 @@ pub struct Pilot implements ui.Component {
                         self.sub_send(id, "answer", "", v.get("yes").as_bool() ?? return error("That isn't a yes or a no."), n: s.ask_n)
                     }
                     "stop" => self.sub_send(id, "stop", "", false)
+                    "wake" | "pause" => {
+                        if s.keeps == None {
+                            return error("That subagent isn't an always-on agent.")
+                        }
+                        self.sub_send(id, v.get("what").as_text() ?? "", "", on)
+                    }
                     "remove" => self.sub_send(id, "remove", "", false)
                     _ => return error("This page is newer than Pilot on your Mac.")
                 }
@@ -13645,6 +14309,22 @@ pub struct Pilot implements ui.Component {
         }
         self.publish()
         return "null"
+    }
+
+    /// A subagent as the phone lists it. An always-on agent has in words how it stands (`stands`),
+    /// what wakes it (`when`), and why it was woken each time; and not its notes and its log's state,
+    /// which the phone has no use for.
+    fn sub_for_phone(self, s: subagents.Sub): json.Value {
+        const k = s.keeps ?? return s.to_json(most: 20)
+        var its = s.copy()
+        for i in 0..its.entries.len {
+            its.entries[i].from = standing.woken_words(its.entries[i].from)
+        }
+        its.keeps = Some(Keeps { paused: k.paused || k.finished })
+        var o = its.to_json(most: 20)
+        o.set("stands", json.text(s.stands(history.now(), self.offset_min)))
+        o.set("when", json.text(k.when_words()))
+        return o
     }
 
     /// Whether `to` ("provider\tmodel") is a model that can be chosen.
@@ -13774,6 +14454,12 @@ pub struct Pilot implements ui.Component {
         } else if key == "max_tokens" {
             self.max_tokens = x as i64
             self.set(key, "{x as i64}")
+        } else if key == "agent_hours" {
+            self.agent_hours = x
+            self.set(key, "{x as i64}")
+        } else if key == "agent_dollars" {
+            self.agent_dollars = x
+            self.set(key, "{x as i64}")
         }
     }
 
@@ -13792,6 +14478,9 @@ pub struct Pilot implements ui.Component {
             }
             if self.folder_open {
                 OpenFileDialog("workspace-{self.folder_n}", then: (mut me, paths) => me.picked_workspace(paths), folders: true, message: "Choose the folder Pilot works in", button: "Choose")
+            }
+            if self.agent_folder {
+                OpenFileDialog("agent-{self.agent_folder_n}", then: (mut me, paths) => me.picked_agent_folder(paths), folders: true, message: "Choose the folder that wakes the agent", button: "Choose")
             }
             if self.export_open {
                 SaveFileDialog("export-{self.export_n}", then: (mut me, path) => me.exported(path), name: "{name}.md", types: ["md".copy()], message: "Save this channel as Markdown")
@@ -14109,14 +14798,14 @@ pub struct Pilot implements ui.Component {
         }
     }
 
-    /// The first run: what Pilot is, what it needs from macOS, and how to talk to it. Three
-    /// pages, each skippable, with a way back; nothing is asked of macOS here: the second page
+    /// The first run: what Pilot is, what it needs from macOS, the model it works with, and how to
+    /// talk to it. Four pages, each skippable, with a way back; nothing is asked of macOS here: the second page
     /// says what macOS allows now (`check_permissions`) and shows where to allow the rest.
     fn onboarding(self): ui.View<Pilot> {
         const step = self.onboard_step
         const phase = self.phase
         const beat = self.chat_beat
-        return Dialog(if step == 0 { "Welcome to Pilot" } else if step == 1 { "What Pilot needs" } else { "Say or type" }, on_dismiss: (mut me) => me.finish_onboarding(), width: DIALOG_WIDE, gap: 14, dismissable: false, key: 9800) {
+        return Dialog(if step == 0 { "Welcome to Pilot" } else if step == 1 { "What Pilot needs" } else if step == 2 { "What Pilot thinks with" } else { "Say or type" }, on_dismiss: (mut me) => me.finish_onboarding(), width: DIALOG_WIDE, gap: 14, dismissable: false, key: 9800) {
             if step == 0 {
                 Row(justify: Center) {
                     Canvas("Pilot", animated: orb_moves(phase, false) && !self.calm, paint: (mut p) => orb(mut p, phase, p.time as i64, false), width: 56, height: 56)
@@ -14150,6 +14839,22 @@ pub struct Pilot implements ui.Component {
                     Button("Open Permissions", on_click: (mut me) => me.open_settings("permissions"), style: Outline, size: Small)
                     Button("Check Again", on_click: (mut me) => me.check_permissions(), style: Ghost, size: Small)
                 }
+            } else if step == 2 {
+                Text("Pilot needs a model to work with. Any one of these will do, and you can change it at any time:", wrap: true)
+                for k, row in [["On this Mac", "Private, and free to use. LM Studio or oMLX runs it: open one of them and load a model."], ["Your Claude or ChatGPT plan", "Through Claude Code or Codex, once you are signed in to it on this Mac."], ["An API key", "From OpenRouter, Together AI or Fireworks. They charge for what Pilot uses."]] {
+                    Column(gap: 1, key: 9840 + k) {
+                        Text(row[0].copy())
+                        Text(row[1].copy(), style: Caption, color: Muted, wrap: true)
+                    }
+                }
+                Row(gap: 8, align: Center, key: 9845) {
+                    Icon(if self.has_model() { CircleCheck } else { CircleAlert }, label: "", color: if self.has_model() { Success } else { Warning }, size: 15)
+                    Text(if self.has_model() { "Ready: {self.planner_now()}" } else { "No model is ready yet" }, grow: 1, width: 0, wrap: true)
+                }
+                Row(gap: 8) {
+                    Button("On This Mac", on_click: (mut me) => me.open_settings("model"), style: Outline, size: Small)
+                    Button("Claude, Codex or a Key", on_click: (mut me) => me.open_settings("providers"), style: Outline, size: Small)
+                }
             } else {
                 Text(if self.text_overlay() { "Press {agent.keys(self.hotkey.replace("-", "+"))} in any app to type to Pilot over it, or type here. A few things to know:" } else { "Press {agent.keys(self.hotkey.replace("-", "+"))} in any app and talk, or type here. A few things to know:" }, wrap: true)
                 for k, row in [["/", "Runs one of Pilot's own commands: /plan, /attach, /export…"], ["@", "Adds a file, another channel or the clipboard to a message"], ["⌘K", "Lists every command, to search"], ["Esc", "Stops Pilot at once; so does moving the mouse"]] {
@@ -14163,21 +14868,32 @@ pub struct Pilot implements ui.Component {
                 }
             }
             Row(gap: 8, align: Center) {
-                Text("{step + 1} of 3", style: Caption, color: Muted, grow: 1)
-                if step < 2 {
+                Text("{step + 1} of 4", style: Caption, color: Muted, grow: 1)
+                if step < 3 {
                     Button("Skip", on_click: (mut me) => me.finish_onboarding(), style: Ghost, size: Small, key: 9830)
                 }
                 if step > 0 {
                     Button("Back", on_click: (mut me) => me.onboard_step -= 1, style: Ghost, size: Small, key: 9831)
                 }
                 // Return and Space go on, and do not skip: the focus starts on the way forward.
-                if step < 2 {
+                if step < 3 {
                     Button("Next", on_click: (mut me) => me.onboard_next(), style: Primary, size: Small, focused: true, key: 9832)
                 } else {
                     Button("Start", on_click: (mut me) => me.finish_onboarding(), style: Primary, size: Small, focused: true, key: 9833)
                 }
             }
         }
+    }
+
+    /// Whether there is a model to do a command with: a provider's that was picked, or one of the
+    /// server on this Mac that it says it has.
+    fn has_model(self): bool {
+        return if self.provider != providers.LOCAL { self.provider_model.len > 0 || self.provider == providers.CLAUDE || self.provider == providers.CODEX } else { self.models.len > 0 && self.model.len > 0 }
+    }
+
+    /// That model, as it is named in the window.
+    fn planner_now(self): String {
+        return if self.provider != providers.LOCAL { "{providers.label(self.provider)}{if self.provider_model.len > 0 { ", {providers.called(self.provider, self.provider_model)}" } else { "" }}" } else { "{model_label(self.model)}, on this Mac" }
     }
 
     /// The first run's next page; the one about permissions asks what macOS allows now.
@@ -14411,6 +15127,10 @@ pub struct Pilot implements ui.Component {
                     Icon(Eye, label: "", color: Warning, size: 13)
                     Text("{self.watching_now.join(", ")} can see this Mac's screen.", style: Caption, wrap: false, lines: 1, grow: 1, width: 0)
                     Button("Stop", on_click: (mut me) => me.stop_showing(), style: Outline, size: Small)
+                } else if self.lost_notes.len > 0 {
+                    Icon(TriangleAlert, label: "", color: Warning, size: 13)
+                    Text(self.lost_notes[0].copy(), style: Caption, wrap: true, grow: 1, width: 0)
+                    Button("OK", on_click: (mut me) => me.seen_lost(), style: Outline, size: Small)
                 } else if self.resume.len > 0 && !self.busy() {
                     Icon(TriangleAlert, label: "", color: Warning, size: 13)
                     Text("Pilot stopped in the middle of “{brief(self.resume, 70)}”.", style: Caption, wrap: false, lines: 1, grow: 1, width: 0)
@@ -14593,8 +15313,8 @@ pub struct Pilot implements ui.Component {
     /// A small bar that fills as the conversation nears where it is compacted.
     fn context_meter(self): ui.View<Pilot> {
         const chars = self.context_chars()
-        const share = extras.context_share(chars, self.compact_at)
-        const words = extras.context_words(chars, self.compact_at)
+        const share = extras.context_share(chars, self.context_here())
+        const words = extras.context_words(chars, self.context_here())
         // As tall as the buttons beside it, so that its tooltip comes where theirs do and a
         // screen reader has it; its track is drawn to be seen on the bar.
         return Canvas(words, paint: (mut p) => meter(mut p, share), width: 44, height: 22, key: 7310)
@@ -14938,7 +15658,7 @@ pub struct Pilot implements ui.Component {
                         Column(grow: 1, width: 0, gap: 2) {
                             Text(w[3].copy(), wrap: true)
                             Text(w[4].copy(), style: Caption, color: Muted, wrap: true)
-                            Text("{w[5]} · {w[6]}{if w[7] == "pilot" { " · set up by Pilot" } else if w[7] == "model" { " · from a channel" } else { "" }}", style: Caption, color: Muted, wrap: true)
+                            Text("{w[5]} · {w[6]}{if w[7] == "pilot" { " · set up by Pilot" } else if w[7] == "model" { " · from a channel" } else if w[7].starts_with(watch.AGENT) { " · for an agent" } else { "" }}", style: Caption, color: Muted, wrap: true)
                         }
                         Button("Look Now", on_click: (mut me) => me.watching.send(Job { action: "watch_now", at: id }), size: Small, height: 28, disabled: !self.watch_on || w[2] != "1")
                         Button(if w[2] == "1" { "Pause" } else { "Resume" }, on_click: (mut me) => me.watching.send(Job { action: "watch_toggle", at: id }), size: Small, height: 28)
@@ -15347,6 +16067,11 @@ pub struct Crew {
     pub lent: Channel<bool> = Channel<bool>.new()
     /// Pilot's own browser, where subagents research (pilot/browser.uni).
     pub browser: Browser = Browser {}
+    /// Set by a test that has no Mac: a subagent gets a command line and nothing else (`demo.Line`).
+    pub line_only: bool = false
+    /// The always-on agents and how each stands, in words: for Pilot's model when you speak of
+    /// agents (`keep_subagents` writes it).
+    pub kept: Mutex<String> = Mutex.new(String.new())
 }
 
 /// The worker for what isn't a command and mustn't hold one up: files written (an export, a
@@ -15365,6 +16090,8 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
     if first.workspace.len > 0 {
         events.send(Note { kind: "workspace", text: first.workspace.copy(), items: extras.workspace_lines(first.workspace) })
     }
+    // The release the last check found, with what its disk image must be.
+    var newest = update.Release {}
     while true {
         const next = side.receive_blocking()
         if next == None {
@@ -15401,7 +16128,7 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
                     events.send(Note { kind: "artifact", text: artifact.file_url(path), items: [job.value.copy()] })
                 }
             }
-            "session" => _ = fs.write_text("{home}/session.json", job.text)
+            "session" => _ = intact.write("{home}/session.json", job.text)
             "log" => log.line(log.path(), job.value, job.text)
             // A channel's messages, while the worker that has them is at a command.
             "peek" => if s.history {
@@ -15418,7 +16145,7 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
             "setting" => {
                 if const kept = extras.apply(mut s, job.value, job.text) {
                     keep(s, job.value, kept)
-                    common.lock().s = s.copy()
+                    common.lock().set_beside(job.value, job.text)
                     _ = version.fetch_add(1)
                     if job.value == "auto" || job.value == "auto_unattended" {
                         leave.auto.store(s.auto)
@@ -15576,6 +16303,7 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
                 match update.check() {
                     Ok(found) => {
                         if const r = found {
+                            newest = r.copy()
                             events.send(Note { kind: "update", text: r.version.copy(), items: [r.page.copy(), r.dmg.copy(), brief(r.notes, 200)] })
                         } else {
                             events.send(Note { kind: "update", text: "", ok: true, items: [if job.on { "Pilot {update.VERSION} is the newest there is.".copy() } else { String.new() }] })
@@ -15586,8 +16314,8 @@ fn assist(common: Mutex<Shared>, version: Atomic<i64>, side: Channel<Job>, event
             }
             "update_get" => {
                 events.send(Note { kind: "update_note", text: "Downloading Pilot {job.value}…", ok: true })
-                match update.fetch(update.Release { version: job.value.copy(), dmg: job.text.copy() }) {
-                    Ok(path) => events.send(Note { kind: "update_note", text: "Downloaded to {attach.name_of(path)} in Downloads and opened: drag Pilot to Applications, then start it again.", ok: false })
+                match update.fetch(if newest.version == job.value { newest.copy() } else { update.Release { version: job.value.copy(), dmg: job.text.copy() } }) {
+                    Ok(path) => events.send(Note { kind: "update_note", text: "Downloaded to {attach.name_of(path)} in Downloads and opened. Quit Pilot from its menu first, drag the new one to Applications, then open it.", ok: false })
                     Err(e) => events.send(Note { kind: "update_note", text: e.message.copy(), ok: false })
                 }
             }
@@ -15900,7 +16628,7 @@ fn watch_needs(ws: watch.Watches, listed: [connectors.Connector], by_itself: boo
 /// model (`monitor`): added for the connector it names, or the only one of its kind, or all
 /// of them. What to say of it, and whether it was added.
 fn add_watch(mut ws: watch.Watches, job: Job, listed: [connectors.Connector]): (String, bool) {
-    const (asked, what) = if job.value == "model" { (job.at, job.text.trim().copy()) } else { watch.parse(job.text) ?? (0, String.new()) }
+    const (asked, what) = if job.value == "model" { (job.at, job.text.trim().copy()) } else if job.value.starts_with(watch.AGENT) { (0, job.text.trim().copy()) } else { watch.parse(job.text) ?? (0, String.new()) }
     if what.len == 0 {
         return ("Say what to keep an eye on: “mail from Ana”, or “every 30m the #launch channel in Slack”.".copy(), false)
     }
@@ -15917,7 +16645,7 @@ fn add_watch(mut ws: watch.Watches, job: Job, listed: [connectors.Connector]): (
             every = 30
         }
     }
-    const id = ws.add(about.id, about.label, what, every, if job.value == "model" { "model" } else { "you" })
+    const id = ws.add(about.id, about.label, what, every, if job.value == "model" || job.value.starts_with(watch.AGENT) { job.value } else { "you" })
     const i = ws.index_of(id) ?? return ("That couldn't be watched.".copy(), false)
     const w = ws.list[i].copy()
     return ("Keeping an eye on {w.name()}: {w.what} ({watch.every_words(w.every_min).to_lower()}).", true)
@@ -15928,7 +16656,7 @@ fn add_watch(mut ws: watch.Watches, job: Job, listed: [connectors.Connector]): (
 /// and the worker of one to add, take away, pause, or look with now. A watch waits while a
 /// command runs, and its requests to the model go after Pilot's own.
 @blocking
-fn keep_watch(common: Mutex<Shared>, asks: Channel<Job>, turns: Turns, busy: Atomic<bool>, jobs: Channel<Job>, events: Channel<Note>, over: Atomic<bool>) {
+fn keep_watch(common: Mutex<Shared>, asks: Channel<Job>, turns: Turns, busy: Atomic<bool>, jobs: Channel<Job>, events: Channel<Note>, over: Atomic<bool>, board: Channel<SubEvent>) {
     const path = "{pilot_home()}/watches.json"
     const log_file = log.path()
     var hub = connectors.Hub {}
@@ -15945,8 +16673,17 @@ fn keep_watch(common: Mutex<Shared>, asks: Channel<Job>, turns: Turns, busy: Ato
                 "watch_add" => {
                     const (said, added) = add_watch(mut ws, job, connectors.load(connectors.file_path()))
                     log.line(log_file, "watch", "{if job.value == "model" { "the model" } else { "you" }}: {said}")
-                    events.send(Note { kind: "side_note", text: said, ok: added })
+                    if job.value.starts_with(watch.AGENT) {
+                        // The agent says it, where it stands.
+                        if !added {
+                            board.send(SubEvent { id: job.at, kind: "trouble", text: said })
+                        }
+                    } else {
+                        events.send(Note { kind: "side_note", text: said, ok: added })
+                    }
                 }
+                "watch_leave" => ws.leave(job.at)
+                "watch_rest" => ws.rest(job.at, job.on)
                 "watch_remove" => ws.remove(job.at)
                 "watch_toggle" => ws.toggle(job.at)
                 "watch_now" => ws.hurry(job.at)
@@ -16029,7 +16766,10 @@ fn keep_watch(common: Mutex<Shared>, asks: Channel<Job>, turns: Turns, busy: Ato
                 // its session may have run out.
                 reached = String.new()
             }
-            if news.len > 0 {
+            if news.len > 0 && w.by.starts_with(watch.AGENT) {
+                // It is an agent's: that one is woken with it, and tells you what came of it.
+                board.send(SubEvent { id: i64.parse(w.by[watch.AGENT.len..w.by.len]) ?? 0, kind: "wake", text: "there is news at {w.name()}: {news.join(" / ")}" })
+            } else if news.len > 0 {
                 events.send(Note { kind: "watched", text: w.name(), items: news.copy() })
                 const e = history.Entry { at_ms: history.now(), said: w.what.copy(), from: w.name(), watched: true, answer: watch.words(news) }
                 jobs.send(Job { action: "watch_result", value: UPDATES.copy(), text: e.to_json().to_json() })
@@ -16067,10 +16807,12 @@ fn see_screen(on: bool, log_file: str) {
 /// Has an agent use the model of `s` for its plans and Auto's checks: a channel's own.
 @blocking
 fn plan_with(mut a: agent.Agent, s: setup.Settings, turns: Turns, mail: steer.Mail) {
+    setup.size_up(mut a, s)
     a.brain = Box.new(subagents.Lane { inner: s.brain(), turns: turns.copy() })
     a.brain.listen(mail)
     a.checker.clear()
     a.checker.push(s.checker())
+    a.goes_out = s.goes_out()
 }
 
 /// Pilot's agent for the settings, planning with `model`, a channel's own ("" for the app's):
@@ -16109,7 +16851,7 @@ fn load_allowed(): List<String> {
 
 @blocking
 fn save_allowed(rules: [String]) {
-    _ = fs.write_text("{pilot_home()}/allowed.txt", if rules.len > 0 { "{rules.join("\n")}\n" } else { "".copy() })
+    _ = intact.write("{pilot_home()}/allowed.txt", if rules.len > 0 { "{rules.join("\n")}\n" } else { "".copy() })
 }
 
 /// An "Always allow" rule in words: "Sending in Slack", "Running git commit".
@@ -16230,6 +16972,14 @@ fn subagents_note(b: Board): Note {
     return Note { kind: "subagents", items: b.lines() }
 }
 
+/// The subagents as they are now, for the window, and for Pilot's model.
+fn tell_subagents(board: Board, crew: Crew, events: Channel<Note>) {
+    const told = board.told(history.now(), date.now_local().offset_min)
+    crew.kept.lock() = told
+    events.send(subagents_note(board))
+    events.send(Note { kind: "agents_elsewhere", ok: board.theirs })
+}
+
 /// A subagent's thread, and how to reach it.
 struct Run {
     id: i64
@@ -16238,6 +16988,298 @@ struct Run {
     inbox: Channel<subagents.Order>
     answers: Channel<Answer>
     stop: Atomic<bool>
+    /// For an always-on agent: the answer given to it that it may not have heard, as it was
+    /// just ending its work with the question left open.
+    told: Answer? = None
+    /// Since when it has waited for the model's next word (`standing.Meter`).
+    waits: Atomic<i64> = Atomic.new(0)
+    /// Set once by Stop and Remove, for an always-on agent, whose thread then does nothing more.
+    off: Atomic<bool> = Atomic.new(false)
+}
+
+/// What a subagent works on: this Mac.
+fn desk_of(crew: Crew): Box<any agent.Desktop> {
+    return if crew.line_only { Box.new(demo.Line {}) } else { Box.new(Mac {}) }
+}
+
+/// Gives a subagent's thread something to do, starting the thread when it has none.
+@blocking
+fn give_work(common: Mutex<Shared>, crew: Crew, sub: Sub, order: subagents.Order, mut runs: List<Run>, mut threads: List<Task<void>>) {
+    for r in runs {
+        if r.id == sub.id {
+            r.inbox.send(order.copy())
+            return
+        }
+    }
+    const r = start_run(common, crew, sub, mut threads)
+    r.inbox.send(order.copy())
+    runs.push(r)
+}
+
+/// Whether an always-on agent does something now. One that waits for your answer, or for its turn on
+/// the screen, doesn't.
+fn kept_busy(board: Board, runs: [Run]): bool {
+    for r in runs {
+        if const s = board.get(r.id) {
+            if s.keeps != None && s.state == "working" {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// How many always-on agents have a thread, which is how many are at work.
+fn kept_at_work(board: Board, runs: [Run]): i64 {
+    var n = 0
+    for r in runs {
+        if const s = board.get(r.id) {
+            n += if s.keeps != None { 1 } else { 0 }
+        }
+    }
+    return n
+}
+
+/// Whether the Mac is plugged in.
+@blocking
+fn on_power(): bool {
+    const o = process.command("/usr/bin/pmset", ["-g", "ps"]).timeout_ms(3000).output_blocking().ok() ?? return true
+    return standing.has_power(o.text())
+}
+
+/// The Mac stays awake while always-on agents work and it has power; nothing holds it against a
+/// lid that is closed. It ends with Pilot (`-w`).
+@blocking
+fn hold_awake(mut holding: process.Child?, want: bool) {
+    if want && holding == None {
+        holding = process.command("/usr/bin/caffeinate", ["-s", "-w", "{signal.pid()}"]).spawn().ok()
+    } else if !want {
+        if const c = holding {
+            _ = c.kill()
+            _ = c.wait_blocking()
+        }
+        holding = None
+    }
+}
+
+/// A new always-on agent, or another goal and another time for one: what wakes it is read from
+/// words. What a connected service has to tell wakes it through a watch.
+@blocking
+fn keep_agent(mut board: Board, ev: SubEvent, crew: Crew, events: Channel<Note>) {
+    if ev.how == "same" {
+        // Only its goal is another one.
+        const goal = ev.text.trim().copy()
+        _ = board.change(ev.id, (mut s, mut k) => {
+            s.task = goal.copy()
+            s.name = history.title_of(goal)
+            s.behalf = agent.Behalf {}
+            k.finished = false
+            k.take_back()
+            if k.wakes.len == 0 && !k.paused {
+                k.wake("the user changed your goal")
+            }
+        })
+        return
+    }
+    const wake = match standing.parse_when(ev.how, history.now(), date.now_local().offset_min) {
+        Ok(w) => w
+        Err(e) => {
+            events.send(Note { kind: "side_note", text: "No agent was made: {e.message}.", ok: false })
+            return
+        }
+    }
+    keep_it(mut board, ev, wake, crew, events)
+}
+
+@blocking
+fn keep_it(mut board: Board, ev: SubEvent, wake: Wake?, crew: Crew, events: Channel<Note>) {
+    const now = history.now()
+    var wakes: List<Wake> = []
+    if const w = wake {
+        wakes.push(w.copy())
+    }
+    var id = ev.id
+    if ev.kind == "keep" {
+        var k = Keeps { wakes: wakes.copy() }
+        // One that nothing wakes starts now.
+        if wakes.len == 0 {
+            k.wake("the user started you")
+        }
+        id = board.add(ev.chat, ev.text, false, now, behalf: ev.behalf, keeps: Some(k.copy())).id
+        // With no history nothing is kept on the disk, and a quit ends it.
+        events.send(Note { kind: "agent_kept", text: history.title_of(ev.text), items: ["{id}", if board.path.len > 0 { k.when_words() } else { "{k.when_words()}, until Pilot quits: history is off in settings.toml" }] })
+    } else {
+        const goal = ev.text.trim().copy()
+        const its = wakes.copy()
+        _ = board.change(id, (mut s, mut k) => {
+            s.task = goal.copy()
+            s.name = history.title_of(goal)
+            // The goal is in your own words now.
+            s.behalf = agent.Behalf {}
+            k.wakes = its.copy()
+            k.finished = false
+            k.take_back()
+            if its.len == 0 && !k.paused {
+                k.wake("the user changed your goal")
+            }
+        })
+        crew.watching.send(Job { action: "watch_leave", at: id })
+    }
+    if const w = wake {
+        if w.kind == "news" {
+            crew.watching.send(Job { action: "watch_add", value: "{watch.AGENT}{id}", at: id, text: w.what.copy() })
+        }
+    }
+}
+
+/// Has the watch of an agent that news wakes look only while that can wake it; `looking` is what was
+/// last said of each.
+fn rest_watches(board: Board, crew: Crew, mut looking: Map<i64, bool>) {
+    for s in board.subs {
+        const k = s.keeps ?? continue
+        if k.wakes.len == 0 || k.wakes[0].kind != "news" {
+            continue
+        }
+        // Nor while a question or a limit holds it: each look asks the model something.
+        const on = !k.paused && !k.finished && k.needs.len == 0 && !board.theirs
+        if looking.get(s.id) != Some(on) {
+            looking[s.id] = on
+            crew.watching.send(Job { action: "watch_rest", at: s.id, on: on })
+        }
+    }
+}
+
+/// Ends an always-on agent's thread, whatever it is at, and for good: one that was just being made took
+/// its first order after Stop, and did it.
+fn end_run(r: Run) {
+    r.off.store(true)
+    r.stop.store(true)
+    r.mail.hang_up()
+}
+
+/// What happens to an always-on agent beside its work: made, changed, woken, paused, answered or
+/// written to while it rests. Whether that is all there is to do for `ev`.
+@blocking
+fn kept_event(mut board: Board, ev: SubEvent, crew: Crew, events: Channel<Note>, runs: [Run]): bool {
+    if ev.kind == "keep" {
+        keep_agent(mut board, ev, crew, events)
+        return true
+    }
+    if ev.kind == "keep_line" {
+        // `/agent weekdays at 9 read my mail`: when and what for, in one line.
+        const (wake, goal) = standing.parse(ev.text, history.now(), date.now_local().offset_min) ?? (None, String.new())
+        if goal.len == 0 || (wake == None && standing.meant_a_time(goal)) {
+            events.send(Note { kind: "side_note", text: "No agent was made. Write when and what for: “weekdays at 9 …”, “every 30m …”, “when ~/Downloads changes, …”, “when Ana writes in Slack, …”", ok: false })
+            return true
+        }
+        keep_it(mut board, SubEvent { kind: "keep", chat: ev.chat.copy(), text: goal }, wake, crew, events)
+        return true
+    }
+    const s = board.get(ev.id) ?? return false
+    if s.keeps == None {
+        return false
+    }
+    var running = false
+    for r in runs {
+        running = running || r.id == ev.id
+    }
+    // Pause while it works or waits for your answer is a stop: it went on with a yes.
+    const kind = if ev.kind == "pause" && !ev.ok && (running || s.state == "asking") { "stop".copy() } else { ev.kind.copy() }
+    match kind {
+        "edit" => {
+            keep_agent(mut board, ev, crew, events)
+            if running {
+                // It was on the old goal: it ends there, and starts on this one.
+                _ = board.change(ev.id, (mut s, mut k) => k.anew = true)
+                for r in runs {
+                    if r.id == ev.id {
+                        end_run(r)
+                    }
+                }
+            }
+        }
+        "wake" => {
+            const why = ev.text.copy()
+            _ = board.change(ev.id, (mut s, mut k) => {
+                // Asked for by you, it goes on whatever it waited for; news waits while it is paused.
+                if why.len == 0 {
+                    k.paused = false
+                    k.finished = false
+                    k.again_ms = 0
+                }
+                if !k.paused && !k.finished {
+                    k.wake(if why.len > 0 { why } else { "the user asked you to work now" })
+                }
+            })
+        }
+        "pause" => {
+            const on = ev.ok
+            _ = board.change(ev.id, (mut s, mut k) => {
+                k.paused = !on
+                k.finished = k.finished && !on
+                if !on {
+                    k.take_back()
+                }
+                if on && k.wakes.len == 0 {
+                    k.wake("the user had you go on")
+                }
+                if s.state == "stopped" || s.state == "queued" {
+                    s.state = "resting"
+                }
+            })
+        }
+        "trouble" => {
+            const why = ev.text.copy()
+            _ = board.change(ev.id, (mut s, mut k) => k.trouble = why.copy())
+        }
+        "stop" => {
+            if running {
+                _ = board.change(ev.id, (mut s, mut k) => k.anew = false)
+                for r in runs {
+                    if r.id == ev.id {
+                        end_run(r)
+                    }
+                }
+                return true
+            }
+            _ = board.change(ev.id, (mut s, mut k) => {
+                k.paused = true
+                k.needs = String.new()
+                k.due = String.new()
+                k.take_back()
+                s.asking = String.new()
+                s.state = "stopped"
+            })
+        }
+        "answer" => {
+            if running {
+                return false
+            }
+            _ = board.answer(ev.id, ev.n, ev.ok)
+        }
+        _ => return false
+    }
+    return true
+}
+
+/// Takes the always-on agents kept at `path` for this Pilot; none while another one that is open has
+/// them. It is given back when Pilot ends, however it ends.
+@blocking
+fn watch_over(path: str): List<file.File> {
+    if path.len == 0 {
+        return []
+    }
+    _ = fs.create_dir("{pilot_home()}/agents")
+    match file.open_with("{pilot_home()}/agents/open.lock", file.Options { write: true, create: true, mode: 0o600 }) {
+        Ok(f) => {
+            if f.try_lock().ok() ?? false {
+                return [f]
+            }
+            f.close()
+        }
+        Err(_) => {}
+    }
+    return []
 }
 
 /// The subagents: started when the model or the window hands one work, told what you write
@@ -16245,12 +17287,109 @@ struct Run {
 @blocking
 fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs: Channel<Job>, to: str) {
     const s0 = common.lock().s.copy()
-    var board = Board.open(if s0.history { "{pilot_home()}/subagents.json" } else { "" })
-    events.send(subagents_note(board))
+    const path = if s0.history { "{pilot_home()}/subagents.json" } else { "" }
+    // Two Pilots open at once would each do all of it.
+    var mine = watch_over(path)
+    var board = Board.open(path, theirs: mine.len == 0 && path.len > 0)
+    if board.theirs {
+        events.send(Note { kind: "side_note", text: "Another copy of Pilot is open. Quit one of the two: each writes over the chats and settings that the other keeps.", ok: false })
+    }
+    if board.lost.len > 0 {
+        log.line(to, "damaged", board.lost)
+        events.send(Note { kind: "lost", text: board.lost.copy() })
+    }
+    tell_subagents(board, crew, events)
     var runs: List<Run> = []
     var threads: List<Task<void>> = []
+    // The always-on agents are looked through every half minute, when there are any (`wakes`):
+    // without one, nothing here runs until something happens.
+    var look_at = time.now_ms() + standing.FIRST_MS
+    var holding: process.Child? = None
+    var slept_ms: i64 = 0
+    var looking: Map<i64, bool> = Map<i64, bool> {}
+    var busy = false
     while true {
-        const ev = crew.board.receive_blocking() ?? break
+        rest_watches(board, crew, mut looking)
+        // At once as the first one starts to work, and when the last one is over or asks you something;
+        // in between, whether there is power is looked at with the rest.
+        if busy != kept_busy(board, runs) {
+            busy = !busy
+            hold_awake(mut holding, busy && common.lock().s.agents_awake && on_power())
+        }
+        const has_kept = board.has_kept()
+        const now = time.now_ms()
+        const wait = if !has_kept { 86400000 } else if look_at > now { look_at - now } else { 0 }
+        var came: SubEvent? = None
+        match crew.board.receive_timeout_blocking(wait) {
+            Ok(e) => came = Some((e ?? break).copy())
+            Err(_) => {}
+        }
+        if has_kept && time.now_ms() - now > wait + standing.SLEPT_MS {
+            // This clock goes on while the Mac sleeps, and this thread doesn't.
+            slept_ms = time.now_ms()
+            log.line(to, "agents", "the Mac slept for {(time.now_ms() - now) / 60000} minutes")
+        }
+        if has_kept && time.now_ms() >= look_at {
+            look_at = time.now_ms() + standing.LOOK_MS
+            if board.theirs {
+                if runs.len == 0 {
+                    mine = watch_over(path)
+                }
+                if mine.len == 0 {
+                    look_at = time.now_ms() + 5000
+                    if board.follow() {
+                        tell_subagents(board, crew, events)
+                    }
+                    continue
+                }
+                // The other one was quit.
+                board = Board.open(path)
+                tell_subagents(board, crew, events)
+            }
+            const s = common.lock().s.copy()
+            const most = if providers.remote(s.provider) { standing.MOST_HOSTED } else { standing.MOST_LOCAL }
+            const (due, seen) = board.wakes(history.now(), date.now_local().offset_min, kept_at_work(board, runs), most)
+            for (id, why) in due {
+                const sub = board.get(id) ?? continue
+                log.line(to, "agents", "{id} works: {why}")
+                give_work(common, crew, sub, subagents.Order { text: sub.task.copy(), why: why.copy() }, mut runs, mut threads)
+            }
+            if due.len > 0 || seen {
+                board.save()
+                tell_subagents(board, crew, events)
+            }
+            hold_awake(mut holding, s.agents_awake && kept_busy(board, runs) && on_power())
+            var changed = false
+            for r in runs {
+                const since = r.waits.load()
+                changed = board.set_slow(r.id, since > 0 && time.now_ms() - since > standing.SLOW_MS) || changed
+            }
+            if changed {
+                tell_subagents(board, crew, events)
+            }
+        }
+        const ev = came ?? continue
+        if ev.kind == "renamed" {
+            if board.renamed(ev.chat, ev.text) {
+                board.save()
+                tell_subagents(board, crew, events)
+            }
+            continue
+        }
+        if board.theirs && (ev.kind.starts_with("keep") || board.get(ev.id)?.keeps != None) {
+            // News comes to the other one too.
+            if ev.kind != "wake" || ev.text.len == 0 {
+                events.send(Note { kind: "side_note", text: "Another Pilot that is open looks after your agents. Quit one of the two first.", ok: false })
+            }
+            continue
+        }
+        if kept_event(mut board, ev, crew, events, runs) {
+            board.save()
+            tell_subagents(board, crew, events)
+            // What it changed may have something to start.
+            look_at = time.now_ms()
+            continue
+        }
         match ev.kind {
             "new" => {
                 const sub = board.add(ev.chat, ev.text, ev.ok, history.now(), web: ev.web, behalf: ev.behalf)
@@ -16275,7 +17414,16 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                             found = true
                         }
                     }
-                    if !found {
+                    if sub.keeps != None && !found {
+                        const text = ev.text.copy()
+                        _ = board.change(ev.id, (mut s, mut k) => {
+                            k.written(text, s.asking)
+                            s.asking = String.new()
+                            s.state = "queued"
+                        })
+                        give_work(common, crew, board.get(ev.id) ?? sub, subagents.Order { text: ev.text.copy(), theirs: true, away: ev.away }, mut runs, mut threads)
+                        board.save()
+                    } else if !found {
                         // One kept from before Pilot started again gets a thread now.
                         runs.push(start_run(common, crew, sub, mut threads))
                         runs[runs.len - 1].inbox.send(subagents.Order { text: ev.text.copy(), theirs: true, away: ev.away })
@@ -16283,9 +17431,10 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                 }
             }
             "answer" => {
-                for r in runs {
-                    if r.id == ev.id {
-                        r.answers.send(Answer { n: ev.n, yes: ev.ok })
+                for i in 0..runs.len {
+                    if runs[i].id == ev.id {
+                        runs[i].answers.send(Answer { n: ev.n, yes: ev.ok })
+                        runs[i].told = Some(Answer { n: ev.n, yes: ev.ok })
                     }
                 }
             }
@@ -16301,6 +17450,9 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                 var i = 0
                 while i < runs.len {
                     if runs[i].id == ev.id {
+                        if const s = board.get(ev.id) {
+                            runs[i].off.store(s.keeps != None)
+                        }
                         runs[i].stop.store(true)
                         runs[i].inbox.close()
                         _ = runs.remove(i)
@@ -16309,6 +17461,14 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                     }
                 }
                 crew.browser.finish(ev.id, true)
+                if const s = board.get(ev.id) {
+                    if s.keeps != None {
+                        crew.watching.send(Job { action: "watch_leave", at: ev.id })
+                        if s0.history {
+                            _ = file.remove_all(standing.folder(pilot_home(), ev.id))
+                        }
+                    }
+                }
                 board.remove(ev.id)
                 board.save()
             }
@@ -16336,6 +17496,17 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
                 if board.apply(ev, history.now()) {
                     board.save()
                 }
+                if ev.kind == "done" && ev.n == 0 {
+                    if const s = board.get(ev.id) {
+                        if s.keeps != None {
+                            kept_done(common, crew, mut board, s, ev, slept_ms, jobs, events, mut runs, mut threads)
+                            board.save()
+                            tell_subagents(board, crew, events)
+                            look_at = time.now_ms()
+                            continue
+                        }
+                    }
+                }
                 // The first command's result is the task's: it goes back to the chat.
                 if ev.kind == "done" && ev.items.len > 0 {
                     if const b = before {
@@ -16352,7 +17523,11 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
             }
         }
         show_card(crew.browser, mut board, ev)
-        events.send(subagents_note(board))
+        tell_subagents(board, crew, events)
+    }
+    hold_awake(mut holding, false)
+    for f in mine {
+        _ = f.unlock()
     }
     for r in runs {
         r.stop.store(true)
@@ -16361,6 +17536,69 @@ fn keep_subagents(common: Mutex<Shared>, crew: Crew, events: Channel<Note>, jobs
     while threads.len > 0 {
         var t = threads.remove(0)
         t.detach()
+    }
+}
+
+/// The subagents with nothing else of Pilot around them, for tests/agents_check.uni, which closes and
+/// kills it in the middle of their work. It ends when the crew's board is closed.
+@blocking
+pub fn agents_alone(s: setup.Settings, crew: Crew) {
+    const common = Mutex.new(Shared { s: s.copy(), mem: Memory.load(""), learned: learn.Learned {} })
+    keep_subagents(common, crew, Channel<Note>.new(), Channel<Job>.new(), "")
+}
+
+/// After a stretch of an always-on agent's work (`board` has taken it in): it goes on at once when it
+/// was only long, else its thread ends; and what it has to tell goes to its chat.
+@blocking
+fn kept_done(common: Mutex<Shared>, crew: Crew, mut board: Board, s: Sub, ev: SubEvent, slept_ms: i64, jobs: Channel<Job>, events: Channel<Note>, mut runs: List<Run>, mut threads: List<Task<void>>) {
+    if ev.how == "long" {
+        // With what came meanwhile, which would be lost otherwise.
+        const why = (s.keeps ?? Keeps {}).due.copy()
+        _ = board.change(s.id, (mut s, mut k) => {
+            k.starting = k.due.copy()
+            k.due = String.new()
+        })
+        give_work(common, crew, s, subagents.Order { text: s.task.copy(), why: if why.len > 0 { why } else { "you were in the middle of it: go on where you were" } }, mut runs, mut threads)
+        return
+    }
+    var told: Answer? = None
+    var i = 0
+    while i < runs.len {
+        if runs[i].id == s.id {
+            told = runs[i].told.copy()
+            runs[i].inbox.close()
+            _ = runs.remove(i)
+        } else {
+            i += 1
+        }
+    }
+    if ev.how == "parked" {
+        // Your answer came as it gave up waiting: it counts.
+        if const a = told {
+            _ = board.answer(s.id, a.n, a.yes)
+        }
+        return
+    }
+    // The model couldn't be reached as the Mac woke up: soon again, not in a minute or thirty.
+    if ev.how == "model" && time.now_ms() - slept_ms < 180000 && slept_ms > 0 {
+        _ = board.change(s.id, (mut s, mut k) => k.again_ms = history.now() + 15000)
+    }
+    if ev.how.len > 0 && ev.how != "stuck" {
+        return
+    }
+    for line in ev.items {
+        if const got = history.entry_from(line) {
+            if standing.says_nothing(got.answer) {
+                continue
+            }
+            var e = got.copy()
+            e.said = s.task.copy()
+            e.from = s.name.copy()
+            e.agent = true
+            e.at_ms = history.now()
+            jobs.send(Job { action: "sub_result", value: s.chat.copy(), text: e.to_json().to_json() })
+            events.send(Note { kind: "agent_told", text: s.name.copy(), items: [e.answer.copy()], ok: e.ok })
+        }
     }
 }
 
@@ -16419,8 +17657,10 @@ fn start_run(common: Mutex<Shared>, crew: Crew, sub: Sub, mut threads: List<Task
     const mine = sub.copy()
     const mail = steer.Mail {}
     const its = mail.copy()
-    threads.push(spawn(() => run_sub(s.copy(), c.copy(), mine.copy(), inbox, its, answers, stop)))
-    return Run { id: sub.id, mail: mail, inbox: inbox, answers: answers, stop: stop }
+    const waits = Atomic<i64>.new(0)
+    const off = Atomic.new(false)
+    threads.push(spawn(() => run_sub(s.copy(), c.copy(), mine.copy(), inbox, its, answers, stop, waits, off)))
+    return Run { id: sub.id, mail: mail, inbox: inbox, answers: answers, stop: stop, waits: waits, off: off }
 }
 
 /// The least room a research's reply has, in tokens: its answer, a list with prices, is longer than
@@ -16439,14 +17679,19 @@ fn auto_as_pilot(mut a: agent.Agent, s: setup.Settings, crew: Crew) {
 /// A subagent's thread: its agent reads and acts through the screen's turns, and asks the model
 /// after Pilot.
 @blocking
-fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Order>, mail: steer.Mail, answers: Channel<Answer>, stop: Atomic<bool>) {
+fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Order>, mail: steer.Mail, answers: Channel<Answer>, stop: Atomic<bool>, waits: Atomic<i64>, off: Atomic<bool>) {
     const said = Mutex.new(String.new())
     const replies: Mutex<List<Update>> = Mutex.new([])
     var its = s.copy()
     if sub.web && its.max_tokens < RESEARCH_ROOM {
         its.max_tokens = RESEARCH_ROOM
     }
-    var a = setup.agent(its, false, Box.new(subagents.Asker { id: sub.id, events: crew.board, answers: answers, stop: stop, said: said, mail: mail.copy(), replies: replies }))
+    const keeps = sub.keeps
+    if keeps != None {
+        its = its.for_always_on()
+    }
+    const mine: subagents.Kept? = if keeps == None { None } else { Some(subagents.Kept { ledger: standing.Ledger { log: standing.Log.open(if s.history { pilot_home() } else { "" }, sub.id) }, turns: crew.turns.copy(), offset_min: date.now_local().offset_min }) }
+    var a = setup.agent(its, false, Box.new(subagents.Asker { id: sub.id, events: crew.board, answers: answers, stop: stop, said: said, mail: mail.copy(), replies: replies, kept: mine.copy() }))
     if sub.web {
         // A page in Pilot's own browser is its desktop: it needs no turn on the screen.
         const site = browser.Site { browser: crew.browser.copy(), id: sub.id, name: sub.name.copy(), stop: stop, told: Some(crew.board) }
@@ -16458,18 +17703,38 @@ fn run_sub(s: setup.Settings, crew: Crew, sub: Sub, inbox: Channel<subagents.Ord
         // Pages change under it and say no more often than apps do.
         a.settings.max_misses = 14
         a.settings.max_stalls = 4
+    } else if const k = mine {
+        a.desktop = Box.new(subagents.Steady { inner: Box.new(standing.Written { inner: desk_of(crew), ledger: k.ledger.copy(), used: k.used }), turns: crew.turns.copy(), id: sub.id, events: crew.board, stop: stop })
+        a.tools = Box.new(standing.Kit { inner: Box.new(connectors.Hub {}), ledger: k.ledger.copy(), said: k.said })
+        a.tools.reload()
+        // What it does is for its goal and its log, and isn't done again from what worked before.
+        a.settings.learn = false
+        a.settings.app_skills = false
     } else {
-        a.desktop = Box.new(subagents.Steady { inner: Box.new(Mac {}), turns: crew.turns.copy(), id: sub.id, reads: sub.reads, events: crew.board, stop: stop })
+        a.desktop = Box.new(subagents.Steady { inner: desk_of(crew), turns: crew.turns.copy(), id: sub.id, reads: sub.reads, events: crew.board, stop: stop })
     }
     // It works on its own while you do something else: the drawings over your screen, and the guide
     // that waits for your click, are Pilot's.
     a.canvas = []
-    a.brain = Box.new(subagents.Lane { inner: its.brain(), turns: crew.turns.copy(), pilot: false })
-    a.brain.listen(mail)
-    auto_as_pilot(mut a, its, crew)
+    if const k = mine {
+        // Its model, and Auto's checks, count toward its day.
+        const allowed = its.agent_limits()
+        const times = 1 + (keeps ?? Keeps {}).more
+        a.brain = Box.new(subagents.Lane { inner: Box.new(standing.Meter { inner: its.brain(), used: k.used, allowed: allowed.copy(), times: times, waits: waits }), turns: crew.turns.copy(), pilot: false })
+        a.brain.listen(mail)
+        a.leave = Some(crew.leave.copy())
+        a.checker = [Box.new(subagents.Lane { inner: Box.new(standing.Meter { inner: its.checker(), used: k.used, allowed: allowed, times: times }), turns: crew.turns.copy(), pilot: false, most_wait_ms: 10000 })]
+    } else {
+        a.brain = Box.new(subagents.Lane { inner: its.brain(), turns: crew.turns.copy(), pilot: false })
+        a.brain.listen(mail)
+        auto_as_pilot(mut a, its, crew)
+    }
+    a.goes_out = its.goes_out()
     a.settings.use_macros = false
     a.settings.beside_run_ms = subagents.LINE_MS
-    subagents.run(mut a, sub.copy(), inbox, mail, crew.board, crew.turns.copy(), stop, said, replies)
+    subagents.run(mut a, sub.copy(), inbox, mail, crew.board, crew.turns.copy(), stop, said, replies, kept: mine, off: off)
+    a.leave_models()
+    a.tools.close()
 }
 
 /// Takes the pictures the chat window's panel shows of what Pilot did: one of the front
@@ -16581,7 +17846,7 @@ pub fn read_full(dir: str, key: str, events: Channel<Note>) {
 /// Runs Pilot in the menu bar until it is quit.
 @blocking
 pub fn run(s: setup.Settings): Result<void> {
-    var p = Pilot { hotkey: s.hotkey.copy(), look: if s.look == "window" { "window" } else { "overlay" }, overlay_kind: s.overlay.copy(), voice: s.kokoro_voice.copy(), live_words: if s.live_words == "nemotron" { "nemotron" } else { "parakeet" }, speech: if s.speech == "caramel" { "caramel" } else { "kokoro" }, caramel_voice: caramel.voice_of(s.caramel_voice), caramel_there: caramel.downloaded(caramel.home()), know_voice: s.know_my_voice, voice_low_memory: s.voice_low_memory, auto_memory: s.auto_memory, learn_on: s.learn, app_skills_on: s.app_skills, speak: setup.speak_mode(s), provider: s.provider.copy(), provider_model: s.provider_model.copy(), claude_dir: s.claude_config_dir.copy(), codex_home: s.codex_home.copy(), web_on: s.web, research_on: s.research, browser: Browser.open(if s.history { pilot_home() } else { "" }), web_engine: s.web_engine.copy(), brave_saved: s.brave_key.len > 0, searxng_url: s.searxng_url.copy(), compact_at: s.compact_at, see_screen: s.see_screen, offset_min: date.now_local().offset_min, calm: reduce_motion() }
+    var p = Pilot { hotkey: s.hotkey.copy(), look: if s.look == "window" { "window" } else { "overlay" }, overlay_kind: s.overlay.copy(), voice: s.kokoro_voice.copy(), live_words: if s.live_words == "nemotron" { "nemotron" } else { "parakeet" }, speech: if s.speech == "caramel" { "caramel" } else { "kokoro" }, caramel_voice: caramel.voice_of(s.caramel_voice), caramel_there: caramel.downloaded(caramel.home()), know_voice: s.know_my_voice, voice_low_memory: s.voice_low_memory, auto_memory: s.auto_memory, learn_on: s.learn, app_skills_on: s.app_skills, speak: setup.speak_mode(s), provider: s.provider.copy(), provider_model: s.provider_model.copy(), claude_dir: s.claude_config_dir.copy(), codex_home: s.codex_home.copy(), web_on: s.web, research_on: s.research, browser: Browser.open(if s.history { pilot_home() } else { "" }), web_engine: s.web_engine.copy(), brave_saved: s.brave_key.len > 0, searxng_url: s.searxng_url.copy(), compact_at: s.compact_at, compact_at_away: s.compact_at_away, see_screen: s.see_screen, offset_min: date.now_local().offset_min, calm: reduce_motion() }
     p.temperature = s.temperature
     p.speak_mode.store(speak_code(p.speak))
     p.top_p = s.top_p
@@ -16591,6 +17856,9 @@ pub fn run(s: setup.Settings): Result<void> {
     p.density = s.density.copy()
     p.notify = s.notify
     p.watch_on = s.watch
+    p.agent_hours = s.agent_hours
+    p.agent_dollars = s.agent_dollars
+    p.agents_awake = s.agents_awake
     p.login_can = login.app_of(overlay.own_path()) != None
     p.login_on = login.is_on(os.home() ?? "")
     p.onboarded = s.onboarded
@@ -16612,6 +17880,13 @@ pub fn run(s: setup.Settings): Result<void> {
     p.plan_first = s.plan_first
     p.auto_on = s.auto
     p.auto_unattended = s.auto_unattended
+    // Before anything reads them. Told once the window can show it.
+    for lost in [s.lost.copy(), intact.check(pilot_home())] {
+        if lost.len > 0 {
+            log.line(log.path(), "damaged", lost)
+            p.events.send(Note { kind: "lost", text: lost.copy() })
+        }
+    }
     // What the window was doing when Pilot last went: what was typed and attached comes
     // back, and a command that was cut short is offered again.
     const session_file = "{pilot_home()}/session.json"
@@ -16679,7 +17954,7 @@ pub fn run(s: setup.Settings): Result<void> {
     const watch_asks = p.watching
     const watch_turns = crew.turns.copy()
     const for_watch = jobs
-    var watcher = spawn(() => keep_watch(common, watch_asks, watch_turns, busy, for_watch, events, over))
+    var watcher = spawn(() => keep_watch(common, watch_asks, watch_turns, busy, for_watch, events, over, its_board))
     ui.run(p)
     // ⌘Q, Quit in the Dock's menu and logging out end the window's loop without Quit Pilot's
     // `quit`: here too, no voice model may be left loading as the program ends. (Quit with ⌘Q
@@ -16689,6 +17964,9 @@ pub fn run(s: setup.Settings): Result<void> {
     own_browser.close()
     own_browser.events.close()
     pages.detach()
+    // The model servers and Codex that Pilot started go with it: they stayed, with the model's
+    // memory. Beside the rest, as a server can take a few seconds to stop.
+    var children = spawn(() => servers.end_children(native.own_pid(), servers.STARTED))
     // The way from outside goes with Pilot.
     ways.close()
     way.wait()
@@ -16724,6 +18002,7 @@ pub fn run(s: setup.Settings): Result<void> {
     subagents.lines_end(crew.turns, 2000)
     crew_board.detach()
     pictures.detach()
+    children.wait()
     return
 }
 
@@ -18109,33 +19388,80 @@ test "the context window is chosen in Settings, Model, up to what the model take
     t.root.set_compact(8000)
     assert t.root.model_jobs.try_receive() == None
     // A server that doesn't say what its model takes: every size, and a word of care.
-    assert t.root.model_window() == 0 && t.root.compact_sizes().len == COMPACT_AT.len
-    assert context_caption("", "oMLX", 0, 12000).ends_with("Keep it under your server's context window.")
+    assert t.root.model_window() == 0 && t.root.compact_sizes().len == window.SIZES.len
     // One that does (oMLX, of a model that reads a million tokens): said, and all are offered.
     t.root.server_name = "oMLX".copy()
     t.root.got(Note { kind: "models", items: ["unsloth/Qwen4-35B-A3B-MLX-4bit\t1\t-\t\t1048576"] })
     t.refresh()
     assert t.root.model_window() == 1048576
-    t.expect_text(context_caption("unsloth/Qwen4-35B-A3B-MLX-4bit", "oMLX", 1048576, 8000))
-    assert context_caption("unsloth/Qwen4-35B-A3B-MLX-4bit", "oMLX", 1048576, 8000).ends_with("Qwen4-35B-A3B takes up to 1M tokens on oMLX.")
-    t.root.choose_compact(compact_index(t.root.compact_sizes(), 64000))
+    t.expect_text(window.caption_here("Qwen4-35B-A3B", "oMLX", 1048576, 8000))
+    t.root.choose_compact(window.index(t.root.compact_sizes(), 64000))
     assert t.root.compact_at == 64000 && (t.root.model_jobs.try_receive() ?? Job {}).value == "64000"
+    t.root.choose_compact(window.index(t.root.compact_sizes(), 1000000))
+    assert t.root.compact_at == 1000000 && (t.root.model_jobs.try_receive() ?? Job {}).value == "1000000"
+    t.refresh()
+    t.expect_text(window.caption_here("Qwen4-35B-A3B", "oMLX", 1048576, 1000000))
+    t.root.set_compact(64000)
     // A model loaded with a small window: only what fits it, and the size in use; that one
-    // is said to be too much.
+    // is said to be more than it is given.
     t.root.got(Note { kind: "models", items: ["google/gemma-3n\t1\t-\t\t32768"] })
     t.refresh()
     assert t.root.compact_sizes() == [8000, 12000, 16000, 24000, 32000, 64000]
-    const tight = context_caption("google/gemma-3n", "oMLX", 32768, 64000)
-    assert tight.ends_with("That is too little for 64k of conversation with the screen and the reply (about 12k more): oMLX may refuse a long one.")
+    const tight = window.caption_here("gemma-3n", "oMLX", 32768, 64000)
+    assert tight.contains("so Pilot gives it 20k of the chat")
     t.expect_text(tight)
     t.root.set_compact(16000)
     t.refresh()
-    t.expect_text(context_caption("google/gemma-3n", "oMLX", 32768, 16000))
-    assert !context_caption("google/gemma-3n", "oMLX", 32768, 16000).contains("refuse") && t.root.compact_sizes() == [8000, 12000, 16000, 24000, 32000]
+    assert t.root.compact_sizes() == [8000, 12000, 16000, 24000, 32000]
+    // With no other provider there is one size, and nothing said of others.
+    assert !t.exists(text: "Context window for other providers")
     // The sizes as they read, and one set by hand in the settings file keeps its place.
-    assert compact_labels(COMPACT_AT)[1] == "12k tokens (default)" && compact_labels([200000])[0] == "200k tokens"
-    assert compact_sizes(0, 20000)[3] == 20000 && compact_sizes(4096, 6000) == [6000] && compact_sizes(4096, 8000) == [8000]
-    assert tokens_words(1048576) == "1M" && tokens_words(1500000) == "1.5M" && tokens_words(32768) == "32k" && tokens_words(900) == "900"
+    assert window.labels(window.SIZES)[1] == "12k tokens (default)" && window.labels([1000000])[0] == "1M tokens"
+    assert window.sizes(0, 20000)[3] == 20000 && window.sizes(4096, 6000) == [6000] && window.sizes(4096, 8000) == [8000]
+}
+
+test "another provider's model has a context window of its own, up to a million, and says what it costs" {
+    var t = start_pilot(Pilot { look: "window", provider: "together", provider_model: "deepseek-ai/DeepSeek-V4.1-Flash" }, width: CHAT_WIDTH, height: CHAT_HEIGHT)
+    const deep = providers.Model { provider: "together", id: "deepseek-ai/DeepSeek-V4.1-Flash", label: "DeepSeek V4.1 Flash", thinks: true, context: 1048576, price: "$0.30 in, $1.20 out per million tokens" }
+    const small = providers.Model { provider: "together", id: "maker/small", label: "Small", context: 65536 }
+    t.root.frontier_models = [providers.model_line(deep), providers.model_line(small)]
+    t.root.hosted_models = [hosted.list_line(deep), hosted.list_line(small)]
+    t.root.open_settings("model")
+    t.refresh()
+    t.use_window("settings")
+    while t.root.model_jobs.try_receive() != None {}
+    // Until one is picked it is the size for this Mac.
+    t.expect_text("Context window on this Mac")
+    t.expect_text("Context window for other providers")
+    assert t.root.compact_at_away == 0 && t.root.away_labels()[0] == "Same as this Mac (12k)" && t.root.context_here() == 12000
+    t.root.choose_away(t.root.away_labels().len - 1)
+    assert t.root.compact_at_away == 1000000 && (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "compact_at_away", value: "1000000" }
+    t.refresh()
+    assert t.root.away_caption().contains("DeepSeek V4.1 Flash takes up to 1M tokens.") && t.root.away_caption().contains("$0.30 a step")
+    t.expect_text(t.root.away_caption())
+    assert t.root.context_here() == 1000000
+    if const dir = os.env("PILOT_SHOTS") {
+        for dark in [false, true] {
+            t.set_appearance(dark)
+            t.scroll(2000, key: 8100 + section_index("model"))
+            t.settle()
+            shot(mut t, dir, if dark { "context-window-dark" } else { "context-window" })
+        }
+    }
+    // A channel's own model with a small window has what fits it, and one on this Mac its own size.
+    for (model, size) in [("together\tmaker/small", 53536), ("local\toak", 12000)] {
+        t.root.chats = [history.Listed { name: t.root.conversation.copy(), model: model.copy() }]
+        assert t.root.context_here() == size
+    }
+    t.root.chats = []
+    // Claude Code says how much its model takes with an answer: 200k at most before it has.
+    t.root.provider = "claude".copy()
+    t.root.provider_model = "opus".copy()
+    assert t.root.context_here() == window.UNSAID_MOST
+    t.root.got(Note { kind: "window", text: "claude\topus", items: ["1000000"] })
+    assert t.root.context_here() == 988000 && t.root.away_caption().contains("takes up to 1M tokens, so Pilot gives it 988k")
+    t.root.choose_away(0)
+    assert t.root.compact_at_away == 0 && t.root.context_here() == 12000
 }
 
 test "Settings opens from the chat, and each section shows its settings" {
@@ -18150,11 +19476,11 @@ test "Settings opens from the chat, and each section shows its settings" {
     t.use_window("settings")
     t.expect_text("How Pilot shows itself, and the key that calls it.")
     // The look, as segments: the window, the text chat overlay or the voice only overlay.
-    t.click(text: "Voice Only Overlay")
+    t.click(text: "Voice Overlay")
     assert t.root.look == "overlay" && t.root.overlay_kind == "voice"
     assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "overlay", value: "voice" }
     assert (t.root.model_jobs.try_receive() ?? Job {}) == Job { action: "look", value: "overlay" }
-    t.click(text: "Text Chat Overlay")
+    t.click(text: "Text Overlay")
     assert t.root.text_overlay()
     // Pilot's cursor: off, it goes from the screen at once, and is kept off.
     t.root.cursor.to = Some(t.root.bars)
@@ -18379,6 +19705,98 @@ fn times_drawn(mut t: ui.Tester<Pilot>, text: str): i64 {
         }
     }
     return n
+}
+
+/// The texts of the floating chat, and how far down each is drawn.
+fn float_texts(mut t: ui.Tester<Pilot>): Map<String, f64> {
+    var out: Map<String, f64> = Map<String, f64> {}
+    for line in t.scene().split("\n") {
+        const l = line.trim()
+        if !l.starts_with("text ") {
+            continue
+        }
+        const y = f64.parse(l.split(" ").to_list()[2]) ?? 0.0
+        const quote = l.find("\"") ?? continue
+        if y > 44 && y < FLOAT_HEIGHT - 90 && l.len - quote > 8 && !out.contains(l[quote..l.len]) {
+            out[l[quote..l.len].copy()] = y
+        }
+    }
+    return out
+}
+
+/// Plays `notes` in the floating chat, each for `frames` frames, and says what moved by more
+/// than `most` points in one of them.
+fn float_jumps(mut t: ui.Tester<Pilot>, notes: [Note], frames: i64, most: f64): String {
+    var out = String.new()
+    var was = float_texts(mut t)
+    for i, n in notes {
+        t.root.got(n.copy())
+        t.refresh()
+        // The chat glides to its end for a new command.
+        if n.kind == "heard" {
+            t.advance(1000)
+            was = float_texts(mut t)
+            continue
+        }
+        for f in 0..frames {
+            t.advance(16)
+            const now = float_texts(mut t)
+            for k, y in now {
+                if const before = was.get(k) {
+                    if math.abs(y - before) > most {
+                        out.push("{i} {n.kind} frame {f}: {k} {before} to {y}\n")
+                        break
+                    }
+                }
+            }
+            was = now
+        }
+    }
+    return out
+}
+
+test "in the floating chat, an answer that follows a step comes in and ends without a jump" {
+    const asked = "Which invoices are open?"
+    const short = "Two are open. Northwind is six days late, and Harbor is due on the 3rd."
+    const long = "{short}\n\n1. Pay Northwind from the business account, with its number as the reference\n2. Tell them that it is on its way\n3. Leave Harbor for now, as it is paid by card\n\nI can write to Northwind for you, or remind you on the 10th so that this doesn't happen again in January. Everything else was paid in December, most of it before its date, so nothing more needs you this week, and the next one comes on the 4th of February."
+    for said in [short, long] {
+        for output in [false, true] {
+            for empty in [false, true] {
+                var t = float_tester()
+                if empty {
+                    t.root.got(Note { kind: "history", text: t.root.conversation.copy(), items: [] })
+                    t.refresh()
+                    t.advance(1000)
+                }
+                const e = history.Entry { at_ms: history.now(), said: asked.copy(), did: ["Open the list"], answer: said.copy() }
+                var lines: List<String> = if empty { [] } else { invoice_lines() }
+                lines.push(e.to_json().to_json())
+                var notes: List<Note> = [
+                    Note { kind: "heard", text: asked.copy() },
+                    Note { kind: "note", text: "asking the model" },
+                    Note { kind: "note", text: "step: Open the list" },
+                ]
+                if output {
+                    notes.push(Note { kind: "note", text: "output: INV-1 open\nINV-2 open\nINV-3 paid\nINV-4 paid\nINV-5 paid" })
+                }
+                notes.push(Note { kind: "note", text: "step: Read its first page" })
+                notes.push(Note { kind: "note", text: "asking the model" })
+                notes.push(Note { kind: "thinking", text: "I have the list from the last answer. Now" })
+                const words = said.split(" ").to_list()
+                var at = 0
+                while at < words.len {
+                    at = math.min(at + 9, words.len)
+                    notes.push(Note { kind: "saying", text: words[0..at].join(" ") })
+                }
+                notes.push(Note { kind: "said", text: said.copy() })
+                notes.push(Note { kind: "history", text: t.root.conversation.copy(), items: lines })
+                notes.push(Note { kind: "done", text: said.copy(), ok: true })
+                // No faster than the chat glides: what a command wrote, coming and going, had
+                // the line under it jump by its height.
+                assert float_jumps(mut t, notes, 40, 16) == ""
+            }
+        }
+    }
 }
 
 test "the first reply of a new chat ends in the same list, with no word drawn twice" {
@@ -19539,6 +20957,20 @@ test "a command typed in the floating panel tells the model the app it was over 
     t.refresh()
     t.click(label: "Leave out what is in front")
     assert t.root.float_app == "" && context.aside(t.root.float_app, t.root.float_selected) == ""
+    // What is written there from now on says which app was left out, until the panel is called again.
+    assert sent.left_out == ""
+    t.root.draft = "what is the capital of Peru?".copy()
+    t.refresh()
+    t.root.float_send()
+    while const j = t.root.jobs.try_receive() {
+        if j.text.len > 0 {
+            sent = j
+        }
+    }
+    assert sent.aside == "" && sent.left_out == "Mail" && t.root.float_left == "Mail"
+    t.root.phase = Ready
+    t.root.got(Note { kind: "front", text: "Notes" })
+    assert t.root.float_left == "" && t.root.float_app == "Notes"
     // From the chat window, nothing of the kind goes.
     t.root.window_to_float()
     t.root.float_to_window()
@@ -19551,7 +20983,7 @@ test "a command typed in the floating panel tells the model the app it was over 
             plain = j
         }
     }
-    assert plain.text == "and this" && plain.aside == ""
+    assert plain.text == "and this" && plain.aside == "" && plain.left_out == ""
 }
 
 test "the floating panel's close hides it and leaves the work running; expand keeps the draft" {
@@ -19915,6 +21347,18 @@ test "the first run walks through what Pilot is and needs, once" {
     t.press("enter")
     t.press("enter")
     assert t.root.onboard_step == 2 && !t.root.onboarded
+    // The model: none yet on a new Mac, and where to pick one.
+    t.expect_text("What Pilot thinks with")
+    t.expect_text("No model is ready yet")
+    t.click(text: "Claude, Codex or a Key")
+    assert t.root.settings_open && t.root.section == "providers"
+    t.root.settings_open = false
+    t.root.got(Note { kind: "server", text: "lmstudio", items: ["LM Studio", "qwen4", "off"] })
+    t.root.got(Note { kind: "models", items: ["qwen4"] })
+    t.refresh()
+    t.expect_text("Ready: qwen4, on this Mac")
+    t.click(text: "Next")
+    assert t.root.onboard_step == 3 && !t.root.onboarded
     t.expect_text("Say or type")
     assert t.focused_label() == "Start"
     // The hotkey as its keys, and no Skip beside Start: both would end it.
@@ -21455,7 +22899,10 @@ test "the Subagents tab keeps each heading's rows together, and Needs you lists 
     late.steps.clear()
     var asks = sample_sub(4, "asking")
     asks.asking = "Should I move 212 files?".copy()
-    t.root.got(subs_note([sample_sub(1, "working"), sample_sub(2, "done"), late, asks]))
+    // Ended this moment: a minute ago is yesterday, just after midnight.
+    var ended = sample_sub(2, "done")
+    ended.ended_ms = history.now()
+    t.root.got(subs_note([sample_sub(1, "working"), ended, late, asks]))
     t.root.show_panel("list", 2)
     t.refresh()
     assert t.count(text: "Now · 3") == 1 && t.count(text: "Today · 1") == 1
@@ -21465,6 +22912,7 @@ test "the Subagents tab keeps each heading's rows together, and Needs you lists 
     assert rows[1].summary == "to start"
     // One Pilot stopped by quitting has no end: it is under the day it began, not "Older".
     var cut = sample_sub(5, "stopped")
+    cut.started_ms = history.now()
     assert sub_row(cut, 0).group == "Today"
     // Needs you: the one question, under a count of one. The task that didn't finish is in
     // All, not here.
@@ -21659,7 +23107,7 @@ test "a switch in Settings says whether it is on, a chosen segment that it is se
     // What a screen reader is told: a choice of one among radio buttons, and a switch that is
     // on or off.
     assert t.accessibility().contains("radio \"Window\" focusable checked")
-    assert t.accessibility().contains("radio \"Text Chat Overlay\" focusable unchecked")
+    assert t.accessibility().contains("radio \"Text Overlay\" focusable unchecked")
     t.root.show_section("web")
     t.refresh()
     const was = t.root.web_on
@@ -22114,6 +23562,14 @@ test "a phone can't switch Auto on, and answers a subagent's question only while
     assert t.root.phone_act(from_phone("\{\"kind\":\"new_sub\",\"chat\":\"Main\",\"text\":\"push it\"\}")).is_ok()
     assert (t.root.board.try_receive() ?? SubEvent {}).behalf.away
     assert t.root.phone_act(from_phone("\{\"kind\":\"sub\",\"id\":9,\"what\":\"stop\"\}")).is_error()
+    // An always-on agent is paused and woken from there too, and listed in words; a plain one isn't.
+    const turn = (id: i64, what: str, on: bool) => from_phone("\{\"kind\":\"sub\",\"id\":{id},\"what\":\"{what}\",\"on\":{on}\}")
+    assert t.root.phone_act(turn(4, "wake", true)).is_error()
+    t.root.subs = sample_agents()
+    assert t.root.phone_act(turn(11, "pause", false)).is_ok()
+    assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { id: 11, kind: "pause", ok: false }
+    const listed = t.root.sub_for_phone(t.root.subs[0])
+    assert listed.get("when").as_text() == Some("Every weekday at 09:00") && (listed.get("stands").as_text() ?? "").starts_with("Next ") && !listed.to_json().contains("Lisbon")
     t.root.publish()
     const board = t.root.told_phones.lock().newer("", 0) ?? ""
     for part in ["setup", "facts", "saved", "next", "tasks", "subs"] {
@@ -22580,6 +24036,277 @@ test "a subagent has Auto as it is picked now, a phone's only where Auto is for 
     assert (p.board.try_receive() ?? SubEvent {}).away
 }
 
+// ---- The always-on agents' page.
+
+/// Made-up agents in each state the page shows.
+fn sample_agents(): List<subagents.Sub> {
+    const now = history.now()
+    const day = now / 86400000
+    var mail = subagents.Sub { id: 11, chat: "Main", name: "Read what is new in my mail", task: "Read what is new in my mail and tell me what needs an answer", state: "resting", started_ms: now - 90000000, ended_ms: now - 3600000 }
+    mail.keeps = Some(Keeps { wakes: [Wake { kind: "time", what: "mon,tue,wed,thu,fri 09:00", since_ms: now }], day: day, worked_ms: 720000, spent: 31000, notes: "Ana’s invoice is answered. Look for the contract from Lisbon." })
+    mail.entries = [history.Entry { at_ms: now - 3600000, said: mail.task.copy(), from: "its time came (every weekday at 09:00)", did: ["Use Mail: unread"], answer: "Two need an answer: **Ana** about Friday, and the printer about the quote." }]
+    var files = subagents.Sub { id: 12, chat: "Main", name: "Move new invoices to Invoices", task: "Move new invoices to ~/Documents/Invoices and name them by month", state: "asking", asking: "Should I delete the 3 files that are there twice?", ask_n: 77, started_ms: now - 5000000 }
+    files.keeps = Some(Keeps { wakes: [Wake { kind: "folder", what: "/made-up/Downloads", since_ms: now }], needs: "step", step: "rm a b c" })
+    var scans = subagents.Sub { id: 13, chat: "Main", name: "Write a list of my scans", task: "Go through ~/Pictures/Scans and write a list of what each one shows", state: "working", started_ms: now - 300000, steps: ["Run ls ~/Pictures/Scans", "Look at scan 14 of 60"] }
+    scans.doing = scans.task.copy()
+    scans.keeps = Some(Keeps {})
+    var slack = subagents.Sub { id: 14, chat: "Main", name: "Draft an answer to Ana", task: "Draft an answer when Ana writes", state: "stopped", started_ms: now - 7000000, ended_ms: now - 6000000 }
+    slack.keeps = Some(Keeps { wakes: [Wake { kind: "news", what: "Ana writes in Slack", since_ms: now }], paused: true })
+    return [mail, files, scans, slack]
+}
+
+test "the Agents page shows what each does, what needs you, and its buttons, which the board is told" {
+    var t = chat_tester()
+    t.root.go("agents")
+    t.refresh()
+    // None yet: what one could be for, and what they can't do.
+    t.expect_text("Every weekday at 09:00")
+    assert t.exists(text: "New Agent")
+    t.root.got(subs_note(sample_agents()))
+    t.refresh()
+    t.settle()
+    assert !t.exists(text: "Every weekday at 09:00")
+    t.expect_text("Should I delete the 3 files that are there twice?")
+    // The one that needs you is first, and the list on the left says so.
+    assert t.root.agents()[0].id == 12 && t.exists(label: "An agent needs you")
+    while t.root.board.try_receive() != None {}
+    t.click(text: "Don't")
+    assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { id: 12, kind: "answer", ok: false, n: 77 }
+    t.click(text: "Work Now")
+    assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { id: 11, kind: "wake" }
+    t.click(text: "Stop")
+    assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { id: 13, kind: "stop", ok: false }
+    t.click(text: "Resume")
+    assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { id: 14, kind: "pause" }
+    // Removing one asks once more.
+    t.root.agent_leaving = 11
+    t.refresh()
+    assert t.root.board.try_receive() == None
+    t.click(text: "Remove It")
+    assert (t.root.board.try_receive() ?? SubEvent {}).kind == "remove" && t.root.agents().len == 3
+}
+
+test "the form of an agent says what wakes it, sends it, and keeps the time of one only its goal changes" {
+    var t = chat_tester()
+    t.root.go("agents")
+    t.refresh()
+    t.click(text: "New Agent")
+    t.expect_text("It starts now and works until it is done.")
+    while t.root.board.try_receive() != None {}
+    // Nothing to do yet: it can't be started.
+    t.root.keep_it()
+    assert t.root.board.try_receive() == None && t.root.agent_form
+    t.root.agent_goal = "check the build".copy()
+    t.click(label: "At a time")
+    assert t.root.agent_kind == "time"
+    for (when, ok) in [("", false), ("soon", false), ("when Ana writes", false), ("every 30m", true), ("weekdays at 9:00", true)] {
+        t.root.agent_when = when.copy()
+        assert t.root.agent_how().is_ok() == ok
+    }
+    t.refresh()
+    assert t.root.agent_words("weekdays at 9:00").starts_with("Every weekday at 09:00 · Next")
+    t.click(text: "Start")
+    assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { kind: "keep", chat: t.root.conversation.copy(), text: "check the build", how: "weekdays at 9:00" }
+    assert !t.root.agent_form
+    t.root.new_agent("folder", "~/Downloads", "sort it")
+    assert t.root.agent_how().ok() == Some("when ~/Downloads changes")
+    t.root.agent_when = "Downloads".copy()
+    assert !t.root.agent_how().is_ok()
+    t.root.new_agent("news", "mail from Ana", "draft an answer")
+    assert t.root.agent_how().ok() == Some("when mail from Ana")
+    // Only its goal: what wakes it stays as it was made.
+    const all = sample_agents()
+    for s in all {
+        t.root.change_agent(s.copy())
+        assert t.root.agent_how().ok() == Some("same")
+    }
+    t.root.change_agent(all[0].copy())
+    t.root.agent_goal = "Read my mail".copy()
+    t.root.keep_it()
+    assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { id: 11, kind: "edit", chat: t.root.conversation.copy(), text: "Read my mail", how: "same" }
+}
+
+test "an agent at work again shows when its last answer came, and when the model lets it wait" {
+    var t = chat_tester()
+    var s = sample_agents()[0].copy()
+    s.state = "working".copy()
+    s.ended_ms = 0
+    t.root.go("agents")
+    t.root.got(subs_note([s.copy()]))
+    t.refresh()
+    t.settle()
+    // It showed the start of 1970.
+    const at = s.entries[0].at_ms
+    assert t.scene().contains("{history.day_label(at, history.now(), t.root.offset_min)}, {history.clock(at, t.root.offset_min)} · Two need an answer")
+    s.slow = true
+    t.root.got(subs_note([s.copy()]))
+    t.refresh()
+    t.settle()
+    assert t.scene().contains("Waiting for the model to answer") && sub_detail(s).contains("slow to answer")
+}
+
+test "the Mac is kept awake only for an agent that does something" {
+    var b = Board {}
+    const id = b.add("Site", "Tidy up", false, 1000, keeps: Some(Keeps {})).id
+    const runs: List<Run> = [Run { id: id, mail: steer.Mail {}, inbox: Channel<subagents.Order>.new(), answers: Channel<Answer>.new(), stop: Atomic.new(false) }]
+    for (kind, busy) in [("working", true), ("ask", false), ("answered", true), ("waiting", false)] {
+        _ = b.apply(SubEvent { id: id, kind: kind.copy(), text: "Should I?" }, 2000)
+        assert kept_busy(b, runs) == busy
+    }
+    assert !kept_busy(b, [])
+}
+
+test "an agent's own page has its goal and why it was woken, and the lists keep it apart from what is over" {
+    var t = chat_tester()
+    t.root.got(subs_note(sample_agents()))
+    t.root.open_sub(11)
+    t.refresh()
+    t.settle()
+    t.expect_text("Read what is new in my mail and tell me what needs an answer")
+    t.expect_text("What it keeps in mind")
+    assert t.scene().contains("Every weekday at 09:00") && t.scene().contains("$0.03 at most")
+    // One that rests isn't "Recent", and one that is paused isn't "Stopped".
+    for r in t.root.running() {
+        assert r.sub != 11 && r.sub != 14
+    }
+    assert sub_word(sample_agents()[3]) == "Paused" && sub_row(sample_agents()[0], 0).group == "Always on"
+    // Its question says itself once, when it comes up.
+    t.root.chat_active = false
+    t.root.notify = true
+    var all = sample_agents()
+    const n = t.root.note_n
+    t.root.got(subs_note(all))
+    assert t.root.note_n == n
+    all[0].state = "asking".copy()
+    all[0].asking = "Send the answer to Ana?".copy()
+    t.root.got(subs_note(all))
+    assert t.root.note_n == n + 1 && t.root.note_body == "Send the answer to Ana?"
+    t.root.got(subs_note(all))
+    assert t.root.note_n == n + 1
+    // `/agent` with words makes one, and alone shows them.
+    while t.root.board.try_receive() != None {}
+    assert t.root.run_slash("agent", "every 30m check the build")
+    assert (t.root.board.try_receive() ?? SubEvent {}) == SubEvent { kind: "keep_line", chat: t.root.conversation.copy(), text: "every 30m check the build" }
+    assert t.root.run_slash("agent", "") && t.root.page == "agents"
+}
+
+test "the limits of an always-on agent are chosen in Settings, whatever the file had" {
+    assert nearest(HOURS, 4.0) == 2 && nearest(HOURS, 0.0) == 5 && nearest(HOURS, 5.0) == 2 && nearest(DOLLARS, 400.0) == 5 && nearest(DOLLARS, 0.0) == 6
+    assert limit_labels(DOLLARS, "$", "")[1] == "$2" && limit_labels(HOURS, "", " h")[5] == "No limit"
+    var t = chat_tester()
+    t.root.set_number("agent_dollars", 0.0)
+    assert t.root.agent_dollars == 0.0
+    t.root.flip("agents_awake")
+    assert !t.root.agents_awake
+}
+
+/// Waits until the board's agent `id` stands as `ok` says; what it was last when that took too long.
+@blocking
+fn until_agent(events: Channel<Note>, id: i64, ok: fn(subagents.Sub): bool): subagents.Sub {
+    var last = subagents.Sub {}
+    const end = time.now_ms() + 15000
+    while time.now_ms() < end {
+        const n = (events.receive_timeout_blocking(1000) ?? None) ?? continue
+        if n.kind != "subagents" {
+            continue
+        }
+        for item in n.items {
+            const s = subagents.sub_from(json.parse(item).ok() ?? json.object()) ?? continue
+            if s.id == id {
+                last = s
+            }
+        }
+        if ok(last) {
+            return last
+        }
+    }
+    return last
+}
+
+test "an always-on agent is made, works, rests, is woken, paused and removed by the board's worker" {
+    const port = 8771
+    const model = process.command("python3", ["tests/model_fake.py", "{port}", "say \"Nothing new.\"\ndone", "say \"One letter, from Ana.\"\ndone"]).spawn() ?? panic("no model")
+    time.sleep_blocking(600)
+    const s = setup.Settings { history: false, server: "http://127.0.0.1:{port}/v1", model: "made-up" }
+    const common = Mutex.new(Shared { s: s, mem: Memory.load(""), learned: learn.Learned {} })
+    const crew = Crew { line_only: true }
+    const board = crew.board
+    const events = Channel<Note>.new()
+    const jobs = Channel<Job>.new()
+    const for_board = crew.copy()
+    var keeper = spawn(() => keep_subagents(common, for_board, events, jobs, ""))
+    // A time that can't be kept makes none: it would start at once, and its time be part of its goal.
+    board.send(SubEvent { kind: "keep_line", chat: "Post", text: "every blue moon read my letters" })
+    board.send(SubEvent { kind: "keep_line", chat: "Post", text: "every 2h read my letters" })
+    // It rests until its time; asked to, it works now. What is nothing new isn't told in its chat.
+    const made = until_agent(events, 1, (x) => x.state == "resting" && x.keeps != None)
+    assert made.task == "read my letters" && made.entries.len == 0
+    board.send(SubEvent { id: 1, kind: "wake" })
+    var then = until_agent(events, 1, (x) => x.state == "resting" && x.entries.len == 1)
+    assert then.result() == "Nothing new." && then.entries[0].from == "the user asked you to work now"
+    assert jobs.try_receive() == None
+    board.send(SubEvent { id: 1, kind: "wake", text: "there is news at Post: a letter" })
+    const job = (jobs.receive_timeout_blocking(15000) ?? None) ?? Job {}
+    assert job.action == "sub_result" && job.value == "Post"
+    const e = history.entry_from(job.text) ?? history.Entry {}
+    assert e.answer == "One letter, from Ana." && e.from == "Read my letters" && e.ok && e.agent
+    then = until_agent(events, 1, (x) => x.state == "resting" && x.entries.len == 2)
+    assert standing.woken_words(then.entries[1].from) == "There is news at Post: a letter"
+    assert crew.kept.lock().contains("“Read my letters” (Every 2 hours): Next ")
+    // A chat's new name is its agents' too.
+    board.send(SubEvent { kind: "renamed", chat: "Post", text: "Letters" })
+    assert until_agent(events, 1, (x) => x.chat == "Letters").chat == "Letters"
+    // Paused, news leaves it alone.
+    board.send(SubEvent { id: 1, kind: "pause", ok: false })
+    board.send(SubEvent { id: 1, kind: "wake", text: "there is news at Post: another" })
+    const still = until_agent(events, 1, (x) => (x.keeps ?? Keeps {}).paused)
+    assert still.state == "resting" && (still.keeps ?? Keeps {}).due == ""
+    // Another goal and another time, and what it waits for now is looked after by a watch.
+    board.send(SubEvent { id: 1, kind: "edit", text: "answer Ana", how: "when Ana writes in Slack" })
+    const other = until_agent(events, 1, (x) => x.task == "answer Ana")
+    assert (other.keeps ?? Keeps {}).when_words() == "When there is news: Ana writes in Slack"
+    assert (crew.watching.try_receive() ?? Job {}) == Job { action: "watch_leave", at: 1 }
+    assert (crew.watching.try_receive() ?? Job {}) == Job { action: "watch_add", value: "agent:1", at: 1, text: "Ana writes in Slack" }
+    // Its watch looks only while it can wake it: paused it doesn't, and written to it does again.
+    assert ((crew.watching.receive_timeout_blocking(5000) ?? None) ?? Job {}) == Job { action: "watch_rest", at: 1, on: false }
+    board.send(SubEvent { id: 1, kind: "message", text: "go on" })
+    assert ((crew.watching.receive_timeout_blocking(5000) ?? None) ?? Job {}) == Job { action: "watch_rest", at: 1, on: true }
+    _ = until_agent(events, 1, (x) => x.state == "resting" || x.state == "asking")
+    board.send(SubEvent { id: 1, kind: "remove" })
+    while crew.kept.lock().len > 0 {
+        time.sleep_blocking(20)
+    }
+    board.close()
+    keeper.wait()
+    _ = model.kill()
+}
+
+test "pictures of the always-on agents, when asked for" {
+    const dir = os.env("PILOT_SHOTS") ?? testing.skip("PILOT_SHOTS names no folder for the pictures")
+    for dark in [false, true] {
+        const end = if dark { "-dark" } else { "" }
+        var t = chat_tester()
+        t.set_appearance(dark)
+        t.root.go("agents")
+        t.refresh()
+        t.settle()
+        shot(mut t, dir, "agents-none{end}")
+        t.root.new_agent("time", "weekdays at 9:00", "Read what is new in my mail and tell me what needs an answer")
+        t.refresh()
+        t.settle()
+        shot(mut t, dir, "agents-form{end}")
+        t.root.agent_form = false
+        t.root.got(subs_note(sample_agents()))
+        t.refresh()
+        t.settle()
+        shot(mut t, dir, "agents{end}")
+        t.root.open_sub(11)
+        t.refresh()
+        t.settle()
+        shot(mut t, dir, "agent-open{end}")
+    }
+}
+
 /// A chat of `n` exchanges of uneven length, with lists and code in some.
 fn uneven_lines(n: i64): List<String> {
     var out: List<String> = []
@@ -22789,4 +24516,80 @@ test "pictures of the chat's text sizes, when asked for" {
         var f = float_sized(size)
         shot(mut f, dir, "size-{name}-float")
     }
+}
+
+test "what is set while a model loads stays set when it has" {
+    const common = Mutex.new(Shared { s: setup.Settings { auto: true, model: "one" } })
+    // The job began with the settings as they were.
+    var s = common.lock().s.copy()
+    common.lock().set_beside("auto", "false")
+    common.lock().set_beside("workspace", "~/work")
+    s.model = "two".copy()
+    common.lock().put_back(s)
+    const now = common.lock().s.copy()
+    assert now.model == "two" && !now.auto && now.workspace.ends_with("work")
+}
+
+test "the x beside an app leaves it out of what is sent from any window while the chat is up, pressed once or twice" {
+    for both in [false, true] {
+        var t = float_tester()
+        if both {
+            t.root.open_chat()
+            t.refresh()
+        }
+        t.root.got(Note { kind: "front", text: "TextEdit", items: ["the merger"] })
+        t.refresh()
+        t.use_window("float")
+        t.click(label: "Leave out what is in front")
+        t.root.float_forget()
+        // Nor does the answer to where it was opened, come again, bring it back.
+        t.root.got(Note { kind: "front", text: "TextEdit", items: ["the merger"] })
+        t.refresh()
+        assert t.root.float_app == "" && t.root.float_selected == "" && t.root.leave.out.lock().copy() == "TextEdit"
+        t.root.draft = "what is the capital of Peru".copy()
+        t.refresh()
+        // The chat window has the same box, and may have the keys.
+        t.use_window(if both { "chat" } else { "float" })
+        t.click(label: "Message Pilot")
+        t.press("enter")
+        var sent = Job {}
+        while const j = t.root.jobs.try_receive() {
+            if j.text.len > 0 {
+                sent = j
+            }
+        }
+        assert sent.text == "what is the capital of Peru" && sent.left_out == "TextEdit" && sent.aside == ""
+        // Put away, the next one from the chat window is as ever; opened again, nothing is left out.
+        t.root.hide_float()
+        assert t.root.leave.out.lock().len == 0 && t.root.float_left == ""
+    }
+}
+
+test "with another Pilot open, the page of the agents says so, and what was written for a new one stays" {
+    var t = chat_tester()
+    t.root.go("agents")
+    t.root.got(Note { kind: "agents_elsewhere", ok: true })
+    t.root.new_agent("now", "", "Write three lines")
+    t.refresh()
+    t.expect_text("Another Pilot that is open looks after your agents. Quit that one to make or change them here.")
+    while t.root.board.try_receive() != None {}
+    t.root.keep_it()
+    assert t.root.agent_form && t.root.agent_goal == "Write three lines" && t.root.board.try_receive() == None
+    t.root.got(Note { kind: "agents_elsewhere", ok: false })
+    t.refresh()
+    assert t.count(text: "Another Pilot that is open looks after your agents. Quit that one to make or change them here.") == 0
+    t.click(text: "Start")
+    assert !t.root.agent_form && t.root.board.try_receive() != None
+}
+
+test "a damaged file that was put aside is said until it has been seen" {
+    var t = chat_tester()
+    const lost = "Your settings file had a mistake in it. The file as it was is kept as settings.toml.damaged-1."
+    t.root.got(Note { kind: "lost", text: lost.copy() })
+    t.refresh()
+    t.advance(20000)
+    t.expect_text(lost)
+    t.click(text: "OK")
+    t.refresh()
+    assert t.count(text: lost) == 0
 }

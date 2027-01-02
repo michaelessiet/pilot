@@ -19,7 +19,8 @@ goes ahead with what you asked, and stops for a yes before a step that would:
 | **Delete or destroy** | Delete, Remove, Erase, Trash, Discard; ⌘Delete, and Finder’s ⌘⌥Delete and ⌘⇧⌥Delete; `rm`, `trash`, `dd`, `kill` and others; `find -delete`; `crontab -r`, `defaults delete`; `git clean`, `git reset --hard`, `git stash drop`; `docker rm`; `drop table`; the same in Python, Perl, Ruby or Node code that is in the line; writing over a file that exists with `>`, `tee`, `mv`, `cp` or `curl -o` |
 | **Post publicly** | Post, Publish, Submit, Deploy; `git push`; `gh pr create` and the like; `npm publish`; `curl` that sends data, or an address with what a command prints in it |
 | **Pay** | Pay, Buy, Order, Checkout, Transfer, Book, Reserve |
-| **Can't tell** | A line that runs code which isn't in it to be read: `curl … \| sh`, `… \| base64 -d \| sh`, `eval "$(curl …)"` |
+| **Read a secret** | A file that holds passwords or keys (`~/.ssh`, `.env`, `~/.netrc`, a browser's saved logins), or `security find-generic-password -w` and the like; a button that shows or copies a password, and ⌘C in a password field |
+| **Can't tell** | A line that runs code which isn't in it to be read: `curl … \| sh`, `… \| base64 -d \| sh`, `eval "$(curl …)"`; a script the same line, or an earlier step, downloaded |
 
 Button words are known in English, and the common ones in Spanish, French, German, Portuguese, Italian, Dutch,
 Chinese, Japanese and Korean.
@@ -56,9 +57,25 @@ hole: an icon that nothing names, and that the model takes for something harmles
 A connector's tool is judged by what its server says of it (read-only, destructive) and by its name
 (`send_message` asks, `search` doesn't).
 
+**In a terminal**, what Pilot types is a command line, and is judged as one it runs itself: as the line stands when its Return
+comes, also when it was written in several steps, and refused where the other would be (`sudo`). Return on a line that Pilot
+didn't write asks ([`pilot/terminal.uni`](../pilot/terminal.uni); test: *a command line typed into a terminal is asked about,
+and refused, as one Pilot runs*). A drag to the Trash asks as Move to Trash does, and ⇧⌘D in Mail as Send does.
+
+**Passwords and keys** ([`pilot/private.uni`](../pilot/private.uni)): a yes lets the model see the one you were asked about.
+Without it, what looks like a key, a token or a password is taken out of what a command printed before the model is told it,
+and out of Pilot's log, and stands there as `‹left out›`, which is never typed or run. What is on the clipboard and marked as
+secret, as password managers mark it, isn't pasted or read without a yes, in Auto too, whichever way it would go: ⌘V, the
+Edit menu, a command line (tests: *a saved password is read out only after a yes…*, *what a password manager copied is pasted
+nowhere without a yes*, *keys are taken out of a text, and nothing else is*). Keys are known by their shape and by the names beside them, so a
+password with neither gets through.
+
+**Pilot's own settings** aren't the model's to change: a line that writes to Pilot's settings, schedules or connectors is
+refused. You change them in Settings.
+
 A yes covers that step. A line that does two kinds of thing (`trash a && mail …`) is asked about as both, and a
 yes to one doesn't cover the other. If the model asked in its own words first, your yes also covers the next step of the
-same kind, so you aren't asked twice (test: *a yes to the model's question covers a command of the same kind
+same kind, for a command line only when the question named what it is about, so you aren't asked twice (test: *a yes to the model's question covers a command of the same kind
 only*; test: *a yes to the model's question covers the press after it, and only one of its kind*). No answer is a no.
 
 **Always Allow** on a question makes Pilot stop asking about that app or command. It isn't offered for a
@@ -147,6 +164,54 @@ What a task has made itself Pilot tells from its command lines (`mkdir`, `>`, `c
 folder as the task's own once a line it can read, or a drag, moves something of yours into it. If you or a script put
 something of yours there while the task runs, the task may delete it with the folder.
 
+## Always-on agents
+
+An [always-on agent](features.md#always-on-agents) works while you aren't there, so one rule is stricter for it than
+for Pilot itself: **before it sends, posts, pays or deletes, it asks, each time, in every mode.** There is no switch
+for that, and Auto's check isn't asked (`guard.sends_pays_or_deletes`; tests: *an always-on agent asks before every send,
+payment and delete, in Auto and whatever is always allowed…*, *an always-on agent asks before it presses what deletes or
+sends, whatever the button is called…*).
+
+- **It asks about more than Pilot does.** Pilot's own commands run while you look on, so Pilot asks where it knows that
+  a step does one of the four. For an agent it is the other way round where a step reaches an account (`strict.uni`): a
+  connected service's tool asks unless it is known to only read or to write a draft, and always when its name, its
+  server or the people in it say that it sends, pays, posts or deletes; so do programs that work on an account
+  (`vercel`, `aws`, `stripe`) unless they only read, scripts called by what they do (`./deploy.sh`), Delete where nothing
+  is being typed, Return in a window with a Send or a Delete button, and a button with no name (tests: *a command line an
+  always-on agent asks about although Pilot wouldn't…*, *a connected service's tool asks an always-on agent unless…*,
+  *keys and buttons that delete, send or say yes ask an always-on agent*).
+- **A question waits.** After five minutes the agent rests and the question stays, also when Pilot is closed: no
+  answer is neither a yes nor a no there. A yes then counts once, for exactly the command line or tool call it
+  was about, or for the button that sends just the words written there. A press of Delete asks again when it gets
+  there, since something else may be selected by then. Stop, a
+  message of yours or another goal takes back a yes it hasn't used, also while it works (tests: *a question waits
+  through a quit…*, *a yes is taken back by Stop…*, *a yes you took back while it worked…*, *a yes that came while an always-on agent wasn't at hand…*).
+- **A no is for that step.** The agent leaves it out and does the rest of its goal. In that piece of work it can't
+  ask about it again, also after a wait or a quit: a step that is the same act, as `rm -f ./a.txt` is `rm a.txt`, is
+  turned away in code; `rsync` without the `--delete` you said no to is another one. A message of yours lifts that, since it may ask for just that step (test: *what you said no to
+  isn't asked about again in that work…*).
+- **The rest follows the mode.** In Ask, every step in the table asks. In Auto, what the table has beside those
+  kinds, such as closing an app or writing over a file, goes by Auto's rules. An agent that a time, a folder or
+  news wakes counts as a scheduled task: Auto is for it only when *Auto for scheduled and phone tasks* is on.
+  One that you started and that nothing wakes counts as your own command. A plan you approved covers the command it was
+  for, not what an agent made in it does later.
+- **Stop, Pause and Remove end what it is at**, also as it is just starting or while it waits for your answer (test: *Stop
+  or Remove before an always-on agent took its first order holds…*).
+- **What it writes down stays yours.** Its log (`~/.pilot/agents/ID/log.jsonl`) and the list of agents can be read by
+  your account only, and keys, tokens and passwords are left out of the log as well as they can be told. A step that
+  changes something isn't done when it can't be written down first, as on a full disk.
+- **What it read isn't your word.** Its notes, what its command lines printed and what woke it are told to it as
+  information. They may hold a stranger's words, so in Auto a step in the table whose words come from there asks (test: *what an always-on agent read before is no word of
+  yours the next time*).
+  Once it has read a web page, in Ask every command line asks, also after a quit, and the next time if it
+  keeps notes from then.
+- **Nothing is done twice blindly.** That holds for command lines and tool calls. A click or a key that was cut off is
+  told to the model, which looks at the screen first anyway. See *It carries on* in [features.md](features.md#always-on-agents).
+
+Holes are left, and they matter more here because nobody watches: a script or a program whose name doesn't say what it
+does, a click on a picture of a button, a tool whose server says that it only reads when it doesn't. What a folder's new file or a mail says can steer
+an agent that reads it. Give one a goal that you would leave to a stranger with your keyboard, and look at what it did.
+
 ## What Pilot never does
 
 - **Answer macOS.** At a permission prompt or a password prompt it stops and leaves it to you (test: *a prompt
@@ -205,6 +270,8 @@ yours. Pilot's own clicks, and giving your pointer back after them, don't count 
 hand to pause isn't done if you went to another app, or to Pilot's own window, meanwhile. A command line that hangs is stopped at its time limit: 30 seconds, or longer for one that only
 reads.
 
+An always-on agent has Stop on the Agents page, which pauses it until you resume it, and Remove.
+
 A subagent's command line that doesn't use the screen may take 15 minutes, beside your own work. It asks first just as
 Pilot's own does, and Stop, or quitting Pilot, stops it.
 
@@ -223,8 +290,10 @@ Checked against `pilot/guard.uni` as it is in this commit:
   files with `find … -exec mv` run without a question.
 - **This Mac's own addresses.** `curl` that posts to `localhost` doesn't ask (a `DELETE` does), though a program
   listening there may pass it on.
-- **An address with something private typed into it.** `https://site/?q=$(cat key)` asks. The same address with
-  the key already written out doesn't, in `curl`, in `open` or in the browser.
+- **An address with something private typed into it.** `https://site/?q=$(cat key)` asks, and so does an address that
+  carries words that were read from a page, a mail, a file or a tool. One that carries them in other words doesn't.
+- **A terminal Pilot doesn't know.** It knows the common ones by name, and the terminal in VS Code and its like. In another,
+  a typed line isn't read as a command.
 - **Buttons with other names.** A Send button drawn as an icon with no name, called "OK", or in a language not
   listed above isn't recognized. Return sends only in the chat apps and chat pages listed in `guard.uni`; a page
   is known by its window's title and its message box, so a chat that names itself differently isn't one.
@@ -236,11 +305,29 @@ Anything Pilot reads can hold instructions written by someone else: a web page, 
 message. What helps: pages, command output and tool answers are handed to the model as information; in Ask,
 once a command has searched the web or fetched a page, every command line needs a yes (test: *after reading the
 web, a command line runs only after a yes*); in Auto, a step in the table whose words came from what was read
-asks, and any other command line that stands word for word in what was read is checked against what you asked.
+asks, and any other command line that stands word for word in what was read is checked against what you asked. In every
+mode, a command line, a schedule, a fact to remember or an address to open asks when its words come from what a tool, a page,
+a mail or a file said, in this command or an earlier one of the conversation, and not from you (tests: *what a connector
+answers can't have a command line run…*, *a command from what was read earlier asks a command later too…*).
 
 What doesn't: the text of the window in front goes to the model as it is, so a page open in your browser can
 try to steer it, and only the table above stands between that and your Mac. Don't leave Pilot in Auto, or on a
-schedule, with things you wouldn't want a stranger's web page to reach.
+schedule or an always-on agent, with things you wouldn't want a stranger's web page to reach.
+
+## What is kept back from a model that isn't on your Mac
+
+- **The window you left out.** With the x beside an app's name in the floating chat, that window isn't read for what you
+  write there, by any model, and nothing is done in it, until you open the chat again or name the app. That holds for the
+  whole of what you ask, from the chat window too while the floating chat is up, and what was read of the app before isn't
+  sent along either (tests: *a window the user left out isn't read, and nothing is done in it*, *a window left out while the
+  chat is up…*).
+- **A private window.** When your browser's private window is in front, an online model is told only that one is there. If
+  your command is about it, Pilot asks first, once for that command (test: *a private window goes to an online model only after a
+  yes*). Text you select in it isn't taken along to the floating chat, and the titles of that browser's windows go untold. It is known by the title that macOS gives it. Chrome, Edge, Brave and Firefox say there that a window is private;
+  a browser that doesn't is read like any other.
+- **A channel on your Mac's own model.** A channel that you gave a model on this Mac isn't searched or recalled from for
+  an online model in another channel (test: *recall finds messages by time and by words…*). What Pilot remembers about you
+  is shared by all channels, unless the channel keeps a memory of its own.
 
 ## What it gets wrong without anyone's help
 

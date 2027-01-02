@@ -144,7 +144,8 @@ Write or talk to it while it works, and it takes that into account without start
 [docs/features.md](docs/features.md#writing-to-pilot-while-it-works).
 
 It also keeps chats and channels, remembers what you tell it, learns how your apps work, hands work to subagents,
-[researches on websites in the background](docs/features.md#research-in-the-background), runs things on a schedule, and
+[researches on websites in the background](docs/features.md#research-in-the-background), runs things on a schedule,
+[keeps agents at a goal](docs/features.md#always-on-agents) that wake at a time or when something happens, and
 [draws on your screen](docs/features.md#drawing-on-the-screen): a circle round the button you asked about, a diagram, a
 cat, or a task shown one step at a time. [docs/features.md](docs/features.md) goes through all of it.
 
@@ -159,12 +160,12 @@ which turns the microphone off. Esc twice stops whatever Pilot is doing.
 - **The dot** by Pilot's name breathes only while listening, and stops when the window is
   behind another.
 
-Settings › General › Look picks one of three: the chat window, the text chat overlay (the
-default overlay), or the voice only overlay (`overlay = "text"` or `"voice"` in settings.toml).
-With the text chat overlay ⌥Space doesn't start a call: it opens the floating chat over the
+Settings › General › Look picks one of three: the chat window, the text overlay (the
+default overlay), or the voice overlay (`overlay = "text"` or `"voice"` in settings.toml).
+With the text overlay ⌥Space doesn't start a call: it opens the floating chat over the
 app you're in, ready to type, with the microphone off; what Pilot does and asks shows in it,
 never in the bar. Its Talk button starts and ends a call, and ⌥Space again (or Esc) puts it
-away, ending a call that is on. The voice only overlay and the window look keep ⌥Space for
+away, ending a call that is on. The voice overlay and the window look keep ⌥Space for
 calls, as above.
 
 If another app already holds ⌥Space, Pilot says so on the terminal and the menu
@@ -198,8 +199,8 @@ those requests; subagents and watches use Pilot's.
 
 | What | Where to | When |
 |---|---|---|
-| What you say, the window's outline, and its picture when the model gets one; the names of the apps open and of the files touched lately, and the titles of the windows you can see. A window out of sight (minimized, behind another, on another Space) is told by its app alone, unless you name it or ask about your windows | Anthropic or OpenAI | Only if you pick Claude or Codex, for Pilot or for a channel |
-| Parts of the chat, what Pilot remembers about you, and what a watched connector answered, for the short requests above | The same | The same: after a command, and when a watch finds something new. Settings › Memory and Automation turn off remembering, learning and watches |
+| What you say, the window's outline, and its picture when the model gets one; the names of the apps open and of the files touched lately, and the titles of the windows you can see. A window out of sight (minimized, behind another, on another Space) is told by its app alone, unless you name it or ask about your windows. A window you left out in the floating chat isn't told at all, and a browser's private window only after your yes | Anthropic or OpenAI | Only if you pick Claude or Codex, for Pilot or for a channel |
+| Parts of the chat, and of earlier ones that touch on what you ask (not of a channel you gave a model on your Mac), what Pilot remembers about you, and what a watched connector answered, for the short requests above | The same | The same: after a command, and when a watch finds something new. Settings › Memory and Automation turn off remembering, learning and watches |
 | All of that | OpenRouter, which passes it to a company that runs the model; Together AI; or Fireworks, whose Nexus Auto passes some turns to Anthropic or OpenAI if you connected an account there with Nexus | Only if you pick one of their models, for Pilot or for a channel |
 | Your API key, to check it and list the models | OpenRouter, Together AI or Fireworks | Only once you keep a key for them: when you save it, open Settings › Providers, or start Pilot with no list kept |
 | Search words, and the addresses of pages it reads | DuckDuckGo (or Brave, or your own SearXNG), and those sites | When a command needs the web, or a research does. **On by default**; `web = false` turns both off, `research = false` only the browsing |
@@ -212,7 +213,8 @@ those requests; subagents and watches use Pilot's.
 
 **What is kept on your Mac**, unencrypted, in `~/.pilot` and `~/Library/Application Support/Pilot`: your chats, what Pilot
 remembers about you, small pictures of the screen for the newest 40 commands, a voiceprint, what it learned of your apps,
-and a log of the last 2 MB with what you said and what was on the screen. `history = false` stops the chats and pictures.
+and a log of the last 2 MB with what you said and what was on the screen. What looks like a password or a key is taken out of
+the log. `history = false` stops the chats and pictures.
 The cookies of the sites you use in Pilot's own browser are kept by macOS's WebKit, and their names in
 `~/.pilot/browser.json`; Settings › Web forgets them.
 Connector tokens and the keys you type into Settings › Providers are in the login keychain; an API key you type into

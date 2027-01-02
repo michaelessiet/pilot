@@ -543,7 +543,7 @@ function turn(e, newest) {
   if (mine) swipeToReply(mine, () => replyTo(e, true));
   swipeToReply(answer, () => replyTo(e, false));
   return h('article', { class: 'turn' },
-    e.from ? h('p', { class: 'note' }, e.watched ? `New in ${e.from}` : `Subagent “${e.from}” finished`) : null,
+    e.from ? h('p', { class: 'note' }, e.watched ? `New in ${e.from}` : e.agent ? `Agent “${e.from}” has news` : `Subagent “${e.from}” finished`) : null,
     e.reply?.text ? h('button', { type: 'button', class: 'quote', 'aria-label': `In reply to: ${e.reply.text}`, onclick: () => showMessage(e.reply.at) }, e.reply.text) : null,
     e.files?.length ? given(e.files, () => S.link, S.chat, e.at) : null, mine, (e.added || []).flatMap((a) => added(a)), answer, sources(e), newest && planned(e) ? planCard(e) : null, under(e));
 }

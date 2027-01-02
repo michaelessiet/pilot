@@ -24,16 +24,21 @@ import pilot.browser
 import pilot.canvas
 import pilot.eyes
 import pilot.frontier
+import pilot.history
 import pilot.hosted
 import pilot.hosted.{Hosted}
 import pilot.providers
 import pilot.secrets
+import pilot.standing
 import pilot.talk.{DryRun}
 import pilot.thinking
 import pilot.thinking.{Takes}
 import pilot.voice
 import pilot.voice.{Voice}
+import pilot.window
 import pilot.web
+import pilot.intact
+import pilot.attach
 
 pub const EXAMPLE = """
     # Pilot's settings. Every line is optional, and Pilot's menu changes the server, the model,
@@ -114,8 +119,11 @@ pub const EXAMPLE = """
     # the oldest commands are folded into a line each, down to half. Smaller answers sooner;
     # larger remembers more and takes more memory. Keep it some 12000 under what your model
     # server takes for the model (Settings, Model says what that is): the screen and the
-    # reply need the rest.
+    # reply need the rest. compact_at_away is the same for another provider's model, where more of
+    # the chat costs money rather than memory: up to 1000000, and 0 for the same as compact_at. No
+    # model is given more than it takes, whatever these say.
     compact_at = 12000
+    compact_at_away = 0
     # Whether the model is shown pictures of the screen where its outline can't say what is
     # there (a game, a canvas, a picture): the window, then only the part that
     # changed. Needs Pilot to be allowed to record the screen; it never asks.
@@ -191,10 +199,43 @@ pub const EXAMPLE = """
     # of Pilot's own, apart from yours, while you both go on. It only reads: it never buys, sends
     # or signs up.
     research = true
+    # How many hours one always-on agent may work in a day, and how many dollars its requests may
+    # cost at most, where the model's price is known; 0 for no limit. At a limit it asks you
+    # whether to go on. And whether the Mac is kept awake, on power, while one works.
+    agent_hours = 4
+    agent_dollars = 2
+    agents_awake = true
     web_engine = "duckduckgo"
     brave_key = ""
     searxng_url = ""
     """
+
+/// Whether an address is of a server on this Mac.
+pub fn on_this_mac(url: str): bool {
+    const at = url.trim().to_lower()
+    const rest = if const i = at.find("://") { at[i + 3..at.len] } else { at[0..at.len] }
+    const host = rest[0..(rest.find("/") ?? rest.len)]
+    if host.contains("@") {
+        return false
+    }
+    for h in ["localhost", "127.0.0.1", "[::1]"] {
+        if host == h || host.starts_with("{h}:") {
+            return true
+        }
+    }
+    return false
+}
+
+test "a server on this Mac is told from one elsewhere" {
+    for u in ["http://127.0.0.1:1234/v1", "http://localhost:8000", "http://[::1]:80/v1", "localhost"] {
+        assert on_this_mac(u)
+    }
+    for u in ["http://192.168.1.4:1234/v1", "https://api.example.com/v1", "http://localhost.example.com/v1", "http://127.0.0.1@example.com/"] {
+        assert !on_this_mac(u)
+    }
+    assert !Settings {}.goes_out()
+    assert Settings { provider: "together".copy() }.goes_out()
+}
 
 /// The tunnel end Pilot comes with (`relay/`), for the phone page: `https://*.` and its domain.
 /// Empty until there is one; `remote_relay` names another.
@@ -206,8 +247,11 @@ pub struct Settings {
     /// How much the model thinks before it plans: one of `thinking.LEVELS`.
     pub reasoning: String = "off"
     /// What the servers and Codex said each model takes of that (`thinking.Takes.line`), by
-    /// "provider\tmodel". Not in the file; copies share it.
+    /// "provider\tmodel", and how many tokens it takes, by `window_key`. Not in the file; copies
+    /// share it.
     pub told: Mutex<Map<String, String>> = Mutex.new(Map<String, String> {})
+    /// Held while a setting is written to the file, by whichever worker does; copies share it.
+    pub writing: Mutex<Writer> = Mutex.new(Writer {})
     pub mlx_python: String = ""
     pub pilot_mtp: bool = false
     /// Where the model that plans comes from (`providers`): `local` or one of
@@ -238,6 +282,8 @@ pub struct Settings {
     /// The context window: when a conversation is compacted, in tokens (about four characters
     /// each).
     pub compact_at: i64 = 12000
+    /// The same for a model of another provider; 0 for the same size.
+    pub compact_at_away: i64 = 0
     pub see_screen: bool = true
     pub barge_in: bool = true
     pub chime: bool = true
@@ -326,8 +372,16 @@ pub struct Settings {
     /// on; and for scheduled tasks and the phone only when `auto_unattended` is on too.
     pub auto: bool = false
     pub auto_unattended: bool = false
+    /// What an always-on agent may use in a day before it asks: hours of work, and dollars, as far
+    /// as the price of its model is known (0 for no limit). And whether the Mac is kept awake
+    /// while one works, on power only.
+    pub agent_hours: f64 = 4.0
+    pub agent_dollars: f64 = 2.0
+    pub agents_awake: bool = true
     /// Where they came from, or `""` when there was no file.
     pub file: String = ""
+    /// What to tell you when that file couldn't be read: nothing when it could.
+    pub lost: String = ""
 
     /// Whether there is background research: the web is on, and so is it, on a Mac.
     pub fn researches(self): bool {
@@ -355,6 +409,12 @@ pub struct Settings {
     /// Whether a frontier or hosted model plans, rather than the model on this Mac.
     pub fn frontier(self): bool {
         return providers.remote(self.provider)
+    }
+
+    /// Whether what the model is told leaves this Mac: to a provider, or to a model server on
+    /// another computer.
+    pub fn goes_out(self): bool {
+        return self.frontier() || !on_this_mac(self.server)
     }
 
     /// Adds a model to those picked at a hosted provider, or takes it out; whether that changed
@@ -393,6 +453,27 @@ pub struct Settings {
             t.provider_model = f[1].copy()
         }
         return t
+    }
+
+    /// What an always-on agent may use in a day, with what the model it uses costs as its service
+    /// lists it.
+    @blocking
+    pub fn agent_limits(self): standing.Allowed {
+        var a = standing.Allowed { hours: self.agent_hours, dollars: self.agent_dollars }
+        if providers.hosted(self.provider) {
+            for m in hosted.kept_list(hosted.list_folder(), self.provider) {
+                if m.id == self.provider_model {
+                    const (read, written) = standing.prices(m.price)
+                    a.read = read
+                    a.written = written
+                }
+            }
+        }
+        if providers.remote(self.provider) && a.read <= 0.0 && a.written <= 0.0 {
+            a.read = standing.GUESSED.0
+            a.written = standing.GUESSED.1
+        }
+        return a
     }
 
     /// The model that plans what Pilot does: the provider's when one is picked, else the one on
@@ -444,6 +525,58 @@ pub struct Settings {
         return Box.new(lm)
     }
 
+    /// How many tokens the model of these settings takes, its window: as its server, its service's list
+    /// or its program said (`told`, under "window"). 0 when none has.
+    @blocking
+    pub fn window(self): i64 {
+        const key = window_key(if self.frontier() { self.provider } else { providers.LOCAL }, if self.frontier() { self.provider_model } else { self.model })
+        const said = (self.told.lock().get(key) ?? "").copy()
+        if said.len > 0 {
+            return i64.parse(said) ?? 0
+        }
+        if !providers.hosted(self.provider) {
+            return 0
+        }
+        const n = hosted.window_of(self.provider, self.provider_model)
+        if n > 0 {
+            self.told.lock()[key] = "{n}"
+        }
+        return n
+    }
+
+    /// These settings for an always-on agent, which has an amount of dollars for a day: of a large
+    /// context window it is given what leaves it about forty requests in that, and the default at
+    /// least. With a million tokens a request its day was over after a few.
+    @blocking
+    pub fn for_always_on(self): Settings {
+        var t = self.copy()
+        const a = self.agent_limits()
+        if !self.frontier() || a.dollars <= 0.0 || a.read <= 0.0 {
+            return t
+        }
+        const most = (a.dollars * 1000000.0 / a.read / 40.0) as i64
+        const chosen = if self.compact_at_away > 0 { self.compact_at_away } else { self.compact_at }
+        if chosen > most && chosen > window.USUAL {
+            t.compact_at_away = if most > window.USUAL { most } else { window.USUAL }
+        }
+        return t
+    }
+
+    /// How much of a conversation that model is given, in tokens.
+    @blocking
+    pub fn context_size(self): i64 {
+        const chosen = if self.frontier() && self.compact_at_away > 0 { self.compact_at_away } else { self.compact_at }
+        return window.given(self.window(), chosen)
+    }
+
+    /// How much of the saved chat it is given, in characters, and whether its messages whole
+    /// (`window.earlier`): more to the other providers than to the model on this Mac, which slows
+    /// past about 24,000 characters.
+    @blocking
+    pub fn earlier(self): (i64, bool) {
+        return window.earlier(self.context_size(), if self.frontier() { history.FRONTIER_CONTEXT } else { history.MOST_CONTEXT })
+    }
+
     /// What the model of these settings can be asked to think, but for a hosted one, whose kept
     /// list says it (`Hosted.from`): what its server or Codex said, else what its name does.
     fn takes(self): Takes {
@@ -460,14 +593,14 @@ pub struct Settings {
     fn claude(self, reasoning: str): frontier.ClaudeCode {
         const path = providers.find("claude", self.claude_path) ?? "claude"
         const model = if self.provider_model.len > 0 { self.provider_model.copy() } else { "sonnet".copy() }
-        return frontier.ClaudeCode { path: path, config_dir: self.claude_config_dir.copy(), model: model, effort: providers.takes(providers.claude_models()[0]).at(reasoning) }
+        return frontier.ClaudeCode { windows: self.told, window_key: window_key(self.provider, self.provider_model), path: path, config_dir: self.claude_config_dir.copy(), model: model, effort: providers.takes(providers.claude_models()[0]).at(reasoning) }
     }
 
     @blocking
     fn codex(self, reasoning: str): frontier.CodexAgent {
         const path = providers.find("codex", self.codex_path) ?? "codex"
         const at = self.takes().at(reasoning)
-        return frontier.CodexAgent { path: path, home: self.codex_home.copy(), model: self.provider_model.copy(), effort: if at == "off" { "none".copy() } else { at } }
+        return frontier.CodexAgent { windows: self.told, window_key: window_key(self.provider, self.provider_model), path: path, home: self.codex_home.copy(), model: self.provider_model.copy(), effort: if at == "off" { "none".copy() } else { at } }
     }
 
     /// Auto's check (`agent.Agent.check`): a call of its own to the model picked, without thinking.
@@ -533,6 +666,11 @@ pub struct Settings {
 @blocking
 pub fn keep_private(dirs: [String]) {
     for d in dirs {
+        // Made here if it is missing: the first start left it open to the other accounts until
+        // the second.
+        if !fs.is_dir(d) {
+            _ = fs.create_dir(d)
+        }
         if fs.is_dir(d) {
             _ = process.run_blocking("/bin/chmod", ["700", d.copy()])
         }
@@ -598,7 +736,46 @@ pub fn load(): Result<Settings> {
         // A first start: the setup is shown.
         return Settings { onboarded: false, file: file.copy() }
     }
-    return read(file)
+    return load_from(file)
+}
+
+/// The settings in `file`, which is there. One with a mistake in it (a quote left out by hand, a
+/// write that was cut) is kept beside it, and the lines that can be read are gone on with: Pilot
+/// didn't start before, and said so only to a terminal.
+@blocking
+pub fn load_from(file: str): Result<Settings> {
+    const first = read(file)
+    if first.is_ok() {
+        return first
+    }
+    const bytes = fs.read_bytes(file)?
+    const aside = intact.put_aside(file)
+    intact.write(file, mended(String.from_utf8_lossy(bytes)))?
+    var s = read(file)?
+    s.lost = "Your settings file had a mistake in it. Pilot goes on with the lines that it could read; have a look at Settings. The file as it was is kept as {attach.name_of(aside)}.".copy()
+    return s
+}
+
+/// The lines of a settings file that can be read, each by itself: a key that is there twice, and a
+/// line that isn't TOML, are left out.
+fn mended(text: str): String {
+    var out: List<String> = []
+    var keys: List<String> = []
+    for line in text.lines() {
+        if line.contains("\u{FFFD}") || toml.parse(line).is_error() || line.trim().starts_with("[") {
+            continue
+        }
+        const t = line.trim()
+        if t.len > 0 && !t.starts_with("#") {
+            const key = t[0..(t.find("=") ?? t.len)].trim().copy()
+            if keys.contains(key.copy()) {
+                continue
+            }
+            keys.push(key)
+        }
+        out.push(line.copy())
+    }
+    return "{out.join("\n")}\n"
 }
 
 /// The settings in `file`, which is there.
@@ -628,6 +805,10 @@ pub fn read(file: str): Result<Settings> {
     // Smaller compacts at nearly every command (see menubar's COMPACT_AT for those offered).
     if s.compact_at < 6000 {
         s.compact_at = 6000
+    }
+    s.compact_at_away = t.get("compact_at_away")?.as_int() ?? 0
+    if s.compact_at_away != 0 && s.compact_at_away < 6000 {
+        s.compact_at_away = 6000
     }
     s.see_screen = t.get("see_screen")?.as_bool() ?? true
     s.barge_in = t.get("barge_in")?.as_bool() ?? true
@@ -720,6 +901,9 @@ pub fn read(file: str): Result<Settings> {
     s.plan_first = t.get("plan_first")?.as_bool() ?? false
     s.auto = t.get("auto")?.as_bool() ?? false
     s.auto_unattended = t.get("auto_unattended")?.as_bool() ?? false
+    s.agent_hours = clamp(number(t, "agent_hours") ?? 4.0, 0.0, 24.0)
+    s.agent_dollars = clamp(number(t, "agent_dollars") ?? 2.0, 0.0, 1000.0)
+    s.agents_awake = t.get("agents_awake")?.as_bool() ?? true
     while s.server.ends_with("/") {
         s.server = s.server[0..s.server.len - 1].copy()
     }
@@ -746,6 +930,12 @@ fn text_points(v: toml.Value?): f64 {
 pub fn points(size: f64): String {
     const s = "{size}"
     return if s.ends_with(".0") { s[0..s.len - 2].copy() } else { s }
+}
+
+/// A number, written with a point or without.
+fn number(t: toml.Value, key: str): f64? {
+    const v = t.get(key)?
+    return v.as_float() ?? (v.as_int()? as f64)
 }
 
 fn clamp(v: f64, low: f64, high: f64): f64 {
@@ -816,8 +1006,12 @@ pub fn presets_dir(): String {
 @blocking
 pub fn save(file: str, key: str, value: str): Result<void> {
     const old = if fs.exists(file) { fs.read_text(file)? } else { EXAMPLE.copy() }
-    fs.write_text(file, set_line(old, key, value))?
-    return
+    const text = set_line(old, key, value)
+    // A value that would leave a file that can't be read isn't written.
+    if toml.parse(text).is_error() && toml.parse(old).is_ok() {
+        return error("{key} can't be kept as {value}")
+    }
+    return intact.write(file, text)
 }
 
 /// `text` with `key = value` in place of the line that sets `key`, or added at the end.
@@ -839,9 +1033,17 @@ pub fn set_line(text: str, key: str, value: str): String {
     return "{out.join("\n")}\n"
 }
 
+/// Writes settings, one at a time (`Settings.writing`).
+pub struct Writer {
+    @blocking
+    pub fn save(mut self, file: str, key: str, value: str): Result<void> {
+        return save(file, key, value)
+    }
+}
+
 /// A text as a TOML string.
 pub fn quoted(text: str): String {
-    return "\"{text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    return "\"{text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\""
 }
 
 fn text(t: toml.Value, key: str): String? {
@@ -855,6 +1057,11 @@ pub fn quoted_list(items: [String]): String {
         out.push(quoted(i))
     }
     return "[{out.join(", ")}]"
+}
+
+/// Where `Settings.told` has a model's window.
+pub fn window_key(provider: str, model: str): String {
+    return "window\t{provider}\t{model}"
 }
 
 fn texts(t: toml.Value, key: str): List<String> {
@@ -1023,6 +1230,21 @@ pub fn check(s: Settings): bool {
     return ok
 }
 
+/// Sets how much of a conversation the agent gives the model of these settings (`window`): the size
+/// picked, and never more than that model takes.
+@blocking
+pub fn size_up(mut a: Agent, s: Settings) {
+    const tokens = s.context_size()
+    const most = s.window()
+    a.settings.history_high = tokens * 4
+    a.settings.history_low = tokens * 2
+    a.settings.history_messages = window.messages(tokens)
+    a.settings.starts_over = s.earlier().1
+    // A hosted model that thinks may be asked with more room for it (`Hosted.with`).
+    const reply = if s.frontier() { 32768 } else { s.max_tokens * 4 }
+    a.settings.most_prompt = window.most_prompt(most, reply)
+}
+
 /// The agent for this Mac, with the settings, asking `person`. A dry run only says what it
 /// would do, plans once, and neither reads nor saves commands.
 @blocking
@@ -1036,8 +1258,7 @@ pub fn agent(s: Settings, dry: bool, own person: Box<any agent.Person>): Agent {
     // Read even when off, so that Settings lists what is kept, and can delete it.
     a.apps = if !dry { appskills.Book.load(apps_folder()) } else { appskills.Book {} }
     a.settings.has_quick = s.quick_model.len > 0
-    a.settings.history_high = s.compact_at * 4
-    a.settings.history_low = s.compact_at * 2
+    size_up(mut a, s)
     a.settings.see_screen = s.see_screen
     a.web = Box.new(s.the_web())
     a.set_instructions(preset_text(presets_dir(), s.preset))
@@ -1058,10 +1279,27 @@ test "Pilot's folders and its voice's files are this user's alone" {
     keep_private([dir.copy(), "{dir}/missing".copy()])
     // 0700: read, write and enter for the user, nothing for anyone else.
     assert (file.info(dir) ?? panic("no folder")).mode == 448
+    assert (file.info("{dir}/missing") ?? panic("not made")).mode == 448
     const v = Settings {}.voice()
     // In the system's folder for temporary files, which on a Mac is this user's own.
     assert v.file == "{file.temp_root()}/pilot-command.wav" && v.reply_file == "{file.temp_root()}/pilot-reply.wav"
     assert os.TARGET != "macos" || (!v.file.starts_with("/tmp/") && !v.reply_file.starts_with("/tmp/"))
+    _ = file.remove_all(dir)
+}
+
+test "a settings file with a mistake in it is kept, and the lines that can be read are gone on with" {
+    const dir = file.temp_dir("pilot-settings-broken") ?? panic("no temporary folder")
+    const path = "{dir}/settings.toml"
+    _ = fs.write_text(path, "# mine\nmodel = \"qwen\"\nlook = \"window\nauto = true\nauto = false\nspeak = false\n")
+    const s = load_from(path) ?? panic("not read")
+    assert s.model == "qwen" && s.auto && !s.speak && s.lost.contains("settings.toml.damaged-")
+    const again = load_from(path) ?? panic("not read again")
+    assert again.lost == "" && again.model == "qwen"
+    // Nothing that can't be read back is written.
+    assert save(path, "model", quoted("a\nb\t\"c\"")).is_ok()
+    assert (load_from(path) ?? panic("not read")).model == "a\nb\t\"c\""
+    assert !save(path, "model", "\"open").is_ok()
+    assert (load_from(path) ?? panic("not read")).lost == ""
     _ = file.remove_all(dir)
 }
 
@@ -1090,6 +1328,8 @@ test "the example settings say the web is on, with DuckDuckGo, and the agent get
     const w = Settings { web_engine: "brave", brave_key: "k" }.the_web()
     assert w.on && w.engine == "brave" && w.key == "k"
     assert !Settings { web: false }.the_web().enabled()
+    // The always-on agents' limits as the file says them, whole numbers too.
+    assert number(t, "agent_hours") == Some(4.0) && number(t, "agent_dollars") == Some(2.0) && t.get("agents_awake")?.as_bool() == Some(true)
 }
 
 test "the models picked at a hosted provider are kept as a list, each once" {
@@ -1141,6 +1381,35 @@ test "the model's settings reach the request, within their bounds" {
     assert lm.temperature == 0.7 && lm.top_p == 0.9 && lm.max_tokens == 1200
     assert clamp(9.0, 0.0, 1.5) == 1.5 && clamp(-1.0, 0.05, 1.0) == 0.05
     assert Settings {}.onboarded && Settings {}.text_size == 15 && !Settings {}.remote
+}
+
+test "how much of a chat the model is given goes by where it runs, and by what it takes" {
+    // As it was before there was a size for other providers, and for a model of any known size.
+    var s = Settings { model: "oak" }
+    assert s.context_size() == 12000 && s.earlier() == (24000, false)
+    s.told.lock()[window_key("local", "oak")] = "1048576"
+    assert s.window() == 1048576 && s.context_size() == 12000 && s.earlier() == (24000, false)
+    s.compact_at_away = 1000000
+    assert s.context_size() == 12000
+    // Another provider's has its own; one that says nothing gets what it did before at most.
+    s.provider = "claude".copy()
+    s.provider_model = "opus".copy()
+    assert s.window() == 0 && s.context_size() == window.UNSAID_MOST && s.earlier() == (576000, true)
+    s.told.lock()[window_key("claude", "opus")] = "1000000"
+    assert s.context_size() == 988000
+    s.compact_at_away = 0
+    assert s.context_size() == 12000 && s.earlier() == (80000, false)
+    // An always-on agent with two dollars for its day, at a price that isn't known ($3 a million).
+    s.agent_dollars = 2.0
+    s.compact_at_away = 1000000
+    assert s.for_always_on().context_size() == 16666
+    s.agent_dollars = 20.0
+    assert s.for_always_on().context_size() == 166666
+    s.agent_dollars = 0.0
+    assert s.for_always_on().context_size() == 988000
+    // In the file.
+    const t = toml.parse(EXAMPLE).ok() ?? panic("the example can't be read")
+    assert t.get("compact_at")?.as_int() == Some(12000) && t.get("compact_at_away")?.as_int() == Some(0)
 }
 
 test "speak is true, false or \"outside chat\", and is kept as it was read" {

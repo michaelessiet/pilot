@@ -177,6 +177,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | **The agent** | |
 | [`agent.uni`](../pilot/agent.uni) | The loop: plan, run, check, plan again; what is asked; saved commands |
 | [`closing.uni`](../pilot/closing.uni) | One tab asked for is one tab closed |
+| [`finish.uni`](../pilot/finish.uni) | Which parts of a request no step shows, when the model writes done |
 | [`plan.uni`](../pilot/plan.uni), [`guard.uni`](../pilot/guard.uni), [`shell.uni`](../pilot/shell.uni) | The plan language; what needs a yes; how a command line is split |
 | [`screen.uni`](../pilot/screen.uni), [`mac.uni`](../pilot/mac.uni), [`front.uni`](../pilot/front.uni) | The outline the model reads; this Mac; which app to read |
 | [`stream.uni`](../pilot/stream.uni), [`look.uni`](../pilot/look.uni), [`overlay.uni`](../pilot/overlay.uni) | Pictures of the screen, and what changed since the last; pictures; what is drawn over it |
@@ -192,6 +193,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | [`steer.uni`](../pilot/steer.uni) | What you send while it works: where it waits, and how the model is told |
 | **What it remembers** | |
 | [`history.uni`](../pilot/history.uni), [`memory.uni`](../pilot/memory.uni), [`notice.uni`](../pilot/notice.uni) | Chats and channels; facts about you; noticing them |
+| [`window.uni`](../pilot/window.uni) | The context window: how much of a chat the model is given, and never more than it takes |
 | [`learn.uni`](../pilot/learn.uni), [`appskills.uni`](../pilot/appskills.uni), [`macros.uni`](../pilot/macros.uni) | What went well, and corrections; each app's map; saved commands |
 | **Reaching out** | |
 | [`mcp.uni`](../pilot/mcp.uni), [`connectors.uni`](../pilot/connectors.uni), [`registry.uni`](../pilot/registry.uni), [`oauth.uni`](../pilot/oauth.uni), [`secrets.uni`](../pilot/secrets.uni) | Connectors: the protocol, what is installed, the library, signing in, the keychain |
