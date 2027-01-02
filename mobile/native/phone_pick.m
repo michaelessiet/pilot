@@ -45,8 +45,22 @@ static NSString *copied(NSURL *from) {
     return [fm copyItemAtPath:from.path toPath:to error:NULL] ? to : nil;
 }
 
+/* A file as the system's page shows it: by its whole name, where the page's own title drops the ending. */
+@interface PilotShown : NSObject <QLPreviewItem>
+@property(copy) NSURL *previewItemURL;
+@property(copy) NSString *previewItemTitle;
+@end
+@implementation PilotShown
+- (void)dealloc {
+    [_previewItemURL release];
+    [_previewItemTitle release];
+    [super dealloc];
+}
+@end
+
 @interface PilotPhonePages : NSObject <PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate, QLPreviewControllerDataSource>
 @property(copy) NSURL *shown;
+@property(retain) PilotShown *item;
 @end
 
 @implementation PilotPhonePages
@@ -120,7 +134,10 @@ static NSString *copied(NSURL *from) {
 
 - (id<QLPreviewItem>)previewController:(QLPreviewController *)c previewItemAtIndex:(NSInteger)i {
     (void)c, (void)i;
-    return self.shown;
+    self.item = [[[PilotShown alloc] init] autorelease];
+    self.item.previewItemURL = self.shown;
+    self.item.previewItemTitle = self.shown.lastPathComponent;
+    return self.item;
 }
 @end
 
