@@ -222,6 +222,21 @@ def limit():
     begin()
 
 
+def lines():
+    """Runs the commands in FOLDER/lines, then has each file in FOLDER/writes written."""
+    m = begin()
+    for k, l in enumerate(json.load(open(at + '/lines'))):
+        note('ran ' + run('l%d' % k, l))
+    if os.path.exists(at + '/writes'):
+        for k, f in enumerate(json.load(open(at + '/writes'))):
+            tool('w%d' % k, 'search_replace', {'file_path': f, 'old_string': '', 'new_string': 'x'})
+            r = ask('fs/write_text_file', {'path': os.path.join(os.getcwd(), f), 'content': 'x'})
+            note('wrote ' + f if 'result' in r else 'no ' + r['error']['message'])
+            end('w%d' % k, 'result' in r)
+    done(m)
+    begin()
+
+
 def alone():
     m = begin()
     if what == 'grep':
@@ -239,4 +254,4 @@ if 'agent' not in sys.argv:
 elif what == 'out':
     begin(('grok.com',))
 else:
-    {'work': work, 'lent': lent, 'polite': goes_on, 'rude': goes_on, 'steered': steered, 'older': steered, 'late': steered, 'drops': drops, 'limit': limit, 'grep': alone, 'itself': alone}[what]()
+    {'work': work, 'lines': lines, 'lent': lent, 'polite': goes_on, 'rude': goes_on, 'steered': steered, 'older': steered, 'late': steered, 'drops': drops, 'limit': limit, 'grep': alone, 'itself': alone}[what]()

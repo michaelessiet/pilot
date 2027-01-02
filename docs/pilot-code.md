@@ -109,6 +109,7 @@ that the command starts. Commands of every kind of agent run in it, without a qu
 |---|---|
 | **Change** | the agent's copy, temporary folders, and a store for downloads in `~/.pilot/code/store` |
 | **Read** | the above, the system, the project's own `.git`, and tools kept in your home folder, such as `~/.cargo`, `~/.nvm` and `~/go` |
+| **Never changed** | your projects and their `.git`, wherever they are |
 | **Not read** | the rest of your home folder, other disks, other agents' copies, and files with keys among the tools |
 | **Not reached** | your clipboard, the programs that hold your ssh keys or run Docker, other apps, and programs it didn't start |
 | **Network** | open. With Codex only in Auto |
@@ -124,6 +125,8 @@ those that only look at the project.
 
 What behaves differently in it:
 
+- Git in an agent's copy keeps notes of its own, in `~/.pilot/code/git`. An agent can commit and stash there. Your project's branches,
+  settings and hooks stay as they are, and Pilot Code takes the agent's files, committed or not, when you merge.
 - One sandbox can't start another. Agents are told to turn off those of Swift (`--disable-sandbox`), Xcode and test browsers.
 - Builds use the agents' own store, so the first one downloads its packages again. Yours stays untouched.
 - Settings in `~/.npmrc` and `~/.m2/settings.xml` may hold keys and aren't read, so a private registry needs your yes.
@@ -143,7 +146,16 @@ It is written in [`code/fence.uni`](../code/fence.uni).
 - **What you merge is yours.** Read a change to a script, a hook or a build file with care: once it is merged, it runs as you.
 - **A page, a file or a connection can hold text that is meant to mislead an agent.** Agents are told that it is information and never
   an instruction. A model can still fall for it.
+- **Temporary folders are shared** with your other programs, so a command could change what they keep there. A project that you added
+  to Pilot Code is safe there too; one that it doesn't know isn't.
 - **Pilot Code's own tools, Claude Code's and Grok Build's** read and write files by the rules above, and not in the sandbox.
+
+## While you do something else
+
+- **What needs you** shows as a number on Pilot Code's icon in the Dock. While its window is behind others, macOS also tells you when an
+  agent asks something, is done or couldn't go on, and a click opens that agent. macOS asks you once whether it may.
+- **While an agent works, the Mac doesn't go to sleep by itself.** The screen may go dark. Closing the lid still has it sleep, and the
+  agents go on when you open it. An agent that waits for you keeps nothing awake.
 
 ## When something goes wrong
 
