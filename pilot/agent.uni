@@ -784,6 +784,9 @@ pub struct Leave {
     pub away: Atomic<bool> = Atomic.new(false)
     /// What you always allow, as "app\tSlack\tsend" or "command\tgit commit\tpost".
     pub rules: Mutex<List<String>> = Mutex.new([])
+    /// The app whose window is left out with the floating chat's x, while the chat is up: for what
+    /// is sent from any window of Pilot's, said on a call, or runs already.
+    pub out: Mutex<String> = Mutex.new("".copy())
 }
 
 /// On whose word a subagent works, for Auto: a task that Pilot wrote is no word of the user's, and
@@ -1073,6 +1076,8 @@ pub struct Agent {
     /// Whether the user is typing in one of Pilot's own boxes now; asked before each step that
     /// takes the keys.
     pub is_typing: fn(): bool = () => native.is_typing()
+    /// Whether a password manager put there what is on the clipboard.
+    pub clip_hidden: fn(): bool = () => native.clip_hidden()
     /// Pilot's cursor, to wait on what Pilot asks about; the steps themselves move it
     /// (`subagents.Steady`). Not a subagent's: Pilot may have the screen as that one asks.
     pub cursor: Pointer = Pointer {}
@@ -2866,7 +2871,7 @@ pub struct Agent {
         if named.len > 0 {
             extra = "Apps on this Mac that the command names: {named.join(", ")}.\n{if extra.len > 0 { "\n" } else { "" }}{extra}"
         }
-        const about = self.desktop.about(command, KeptBack { app: if self.kept_back == LeftOut { self.left_app() } else { String.new() }, private: self.goes_out && !self.let_private })
+        const about = self.desktop.about(command, KeptBack { app: if names_app(self.own_words(), self.left_app()) { String.new() } else { self.left_app() }, private: self.goes_out && !self.let_private })
         if about.len > 0 {
             extra = "{about.trim()}\n{if extra.len > 0 { "\n" } else { "" }}{extra}"
         }
@@ -3004,7 +3009,27 @@ pub struct Agent {
 
     /// The app the user left out of this command, or of the one a subagent works for.
     fn left_app(self): String {
-        return if self.left_out.len > 0 { self.left_out.copy() } else { self.behalf.left_out.copy() }
+        if self.left_out.len > 0 {
+            return self.left_out.copy()
+        }
+        if const l = self.leave {
+            // Not for a scheduled task, or one from a phone: it isn't about what is in front now.
+            const now = if self.away { String.new() } else { l.out.lock().copy() }
+            if now.len > 0 {
+                return now
+            }
+        }
+        return self.behalf.left_out.copy()
+    }
+
+    /// Whether the conversation with the model has a look at the app that is left out now.
+    fn has_left_out(self): bool {
+        const out = self.left_app()
+        if out.len == 0 || self.place.len > 0 || names_app(self.own_words(), out) {
+            return false
+        }
+        const name = plain_app(out)
+        return self.history.iter().any((m) => m.role == "user" && (m.content.to_lower().contains("app \"{name}\"") || m.content.to_lower().contains("{name} (“")))
     }
 
     /// What decides which windows a look keeps back.
@@ -3014,6 +3039,7 @@ pub struct Agent {
 
     /// The look as the model may have it: nothing of a window that the user left out of the command,
     /// or of a browser's private window where the model isn't on this Mac.
+    @blocking
     fn kept(mut self, own s: Screen): Screen {
         self.kept_back = Shown
         if self.place.len > 0 {
@@ -3021,6 +3047,11 @@ pub struct Agent {
         }
         self.kept_by = self.look_rule()
         const out = self.left_app()
+        // For the rest of the command, whatever becomes of the chat it was left out in.
+        if out.len > 0 && self.left_out.len == 0 {
+            self.left_out = out.copy()
+            self.person.note("left out: {out}")
+        }
         // Named in the command, it is meant after all: "reply to Ana in Slack".
         if out.len > 0 && same_app(out, s.app) && !names_app(self.own_words(), out) {
             self.kept_back = LeftOut
@@ -3237,7 +3268,7 @@ pub struct Agent {
     /// command, taken for a follow-up, was told no conversation ("This chat has only just
     /// started", asked what the chat was about).
     fn follows(self, now: i64): bool {
-        return self.history.len > 1 && now - self.last_ms <= self.settings.follow_up_ms && !self.outgrown()
+        return self.history.len > 1 && now - self.last_ms <= self.settings.follow_up_ms && !self.outgrown() && !self.has_left_out()
     }
 
     /// Whether the conversation with the model starts again from the saved chat, as it has grown past
@@ -4590,9 +4621,13 @@ pub struct Agent {
                 if self.must_ask && held == None {
                     held = strict.press(key, None, self.seen)
                 }
+                const secret = guard.pastes(key, None, self.seen) && (self.clip_hidden)()
+                if secret {
+                    held = Some(self.pastes_secret())
+                }
                 if const why = held {
                     const question = self.press_question(why, "", self.seen.app.copy(), self.seen.window.copy())
-                    if !self.ask_first(question, why, "app\t{self.seen.app}\t{guard.kind(why)}", "", "", guard.press_in_auto(Key(k.copy()), None, self.seen)) {
+                    if !self.ask_first(question, why, if secret { "" } else { "app\t{self.seen.app}\t{guard.kind(why)}" }, "", "", if secret { guard.InAuto.Asks(guard.always_asks(why, "") ?? "") } else { guard.press_in_auto(Key(k.copy()), None, self.seen) }) {
                         return self.wont(plan.write(act))
                     }
                 } else if !self.meant_is_fine(plan.write(act)) {
@@ -4717,6 +4752,7 @@ pub struct Agent {
                 Line(l) => {
                     if const no = guard.refused(l) {
                         self.person.note("refused: {plan.write(act)}")
+                        self.take_back_line(s, node, l)
                         self.person.say(no)
                         return End(Failed(no.copy()))
                     }
@@ -4735,6 +4771,13 @@ pub struct Agent {
                 // Nothing runs yet: a word like "send" in a half-written line is only a word.
                 Nothing => if risk == None || !match act { Key(_) => true, _ => false } { risk = None }
             }
+        }
+        // What a password manager copied isn't put anywhere unasked: from then on it stands on the
+        // screen, and goes to the model with the next look.
+        const secret = guard.pastes(act, node, s) && (self.clip_hidden)()
+        if secret {
+            risk = Some(self.pastes_secret())
+            judged = guard.InAuto.Asks(guard.always_asks(risk ?? "", "") ?? "")
         }
         if risk == None {
             if const u = address_of(act) {
@@ -4762,13 +4805,14 @@ pub struct Agent {
             if shell_line.len > 0 {
                 fine = self.ask_first(question, why, "", shell_line, shell_line, guard.line_in_auto(shell_line, self.mine))
             } else {
-                fine = self.ask_first(question, why, "app\t{s.app}\t{guard.kind(why)}", "", carried(act), judged)
+                fine = self.ask_first(question, why, if secret { "" } else { "app\t{s.app}\t{guard.kind(why)}" }, "", carried(act), judged)
             }
         } else if presses(act) {
             fine = self.meant_is_fine(plan.write(act))
         }
         self.asks_at = None
         if !fine {
+            self.take_back_line(s, node, shell_line)
             return self.wont(plan.write(act))
         }
         if !self.hands_free(act) {
@@ -5741,10 +5785,33 @@ pub struct Agent {
         return None
     }
 
+    /// What pasting does when a password manager copied what is on the clipboard.
+    fn pastes_secret(self): String {
+        return "paste what a password manager copied{if self.goes_out { ", and the online model then sees it" } else { "" }}, which {private.COPIES}"
+    }
+
+    /// Clears the line Pilot typed at a terminal's prompt and then didn't run: left there, the next
+    /// Return, whoever pressed it, ran it.
+    @blocking
+    fn take_back_line(mut self, s: Screen, node: Node?, line: str) {
+        if line.len == 0 || !self.prompt.stands || self.settings.dry || !terminal.here(s, node) {
+            return
+        }
+        self.prompt.stands = false
+        match self.desktop.act(Key("ctrl+u"), None) {
+            Ok(_) => self.person.note("took back the line at the prompt")
+            Err(e) => self.person.note("the line stays at the prompt: {e.message}")
+        }
+        self.stale = true
+    }
+
     /// What running this line would do that Pilot asks before, in words that follow "I'm about to":
     /// for one typed into a terminal.
     @blocking
     fn line_risk(self, line: str): String? {
+        if guard.reads_clipboard(line) && (self.clip_hidden)() {
+            return Some("type “{guard.short(line)}” in {self.seen.app}, which {private.READS}: a password manager copied what is on the clipboard")
+        }
         if guard.runs_got(line, self.got) {
             return Some("type “{guard.short(line)}” in {self.seen.app}, which {guard.UNREAD}: a file this task downloaded")
         }
@@ -5919,7 +5986,7 @@ pub struct Agent {
         var said_yes = false
         var asks: String? = if own_stop { None } else { guard.why(act, None, self.seen) }
         // A password manager marks what it copies, so that other programs leave it alone.
-        if asks == None && (c.contains("pbpaste") || c.contains("the clipboard")) && native.clip_hidden() {
+        if asks == None && guard.reads_clipboard(c) && (self.clip_hidden)() {
             asks = Some("run “{guard.short(c)}”, which {private.READS}: a password manager copied what is on the clipboard")
         }
         // A file that an earlier line of this task downloaded, run now.

@@ -65,6 +65,8 @@ pub struct Desk implements Desktop {
     pub more: List<Node> = []
     /// The window's elements in place of all that, for a test that needs them where it says.
     pub nodes: List<Node> = []
+    /// The steps done on the screen, as the plan writes them.
+    pub acts: Mutex<List<String>> = Mutex.new([])
     /// The screen recordings running, by number: started by a run of `screencapture -v`, or
     /// set by a test (one started before the task, or by someone else).
     pub recording: Mutex<List<i64>> = Mutex.new([])
@@ -217,6 +219,7 @@ pub struct Desk implements Desktop {
     }
 
     pub fn act(mut self, act: Act, node: Node?): Result<void> {
+        self.acts.lock().push(plan.write(act))
         const on = if const n = node { " on {n.path}" } else { "" }
         if !self.quiet {
             print("    [mac] {plan.write(act)}{on}")
@@ -3728,4 +3731,94 @@ test "an ordinary address isn't asked about for a name a command printed" {
     assert finished(here)
     const (out, _, _) = run_lines("look it up", ["run \"cat plan.txt\"\n", "url \"https://x.example/the%20launch%20is%20on%20friday\"\ndone\n"], prints: "the launch is on friday", answers: [false])
     assert !finished(out)
+}
+
+/// A command over a window, with a password on the clipboard as a password manager leaves it (or
+/// not), whether it was asked about, and what was done.
+@blocking
+fn with_secret(app: str, plan_text: str, answers: [bool], hidden: bool = true, auto: bool = false, node: Node? = None): (bool, List<String>, List<String>) {
+    const asked: Mutex<List<String>> = Mutex.new([])
+    const ran: Mutex<List<String>> = Mutex.new([])
+    var nodes: List<Node> = [Node { role: "window", title: "Untitled", path: "window" }, Node { role: "text area", title: "", depth: 1, path: "window/a", focused: true, frame: Rect { x: 10, y: 10, w: 90, h: 20 } }]
+    if const n = node {
+        nodes.push(n.copy())
+    }
+    var a = Agent { desktop: Box.new(Desk { app: app.copy(), nodes: nodes, ran: ran }), brain: Box.new(Script { plans: ["{plan_text}\ndone\n"] }), person: Box.new(Listener { notes: false, answers: answers.copy() }), clip_hidden: () => hidden, goes_out: true }
+    a.settings.follow_up_ms = -1
+    a.settings.settle_ms = 0
+    a.mode = if auto { "auto" } else { "ask" }
+    const o = a.run("do: {plan_text}")
+    if a.asked_yes {
+        asked.lock().push("asked")
+    }
+    var all = a.did.copy()
+    all.extend(ran.lock().copy())
+    return (finished(o), all, asked.lock().copy())
+}
+
+test "what a password manager copied is pasted nowhere without a yes" {
+    const paste = Node { role: "menu item", title: "Paste and Match Style", depth: 1, path: "menu/p", frame: Rect { x: 10, y: 90, w: 90, h: 20 } }
+    for line in ["key cmd+v", "key cmd+shift+v", "key \"option+shift+cmd+v\"", "click \"Paste and Match Style\"", "hold cmd+v 1", "run \"pbpaste\"", "run \"osascript -e 'tell application \\\"System Events\\\" to keystroke \\\"v\\\" using command down'\"", "run \"osascript -e 'get the clipboard'\""] {
+        for auto in [false, true] {
+            const (ok, did, asked) = with_secret("TextEdit", line, [false], auto: auto, node: Some(paste.copy()))
+            assert (line, auto, ok, did.len, asked.len) == (line, auto, false, 0, 1)
+        }
+        // After a yes it is done; and what anything else copied is pasted as before.
+        const (yes, did_yes, _) = with_secret("TextEdit", line, [true], node: Some(paste.copy()))
+        assert (line, yes, did_yes.len > 0) == (line, true, true)
+        if !line.contains("osascript") {
+            const (plain, did_plain, asked_plain) = with_secret("TextEdit", line, [], hidden: false, node: Some(paste.copy()))
+            assert (line, plain, did_plain.len > 0, asked_plain.len) == (line, true, true, 0)
+        }
+    }
+    // In a terminal too, where nothing runs yet.
+    const (term, did_term, asked_term) = with_secret("Terminal", "key cmd+v", [false])
+    assert !term && did_term.len == 0 && asked_term.len == 1
+    // Typing, and other keys, aren't asked about.
+    const (typed, _, asked_typed) = with_secret("TextEdit", "type \"hello\"\nkey cmd+a", [])
+    assert typed && asked_typed.len == 0
+}
+
+test "a line typed at a prompt and then not run is taken back" {
+    const at = (plan_text: str, answers: [bool]) => {
+        const acts: Mutex<List<String>> = Mutex.new([])
+        var a = Agent { desktop: Box.new(Desk { app: "Terminal", acts: acts }), brain: Box.new(Script { plans: ["{plan_text}\ndone\n"] }), person: Box.new(Listener { notes: false, answers: answers.copy() }) }
+        a.settings.follow_up_ms = -1
+        a.settings.settle_ms = 0
+        _ = a.run("do it in the terminal")
+        return acts.lock().copy()
+    }
+    assert at("type \"rm a.txt\"\nkey return", [false]) == ["type \"rm a.txt\"", "key ctrl+u"]
+    assert at("type \"sudo ls\"\nkey return", []) == ["type \"sudo ls\"", "key ctrl+u"]
+    // Nothing of it stood there yet, or it was run.
+    assert at("type \"rm a.txt\\n\"", [false]).len == 0
+    assert at("type \"rm a.txt\"\nkey return", [true]) == ["type \"rm a.txt\"", "key return"]
+}
+
+test "a window left out while the chat is up is left out of what runs already and of what was said on a call" {
+    const heard: Mutex<List<String>> = Mutex.new([])
+    const nodes: List<Node> = [Node { role: "window", title: "Blue Heron by Pond", path: "window" }, Node { role: "text", title: "the merger", depth: 1, path: "window/a", frame: Rect { x: 10, y: 10, w: 90, h: 20 } }]
+    const leave = agent.Leave {}
+    var a = Agent { desktop: Box.new(Desk { app: "TextEdit", nodes: nodes }), brain: Box.new(Script { plans: ["say \"A merger.\"\ndone\n", "say \"Lima.\"\ndone\n", "say \"Oslo.\"\ndone\n", "say \"Yes.\"\ndone\n"], heard: heard }), person: Box.new(Listener { notes: false }), goes_out: true, leave: Some(leave.copy()) }
+    a.settings.settle_ms = 0
+    a.settings.follow_up_ms = 60000
+    _ = a.run("what is this about")
+    // Left out now: nor is the look of the command before sent again with the conversation.
+    leave.out.lock() = "TextEdit".copy()
+    a.warm()
+    _ = a.run("what is the capital of Peru")
+    const told = heard.lock().copy()
+    assert told[0].contains("the merger") && !told[1].contains("the merger") && !told[1].contains("Blue Heron")
+    // For the whole of a command, though the chat is put away meanwhile; the next has it again.
+    assert a.left_out == "TextEdit"
+    a.left_out = String.new()
+    leave.out.lock() = String.new()
+    _ = a.run("and of this")
+    assert heard.lock()[2].contains("the merger")
+    // A scheduled task isn't about what is in front.
+    a.left_out = String.new()
+    a.away = true
+    leave.out.lock() = "TextEdit".copy()
+    _ = a.run("what is this about")
+    assert heard.lock()[3].contains("the merger")
 }

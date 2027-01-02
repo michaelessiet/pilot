@@ -65,8 +65,9 @@ and refused, as one Pilot runs*). A drag to the Trash asks as Move to Trash does
 **Passwords and keys** ([`pilot/private.uni`](../pilot/private.uni)): a yes lets the model see the one you were asked about.
 Without it, what looks like a key, a token or a password is taken out of what a command printed before the model is told it,
 and out of Pilot's log, and stands there as `‹left out›`, which is never typed or run. What is on the clipboard and marked as
-secret, as password managers mark it, isn't pasted or read without a yes (tests: *a saved password is read out only after a
-yes…*, *keys are taken out of a text, and nothing else is*). Keys are known by their shape and by the names beside them, so a
+secret, as password managers mark it, isn't pasted or read without a yes, in Auto too, whichever way it would go: ⌘V, the
+Edit menu, a command line (tests: *a saved password is read out only after a yes…*, *what a password manager copied is pasted
+nowhere without a yes*, *keys are taken out of a text, and nothing else is*). Keys are known by their shape and by the names beside them, so a
 password with neither gets through.
 
 **Pilot's own settings** aren't the model's to change: a line that writes to Pilot's settings, schedules or connectors is
@@ -316,8 +317,10 @@ schedule or an always-on agent, with things you wouldn't want a stranger's web p
 ## What is kept back from a model that isn't on your Mac
 
 - **The window you left out.** With the x beside an app's name in the floating chat, that window isn't read for what you
-  write there, by any model, and nothing is done in it, until you open the chat again or name the app (test: *a window the user
-  left out isn't read, and nothing is done in it*).
+  write there, by any model, and nothing is done in it, until you open the chat again or name the app. That holds for the
+  whole of what you ask, from the chat window too while the floating chat is up, and what was read of the app before isn't
+  sent along either (tests: *a window the user left out isn't read, and nothing is done in it*, *a window left out while the
+  chat is up…*).
 - **A private window.** When your browser's private window is in front, an online model is told only that one is there. If
   your command is about it, Pilot asks first, once for that command (test: *a private window goes to an online model only after a
   yes*). Text you select in it isn't taken along to the floating chat, and the titles of that browser's windows go untold. It is known by the title that macOS gives it. Chrome, Edge, Brave and Firefox say there that a window is private;
