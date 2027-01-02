@@ -91,7 +91,10 @@ final class PilotUITests: XCTestCase {
             case "press":
                 _ = named(rest).waitForExistence(timeout: 10)
                 let it = named(rest)
-                if it.exists { it.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() } else { XCTFail("not there: \(rest)") }
+                // What covers the whole screen, as the shade behind a sheet ("Close"), is pressed near its top: its
+                // middle is under the sheet.
+                let whole = it.exists && it.frame.height > 600
+                if it.exists { it.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: whole ? 0.06 : 0.5)).tap() } else { XCTFail("not there: \(rest)") }
             case "see":
                 if !named(rest).waitForExistence(timeout: 10) { XCTFail("not there: \(rest)") }
             case "gone":
