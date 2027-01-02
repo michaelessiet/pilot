@@ -1,6 +1,6 @@
 #!/bin/sh
 # Whether the names in the steps a simulator run follows (tests/ui/steps) are ones the app says, on this computer:
-# around by itself, sheets and away against a made-up Pilot.
+# around by itself, sheets, away and keyboard against a made-up Pilot.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 uni=${UNI:-"$here/uni"}
@@ -11,7 +11,7 @@ trap 'kill "$pid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 (cd "$here" && "$uni" build tests/steps.uni -o "$tmp/steps") > "$tmp/build.log" 2>&1 || { cat "$tmp/build.log"; exit 1; }
 echo "around: $("$tmp/steps" "$tmp/none" "$here/tests/ui/steps/around.steps")"
 port=8821
-for what in sheets away; do
+for what in sheets away keyboard; do
     (cd "$here/.." && exec "$tmp/stand-in" "$tmp/$what" --port "$port" --line) > "$tmp/$what.log" 2>&1 &
     pid=$!
     for _ in 1 2 3 4 5 6 7 8 9 10; do

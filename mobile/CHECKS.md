@@ -5,6 +5,18 @@ the owner's yes to each, the real relay, Pilot and Pilot Code. One worktree, one
 running, fix what stops it, measure it, take pictures, and say whether uni can carry the full app. [README.md](README.md)
 says how the app is made.
 
+## After the run of 2 January that began at fb1a239
+
+Start from `claude/code-phone-app-next`: it is `claude/code-phone-app` with a newer uni (`claude/pilot-mobile-code-uni-next`)
+and two fixes that only a simulator can show:
+
+Steps for both: `tests/ui/steps/keyboard.steps`.
+
+- **The keyboard over the list:** tap *Message*, type, press the button for *Your chats*: the keyboard goes as the list comes, and stays
+  away when it closes. The same with the sheets, and in Pilot Code's section. In the list, *Search* still brings it up.
+- **The first capital:** in an empty *Message*, ten times each, with the keyboard's own keys (`keys hi`, not `type`): after opening the app and
+  tapping the box, after Send, after changing to another empty chat, and from *Search* to *Message*. Each begins with `H`.
+
 ## Look at these first
 
 Written on Linux and checked there only for their types. They have never run, and Apple's compiler has seen only some of them
