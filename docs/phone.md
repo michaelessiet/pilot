@@ -112,6 +112,51 @@ the phone, and the first answer counts. Each question has a number and an answer
 that is over, or has made way for another, does nothing and says so. For a command from the phone Pilot waits ten
 minutes, and no answer is a no. *Always Allow* is offered on the Mac only.
 
+## The app for iPhone
+
+A small app beside the page, with both programs in it: **Pilot** and **Pilot Code**. The button with
+three lines opens the list of chats or agents, and at its top you go from one program to the other. It is a trial. It isn't in the App Store, so it is built on a Mac with Xcode, for the iPhone simulator or an iPhone of your own
+([`mobile/README.md`](../mobile/README.md)).
+
+**Look at it first.** *Look Around Without a Mac* on its first page shows a made-up Mac with chats and a team of agents. Nothing
+is sent and nothing is kept.
+
+**Add the phone.** In Pilot, **Settings › Phone › Add a Phone**, and confirm with Touch ID. In the app, press *Scan the Code*, or
+*Paste the Link Instead*, and confirm with Face ID. That is done once for both sections. For Pilot Code there is a switch of its
+own ([below](#pilot-code-from-your-phone)).
+
+**Pilot.** The chats you have on the Mac, and what the page can do: write, also while Pilot works, send photos and files, answer
+what it asks, search, run a plan, and make, rename and file chats. The screen button shows your Mac's screen live above the
+chat or across the phone; with two fingers you come closer.
+
+**Pilot Code.**
+
+- *What needs you*, the first page, has every question and every finished piece of work, in all projects. A question stands there
+  with what it is about, and **Don't** and **Allow** under it; a long one is opened first. **Review** opens finished work.
+- *A conversation* opens from there or from the list, which has the projects with their agents. What you write goes to that agent, to a project's Lead, who
+  splits work among agents, or to the Orchestrator, who knows all projects. The round button stops it while it works.
+- *New agent* starts one: what it should do, and whether it only looks, asks first or edits freely.
+- *Review* lists the files it changed, and a press on one shows its lines. **Send back** returns the work with a word of yours, and
+  **Merge into** your branch asks once more, then brings it in. When something changed since you read it, nothing is merged
+  and it says so.
+
+**A bad connection.** What you wrote stays in its box until it has gone, also when the app is closed. When an answer got lost the
+app says that it doesn't know whether a thing was done; press again without worry, as it is done once. It looks for your Mac every
+few seconds by itself.
+
+**This phone**, the little phone at the top of the list, has:
+
+- *Ask for Face ID*: when the app was away for five minutes. On from the start.
+- *Before each Allow and Merge*: Face ID for each of these in Pilot Code. Off from the start.
+- *Forget* the Mac: the phone can't reach it until you add it again. A lost phone you remove on the Mac, in Settings › Phone.
+
+**When it can't get through**, it says why: the Mac is away or asleep, Pilot or Pilot Code is closed, the switch is off, or which
+of the two sides needs an update. The app and the Mac have to be of about the same time while this is a trial.
+
+The app comes from your own build and not through the tunnel, so a changed page (see
+[below](#what-it-cant-promise)) can't reach it. It believes that it was removed only when your Mac itself says so, and never
+shows words that came unsealed. Apple has nothing to do with what is said, and it doesn't notify you while it is closed.
+
 ## Pilot Code from your phone
 
 Pilot's app for phones has a section for Pilot Code: your projects and their agents, what each says and asks, and their
@@ -148,7 +193,7 @@ KB is read on the Mac, and so is a question over 12,000 letters, which the phone
   page: encryption that the page does can't guard against the page. What limits it: Pilot fetches its own page from outside,
   like any phone would, when the tunnel opens and about every six hours, and closes the way if a byte differs; a tunnel
   open to everyone lets through only pages of Pilots it knows; and the code of the tunnel end is in this repository. What
-  remains is one changed page handed to one phone and not to Pilot's check. Only an app on the phone would end that. Turn
+  remains is one changed page handed to one phone and not to Pilot's check. Only an app on the phone ends that. Turn
   on two-factor sign-in for the Cloudflare account, and use your own tunnel end or Tailscale if you don't want to trust
   someone else's.
 

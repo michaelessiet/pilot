@@ -1,0 +1,149 @@
+// What the app has going with the Mac while it is open, for every section of it alike: the news that comes
+// by itself, and what a section asks for. A section sends JSON and gets JSON back under a name it chose
+// (`tag`, as in `pilot/messages`), so that Pilot and Pilot Code use one pairing and one line.
+@experimental import ui
+import date
+import json
+import time
+import app.line
+import app.line.{Link, ask_for}
+import app.way.{Kind, Refusal}
+
+/// What came from the Mac, or of the way there.
+pub enum Heard {
+    /// Parts of what the Mac shows that changed, by name.
+    News(parts: json.Value)
+    /// What came of something asked: its data, the bytes after it, or why not.
+    Said(tag: String, ok: bool, data: json.Value, bytes: List<u8>, why: String)
+    /// Whether the Mac can be reached now, and why not.
+    Reach(up: bool, why: String)
+    /// This phone was removed on the Mac.
+    Gone(why: String)
+}
+
+struct Job {
+    tag: String
+    what: json.Value
+    /// The kind of an `act`, which is said again when its answer is lost; empty for anything else.
+    act: String = ""
+    fields: List<(String, json.Value)> = []
+    blob: List<u8> = []
+}
+
+pub struct Session {
+    pub link: shared mut Link
+    pub up: bool = false
+    pub why: String = ""
+    jobs: Channel<Job> = Channel<Job>.new()
+
+    /// Asks the Mac something; what it says comes as `Said(tag, …)`.
+    pub fn ask(self, tag: str, what: str, fields: [(str, json.Value)] = [], own blob: List<u8> = []) {
+        self.jobs.send(Job { tag: tag.copy(), what: ask_for(what, fields), blob: blob })
+    }
+
+    /// Has the Mac do something, once even when it has to be said again.
+    pub fn act(self, tag: str, kind: str, fields: [(str, json.Value)] = []) {
+        var f: List<(String, json.Value)> = []
+        for x in fields {
+            f.push((x.0.copy(), x.1.copy()))
+        }
+        self.jobs.send(Job { tag: tag.copy(), what: json.object(), act: kind.copy(), fields: f })
+    }
+}
+
+/// Something that a section asked for, for whoever answers in the Mac's place (`around`).
+pub struct Asked {
+    pub tag: String = ""
+    /// The kind of an `act`, or what else is asked.
+    pub kind: String = ""
+    pub acts: bool = false
+    pub fields: json.Value = json.object()
+}
+
+/// The next thing asked for; None once the session is over.
+pub async fn asked(s: shared mut Session): Asked? {
+    const jobs = s.jobs
+    const j = (await jobs.receive()) ?? return None
+    if j.act.len == 0 {
+        return Some(Asked { tag: j.tag.copy(), kind: j.what.get("do").as_text() ?? "", fields: j.what.copy() })
+    }
+    var o = json.object()
+    for f in j.fields {
+        o.set(f.0, f.1.copy())
+    }
+    return Some(Asked { tag: j.tag.copy(), kind: j.act.copy(), acts: true, fields: o })
+}
+
+/// Says what sections ask for, each on its own, so that a long answer holds nothing up.
+pub async fn talking(s: shared mut Session, out: ui.Outlet<Heard>) {
+    const jobs = s.jobs
+    while const j = await jobs.receive() {
+        one(s.link, j.copy(), out.copy()).detach()
+    }
+}
+
+async fn one(l: shared mut Link, j: Job, out: ui.Outlet<Heard>) {
+    if j.act.len > 0 {
+        match await line.act(l, j.act.copy(), j.fields.copy()) {
+            Ok(v) => out.send(Heard.Said(j.tag.copy(), true, v.copy(), [], "".copy()))
+            Err(e) => out.send(no(j.tag, e))
+        }
+        return
+    }
+    match await line.say(l, j.what.copy(), j.blob.copy()) {
+        Ok(a) => out.send(Heard.Said(j.tag.copy(), true, a.data.copy(), a.bytes.copy(), "".copy()))
+        Err(e) => out.send(no(j.tag, e))
+    }
+}
+
+fn no(tag: str, e: Refusal): Heard {
+    if e.kind == Kind.Gone {
+        return Heard.Gone(e.message.copy())
+    }
+    // A Pilot from before the app says so in the words of the web page, which comes from that Mac.
+    const old = e.message.starts_with("This page is newer than Pilot")
+    return Heard.Said(tag.copy(), false, json.object(), [], if old { "Pilot on your Mac is older than this app. Update it there first.".copy() } else { e.message.copy() })
+}
+
+/// Asks what is new, again and again, for as long as the app is looked at. The first time everything there is
+/// comes. `rested_ms` is how long the app was away: after a while its connections may be dead. That the Mac can't
+/// be reached is said when a second try fails as well: one lost connection is nothing to show a person.
+pub async fn watching(s: shared mut Session, rested_ms: i64, out: ui.Outlet<Heard>) {
+    if rested_ms > 20000 {
+        await line.redial(s.link)
+    } else if rested_ms > 2000 {
+        line.check(s.link).detach()
+    }
+    var boot = String.new()
+    var since: i64 = 0
+    var wait: i64 = 0
+    while true {
+        match await line.say(s.link, ask_for("watch", [("boot", json.text(boot)), ("since", json.int(since))])) {
+            Ok(a) => {
+                if since == 0 {
+                    out.send(Heard.Reach(true, "".copy()))
+                }
+                wait = 0
+                if const n = a.data.get("n").as_int() {
+                    since = n
+                    boot = a.data.get("boot").as_text() ?? ""
+                    out.send(Heard.News(a.data.get("parts").copy()))
+                }
+            }
+            Err(e) => {
+                if e.kind == Kind.Gone {
+                    out.send(Heard.Gone(e.message.copy()))
+                    return
+                }
+                if wait > 0 {
+                    out.send(Heard.Reach(false, e.message.copy()))
+                }
+                // Back after a gap, everything at once, not whenever there is news.
+                boot = ""
+                since = 0
+                wait = line.longer(wait)
+                await line.rest(s.link, wait)
+            }
+        }
+    }
+}
