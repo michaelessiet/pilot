@@ -4,10 +4,10 @@
 // and only then moved into place, so a part that was cut off is fetched again.
 import file
 import fs
+import math
 import os
 import process
 import time
-import pilot.update.{same_digest}
 
 /// sherpa-onnx's version: the last before 2.0, whose Kokoro still reads any word aloud (2.0
 /// leaves out words it has no pronunciation for, such as names).
@@ -171,39 +171,73 @@ pub struct Progress {
 /// each try began at the first byte.
 @blocking
 pub fn get(url: str, part: str, size: i64, tell: fn(i64): bool): Result<void> {
-    const had = bytes_in(part)
-    if size > 0 && had == size {
+    return get_with("curl", 1000, url, part, size, tell)
+}
+
+/// How many times more a download is tried before it is given up.
+const TRIES_MORE: i64 = 3
+
+/// `get` by the curl at `curl`, the first wait before it is tried again being `wait_ms`, and each
+/// after it twice as long. Trying again is done here and not by curl's `--retry`: with that, the
+/// curl of macOS 27 (8.14.1) says that all went well whatever happened, a page that isn't there
+/// and a connection refused too. What curl says is believed only of a file that is there, and
+/// that the server didn't refuse.
+@blocking
+fn get_with(curl: str, wait_ms: i64, url: str, part: str, size: i64, tell: fn(i64): bool): Result<void> {
+    if size > 0 && bytes_in(part) == size {
         return
     }
-    if size > 0 && had > size {
+    if size > 0 && bytes_in(part) > size {
         _ = fs.remove(part)
     }
-    var cmd = process.command("curl", ["-L", "--fail", "-sS", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60", "-C", "-", "-o", part, url])
-    cmd = cmd.stdin(process.Stdio.Null)
-    cmd = cmd.stdout(process.Stdio.Null)
-    cmd = cmd.stderr(process.Stdio.Null)
-    var child = cmd.spawn()?
-    while (child.try_wait()?) == None {
-        if !tell(bytes_in(part)) {
-            _ = child.terminate_blocking(grace_ms: 500)
-            return error("cancelled")
+    var wait = wait_ms
+    for more in 0..TRIES_MORE + 1 {
+        const had = bytes_in(part)
+        var cmd = process.command(curl, ["-L", "--fail", "-sS", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60", "-w", "%\{http_code\}", "-C", "-", "-o", part, url])
+        cmd = cmd.stdin(process.Stdio.Null)
+        cmd = cmd.stdout(process.Stdio.Piped)
+        cmd = cmd.stderr(process.Stdio.Null)
+        var child = cmd.spawn()?
+        while (child.try_wait()?) == None {
+            if !tell(bytes_in(part)) {
+                _ = child.terminate_blocking(grace_ms: 500)
+                return error("cancelled")
+            }
+            time.sleep_blocking(250)
         }
-        time.sleep_blocking(250)
-    }
-    const status = child.wait_blocking()?
-    const now = bytes_in(part)
-    if !status.is_success() {
-        // What was left of an earlier try can't be gone on from: the next starts anew.
-        if had > 0 && now <= had {
+        const out = child.output_blocking()?
+        const now = bytes_in(part)
+        // The server's answer: 200 or 206 when it gave it, 0 when there was none (or no server).
+        const answer = i64.parse(out.text().trim()) ?? 0
+        if out.status.is_success() && answer < 400 && fs.exists(part) {
+            if size > 0 && now != size {
+                _ = fs.remove(part)
+                return error("what came isn't the size it should be")
+            }
+            return
+        }
+        // The server can't go on from there: the next try starts anew. Only then: a try with no
+        // network took away all that had come.
+        const code = out.status.code
+        if had > 0 && now <= had && (answer == 416 || code == 33 || code == 36) {
             _ = fs.remove(part)
         }
-        return error(if now > 0 { "the connection was lost; it goes on from there next time" } else { "the connection was lost" })
+        // What another try won't change: not there or not allowed, no such address, a full disk.
+        const settled = (answer >= 400 && answer < 500 && answer != 408 && answer != 416 && answer != 429) || [1, 3, 23, 37].contains(code)
+        if settled || more == TRIES_MORE {
+            return error(if answer >= 400 { "the server answered {answer}" } else if code == 23 { "it couldn't be written to the disk" } else if bytes_in(part) > 0 { "the connection was lost; it goes on from there next time" } else { "the connection was lost" })
+        }
+        var rested: i64 = 0
+        while rested < wait {
+            if !tell(bytes_in(part)) {
+                return error("cancelled")
+            }
+            time.sleep_blocking(math.min(250, wait - rested))
+            rested += 250
+        }
+        wait *= 2
     }
-    if size > 0 && now != size {
-        _ = fs.remove(part)
-        return error("what came isn't the size it should be")
-    }
-    return
+    return error("the connection was lost")
 }
 
 @blocking
@@ -212,6 +246,18 @@ fn bytes_in(path: str): i64 {
         Ok(i) => i.size
         Err(_) => 0
     }
+}
+
+/// Whether the file has the SHA-256 given ("sha256:" and 64 digits). True when none was given, as
+/// for a release from before GitHub kept them.
+@blocking
+pub fn same_digest(path: str, digest: str): bool {
+    if digest.len == 0 {
+        return true
+    }
+    const want = digest.trim().to_lower().replace("sha256:", "")
+    const got = process.command("shasum", ["-a", "256", path]).timeout_ms(120000).output_blocking().ok() ?? return false
+    return want.len == 64 && got.status.is_success() && got.text().trim().to_lower().starts_with(want)
 }
 
 /// Downloads what is missing, telling `report` how it goes about four times a second.
@@ -325,6 +371,47 @@ test "a download goes on from where it stopped, and one of the wrong size isn't 
     assert get(url, "{dir}/part", 10000, (n) => true).is_ok()
     assert !get(url, "{dir}/other", 9999, (n) => true).is_ok() && !fs.exists("{dir}/other")
     assert !get("file://{dir}/nowhere", "{dir}/none", 0, (n) => true).is_ok()
+    _ = file.remove_all(dir)
+}
+
+/// A curl of a test's own in `dir`: what `sh` says, with the file to write in $part.
+@blocking
+fn stand_in(dir: str, name: str, sh: str): String {
+    const path = "{dir}/{name}"
+    _ = fs.write_text(path, "#!/bin/sh\nfor a in \"$@\"; do [ \"$was\" = -o ] && part=$a; was=$a; done\necho x >> '{path}.calls'\n{sh}\n")
+    _ = process.command("/bin/chmod", ["+x", path.copy()]).output_blocking()
+    return path
+}
+
+/// How often it was run.
+@blocking
+fn calls(dir: str, name: str): i64 {
+    return (fs.read_text("{dir}/{name}.calls") ?? "").trim().split("\n").to_list().len
+}
+
+test "a download that failed is never taken for one that came, whatever curl says" {
+    const dir = file.temp_dir("pilot-curl") ?? panic("no temporary folder")
+    const whole = "0123456789".repeat(1000)
+    _ = fs.write_text("{dir}/there", whole)
+    // macOS 27's: all went well, whatever happened, when it is asked to try again itself.
+    const mac = stand_in(dir, "mac", "curl \"$@\"; s=$?; case \" $* \" in *\" --retry \"*) exit 0;; esac; exit $s")
+    assert get_with(mac, 1, "file://{dir}/there", "{dir}/good", 10000, (n) => true).is_ok()
+    assert !get_with(mac, 1, "file://{dir}/nowhere", "{dir}/none", 0, (n) => true).is_ok()
+    // One that says so always: with nothing written, and with the page that said no.
+    assert !get_with(stand_in(dir, "nothing", "printf 000; exit 0"), 1, "https://a.example/file", "{dir}/a", 0, (n) => true).is_ok()
+    const refused = get_with(stand_in(dir, "refused", "echo 'Not Found' > \"$part\"; printf 404; exit 0"), 1, "https://a.example/file", "{dir}/b", 0, (n) => true)
+    assert refused.is_error() && calls(dir, "refused") == 1
+    // The connection goes in the middle: it goes on from there, in the same call.
+    const broken = stand_in(dir, "broken", "if [ -s \"$part\" ]; then tail -c +5001 '{dir}/there' >> \"$part\"; printf 206; else head -c 5000 '{dir}/there' > \"$part\"; printf 200; exit 18; fi")
+    assert get_with(broken, 1, "https://a.example/file", "{dir}/c", 10000, (n) => true).is_ok() && (fs.read_text("{dir}/c") ?? "") == whole && calls(dir, "broken") == 2
+    // No network: what had come is kept. A server that can't go on from there: it starts anew.
+    _ = fs.write_text("{dir}/d", whole[0..4000])
+    assert !get_with(stand_in(dir, "offline", "printf 000; exit 7"), 1, "https://a.example/file", "{dir}/d", 10000, (n) => true).is_ok()
+    assert calls(dir, "offline") == 4 && (fs.read_text("{dir}/d") ?? "").len == 4000
+    const anew = stand_in(dir, "anew", "if [ -e \"$part\" ]; then printf 416; exit 22; fi; cp '{dir}/there' \"$part\"; printf 200")
+    assert get_with(anew, 1, "https://a.example/file", "{dir}/d", 10000, (n) => true).is_ok() && (fs.read_text("{dir}/d") ?? "") == whole
+    // Stopped while it waits to try again.
+    assert get_with("{dir}/offline", 60000, "https://a.example/file", "{dir}/e", 0, (n) => false).is_error()
     _ = file.remove_all(dir)
 }
 
