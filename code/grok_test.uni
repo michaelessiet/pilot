@@ -1,0 +1,301 @@
+// Grok Build, with a made-up program in its place that speaks the Agent Client Protocol as xAI's own does
+// (its source, September 2026): nothing is asked of an account, and nothing leaves this machine.
+import code.connect
+import code.copies
+import code.desk.{Answer, Desk, Engine, Letter, News, Seat}
+import code.fence
+import code.grok
+import code.grok.{Grok}
+import code.team.{Agent, Item}
+import file
+import fs
+import json
+import os
+import pilot.providers
+import pilot.subagents
+import process
+@experimental import testing
+import time
+
+/// The stand-in (`tests/grok_stand_in.py`) as a program that acts out `scene`; what it is sent is in
+/// the folder it is in.
+@blocking
+fn program(dir: str, scene: str): String {
+    const its = file.real_path("tests/grok_stand_in.py").ok() ?? testing.skip("the stand-in isn't here")
+    const at = "{dir}-bin/grok"
+    _ = fs.create_dir("{dir}-bin")
+    _ = fs.write_text(at, "#!/bin/sh\nexec python3 {fence.as_line([its, "{dir}-bin", scene.copy()])} \"$@\"\n")
+    _ = process.command("/bin/chmod", ["+x", at.copy()]).output_blocking()
+    return at
+}
+
+fn lines(news: Channel<News>): List<String> {
+    var out: List<String> = []
+    while const n = news.try_receive() {
+        match n {
+            Added(_, x) => out.push("{x.kind} {x.text}{if x.plus + x.minus > 0 { " +{x.plus} -{x.minus}" } else { "" }}{if x.kind == Step && x.more.len > 0 { " ({x.more})" } else { "" }}{if x.ok { "" } else { " bad" }}")
+            _ => {}
+        }
+    }
+    return out
+}
+
+@blocking
+fn clean(p: str) {
+    for end in ["", "-bin", "-store"] {
+        _ = file.remove_all("{p}{end}")
+    }
+}
+
+@blocking
+fn sent(p: str): String {
+    return fs.read_text("{p}-bin/sent").ok() ?? ""
+}
+
+/// Answers each of `all` as it is asked, and tells what it was asked for.
+fn answering(own seat: Seat, own all: List<(String, Answer)>, told: Channel<String>): Task<void> {
+    return spawn(() => {
+        for w in all {
+            while !seat.agent().wants.contains(w.0) {
+                subagents.rest(5)
+            }
+            told.send("{seat.agent().asks}")
+            seat.answer(match w.1 { Allow => Answer.Allow, Always => Answer.Always, Refuse => Answer.Refuse })
+            while seat.agent().wants.contains(w.0) {
+                subagents.rest(5)
+            }
+        }
+    })
+}
+
+test "Grok Build works in the copy, each file and command by way of Pilot Code, and only what reaches further is asked" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    _ = fs.write_text("{p}/.env", "KEY=made-up")
+    const news = Channel<News>.new()
+    const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a" }, "{p}-store", news, [])
+    var d = Desk { seat: seat.copy() }
+    var g = Grok { path: program(p, "work"), model: "grok-x", effort: "high" }
+    const told = Channel<String>.new()
+    const t = answering(seat.copy(), [("git push", Answer.Refuse), ("/home/else/notes.txt", Answer.Refuse), (".env", Answer.Refuse), ("linear: save_issue", Answer.Refuse)], told)
+    if const e = g.turn([Letter { text: "Make two a digit" }], mut d).err() {
+        panic("{e.message}\n{sent(p)}")
+    }
+    t.wait()
+    d.done()
+    const got = lines(news)
+    print(got.join("\n"))
+    assert got == ["Said I will look.", "Step Read (a.txt)", "Edited a.txt +2 -1", "Edited new/b.txt +1 -0", "Step Read (cat a.txt)", "Ran echo hi > c.txt; cat c.txt; exit 3 bad", "Ran git push bad", "Step Read (the web for “uni”)", "Step Used (linear: save_issue) bad", "Said Done."]
+    assert d.agent().session == "a1b2-session" && d.agent().session_of == "grok" && d.changed && d.agent().steps == 2 && d.agent().step == 1
+    const s = sent(p)
+    assert s.contains("[\"agent\", \"--no-leader\", \"--model\", \"grok-x\", \"--reasoning-effort\", \"high\", \"stdio\"]")
+    assert s.contains("read one\n") && s.contains("ran one\n2\n2b\nthree|0") && s.contains("ran hi|3") && s.contains("ran The person said no") && s.contains("no Nothing was run: here each")
+    // It says who it is, asks for each tool that isn't Pilot Code's, and has none that goes round it.
+    const begun = line_of(s, "session/new")
+    const meta = begun.get("params").get("_meta")
+    const who = meta.get("agentProfile")
+    assert line_of(s, "initialize").get("params").get("clientInfo").get("title").as_text() == Some("Pilot Code") && line_of(s, "authenticate").get("params").get("methodId").as_text() == Some("cached_token")
+    assert meta.get("yoloMode").as_bool() == Some(false) && meta.get("autoMode").as_bool() == Some(false) && !who.get("tools").to_json().contains("grep") && who.get("disallowedTools").to_json().contains("\"grep\"")
+    assert meta.get("rules").as_text()?.contains("You are A, a coding agent in Pilot Code") == Some(true)
+    // The next words go to the same program.
+    assert g.turn([Letter { text: "again" }], mut d).is_ok()
+    d.done()
+    assert lines(news) == ["Said Still here."]
+    g.close()
+    // After a restart it goes on with the same conversation, whose old words aren't told twice.
+    var again = Grok { path: "{p}-bin/grok" }
+    assert again.turn([Letter { text: "again" }], mut d).is_ok()
+    d.done()
+    again.close()
+    const then = lines(news)
+    if then != ["Said Still here."] || !sent(p).contains("\"session/load\"") || !sent(p).contains("Pilot Code says (not the person):\\nYou are A") {
+        panic("{then.join("|")}\n{sent(p)}")
+    }
+    clean(p)
+}
+
+/// The first message of `method` it was sent.
+fn line_of(sent: str, method: str): json.Value {
+    for l in sent.split("\n") {
+        if const m = json.parse(l).ok() {
+            if m.get("method").as_text() == Some(method.copy()) {
+                return m
+            }
+        }
+    }
+    return json.object()
+}
+
+test "an agent that only looks, a lead and the Orchestrator have no tool to change anything with" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    for (who, edits, runs) in [(Agent { id: 1, dir: p.copy(), mode: Look }, false, true), (Agent { id: 1, dir: p.copy(), lead: true }, false, true), (Agent { id: 1, dir: p.copy(), over_all: true }, false, false), (Agent { id: 1, dir: p.copy() }, true, true)] {
+        const seat = Seat.of(who.copy(), "{p}-store", Channel<News>.new(), [])
+        var d = Desk { seat: seat }
+        var g = Grok { path: program(p, "steered") }
+        _ = file.remove_all("{p}-bin/sent")
+        d.seat.halt()
+        _ = g.turn([Letter { text: "x" }], mut d)
+        g.close()
+        const has = line_of(sent(p), "session/new").get("params").get("_meta").get("agentProfile").get("tools").to_json()
+        if has.contains("search_replace") != edits || has.contains("run_terminal_cmd") != runs {
+            panic("{has}\n{sent(p)}")
+        }
+    }
+    clean(p)
+}
+
+test "a connection is used by way of Pilot Code, which asks once, and Stop ends the asking" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const pool = connect.trial("{p}-store", "{p}-store/notes") ?? testing.skip("no Python for the stand-in server")
+    const news = Channel<News>.new()
+    const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy(), branch: "pilot/a", made_ms: 7, mode: Auto }, "{p}-store", news, [])
+    var d = Desk { seat: seat.copy() }
+    d.reach(pool, ["notes"])
+    var g = Grok { path: program(p, "lent") }
+    const other = seat.copy()
+    const t = spawn(() => {
+        while !other.agent().wants.contains("Sam") {
+            subagents.rest(5)
+        }
+        other.answer(Answer.Allow)
+        while !other.agent().wants.contains("Ana") {
+            subagents.rest(5)
+        }
+        other.halt()
+    })
+    if const why = g.turn([Letter { text: "x" }], mut d).err() {
+        panic("{why.message}\n{sent(p)}")
+    }
+    t.wait()
+    d.done()
+    g.close()
+    const got = lines(news)
+    print(got.join("\n"))
+    assert got.len == 4 && got[0].starts_with("Step Used (") && got[1].ends_with("hello") && got[3].ends_with("sent")
+    assert (fs.read_text("{p}-store/notes").ok() ?? "") == "Sam: hi\n"
+    clean(p)
+}
+
+/// Whether a process is there and not only waiting to be counted.
+@blocking
+fn runs(pid: str): bool {
+    const o = process.command("/bin/ps", ["-o", "stat=", "-p", pid]).output_blocking().ok() ?? return false
+    return o.text().trim().len > 0 && !o.text().trim().starts_with("Z")
+}
+
+test "Stop ends Grok Build in the middle of a reply, willing or not, with what it runs" {
+    for scene in ["polite", "rude"] {
+        const p = copies.trial_project() ?? testing.skip("git isn't installed")
+        const news = Channel<News>.new()
+        const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy() }, "{p}-store", news, [])
+        var d = Desk { seat: seat.copy() }
+        var g = Grok { path: program(p, scene) }
+        const other = seat.copy()
+        const child = "{p}-bin/child"
+        const there = child.copy()
+        const when = Atomic<i64>.new(0)
+        const t = spawn(() => {
+            while !fs.exists(there) {
+                subagents.rest(5)
+            }
+            subagents.rest(300)
+            when.store(time.now_ms())
+            other.halt()
+        })
+        assert g.turn([Letter { text: "x" }], mut d).is_ok()
+        const took = time.now_ms() - when.load()
+        t.wait()
+        g.close()
+        d.done()
+        subagents.rest(100)
+        const said = lines(news)
+        if took > (if scene == "polite" { 600 } else { 6000 }) || said.iter().any((l) => l.contains("LATE")) || runs(fs.read_text(child).ok() ?? "0") {
+            panic("{scene}: {took} ms, {said.join("|")}")
+        }
+        clean(p)
+    }
+}
+
+test "words written while it works are read in between, or right after" {
+    for (scene, last) in [("steered", "One. Heard: and b"), ("older", "Then: and b"), ("late", "Late: and b")] {
+        const p = copies.trial_project() ?? testing.skip("git isn't installed")
+        const news = Channel<News>.new()
+        const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy() }, "{p}-store", news, [])
+        _ = seat.put(Letter { text: "first" })
+        _ = seat.take()
+        var d = Desk { seat: seat.copy() }
+        var g = Grok { path: program(p, scene) }
+        const other = seat.copy()
+        const t = spawn(() => {
+            while other.agent().doing != "Writing" {
+                subagents.rest(5)
+            }
+            _ = other.put(Letter { text: "and b" })
+        })
+        if const e = g.turn([Letter { text: "a" }], mut d).err() {
+            panic("{scene}: {e.message}\n{sent(p)}")
+        }
+        t.wait()
+        d.done()
+        g.close()
+        const got = lines(news)
+        if got[got.len - 1] != "Said {last}" || !got.contains("You and b".copy()) {
+            panic("{scene}: {got.join("|")}\n{sent(p)}")
+        }
+        clean(p)
+    }
+}
+
+test "a line that drops, or the program with it, ends no work: it goes on with the same conversation" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const news = Channel<News>.new()
+    const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy() }, "{p}-store", news, [])
+    var d = Desk { seat: seat.copy() }
+    var g = Grok { path: program(p, "drops") }
+    if const e = g.turn([Letter { text: "a" }], mut d).err() {
+        panic("{e.message}\n{sent(p)}")
+    }
+    d.done()
+    g.close()
+    const got = lines(news)
+    if got != ["Said Half a", "Said Whole."] || !sent(p).contains("\"session/load\"") {
+        panic("{got.join("|")}\n{sent(p)}")
+    }
+    clean(p)
+}
+
+test "a plan's limit, a missing sign-in, a missing program and one that goes round Pilot Code say so" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    for (scene, why) in [("limit", "plan's limit is reached for now (Rate limited: You have hit the weekly limit for your plan. Upgrade at)"), ("out", "Grok isn't signed in"), ("grep", "a tool of its own (grep)"), ("itself", "doesn't leave files and commands to Pilot Code")] {
+        const seat = Seat.of(Agent { id: 1, name: "A", dir: p.copy() }, "{p}-store", Channel<News>.new(), [])
+        var d = Desk { seat: seat }
+        var g = Grok { path: program(p, scene) }
+        const e = (g.turn([Letter { text: "x" }], mut d).err() ?? panic("{scene}: no error")).message
+        if !e.contains(why) {
+            panic("{scene}: {e}")
+        }
+        if scene == "out" {
+            // Nothing that would open a browser is asked of it.
+            assert !sent(p).contains("\"authenticate\"") && !sent(p).contains("session/new")
+        }
+        g.close()
+        _ = file.remove_all("{p}-bin/sent")
+    }
+    clean(p)
+}
+
+test "how Grok Build stands and what it has is asked without a conversation" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = p.copy()
+    const how = (path: str) => grok.status(providers.Setup { grok_path: path.copy(), grok_home: "{at}-store/home" }, "{at}-store")
+    const st = how(program(p, "work"))
+    assert st.installed && st.signed_in && st.version == "9.9" && st.how == "Grok account" && st.note == "" && st.label == "Grok"
+    assert st.models.len == 2 && st.models[0].label == "Grok X" && st.models[0].efforts == ["low", "high"]
+    assert grok.effort("grok-x", "medium", "{p}-store") == "high" && grok.effort("grok-x", "off", "{p}-store") == "" && grok.effort("grok-y", "high", "{p}-store") == ""
+    const begun = sent(p)
+    assert begun.contains("initialize") && !begun.contains("session/") && !begun.contains("authenticate")
+    const out = how(program(p, "out"))
+    assert out.installed && !out.signed_in && out.models.len == 0 && out.note.contains("GROK_HOME=") && out.note.contains("grok login")
+    const none = how("{p}-bin/not-there")
+    assert !none.installed && none.note.contains("isn't installed")
+    clean(p)
+}

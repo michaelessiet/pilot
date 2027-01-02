@@ -1,0 +1,958 @@
+// An agent on Grok: the user's own Grok Build (`grok`), xAI's program for coding, with the subscription or
+// key it is signed in with, in the agent's copy of the project. It runs as `grok agent stdio`, which xAI
+// offers for other apps to build on, and speaks the Agent Client Protocol: JSON-RPC, a message a line. Pilot
+// Code says there who it is, and never reads what Grok Build keeps of the sign-in.
+//
+// The protocol lets the app do what reaches files and runs commands, and Pilot Code does: Grok Build asks it
+// to read a file, to write one and to run a line, so each is settled, held and told as for every agent
+// (`code/leave.uni`, `code/fence.uni`). The tools it would use by itself are left out, and one that is used
+// all the same ends the turn. The conversation is kept by Grok Build and gone on with by its id.
+//
+// It has the home of its own that Pilot gives it (`pilot/grok.uni`), so one sign-in does for both.
+//
+//   https://grok.com/news/grok-build-cli (what the plans include, and that other apps may build on it)
+//   https://docs.grok.com/build/cli/headless-scripting (how)
+//   https://agentclientprotocol.com/protocol/overview
+import code.bridge
+import code.bridge.{Bridge}
+import code.codex
+import code.desk
+import code.desk.{Desk, Engine, Letter}
+import code.fence
+import code.plain
+import code.team.{Agent, Item, Mode}
+import code.tools
+import code.tools.{Heard, Reader}
+import code.wire
+import code.wire.{Wire}
+import file
+import fs
+import json
+import path
+import pilot.grok
+import pilot.guard
+import pilot.hosted
+import pilot.providers
+import pilot.providers.{Status}
+import time
+
+/// The tools it has, by the names in Grok Build's documentation: each works by way of Pilot Code, or on
+/// the web alone.
+const HAS: [str; 6] = ["run_terminal_cmd", "read_file", "search_replace", "todo_write", "web_search", "web_fetch"]
+
+/// Those left out: they would reach files by themselves, start agents of their own, or wait for a person
+/// at Grok Build's own window. Named as well as not being in `HAS`, which an older Grok Build may take
+/// otherwise.
+const HASNT: [str; 27] = ["grep", "list_dir", "lsp", "task", "Agent", "workflow", "monitor", "kill_task", "get_task_output", "wait_tasks", "scheduler_create", "scheduler_delete", "scheduler_list", "update_goal", "memory_search", "memory_get", "image_gen", "image_edit", "image_to_video", "reference_to_video", "enter_plan_mode", "exit_plan_mode", "ask_user_question", "send_feedback", "apply_patch", "write", "skill"]
+
+/// What gives it away when one is used all the same, as the program names them in its messages.
+const ALONE: [str; 14] = ["grep", "list_dir", "lsp", "task", "spawn_subagent", "workflow", "monitor", "apply_patch", "grep_files", "glob", "shell", "bash", "edit", "hashline_edit"]
+
+/// How often a turn goes on by itself after the line to Grok dropped, and how long an answer may take to
+/// what isn't a turn.
+const MOST_BROKEN = 3
+const ANSWER_MS = 60000
+
+/// The most of what a command printed that it is given.
+const MOST_OUT = 30000
+
+/// A tool it is using.
+struct Use {
+    id: String
+    name: String
+    input: json.Value
+    /// Whether it came to Pilot Code for it.
+    came: bool = false
+}
+
+/// A command that is over, until Grok Build has fetched what came of it.
+struct Term {
+    id: String
+    out: String
+    code: i64
+}
+
+pub struct Grok implements Engine {
+    pub path: String = "grok"
+    /// Where the sign-in and the conversations are that it has with Pilot and Pilot Code, apart from the
+    /// user's own use of it; empty for the usual place (`grok.home_of`).
+    pub home: String = ""
+    pub env: Map<String, String> = Map<String, String>.new()
+    pub model: String = ""
+    pub effort: String = ""
+    pub wire: Wire = Wire {}
+    bridge: Bridge = Bridge {}
+    /// What the server of its connections is called, as its tools' names start.
+    lent: String = ""
+    next_id: i64 = 1
+    session: String = ""
+    /// Messages read while waiting for an answer.
+    kept: List<json.Value> = []
+    mode: Mode = Edit
+    /// What a conversation that is gone on with has to be told again, as its first words are older.
+    first: String = ""
+    uses: List<Use> = []
+    terms: List<Term> = []
+    /// Files outside the copy you let it read in this turn.
+    let_read: List<String> = []
+
+    @blocking
+    pub fn turn(mut self, letters: [Letter], mut d: Desk): Result<void> {
+        const a = d.agent()
+        if self.wire.is_open() && (self.mode != a.mode || !self.bridge.lists(d.plugs)) {
+            self.close()
+        }
+        self.let_read.clear()
+        var say = desk.told(letters)
+        var broken = 0
+        while true {
+            if !self.wire.is_open() {
+                self.close()
+                // As it is now: the conversation begun in this turn is known by then.
+                self.open(d.agent(), mut d)?
+            }
+            if self.first.len > 0 {
+                say = "Pilot Code says (not the person):\n{self.first}\n\n{say}"
+                self.first.clear()
+            }
+            match self.ask_it(say, mut d) {
+                Ok(more) => {
+                    if more.len == 0 || d.stopped() {
+                        return
+                    }
+                    // What you wrote as it ended, or what it couldn't be told in between.
+                    say = more.copy()
+                }
+                Err(e) => {
+                    if d.stopped() {
+                        return
+                    }
+                    broken += 1
+                    if broken > MOST_BROKEN || self.session.len == 0 || !dropped(e.message) {
+                        return error(e.message)
+                    }
+                    d.said()
+                    d.doing("The line broke. Going on")
+                    plain.wait(broken * 1000, d)
+                    if d.stopped() {
+                        return
+                    }
+                    say = "Pilot Code says (not the person):\nThe line broke before you were done. Look at how things stand, and go on from there.".copy()
+                }
+            }
+        }
+        return
+    }
+
+    /// Starts Grok Build, and goes on with the agent's conversation or begins one.
+    @blocking
+    fn open(mut self, a: Agent, mut d: Desk): Result<void> {
+        d.doing("Starting Grok Build")
+        self.mode = a.mode.copy()
+        const is = self.start(a.dir, d.programs)?
+        self.sign_in(is)?
+        return self.begin(a, mut d)
+    }
+
+    /// Starts the program and says who asks; what it says of itself.
+    @blocking
+    fn start(mut self, dir: str, programs: str, ms: i64 = ANSWER_MS): Result<json.Value> {
+        self.kept.clear()
+        self.uses.clear()
+        self.terms.clear()
+        self.session.clear()
+        // Nothing of the user's own Grok or of other programs in the project starts with it, as Pilot has it. What
+        // it reads on the web it may here.
+        var env = grok.env_of(self.home)
+        _ = env.remove("GROK_WEB_FETCH")
+        for k in self.env.keys().to_list() {
+            env[k] = self.env[k].copy()
+        }
+        var args: List<String> = ["agent", "--no-leader"]
+        if self.model.len > 0 {
+            args.push("--model")
+            args.push(self.model.copy())
+        }
+        if self.effort.len > 0 {
+            args.push("--reasoning-effort")
+            args.push(self.effort.copy())
+        }
+        args.push("stdio")
+        self.wire = Wire.open(self.path, args, env, dir, programs)?
+        var can = json.object()
+        var files = json.object()
+        files.set("readTextFile", json.boolean(true))
+        files.set("writeTextFile", json.boolean(true))
+        can.set("fs", files)
+        can.set("terminal", json.boolean(true))
+        var hello = json.object()
+        hello.set("protocolVersion", json.int(1))
+        hello.set("clientCapabilities", can)
+        hello.set("clientInfo", wire.object([("name", "pilot-code"), ("title", "Pilot Code"), ("version", "1")]))
+        hello.set("_meta", wire.object([("clientIdentifier", "pilot-code"), ("clientVersion", "1")]))
+        return self.ask("initialize", hello, ms)
+    }
+
+    /// Uses the sign-in Grok Build has. Without one nothing is begun: it would open a browser by itself.
+    @blocking
+    fn sign_in(mut self, is: json.Value): Result<void> {
+        const ways = ways_in(is)
+        // Your subscription goes before a key that it was given once.
+        for way in ["cached_token", "xai.api_key"] {
+            if ways.contains(way.copy()) {
+                var p = wire.object([("methodId", way)])
+                var m = json.object()
+                m.set("headless", json.boolean(true))
+                p.set("_meta", m)
+                _ = self.ask("authenticate", p, ANSWER_MS)?
+                return
+            }
+        }
+        return error(SIGNED_OUT.copy())
+    }
+
+    @blocking
+    fn begin(mut self, a: Agent, mut d: Desk): Result<void> {
+        var words = plain.who(a)
+        if a.over_all {
+            words.push("\n{tools.taught_over()}")
+        } else {
+            if d.fence.holds() {
+                words.push(fence.taught(a.mode != Look && !a.lead))
+            }
+            words.push("\nLook through the project with commands such as `rg` and `ls`. Each command runs until it ends, with no one to type into it: put a server in the background yourself, with `&` and its output in a file.")
+            if a.lead {
+                words.push("\n{tools.taught_team()}")
+            }
+            words.push("\n{plain.house_rules(a.dir)}")
+        }
+        var p = wire.object([("cwd", a.dir)])
+        p.set("mcpServers", self.lend(a, d)?)
+        p.set("_meta", self.about(a, words))
+        if a.session.len > 0 && a.session_of == providers.GROK {
+            var again = p.copy()
+            again.set("sessionId", json.text(a.session))
+            // It tells the whole conversation once more before it answers: all of that was told already.
+            if self.ask("session/load", again, ANSWER_MS).is_ok() {
+                self.session = a.session.copy()
+                self.kept.clear()
+                self.first = words
+                return
+            }
+            if !self.wire.is_open() {
+                return error("Grok Build ended as it was asked for the conversation.")
+            }
+        }
+        const r = self.ask("session/new", p, ANSWER_MS)?
+        self.session = r.get("sessionId").as_text() ?? return error("Grok Build gave no conversation")
+        const id = self.session.copy()
+        d.seat.change((mut x) => {
+            x.session = id.copy()
+            x.session_of = providers.GROK.copy()
+        })
+        return
+    }
+
+    /// What the conversation is begun with: who the agent is, its tools, and that it asks.
+    fn about(self, a: Agent, words: str): json.Value {
+        var has = json.array()
+        var hasnt = json.array()
+        for t in HAS {
+            // One that only looks has nothing to change files with, and the Orchestrator has no tools.
+            if if a.over_all { t == "todo_write" } else { t != "search_replace" || (a.works() && a.mode != Look) } {
+                has.push(json.text(t))
+            } else {
+                hasnt.push(json.text(t))
+            }
+        }
+        for t in HASNT {
+            hasnt.push(json.text(t))
+        }
+        if a.over_all {
+            // Nor your own connectors.
+            hasnt.push(json.text("search_tool"))
+            hasnt.push(json.text("use_tool"))
+        }
+        var who = wire.object([("name", "pilot-code"), ("description", "An agent of Pilot Code")])
+        who.set("tools", has)
+        who.set("disallowedTools", hasnt)
+        who.set("agentsMd", json.boolean(false))
+        who.set("discoverSkills", json.boolean(false))
+        var m = wire.object([("rules", words)])
+        m.set("agentProfile", who)
+        for k in ["yoloMode", "autoMode", "askUserQuestion"] {
+            m.set(k, json.boolean(false))
+        }
+        return m
+    }
+
+    /// Opens the way to the agent's connections, as the protocol takes a server.
+    @blocking
+    fn lend(mut self, a: Agent, d: Desk): Result<json.Value> {
+        self.lent = String.new()
+        var all = json.array()
+        if d.plugs.len == 0 {
+            return all
+        }
+        self.bridge = Bridge.open(d.plugs)?
+        self.lent = bridge.server_name(a.id, a.made_ms)
+        var s = wire.object([("type", "http"), ("name", self.lent), ("url", self.bridge.address())])
+        var heads = json.array()
+        heads.push(wire.object([("name", "Authorization"), ("value", "Bearer {self.bridge.word}")]))
+        s.set("headers", heads)
+        all.push(s)
+        return all
+    }
+
+    /// Gives it `say`, and stays until it is done; what it still has to be told after that, or "".
+    @blocking
+    fn ask_it(mut self, say: str, mut d: Desk): Result<String> {
+        const mine = "pilot-{time.now_ms()}-{self.next_id}"
+        var p = wire.object([("sessionId", self.session)])
+        var list = json.array()
+        list.push(wire.object([("type", "text"), ("text", say)]))
+        p.set("prompt", list)
+        p.set("_meta", wire.object([("promptId", mine)]))
+        const turn = self.send("session/prompt", p)?
+        d.doing("Thinking")
+        const a = d.agent()
+        var r = Reader { whose: tools.hired(a.lead, a.over_all) }
+        var talking = false
+        var stopping = 0
+        // What was told it in between, by the number of the message, until it says that it has it.
+        var steers: List<(i64, String)> = []
+        var left = String.new()
+        var steered = false
+        // After its answer: words that came too late for it begin a turn of their own, which has none.
+        var late = 0
+        while true {
+            if d.stopped() && stopping == 0 {
+                stopping = time.now_ms()
+                _ = self.tell("session/cancel", wire.object([("sessionId", self.session)]))
+            }
+            if stopping > 0 && (late > 0 || time.now_ms() - stopping > desk.LET_END_MS) {
+                if late == 0 {
+                    self.wire.close()
+                }
+                return String.new()
+            }
+            if late > 0 && time.now_ms() > late {
+                return left
+            }
+            self.bridge.serve(mut d)
+            if stopping == 0 && late == 0 {
+                if const more = d.seat.take(ends: false) {
+                    for l in more {
+                        d.hears(l)
+                    }
+                    const text = desk.told(more)
+                    const id = self.send("_x.ai/interject", wire.object([("sessionId", self.session), ("text", text)]))?
+                    steers.push((id, text))
+                }
+            }
+            var got: json.Value? = None
+            if self.kept.len > 0 {
+                got = Some(self.kept.remove(0))
+            } else {
+                match self.wire.read(100) {
+                    Ok(m) => got = m.copy()
+                    Err(_) if stopping > 0 => return String.new()
+                    Err(e) => return error("Grok Build stopped: {troubled(e.message, 0)}")
+                }
+            }
+            const m = got ?? continue
+            if !m.has("method") {
+                const id = m.get("id").as_int() ?? continue
+                if id == turn {
+                    for h in r.finish() {
+                        hear(h, mut d)
+                    }
+                    d.said()
+                    self.uses.clear()
+                    self.terms.clear()
+                    if stopping > 0 {
+                        return String.new()
+                    }
+                    if m.has("error") {
+                        return error("Grok Build: {reason(m.get("error"))}")
+                    }
+                    match m.get("result").get("stopReason").as_text() ?? "" {
+                        "refusal" => return error("Grok wouldn't go on with this.")
+                        "max_turn_requests" => return error("Grok Build stopped it after too many steps. Write to it to go on.")
+                        _ => {}
+                    }
+                    for s in steers {
+                        left.push("{if left.len > 0 { "\n\n" } else { "" }}{s.1}")
+                    }
+                    if !steered || left.len > 0 {
+                        return left
+                    }
+                    late = time.now_ms() + LATE_MS
+                    continue
+                }
+                for i in 0..steers.len {
+                    if steers[i].0 == id {
+                        const s = steers.remove(i)
+                        if m.has("error") {
+                            // An older Grok Build can't be told in between: it reads it when it is done.
+                            left.push("{if left.len > 0 { "\n\n" } else { "" }}{s.1}")
+                        } else {
+                            steered = true
+                        }
+                        break
+                    }
+                }
+                continue
+            }
+            const method = m.get("method").as_text() ?? continue
+            const q = m.get("params")
+            if m.has("id") {
+                self.settle(m, method, q, mut d)?
+                continue
+            }
+            if (q.get("sessionId").as_text() ?? self.session) != self.session {
+                continue
+            }
+            if method == "_x.ai/session/prompt_complete" && late > 0 && q.get("promptId").as_text() != Some(mine.copy()) {
+                for h in r.finish() {
+                    hear(h, mut d)
+                }
+                d.said()
+                return left
+            }
+            const u = q.get("update")
+            if method == "_x.ai/session/update" || method == "_x.ai/session_notification" {
+                if u.get("sessionUpdate").as_text() == Some("retry_state") && u.get("type").as_text() == Some("retrying") {
+                    d.doing("Grok is busy. Trying again")
+                }
+                continue
+            }
+            // What it still says once stopped is nobody's.
+            if method != "session/update" || stopping > 0 {
+                continue
+            }
+            if late > 0 {
+                // It is at the turn that the late words began, and ends that as any other.
+                late = time.now_ms() + 600000
+            }
+            const what = u.get("sessionUpdate").as_text() ?? ""
+            if what == "agent_message_chunk" {
+                talking = true
+                for h in r.feed(u.get("content").get("text").as_text() ?? "") {
+                    hear(h, mut d)
+                }
+                continue
+            }
+            if talking && (what == "agent_thought_chunk" || what == "tool_call") {
+                talking = false
+                for h in r.finish() {
+                    hear(h, mut d)
+                }
+                d.said()
+            }
+            match what {
+                "agent_thought_chunk" => d.doing("Thinking")
+                "tool_call" => self.begun(u, mut d)?
+                "tool_call_update" => self.went_on(u, mut d)?
+                "plan" => {
+                    const all = u.items_of("entries")
+                    var done = 0
+                    for t in all {
+                        if t.get("status").as_text() == Some("completed") {
+                            done += 1
+                        } else if t.get("status").as_text() == Some("in_progress") {
+                            d.doing(t.get("content").as_text() ?? "Working")
+                        }
+                    }
+                    const n = all.len
+                    d.seat.change((mut x) => {
+                        x.step = done
+                        x.steps = n
+                    })
+                }
+                _ => {}
+            }
+        }
+        return String.new()
+    }
+
+    @blocking
+    pub fn close(mut self) {
+        self.wire.close()
+        self.bridge.close()
+        self.bridge = Bridge {}
+    }
+
+    /// It begins to use a tool.
+    @blocking
+    fn begun(mut self, u: json.Value, mut d: Desk): Result<void> {
+        const name = named(u)
+        const input = u.get("rawInput")
+        if ALONE.contains(name) {
+            self.wire.close()
+            return error("This Grok Build used a tool of its own ({name}), which Pilot Code can't keep to the project. Update Grok Build (grok update), then write to the agent again.")
+        }
+        self.uses.push(Use { id: u.get("toolCallId").as_text() ?? "", name: name.copy(), input: input.copy() })
+        match name {
+            "read_file" => d.doing("Reading {here(path_in(input), d.agent().dir).shorten(60)}")
+            "search_replace" => d.doing("Editing {here(path_in(input), d.agent().dir)}")
+            "web_search" => d.read("the web for “{input.get("query").as_text() ?? ""}”")
+            "web_fetch" => d.read(input.get("url").as_text() ?? "a page")
+            _ => {}
+        }
+        return
+    }
+
+    /// It goes on with a tool, or is done with it.
+    @blocking
+    fn went_on(mut self, u: json.Value, mut d: Desk): Result<void> {
+        const id = u.get("toolCallId").as_text() ?? ""
+        const status = u.get("status").as_text() ?? ""
+        if status != "completed" && status != "failed" {
+            return
+        }
+        for i in 0..self.uses.len {
+            if self.uses[i].id != id {
+                continue
+            }
+            const use_ = self.uses.remove(i)
+            if status == "completed" && !use_.came && (is_command(use_.name) || use_.name == "search_replace") {
+                self.wire.close()
+                return error("This Grok Build doesn't leave files and commands to Pilot Code, which then can't keep it to the project. Update Grok Build (grok update), then write to the agent again.")
+            }
+            if use_.name == "read_file" && status == "completed" {
+                d.read(here(path_in(use_.input), d.agent().dir))
+            } else if use_.name == "use_tool" && !self.ours(use_.input) {
+                d.add(Item { kind: Step, text: "Used", more: tool_in(use_.input).replace("__", ": "), ok: status == "completed" })
+            }
+            d.doing("Thinking about it")
+            return
+        }
+        return
+    }
+
+    /// Whether what it asks for is a tool of the connections that Pilot Code gave it: those ask, and are told,
+    /// by themselves.
+    fn ours(self, input: json.Value): bool {
+        return self.lent.len > 0 && tool_in(input).starts_with("{self.lent}__")
+    }
+
+    /// Marks that the newest use of a tool that `fits` came to Pilot Code.
+    fn came(mut self, fits: fn(Use): bool) {
+        for i in 0..self.uses.len {
+            if !self.uses[i].came && fits(self.uses[i]) {
+                self.uses[i].came = true
+                return
+            }
+        }
+    }
+
+    /// Grok Build asks: whether it may use a tool, or for a file or a command.
+    @blocking
+    fn settle(mut self, m: json.Value, method: str, q: json.Value, mut d: Desk): Result<void> {
+        var out = wire.object([("jsonrpc", "2.0")])
+        out.set("id", m.get("id"))
+        const back: Result<json.Value> = match method {
+            "session/request_permission" => Ok(self.permission(q, mut d))
+            "fs/read_text_file" => self.read_file(q, mut d)
+            "fs/write_text_file" => self.write_file(q, mut d)
+            "terminal/create" => self.run(q, mut d)
+            "terminal/output" => Ok(self.output(q))
+            "terminal/wait_for_exit" => Ok(self.ended(q))
+            "terminal/kill" => Ok(json.object())
+            "terminal/release" => Ok(json.object())
+            _ => error("Pilot Code doesn't do this")
+        }
+        match back {
+            Ok(v) => out.set("result", v.copy())
+            Err(e) => {
+                var bad = wire.object([("message", e.message)])
+                bad.set("code", json.int(if e.message == NO_FILE { -32002 } else if method.starts_with("_") { -32601 } else { -32603 }))
+                out.set("error", bad)
+            }
+        }
+        return self.wire.write(out)
+    }
+
+    /// Its own question before a tool. A file or a command is settled when it comes for it, so that you are
+    /// asked once.
+    @blocking
+    fn permission(mut self, q: json.Value, mut d: Desk): json.Value {
+        const call = q.get("toolCall")
+        const id = call.get("toolCallId").as_text() ?? ""
+        var name = named(call)
+        var input = call.get("rawInput")
+        for u in self.uses {
+            if u.id == id {
+                name = u.name.copy()
+                input = u.input.copy()
+            }
+        }
+        const a = d.agent()
+        const may: Result<void> = if d.stopped() {
+            error("stopped")
+        } else if is_command(name) || ["read_file", "search_replace", "todo_write"].contains(name) || (["use_tool", "search_tool"].contains(name) && (name == "search_tool" || self.ours(input))) {
+            fine()
+        } else if a.over_all {
+            error("You have no tools but the lines you were told of.")
+        } else if name == "web_search" || name == "web_fetch" {
+            if a.mode == Edit || a.mode == Auto { fine() } else { d.may_use("{name.replace("_", " ")} {input.get("url").as_text() ?? (input.get("query").as_text() ?? "")}") }
+        } else {
+            d.may_use("{(if name == "use_tool" { tool_in(input) } else { name.copy() }).replace("__", ": ")} {input.to_json().shorten(300)}")
+        }
+        var outcome = json.object()
+        var r = json.object()
+        const which = choice(q.items_of("options"), may.is_ok())
+        if d.stopped() || which.len == 0 {
+            outcome.set("outcome", json.text("cancelled"))
+        } else {
+            outcome.set("outcome", json.text("selected"))
+            outcome.set("optionId", json.text(which))
+            if const e = may.err() {
+                // With words it goes on after a no; without any the whole turn would end.
+                r.set("_meta", wire.object([("followup_message", "Pilot Code says (not the person):\n{e.message}")]))
+            }
+        }
+        r.set("outcome", outcome)
+        return r
+    }
+
+    /// A file for it, whole or some lines of it.
+    @blocking
+    fn read_file(mut self, q: json.Value, mut d: Desk): Result<json.Value> {
+        const dir = d.agent().dir
+        const at = path.normalize(q.get("path").as_text() ?? "")
+        const inside = at.starts_with("{dir}/")
+        if !inside {
+            // What its own commands printed, which it keeps in the conversation's folder.
+            const its = self.session.len > 0 && at.starts_with("{grok.home_of(self.home)}/sessions/") && at.contains("/{self.session}/")
+            // It looks for settings of its own by itself. Only what the model asked for is put to you.
+            const wanted = self.uses.iter().any((u) => ["read_file", "search_replace"].contains(u.name) && whole(path_in(u.input), dir) == at)
+            if !its && !wanted {
+                return error(NO_FILE.copy())
+            }
+            if !its && !self.let_read.contains(at.copy()) {
+                d.may_read(at)?
+                self.let_read.push(at.copy())
+            }
+        } else {
+            d.may_read(here(at, dir))?
+            _ = tools.place(dir, here(at, dir)).ok() ?? return error(NO_FILE.copy())
+        }
+        if !fs.exists(at) {
+            return error(NO_FILE.copy())
+        }
+        if fs.is_dir(at) {
+            return error("{here(at, dir)} is a folder: list it with a command")
+        }
+        if !(file.info(at)?).is_file() {
+            // Reading a pipe would wait for who knows whom.
+            return error("{here(at, dir)} isn't a file to read")
+        }
+        const text = fs.read_text(at).ok() ?? return error("{here(at, dir)} isn't a text file")
+        const from = q.get("line").as_int() ?? 1
+        const most = q.get("limit").as_int() ?? -1
+        var o = json.object()
+        o.set("content", json.text(if from <= 1 && most < 0 { text } else { some_lines(text, from, most) }))
+        return o
+    }
+
+    @blocking
+    fn write_file(mut self, q: json.Value, mut d: Desk): Result<json.Value> {
+        const a = d.agent()
+        const at = path.normalize(q.get("path").as_text() ?? "")
+        self.came((u) => u.name == "search_replace" && whole(path_in(u.input), a.dir) == at)
+        const text = q.get("content").as_text() ?? ""
+        if !a.works() {
+            return error("You may only read here.")
+        }
+        d.may_change(here(at, a.dir))?
+        var n = (0, 0)
+        if at.starts_with("{a.dir}/") {
+            n = tools.write(a.dir, here(at, a.dir), text)?
+        } else {
+            n = tools.lines_changed(fs.read_text(at).ok() ?? "", text)
+            fs.write_text(at, text)?
+        }
+        d.changed = true
+        d.add(Item { kind: Edited, text: here(at, a.dir), plus: n.0, minus: n.1 })
+        return json.object()
+    }
+
+    /// Runs a line for it, to its end: that it runs on is what the protocol allows, and what no agent here
+    /// does.
+    @blocking
+    fn run(mut self, q: json.Value, mut d: Desk): Result<json.Value> {
+        const a = d.agent()
+        var line = codex.unwrapped(q.get("command").as_text() ?? "")
+        for w in q.items_of("args") {
+            line.push(" {fence.as_line([w.as_text() ?? ""])}")
+        }
+        var behind = false
+        for u in self.uses {
+            if is_command(u.name) && u.input.get("command").as_text() == Some(line.copy()) {
+                behind = behind || (u.input.get("is_background").as_bool() ?? false)
+            }
+        }
+        const meant = line.copy()
+        self.came((u) => is_command(u.name) && (u.input.get("command").as_text() ?? meant) == meant)
+        const cwd = path.normalize(q.get("cwd").as_text() ?? a.dir)
+        if cwd != a.dir {
+            line = "cd {fence.as_line([cwd])} && {line}"
+        }
+        if behind {
+            return error("Nothing was run: here each command runs to its end. Put it in the background in the line itself, with & and its output in a file.")
+        }
+        if a.over_all {
+            return error("You have no tools but the lines you were told of.")
+        }
+        d.said()
+        if const e = d.may_run(line).err() {
+            d.add(Item { kind: Ran, text: fence.asked_out(line).1.copy(), ok: false })
+            return error(e.message)
+        }
+        const r = d.ran(line, quiet: guard.reads_only(line))
+        if r.1.len > 0 {
+            return error(r.1)
+        }
+        const id = "t{self.next_id}"
+        self.next_id += 1
+        self.terms.push(Term { id: id.copy(), out: "{r.0.out}{if r.0.stopped { "\n(Stopped)" } else if r.0.timed_out { "\n(Stopped after ten minutes: it hadn't ended)" } else if r.2.len > 0 { "\n({r.2})" } else { "" }}", code: r.0.code })
+        return wire.object([("terminalId", id)])
+    }
+
+    fn output(self, q: json.Value): json.Value {
+        var o = json.object()
+        const id = q.get("terminalId").as_text() ?? ""
+        for t in self.terms {
+            if t.id == id {
+                o.set("output", json.text(tools.readable(t.out, MOST_OUT)))
+                o.set("truncated", json.boolean(t.out.len > MOST_OUT))
+                o.set("exitStatus", self.ended(q))
+                return o
+            }
+        }
+        o.set("output", json.text(""))
+        o.set("truncated", json.boolean(false))
+        return o
+    }
+
+    fn ended(self, q: json.Value): json.Value {
+        var o = json.object()
+        const id = q.get("terminalId").as_text() ?? ""
+        for t in self.terms {
+            if t.id == id {
+                if t.code >= 0 {
+                    o.set("exitCode", json.int(t.code))
+                } else {
+                    o.set("signal", json.text("SIGTERM"))
+                }
+            }
+        }
+        return o
+    }
+
+    @blocking
+    fn send(mut self, method: str, own params: json.Value): Result<i64> {
+        const id = self.next_id
+        self.next_id += 1
+        var m = wire.object([("jsonrpc", "2.0"), ("method", method)])
+        m.set("id", json.int(id))
+        m.set("params", params)
+        self.wire.write(m)?
+        return id
+    }
+
+    @blocking
+    fn tell(mut self, method: str, own params: json.Value): Result<void> {
+        var m = wire.object([("jsonrpc", "2.0"), ("method", method)])
+        m.set("params", params)
+        return self.wire.write(m)
+    }
+
+    /// Asks, and waits for the answer; what comes meanwhile is kept for the turn.
+    @blocking
+    fn ask(mut self, method: str, own params: json.Value, ms: i64): Result<json.Value> {
+        const id = self.send(method, params)?
+        const until = time.now_ms() + ms
+        while time.now_ms() < until {
+            const m = match self.wire.read(until - time.now_ms()) {
+                Ok(m) => (m ?? break).copy()
+                Err(e) => return error("Grok Build stopped: {troubled(e.message, 0)}")
+            }
+            if m.has("method") {
+                if m.has("id") && method != "session/prompt" {
+                    // Nothing is its to do before it is asked for anything.
+                    var out = wire.object([("jsonrpc", "2.0")])
+                    out.set("id", m.get("id"))
+                    var bad = wire.object([("message", NO_FILE)])
+                    bad.set("code", json.int(-32002))
+                    out.set("error", bad)
+                    self.wire.write(out)?
+                } else {
+                    self.kept.push(m)
+                }
+            } else if m.get("id").as_int() == Some(id) {
+                if m.has("error") {
+                    return error("Grok Build: {reason(m.get("error"))}")
+                }
+                return m.get("result")
+            }
+        }
+        return error("Grok Build didn't answer in {ms / 1000} seconds")
+    }
+}
+
+/// The ways to sign in that Grok Build offers: one it has already is among them only then.
+fn ways_in(is: json.Value): List<String> {
+    var ways: List<String> = []
+    for w in is.items_of("authMethods") {
+        ways.push(w.get("id").as_text() ?? continue)
+    }
+    return ways
+}
+
+/// Whether Grok is there and signed in, and its models, as Pilot asks it: no conversation is begun and nothing
+/// is asked of a model. The models are kept in `folder`, for `effort` to know what each takes.
+@blocking
+pub fn status(how: providers.Setup, folder: str = hosted.list_folder()): Status {
+    var st = grok.status(how)
+    st.note = st.note.replace("then Check Again", "then click here again")
+    if st.models.len > 0 {
+        hosted.keep_list(folder, providers.GROK, st.models)
+    }
+    return st
+}
+
+/// How much `model` is asked to think at Pilot's level: the nearest it has, and its own choice where that
+/// isn't known or thinking is off.
+@blocking
+pub fn effort(model: str, level: str, folder: str = hosted.list_folder()): String {
+    for m in hosted.kept_list(folder, providers.GROK) {
+        if m.id == model && m.efforts.len > 0 && level != "off" {
+            return providers.takes(m).at(level)
+        }
+    }
+    return String.new()
+}
+
+/// How long words sent as it ended have to begin a turn of their own.
+const LATE_MS = 1500
+
+const NO_FILE = "Resource not found"
+
+const SIGNED_OUT = "Grok isn't signed in for Pilot and Pilot Code, which keep a sign-in of its own for it. Models and Keys (⌘,) has the line to sign in with in Terminal. Then write to the agent again."
+
+@blocking
+fn hear(h: Heard, mut d: Desk) {
+    match h {
+        Words(t) => d.words(t)
+        Asked(c) => d.orders.push(c.copy())
+        Thought => d.unsay()
+    }
+}
+
+fn fine(): Result<void> {
+    return
+}
+
+/// Grok Build calls its shell by more than one name.
+fn is_command(name: str): bool {
+    return name.starts_with("run_terminal_c")
+}
+
+/// The name of the tool of a `tool_call`, which Grok Build gives as its title at first, and beside it.
+fn named(u: json.Value): String {
+    const t = u.get("_meta").get("x.ai/tool").get("name").as_text() ?? (u.get("title").as_text() ?? "")
+    return t.trim().copy()
+}
+
+/// The tool of a connector that `use_tool` is asked for: `server__tool`.
+fn tool_in(input: json.Value): String {
+    return input.get("tool_name").as_text() ?? (input.get("name").as_text() ?? "")
+}
+
+fn path_in(input: json.Value): String {
+    return input.get("target_file").as_text() ?? (input.get("file_path").as_text() ?? (input.get("path").as_text() ?? ""))
+}
+
+/// A path as the project has it.
+fn here(at: str, dir: str): String {
+    return if at.starts_with("{dir}/") { at[dir.len + 1..at.len].copy() } else { at.copy() }
+}
+
+fn whole(at: str, dir: str): String {
+    return if at.starts_with("/") { path.normalize(at) } else { path.normalize("{dir}/{at}") }
+}
+
+/// The answer to take of those it offers: once and no further, whatever else there is.
+fn choice(options: [json.Value], yes: bool): String {
+    const kind = if yes { "allow_once" } else { "reject_once" }
+    var found = String.new()
+    for o in options {
+        const id = o.get("optionId").as_text() ?? ""
+        // One that turns its questions off for good says "once" too.
+        if o.get("kind").as_text() == Some(kind.copy()) && !id.contains("always") && found.len == 0 {
+            found = id
+        }
+    }
+    return found
+}
+
+fn some_lines(text: str, from: i64, most: i64): String {
+    const all = text.split("\n").to_list()
+    const start = if from < 1 { 0 } else if from - 1 > all.len { all.len } else { from - 1 }
+    const end = if most < 0 || start + most > all.len { all.len } else { start + most }
+    return all[start..end].join("\n")
+}
+
+/// Why it couldn't go on, of an error of its own.
+fn reason(e: json.Value): String {
+    const data = e.get("data")
+    const more = data.as_text() ?? (data.get("message").as_text() ?? "")
+    const said = e.get("message").as_text() ?? "an error"
+    return troubled(if more.len > 0 && !said.contains(more) { "{said}: {more}" } else { said.copy() }, e.get("code").as_int() ?? 0)
+}
+
+/// That, with what to do about it where that is known. -32003 is its number for a plan's limit, and -32000 the
+/// protocol's for no sign-in.
+fn troubled(why: str, code: i64): String {
+    const t = why.to_lower()
+    if code == -32003 || t.contains("free-usage-exhausted") || t.contains("usage limit") || t.contains("rate limit") {
+        return "your Grok plan's limit is reached for now ({only_first(why)}). Write to the agent again when it has reset, which Grok Build shows with /usage, or pick another model."
+    }
+    if code == -32000 || t.contains("auth") || t.contains("401") || t.contains("log in") || t.contains("sign in") {
+        return "{only_first(why)}. {SIGNED_OUT}"
+    }
+    return why.copy()
+}
+
+/// Its first line, without a page to buy more at.
+fn only_first(why: str): String {
+    var t = (why.trim().split("\n").to_list().first() ?? "").copy()
+    if const at = t.find("http") {
+        t = t[0..at].trim().copy()
+    }
+    while t.ends_with(".") || t.ends_with(":") {
+        t = t[0..t.len - 1].copy()
+    }
+    return t.shorten(200).copy()
+}
+
+/// Whether the line to Grok dropped, rather than that something is wrong.
+fn dropped(why: str): bool {
+    return !why.contains("limit is reached") && !why.contains("signed in") && plain.passes(why)
+}
+
+test "only a yes for once is given, and a plan's limit or a missing sign-in says what to do" {
+    var all = json.array()
+    for (id, kind) in [("enable-always-approve", "allow_once"), ("always-allow", "allow_always"), ("allow-once", "allow_once"), ("reject-once", "reject_once")] {
+        all.push(wire.object([("optionId", id), ("kind", kind)]))
+    }
+    assert choice(all.items(), true) == "allow-once" && choice(all.items(), false) == "reject-once" && choice([], true) == ""
+    const limit = reason(json.parse("\{\"code\":-32003,\"message\":\"Rate limited\",\"data\":\{\"message\":\"You’ve hit the rate limit for your plan. See https://x.y\"\}\}").ok() ?? panic("no JSON"))
+    assert limit.starts_with("your Grok plan's limit is reached for now (Rate limited: You’ve hit the rate limit for your plan. See)") && !dropped(limit)
+    assert troubled("Authentication required", -32000).contains("isn't signed in") && !dropped(troubled("Authentication required", -32000))
+    assert dropped("connection reset by peer") && !dropped("no such model")
+    assert some_lines("a\nb\nc", 2, 1) == "b" && some_lines("a\nb\nc", 2, -1) == "b\nc" && some_lines("a", 9, 2) == "" && some_lines("a\nb", 1, 0) == ""
+}
