@@ -204,7 +204,7 @@ Pilot doesn't yet ask before `networksetup -removepreferredwirelessnetwork`, whi
 | [`native.uni`](../pilot/native.uni), [`kit.uni`](../pilot/kit.uni), [`caramel.uni`](../pilot/caramel.uni) | The C side; the voice's downloads; the Caramel-2 voice |
 | **The window** | |
 | [`menubar.uni`](../pilot/menubar.uni) | The menu bar item, the hotkey, the chat window, Settings, and the worker threads |
-| [`md.uni`](../pilot/md.uni), [`mathtext.uni`](../pilot/mathtext.uni), [`artifact.uni`](../pilot/artifact.uni) | Markdown; maths; previews |
+| [`md.uni`](../pilot/md.uni), [`mathtext.uni`](../pilot/mathtext.uni), [`syntax.uni`](../pilot/syntax.uni), [`artifact.uni`](../pilot/artifact.uni) | Markdown; maths; the colours of code; previews |
 | [`attach.uni`](../pilot/attach.uni), [`extras.uni`](../pilot/extras.uni), [`slash.uni`](../pilot/slash.uni), [`suggest.uni`](../pilot/suggest.uni), [`work.uni`](../pilot/work.uni) | Attachments; what is gathered for the model; `/` commands; suggestions; the workspace |
 | [`setup.uni`](../pilot/setup.uni), [`session.uni`](../pilot/session.uni), [`log.uni`](../pilot/log.uni) | Settings and `--check`; what a restart brings back; the log |
 | **For tests** | |

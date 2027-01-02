@@ -8,7 +8,9 @@
 // without asking aren't on this door at all.
 import code.crew
 import code.crew.{Crew}
-import code.desk.{Answer, From}
+import code.desk.{Answer, From, News}
+import code.feed
+import code.feed.{Feed, Seen}
 import code.fresh
 import code.store
 import code.team
@@ -52,8 +54,9 @@ struct Kept {
 /// The most said of a reply, and of changes, at once.
 const SAID = 4000
 const SHOWN = 6000
-/// The longest an answer waits for something to change.
+/// The longest an answer waits for something to change, and one that only counts who needs you.
 const LINGERS_MS = 25000
+const COUNTS_MS = 300000
 
 pub struct Door {
     crew: Crew
@@ -63,6 +66,11 @@ pub struct Door {
     pub told: Channel<Standing> = Channel<Standing>.new()
     kept: Mutex<Kept> = Mutex.new(Kept {})
     over: Atomic<bool> = Atomic<bool>.new(false)
+    /// What Pilot's window shows of the work here, and how often that changed.
+    feed: Mutex<Feed> = Mutex.new(Feed {})
+    moved: Atomic<i64> = Atomic<i64>.new(0)
+    /// Which question of a window's is its newest: one that it asked before ends, as it shows something else.
+    visits: Mutex<Map<String, i64>> = Mutex.new(Map<String, i64>.new())
     /// For a test: the signature of whoever knocks, in place of what the system says of it; "?" when it can't say.
     pub trial: Mutex<String> = Mutex.new(String.new())
 
@@ -70,7 +78,7 @@ pub struct Door {
     @blocking
     pub fn open(crew: Crew, at: str): Result<Door> {
         const held = door.open(at)?
-        const d = Door { crew: crew.copy() }
+        const d = Door { crew: crew.copy(), feed: Mutex.new(Feed { at: crew.at.copy() }) }
         const v = json.parse(fs.read_text(d.file()).ok() ?? "\{\}").ok() ?? json.object()
         var k = Kept { now: Standing { lets: word(v, "lets") }, sign: word(v, "sign") }
         for r in v.items_of("refused") {
@@ -99,6 +107,12 @@ pub struct Door {
 
     pub fn close(self) {
         self.over.store(true)
+    }
+
+    /// News of the crew's, for what Pilot's window shows.
+    pub fn heard(self, n: News) {
+        self.feed.lock().heard(n)
+        _ = self.moved.fetch_add(1)
     }
 
     /// Asks you again about a program you turned away: it stays out until you say yes.
@@ -177,6 +191,9 @@ pub struct Door {
             "answer" => self.answer(v)
             "say" => self.say(v)
             "end" => self.end(v)
+            "watch" => self.watch(v)
+            "older" => Ok(self.feed.lock().older(v.get("agent").as_int() ?? 0, v.get("before").as_int() ?? 0))
+            "changes" => feed.changes(self.crew, v.get("id").as_int() ?? 0)
             _ => error("This Pilot is newer than Pilot Code here.")
         }
         return match r {
@@ -410,6 +427,60 @@ pub struct Door {
     fn end(self, v: json.Value): Result<json.Value> {
         self.halt(self.crew.agent(v.get("id").as_int() ?? 0) ?? return error("That agent isn't there any more."))
         return json.object()
+    }
+
+    // ---- What Pilot's window shows when you open the agents' chats there. No tool of its model's asks for it.
+
+    /// What is new to the window `visit`, once something is: how every chat stands, when that isn't `seen`, and
+    /// more of the conversation it has open. With `counts`, only how many need you, which is looked at now
+    /// and then, as nobody is reading.
+    @blocking
+    fn watch(self, v: json.Value): Result<json.Value> {
+        const counts = v.get("counts").as_bool() ?? false
+        const until = time.now_ms() + math.min(v.get("wait").as_int() ?? 0, if counts { COUNTS_MS } else { LINGERS_MS })
+        const turned = self.turned.load()
+        const visit = word(v, "visit")
+        const turn = v.get("turn").as_int() ?? 0
+        self.visits.lock()[visit] = turn
+        const open = v.get("open")
+        const shows = Seen { agent: open.get("agent").as_int() ?? 0, have: open.get("have").as_int() ?? -1, n: open.get("n").as_int() ?? 0, at: open.get("at").as_int() ?? 0 }
+        while true {
+            const at = self.moved.load()
+            var o = json.object()
+            if counts {
+                const n = feed.needs(self.crew)
+                o.set("needs", json.int(n))
+                if v.get("needs").as_int() != Some(n) {
+                    return o
+                }
+            } else {
+                const all = feed.board(self.crew)
+                const now = feed.mark(all.to_json())
+                o.set("seen", json.text(now))
+                if now != word(v, "seen") {
+                    o.set("board", all)
+                }
+                if shows.agent != 0 && self.crew.agent(shows.agent) != None {
+                    if const more = self.feed.lock().more(shows) {
+                        o.set("talk", more)
+                    }
+                }
+                if o.has("board") || o.has("talk") {
+                    return o
+                }
+            }
+            // Until something happens, or for a while if this door isn't told of it.
+            var waited = 0
+            while self.moved.load() == at && waited < 1000 {
+                if time.now_ms() >= until || self.over.load() || self.turned.load() != turned || self.visits.lock().get(visit) != Some(turn) {
+                    return o
+                }
+                const nap = if counts { 500 } else { 20 }
+                subagents.rest(nap)
+                waited += nap
+            }
+        }
+        return error("")
     }
 
     // ---- Who is meant.

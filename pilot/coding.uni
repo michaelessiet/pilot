@@ -1,0 +1,787 @@
+// Your coding chats, as Pilot's window shows them (`pilot/codeview.uni`): what each one is at, its
+// conversation as it goes on, and what you write and press there. Pilot Code's come over the door between the two
+// apps (`code/door.uni`), which tells what is new as it happens. Claude Code's (`pilot/claude_chats.uni`) and
+// Codex's (`pilot/codex_chats.uni`) are looked at again and again while the page is shown, and never else. An id
+// begins with the name of its source.
+//
+// What is said in them goes to the window and nowhere else. It is in no chat of Pilot's, no model is asked
+// about it, and none of this is a tool a model has: what answers an agent is your own press.
+import code.store
+import code.team
+import code.team.{Agent, Changed, Item, State}
+import crypto
+import encoding
+import fs
+import json
+import pilot.claude_chats
+import pilot.codex_chats
+import pilot.door
+import pilot.providers
+import pilot.setup
+import pilot.subagents
+import pilot.syntax
+@experimental import testing
+import time
+
+pub const PILOT_CODE: str = "Pilot Code"
+
+/// A chat with an agent, a project's Lead or the Orchestrator, or a session of Claude Code or Codex.
+pub struct Chat {
+    /// Its name among all sources' chats.
+    pub id: String = ""
+    pub agent: Agent = Agent {}
+    pub project: String = ""
+    pub color: String = ""
+    /// The branch its work goes to when it is merged.
+    pub into: String = ""
+    /// The number of the question it waits on: an answer is to that one.
+    pub question: i64 = 0
+    /// The program it is a chat of, and for one of another than Pilot Code: when something was last said, whether
+    /// what you write here goes to it or why not, and the command that opens it in a terminal.
+    pub app: String = "Pilot Code"
+    pub at_ms: i64 = 0
+    pub may: bool = true
+    pub why: String = ""
+    pub how: String = ""
+    /// For one of another program: it can be stopped from here.
+    pub stops: bool = false
+
+    /// All of it that shows, to tell whether something changed.
+    fn face(self): String {
+        const a = self.agent
+        return "{self.id}|{a.name}|{team.state_word(a.state)}|{a.asks}|{a.wants}|{a.doing}|{a.model}|{a.branch}|{a.dir}|{a.queued.join("|")}|{self.at_ms}|{self.may}|{self.why}|{self.how}|{self.stops}"
+    }
+
+    pub fn needs(self): bool {
+        return self.agent.state == State.Asking || self.agent.state == State.Review
+    }
+
+    pub fn is_pilots(self): bool {
+        return self.app == "Pilot Code"
+    }
+
+    /// Whether it can be stopped from here.
+    pub fn busy(self): bool {
+        return if self.is_pilots() { self.agent.state == State.Working || self.agent.state == State.Asking } else { self.stops }
+    }
+}
+
+/// Some of a conversation: its `from`th thing said and those after it. The one that is open has what is being
+/// said this moment too: the `n`th thing, from the `at`th byte of it.
+pub struct Talk {
+    pub id: String = ""
+    pub from: i64 = 0
+    pub total: i64 = 0
+    /// There is more before it.
+    pub more: bool = false
+    pub items: List<Item> = []
+    pub n: i64 = 0
+    pub at: i64 = 0
+    pub words: String = ""
+}
+
+/// What the window has, for a source to say what is new to it.
+pub struct Have {
+    /// Another for each window that was opened, and for each thing it was asked to show.
+    pub visit: String = ""
+    pub turn: i64 = 0
+    /// How the chats stood, in the source's own words.
+    pub seen: String = ""
+    pub open: String = ""
+    pub items: i64 = -1
+    pub n: i64 = 0
+    pub at: i64 = 0
+    /// Whether something is being worked on, and so how closely to listen.
+    pub lively: bool = true
+}
+
+pub struct New {
+    pub seen: String = ""
+    pub chats: List<Chat>? = None
+    pub talk: Talk? = None
+}
+
+/// What the window asks.
+pub enum Want {
+    /// The page is shown: what there is goes to `told` from now on, with the conversation of the chat `open`.
+    Show(page: i64, told: Channel<Told>, open: String)
+    /// That page is gone, or shows another chat.
+    Leave(page: i64)
+    Say(id: String, text: String)
+    Answer(id: String, question: i64, yes: bool)
+    Stop(id: String)
+    Older(id: String, before: i64)
+    Changes(id: String)
+
+    /// The chat it is about; empty for the page itself.
+    fn id(self): String {
+        return match self {
+            Say(id, _) => id.copy()
+            Answer(id, _, _) => id.copy()
+            Stop(id) => id.copy()
+            Older(id, _) => id.copy()
+            Changes(id) => id.copy()
+            _ => String.new()
+        }
+    }
+}
+
+/// What the window is told.
+pub enum Told {
+    Chats(chats: List<Chat>)
+    /// The sessions of another program, or why they can't be had.
+    Others(app: String, chats: List<Chat>, why: String)
+    Talked(talk: Talk)
+    Before(talk: Talk)
+    Changed(id: String, files: List<Changed>)
+    /// The chats can't be had now, and why.
+    Away(why: String)
+    /// Something you did that couldn't be done. `back` is what you had written, if that was it.
+    Trouble(id: String, why: String, back: String)
+}
+
+struct Now {
+    page: i64 = 0
+    told: Channel<Told>? = None
+    open: String = ""
+    turn: i64 = 0
+}
+
+/// Between the window and the threads that wait. Copies are the same one.
+pub struct Line {
+    pub wants: Channel<Want> = Channel<Want>.new()
+    /// What you had begun to write to each, for when you come back.
+    pub drafts: Mutex<Map<String, String>> = Mutex.new(Map<String, String>.new())
+    pages: Atomic<i64> = Atomic<i64>.new(0)
+    /// How many chats need you, as that changes, also while the page isn't shown.
+    pub needs: Channel<i64> = Channel<i64>.new()
+    /// What is asked of the sessions of Claude Code and of Codex.
+    claude: Channel<Want> = Channel<Want>.new()
+    codex: Channel<Want> = Channel<Want>.new()
+    now: Mutex<Now> = Mutex.new(Now {})
+
+    fn turn(self): i64 {
+        return self.now.lock().turn
+    }
+
+    /// A number for a page that is about to be shown.
+    pub fn page(self): i64 {
+        return self.pages.fetch_add(1) + 1
+    }
+}
+
+fn turned(mut n: Now, page: i64, told: Channel<Told>?, open: str): i64 {
+    n.turn += 1
+    n.page = page
+    n.told = told.copy()
+    n.open = open.copy()
+    return n.turn
+}
+
+/// Does what the window asks of `at`, until the program ends.
+pub fn keep(line: Line, at: PilotCode) {
+    const visit = encoding.hex(crypto.random_bytes(6))
+    const (l, s) = (line.copy(), at.copy())
+    spawn(() => {
+        while const w = l.wants.receive_blocking() {
+            if w.id().starts_with(claude_chats.PREFIX) {
+                l.claude.send(w)
+            } else if w.id().starts_with(codex_chats.PREFIX) {
+                l.codex.send(w)
+            } else {
+                done(l, s, visit, w)
+            }
+        }
+    }).detach()
+    const (l2, s2) = (line.copy(), at.copy())
+    spawn(() => count(l2, s2)).detach()
+}
+
+/// Says how many need you while the page is away; with it shown, `follow` does.
+@blocking
+fn count(line: Line, at: PilotCode) {
+    var was = -1
+    while true {
+        if line.now.lock().told != None {
+            was = -1
+            subagents.rest(2000)
+            continue
+        }
+        if const n = at.needs(was) {
+            if n != was && line.now.lock().told == None {
+                was = n
+                line.needs.send(n)
+            }
+        } else {
+            if was != 0 && line.now.lock().told == None {
+                was = 0
+                line.needs.send(0)
+            }
+            subagents.rest(10000)
+        }
+    }
+}
+
+@blocking
+fn done(line: Line, at: PilotCode, visit: str, w: Want) {
+    match w {
+        Show(page, told, open) => show(line, at, visit, page, told, open)
+        Leave(page) => {
+            if line.now.lock().page == page {
+                _ = turned(mut line.now.lock(), 0, None, "")
+            }
+        }
+        Say(id, text) => if const why = at.say(id, text).err() {
+            tell(line, Trouble(id.copy(), why.message.copy(), text.copy()))
+        }
+        Answer(id, question, yes) => if const why = at.answer(id, question, yes).err() {
+            tell(line, Trouble(id.copy(), why.message.copy(), String.new()))
+        }
+        Stop(id) => if const why = at.stop(id).err() {
+            tell(line, Trouble(id.copy(), why.message.copy(), String.new()))
+        }
+        Older(id, before) => match at.older(id, before) {
+            Ok(t) => tell(line, Before(t.copy()))
+            Err(why) => tell(line, Trouble(id.copy(), why.message.copy(), String.new()))
+        }
+        Changes(id) => {
+            // Git is asked, which may take a while.
+            const (l, s, one) = (line.copy(), at.copy(), id.copy())
+            spawn(() => match s.changes(one) {
+                Ok(files) => tell(l, Changed(one.copy(), files.copy()))
+                Err(why) => tell(l, Trouble(one.copy(), why.message.copy(), String.new()))
+            }).detach()
+        }
+    }
+}
+
+fn tell(line: Line, own t: Told) {
+    if const to = line.now.lock().told.copy() {
+        to.send(t)
+    }
+}
+
+fn show(line: Line, at: PilotCode, visit: str, page: i64, told: Channel<Told>, open: str) {
+    const turn = turned(mut line.now.lock(), page, Some(told), open)
+    const (l, s, h) = (line.copy(), at.copy(), Have { visit: visit.copy(), turn: turn, open: if open.starts_with(PREFIX) { open.copy() } else { String.new() } })
+    spawn(() => follow(l, s, told, h.copy())).detach()
+}
+
+/// Tells what is new for as long as the window shows the same.
+@blocking
+fn follow(line: Line, at: PilotCode, told: Channel<Told>, own h: Have) {
+    var away = String.new()
+    while line.turn() == h.turn {
+        const got = match at.watch(h) {
+            Ok(n) => n.copy()
+            Err(e) => {
+                if line.turn() != h.turn {
+                    return
+                }
+                // It is looked for until it is there, and told of once.
+                if e.message != away {
+                    away = e.message.copy()
+                    told.send(Away(e.message.copy()))
+                    line.needs.send(0)
+                }
+                h.seen.clear()
+                h.items = -1
+                var waited = 0
+                while waited < 1500 && line.turn() == h.turn {
+                    subagents.rest(100)
+                    waited += 100
+                }
+                continue
+            }
+        }
+        if line.turn() != h.turn {
+            return
+        }
+        away.clear()
+        h.seen = got.seen.copy()
+        if const all = got.chats {
+            line.needs.send(all.iter().filter((c) => c.needs()).count())
+            h.lively = all.iter().any((c) => c.agent.state == State.Working)
+            told.send(Chats(all.copy()))
+        }
+        if const t = got.talk {
+            h.items = t.total
+            h.n = t.n
+            h.at = t.at + t.words.len
+            told.send(Talked(t.copy()))
+        }
+    }
+}
+
+// ---- Pilot Code's.
+
+pub struct PilotCode {
+    /// The door, and where Pilot Code keeps whom it lets in.
+    pub at: String = ""
+    pub home: String = ""
+    /// This program, as Pilot Code knows it; empty when it can't be told.
+    pub me: String = ""
+
+    @blocking
+    fn ask(self, own v: json.Value, ms: i64 = 20000, nap: i64 = 50): Result<json.Value> {
+        const got = door.ask(self.at, v, ms: ms, nap: nap)?
+        if const why = got.get("error").as_text() {
+            return error(if why.starts_with("This Pilot is newer") { "Pilot Code is older than Pilot here. Update it, and your agents' chats show here.".copy() } else { why })
+        }
+        return got
+    }
+
+    @blocking
+    pub fn watch(self, h: Have): Result<New> {
+        var o = op("watch")
+        o.set("visit", json.text(h.visit))
+        o.set("turn", json.int(h.turn))
+        o.set("seen", json.text(h.seen))
+        o.set("wait", json.int(25000))
+        if h.open.len > 0 {
+            var s = json.object()
+            s.set("agent", json.int(number(h.open)))
+            s.set("have", json.int(h.items))
+            s.set("n", json.int(h.n))
+            s.set("at", json.int(h.at))
+            o.set("open", s)
+        }
+        const v = self.ask(o, ms: 40000, nap: if h.lively { 16 } else { 100 })?
+        var out = New { seen: v.get("seen").as_text() ?? "" }
+        if v.has("board") {
+            out.chats = Some(chats_of(v.get("board")))
+        }
+        if v.has("talk") {
+            out.talk = Some(talk_of(v.get("talk")))
+        }
+        return out
+    }
+
+    @blocking
+    pub fn older(self, id: str, before: i64): Result<Talk> {
+        var o = op("older")
+        o.set("agent", json.int(number(id)))
+        o.set("before", json.int(before))
+        return talk_of(self.ask(o)?)
+    }
+
+    @blocking
+    pub fn changes(self, id: str): Result<List<Changed>> {
+        const v = self.ask(on("changes", id), ms: 60000)?
+        var out: List<Changed> = []
+        for f in v.items_of("files") {
+            const path = f.get("path").as_text() ?? ""
+            const diff = f.get("diff").as_text() ?? ""
+            out.push(Changed { path: path.copy(), state: if f.get("long").as_bool() ?? false { "long".copy() } else { f.get("state").as_text() ?? "M" }, plus: f.get("plus").as_int() ?? 0, minus: f.get("minus").as_int() ?? 0, inks: syntax.of_diff(path, diff), diff: diff })
+        }
+        return out
+    }
+
+    @blocking
+    pub fn say(self, id: str, text: str): Result<void> {
+        var o = on("say", id)
+        o.set("text", json.text(text))
+        _ = self.ask(o)?
+        return
+    }
+
+    @blocking
+    pub fn answer(self, id: str, question: i64, yes: bool): Result<void> {
+        var o = on("answer", id)
+        o.set("question", json.int(question))
+        o.set("yes", json.boolean(yes))
+        _ = self.ask(o)?
+        return
+    }
+
+    @blocking
+    pub fn stop(self, id: str): Result<void> {
+        _ = self.ask(on("end", id))?
+        return
+    }
+
+    /// Only where Pilot was let in: a knock has Pilot Code ask you about it, which is for when you open the page
+    /// or speak of your agents, not for a count.
+    @blocking
+    pub fn needs(self, was: i64): i64? {
+        if self.me.len == 0 || !fs.exists(self.at) {
+            return None
+        }
+        const kept = json.parse(fs.read_text("{self.home}/pilot.json").ok() ?? "").ok()?
+        if kept.get("lets").as_text() != Some(self.me.copy()) {
+            return None
+        }
+        var o = op("watch")
+        o.set("visit", json.text("count"))
+        o.set("turn", json.int(time.now_ms()))
+        o.set("counts", json.boolean(true))
+        o.set("needs", json.int(was))
+        o.set("wait", json.int(240000))
+        return self.ask(o, ms: 260000, nap: 500).ok()?.get("needs").as_int()
+    }
+}
+
+/// Pilot Code on this Mac, asked by the program at `me`.
+pub fn pilot_code(me: str): PilotCode {
+    return PilotCode { at: door.place(), home: store.home(), me: me.copy() }
+}
+
+fn op(name: str): json.Value {
+    var o = json.object()
+    o.set("op", json.text(name))
+    return o
+}
+
+fn on(name: str, id: str): json.Value {
+    var o = op(name)
+    o.set("id", json.int(number(id)))
+    return o
+}
+
+const PREFIX = "pilot-code:"
+
+/// Whether a chat is Pilot Code's, by its id.
+pub fn is_pilots(id: str): bool {
+    return id.starts_with(PREFIX)
+}
+
+/// An agent's name among all sources' chats, and its number in Pilot Code.
+pub fn named(agent: i64): String {
+    return "{PREFIX}{agent}"
+}
+
+fn number(id: str): i64 {
+    return if id.starts_with(PREFIX) { i64.parse(id[PREFIX.len..id.len]) ?? 0 } else { 0 }
+}
+
+fn chats_of(v: json.Value): List<Chat> {
+    var out: List<Chat> = []
+    for x in v.items_of("agents") {
+        var c = Chat { agent: store.agent_of(x), question: x.get("question").as_int() ?? 0 }
+        c.agent.since_ms = x.get("since_ms").as_int() ?? 0
+        c.id = named(c.agent.id)
+        for p in v.items_of("projects") {
+            if p.get("id").as_int() == Some(c.agent.project) {
+                c.project = p.get("name").as_text() ?? ""
+                c.color = p.get("color").as_text() ?? ""
+                c.into = p.get("branch").as_text() ?? ""
+            }
+        }
+        out.push(c)
+    }
+    return out
+}
+
+fn talk_of(v: json.Value): Talk {
+    const from = v.get("from").as_int() ?? 0
+    return Talk { id: named(v.get("agent").as_int() ?? 0), from: from, more: from > 0, total: v.get("total").as_int() ?? 0, items: v.items_of("items").iter().map((x) => store.item_of(x)).to_list(), n: v.get("n").as_int() ?? 0, at: v.get("at").as_int() ?? 0, words: v.get("words").as_text() ?? "" }
+}
+
+// ---- The sessions of other programs, which are looked at while the page is shown.
+
+/// How often the sessions are listed, while one of them is open somewhere and while none is, and how often the one
+/// that shows is looked at.
+const LISTED_MS = 2000
+const QUIET_MS = 5000
+const FAILED_MS = 30000
+const LOOK_MS = 250
+/// How long after the page is gone what was started for it goes on.
+const KEPT_MS = 30000
+
+interface Source {
+    fn app(self): String
+    fn prefix(self): String
+    /// Looks again which program there is, as the page comes.
+    @blocking
+    fn begin(mut self)
+    @blocking
+    fn list(mut self): Result<List<Chat>>
+    /// What is new of a chat since `have` things said.
+    @blocking
+    fn said(mut self, id: str, have: i64): Talk?
+    @blocking
+    fn older(mut self, id: str, before: i64): Talk?
+    /// What the chat that is read does and wants to do, and what you wrote that waits.
+    fn at_it(self, id: str): (String, String, List<String>)
+    @blocking
+    fn say(mut self, id: str, text: str): Result<void>
+    @blocking
+    fn stop(mut self, id: str): Result<void>
+    @blocking
+    fn end(mut self)
+}
+
+struct ClaudeSide implements Source {
+    s: claude_chats.Sessions
+    /// For a trial: what is there is as it was given.
+    fixed: bool = false
+
+    fn app(self): String {
+        return claude_chats.APP.copy()
+    }
+
+    fn prefix(self): String {
+        return claude_chats.PREFIX.copy()
+    }
+
+    @blocking
+    fn begin(mut self) {
+        if !self.fixed {
+            const now = claude_chats.here(own_setup())
+            self.s.program = now.program.copy()
+            self.s.folders = now.folders.copy()
+        }
+    }
+
+    @blocking
+    fn list(mut self): Result<List<Chat>> {
+        var out: List<Chat> = []
+        for x in self.s.list() {
+            const (may, why, how) = self.s.open_to(x)
+            var a = Agent { name: x.title.copy(), task: x.title.copy(), state: x.state, model: x.model.copy(), branch: x.branch.copy(), dir: x.dir.copy() }
+            if x.state == State.Asking {
+                a.asks = match x.waits {
+                    "permission prompt" => "Claude Code waits for your yes"
+                    "sandbox request" => "Claude Code wants to leave its sandbox"
+                    _ => "Claude Code waits for your answer"
+                }.copy()
+            }
+            out.push(Chat { id: "{claude_chats.PREFIX}{x.id}", app: claude_chats.APP.copy(), agent: a, project: last_of(x.dir), at_ms: x.at_ms, may: may, why: why, how: how, stops: x.ours && x.state == State.Working })
+        }
+        return out
+    }
+
+    @blocking
+    fn said(mut self, id: str, have: i64): Talk? {
+        const t = self.s.said(id, have)?
+        return Some(Talk { from: t.from, items: t.items.copy(), more: t.more, total: t.from + t.items.len })
+    }
+
+    @blocking
+    fn older(mut self, id: str, before: i64): Talk? {
+        const t = self.s.older(id, before)?
+        return Some(Talk { from: t.from, items: t.items.copy(), more: t.more, total: t.from + t.items.len })
+    }
+
+    fn at_it(self, id: str): (String, String, List<String>) {
+        const (doing, wants) = self.s.now()
+        return (doing, wants, [])
+    }
+
+    @blocking
+    fn say(mut self, id: str, text: str): Result<void> {
+        return self.s.say(id, text)
+    }
+
+    @blocking
+    fn stop(mut self, id: str): Result<void> {
+        return self.s.stop(id)
+    }
+
+    @blocking
+    fn end(mut self) {
+        self.s.let_go()
+    }
+}
+
+struct CodexSide implements Source {
+    s: codex_chats.Sessions
+    fixed: bool = false
+
+    fn app(self): String {
+        return codex_chats.APP.copy()
+    }
+
+    fn prefix(self): String {
+        return codex_chats.PREFIX.copy()
+    }
+
+    @blocking
+    fn begin(mut self) {
+        if !self.fixed {
+            const now = codex_chats.here(own_setup())
+            self.s.program = now.program.copy()
+            self.s.home = now.home.copy()
+        }
+    }
+
+    @blocking
+    fn list(mut self): Result<List<Chat>> {
+        if self.s.program.len == 0 {
+            return []
+        }
+        var out: List<Chat> = []
+        for x in self.s.list()? {
+            const (may, why, how) = self.s.open_to(x)
+            var a = Agent { name: x.title.copy(), task: x.title.copy(), state: x.state, model: x.model.copy(), branch: x.branch.copy(), dir: x.dir.copy() }
+            if x.state == State.Asking {
+                a.asks = if x.approval { "Codex waits for your yes" } else { "Codex waits for your answer" }.copy()
+            }
+            out.push(Chat { id: "{codex_chats.PREFIX}{x.id}", app: codex_chats.APP.copy(), agent: a, project: last_of(x.dir), at_ms: x.at_ms, may: may, why: why, how: how })
+        }
+        return out
+    }
+
+    @blocking
+    fn said(mut self, id: str, have: i64): Talk? {
+        const t = self.s.said(id, have)?
+        return Some(Talk { from: t.from, items: t.items.copy(), more: t.more, total: t.from + t.items.len })
+    }
+
+    @blocking
+    fn older(mut self, id: str, before: i64): Talk? {
+        const t = self.s.older(id, before)?
+        return Some(Talk { from: t.from, items: t.items.copy(), more: t.more, total: t.from + t.items.len })
+    }
+
+    fn at_it(self, id: str): (String, String, List<String>) {
+        const (doing, wants) = self.s.now()
+        return (doing, wants, self.s.queued(id))
+    }
+
+    @blocking
+    fn say(mut self, id: str, text: str): Result<void> {
+        return self.s.say(id, text)
+    }
+
+    @blocking
+    fn stop(mut self, id: str): Result<void> {
+        return error("Stop it in the window it's open in.")
+    }
+
+    @blocking
+    fn end(mut self) {
+        self.s.close()
+    }
+}
+
+@blocking
+fn own_setup(): providers.Setup {
+    return (setup.load().ok() ?? setup.Settings {}).providers_setup()
+}
+
+fn last_of(path: str): String {
+    const all = path.split("/").to_list()
+    return if all.len > 0 { all[all.len - 1].copy() } else { String.new() }
+}
+
+/// Has the sessions of Claude Code and Codex on the page too, until the program ends.
+pub fn keep_others(line: Line) {
+    keep_claude(line, claude_chats.Sessions {}, false)
+    keep_codex(line, codex_chats.Sessions {}, false)
+}
+
+pub fn keep_claude(line: Line, s: claude_chats.Sessions, fixed: bool) {
+    const (l, one) = (line.copy(), s.copy())
+    spawn(() => {
+        var side = ClaudeSide { s: one.copy(), fixed: fixed }
+        look(l, l.claude, mut side)
+    }).detach()
+}
+
+pub fn keep_codex(line: Line, s: codex_chats.Sessions, fixed: bool) {
+    const (l, home, program) = (line.copy(), s.home.copy(), s.program.copy())
+    spawn(() => {
+        var side = CodexSide { s: codex_chats.Sessions { program: program.copy(), home: home.copy() }, fixed: fixed }
+        look(l, l.codex, mut side)
+    }).detach()
+}
+
+@blocking
+fn look<S: Source>(line: Line, wants: Channel<Want>, mut s: S) {
+    var turn = -1
+    var shown = false
+    var gone_ms = 0
+    var all: List<Chat> = []
+    var why = String.new()
+    var listed_ms = 0
+    var told_of = String.new()
+    var have = -1
+    while true {
+        const now = line.now.lock().copy()
+        const ms = time.now_ms()
+        if now.told == None {
+            if shown {
+                shown = false
+                gone_ms = ms
+            }
+            if gone_ms > 0 && ms - gone_ms > KEPT_MS {
+                gone_ms = 0
+                s.end()
+            }
+            while const w = wants.try_receive() {}
+            subagents.rest(LOOK_MS)
+            continue
+        }
+        const told = now.told ?? continue
+        if !shown {
+            shown = true
+            listed_ms = 0
+            s.begin()
+        }
+        if now.turn != turn {
+            turn = now.turn
+            told_of.clear()
+            have = -1
+        }
+        const p = s.prefix()
+        while const w = wants.try_receive() {
+            const id = w.id()
+            const own_id = id[p.len..id.len].copy()
+            match w {
+                Say(_, text) => if const e = s.say(own_id, text).err() {
+                    told.send(Trouble(id.copy(), e.message.copy(), text.copy()))
+                }
+                Stop(_) => if const e = s.stop(own_id).err() {
+                    told.send(Trouble(id.copy(), e.message.copy(), String.new()))
+                }
+                Older(_, before) => if const t = s.older(own_id, before) {
+                    var one = t.copy()
+                    one.id = id.copy()
+                    told.send(Before(one))
+                }
+                _ => {}
+            }
+            listed_ms = 0
+        }
+        const lively = all.iter().any((c) => c.agent.state != State.Stopped && c.agent.state != State.Failed)
+        if time.now_ms() - listed_ms > (if why.len > 0 { FAILED_MS } else if lively { LISTED_MS } else { QUIET_MS }) {
+            why.clear()
+            match s.list() {
+                Ok(got) => all = got.copy()
+                Err(e) => {
+                    all.clear()
+                    why = e.message.copy()
+                }
+            }
+            listed_ms = time.now_ms()
+        }
+        const mine = now.open.starts_with(p) && all.iter().any((c) => c.id == now.open)
+        var out = all.copy()
+        if mine {
+            const own_id = now.open[p.len..now.open.len].copy()
+            if const t = s.said(own_id, have) {
+                var one = t.copy()
+                one.id = now.open.copy()
+                have = one.total
+                if line.turn() == turn {
+                    told.send(Talked(one))
+                }
+            }
+            const (doing, wanting, queued) = s.at_it(own_id)
+            for k in 0..out.len {
+                if out[k].id == now.open {
+                    out[k].agent.doing = doing.copy()
+                    out[k].agent.wants = if out[k].agent.state == State.Asking { wanting.copy() } else { String.new() }
+                    out[k].agent.queued = queued.copy()
+                }
+            }
+        }
+        const face = "{why}\n{out.iter().map((c) => c.face()).to_list().join("\n")}"
+        if face != told_of && line.turn() == turn {
+            told_of = face
+            told.send(Others(s.app(), out, why.copy()))
+        }
+        subagents.rest(LOOK_MS)
+    }
+}

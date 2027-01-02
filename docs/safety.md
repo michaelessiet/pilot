@@ -186,6 +186,23 @@ get nothing and are shown to you once (test: *a program that knocks waits for yo
   project that go to another.
 - **What agents say** is information to Pilot, as a page is.
 
+### The Code page
+
+Your coding chats ([docs/features.md](features.md#your-coding-chats)) can hold private code. The page shows them to you
+and to nobody else:
+
+- **Nothing of them goes to a model** because you open one or look at it. They are in no chat of Pilot's and in no memory of it, none of its
+  model's tools reads the page (test: *the Code page has your coding chats*), and Pilot leaves its own windows out of what it sees
+  on the screen.
+- **Only you answer.** Allow and Don't act on your press alone, on the question you saw: an answer to an older one is refused
+  (test: *your press there answers the question you saw and no other*), and a button that comes up under the pointer
+  takes no press for half a second. Pilot can't click its own window.
+- **Claude Code's and Codex's questions** have no button here at all, since they take the answer only where the session is
+  open (test: *a session waiting in a terminal is to read here*).
+- **Their files** are only read. What you write reaches a session through Claude Code and Codex themselves, and their sign-in files are never opened.
+  Claude Code isn't given the API key Pilot may have for it: a chat you go on with uses your own account.
+- **Off is off** for the page too: a Pilot you turned off in Pilot Code is told of no chat there.
+
 ## Research on websites
 
 A research ([docs/features.md](features.md#research-in-the-background)) reads websites in a browser of Pilot's own.

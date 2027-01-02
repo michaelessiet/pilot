@@ -1,0 +1,765 @@
+// Your Codex sessions on this Mac, for the Code page of Pilot's window (`pilot/coding.uni`): which there are, how
+// each one stands, what is said in them, and writing to them.
+//
+// All of it is asked of Codex itself. `codex app-server` lists the sessions Pilot had nothing to do with too, and
+// gives what is said in them without taking them up (`thread/list`, `thread/turns/list`). Codex runs such a server
+// of its own that its terminal windows share; when it does, that one is asked, because only it knows what a
+// session is doing. Without it Pilot starts one of its own, which sees what is written down and no more. Its
+// sign-in files are never opened.
+//
+// What you write goes into the session's queue (`codex queue`), and the window the session is open in takes it up
+// as your next message, so there is never a second copy of it. What a session asks is answered where it is open:
+// the question is put to that window alone.
+import code.codex
+import code.team.{Agent, Item, Kind, State}
+import code.tools
+import crypto
+import encoding
+import file
+import fs
+import json
+import math
+import pilot.providers
+import pilot.subagents
+import pilot.work
+@experimental import testing
+import time
+
+extern fn pd_connect(path: *u8): i32
+extern fn pd_read(fd: i32, to: *u8, most: i64): i64
+extern fn pd_write(fd: i32, from: *u8, size: i64): i64
+extern fn pd_close(fd: i32)
+
+pub const PREFIX: str = "codex:"
+pub const APP: str = "Codex"
+
+const OLDEST_MS = 30 * 24 * 3600 * 1000
+const MOST = 40
+/// How long after its last word a session without an end to its turn is taken to be at work in another window.
+const FRESH_MS = 600000
+/// How many turns are read at a time, and how many things said are enough.
+const TURNS = 8
+const ENOUGH = 40
+pub const MIDDLE: i64 = 1000000000
+
+/// One session, as the list needs it.
+pub struct Session {
+    pub id: String = ""
+    pub title: String = ""
+    pub dir: String = ""
+    pub branch: String = ""
+    pub model: String = ""
+    pub state: State = Stopped
+    pub at_ms: i64 = 0
+    /// It waits for your yes, and not for words.
+    pub approval: bool = false
+}
+
+struct Turn {
+    id: String = ""
+    items: List<Item> = []
+}
+
+struct Reading {
+    id: String = ""
+    dir: String = ""
+    /// The turns here, the oldest first, and where those before them are.
+    turns: List<Turn> = []
+    before: String = ""
+    first: i64 = MIDDLE
+    doing: String = ""
+    wants: String = ""
+}
+
+pub struct Said {
+    pub from: i64 = 0
+    pub items: List<Item> = []
+    pub more: bool = false
+}
+
+pub struct Sessions {
+    /// The program, empty when it isn't on this Mac, and its home folder, empty for its own.
+    pub program: String = ""
+    pub home: String = ""
+    /// Codex's own server, and the one started here: one of them, or neither.
+    its: List<Shared> = []
+    own: List<providers.Codex> = []
+    /// When it was last looked for a server of Codex's own.
+    looked_ms: i64 = 0
+    all: List<Session> = []
+    /// How the last turn of a session ended, as of when it was last changed.
+    ends: Map<String, (i64, bool)> = Map<String, (i64, bool)>.new()
+    /// What you wrote and no window has taken up yet.
+    sent: Map<String, List<String>> = Map<String, List<String>>.new()
+    reading: Reading = Reading {}
+
+    /// Asks the server at hand.
+    @blocking
+    fn ask(mut self, method: str, params: json.Value): Result<json.Value> {
+        if self.program.len == 0 {
+            return error("Codex isn't on this Mac.")
+        }
+        const now = time.now_ms()
+        if self.its.len == 0 && now - self.looked_ms > 10000 {
+            self.looked_ms = now
+            if const at = self.socket() {
+                if const one = reach(at) {
+                    self.its.push(one)
+                    self.end_own()
+                }
+            }
+        }
+        if self.its.len > 0 {
+            const got = self.its[0].request(method, params, 15000)
+            if got.is_ok() || !self.its[0].gone {
+                return got
+            }
+            self.its.clear()
+        }
+        if self.own.len == 0 {
+            self.own.push(providers.Codex.start(self.program, self.home)?)
+        }
+        const got = self.own[0].request(method, params, 15000)
+        if got.is_error() && !self.own[0].running() {
+            self.end_own()
+        }
+        return got
+    }
+
+    @blocking
+    fn end_own(mut self) {
+        for k in 0..self.own.len {
+            self.own[k].close()
+        }
+        self.own.clear()
+    }
+
+    /// Where Codex's own server listens, when it runs, as Codex says.
+    @blocking
+    fn socket(self): String? {
+        const o = self.codex(["app-server", "daemon", "version"], 8000).ok()?
+        const v = json.parse(o).ok()?
+        return if v.get("status").as_text() == Some("running") { v.get("socketPath").as_text() } else { None }
+    }
+
+    @blocking
+    fn codex(self, args: [String], ms: i64): Result<String> {
+        const o = providers.command(self.program, args, providers.codex_env(self.home)).cwd(providers.run_folder("codex-run")).timeout_ms(ms).output_blocking()?
+        if !o.status.is_success() {
+            const why = o.error_text()
+            if why.contains("unrecognized subcommand") || why.contains("unexpected argument") {
+                return error("This Codex can't take messages from another program yet. Update it, or write to it there.")
+            }
+            return error(if why.trim().len > 0 { last_line(why) } else { "Codex couldn't do that." })
+        }
+        return o.text()
+    }
+
+    /// The sessions, the newest first.
+    @blocking
+    pub fn list(mut self): Result<List<Session>> {
+        var p = json.object()
+        p.set("limit", json.int(MOST))
+        p.set("sortKey", json.text("updated_at"))
+        const v = self.ask("thread/list", p)?
+        const now = time.now_ms()
+        var out: List<Session> = []
+        for x in v.items_of("data") {
+            const at = (x.get("updatedAt").as_int() ?? 0) * 1000
+            if now - at > OLDEST_MS || x.get("parentThreadId").as_text() != None {
+                continue
+            }
+            const id = x.get("id").as_text() ?? continue
+            const name = x.get("name").as_text() ?? ""
+            const preview = (x.get("preview").as_text() ?? "").trim().copy()
+            if name.len == 0 && preview.len == 0 {
+                continue
+            }
+            var s = Session { id: id, title: if name.len > 0 { name } else { preview.split("\n").to_list()[0].shorten(70) }, dir: x.get("cwd").as_text() ?? "", branch: x.get("gitInfo").get("branch").as_text() ?? "", model: model_name(x.get("model").as_text() ?? ""), at_ms: at }
+            const how = x.get("status")
+            match how.get("type").as_text() ?? "" {
+                "active" => {
+                    const flags = how.items_of("activeFlags")
+                    s.approval = flags.iter().any((f) => f.as_text() == Some("waitingOnApproval"))
+                    s.state = if flags.len > 0 { State.Asking } else { State.Working }
+                }
+                "idle" => s.state = State.Waiting
+                "systemError" => s.state = State.Failed
+                _ => if self.at_work(s, x.get("path").as_text() ?? "", now) {
+                    s.state = State.Working
+                }
+            }
+            out.push(s)
+        }
+        self.all = out.copy()
+        return out
+    }
+
+    /// Whether a session this server doesn't run is at work in another: its last turn has no end, and something
+    /// was written not long ago.
+    @blocking
+    fn at_work(mut self, s: Session, path: str, now: i64): bool {
+        const changed = if path.len > 0 { math.max(s.at_ms, (file.info(path).ok() ?? return false).modified_ms) } else { s.at_ms }
+        if now - changed > FRESH_MS {
+            return false
+        }
+        if const was = self.ends.get(s.id) {
+            if was.0 == changed {
+                return was.1
+            }
+        }
+        const v = self.ask("thread/turns/list", turns_of(s.id, 1, "", "summary")).ok() ?? return false
+        const last = v.items_of("data")
+        const open = last.len > 0 && last[0].get("completedAt").as_int() == None && last[0].get("status").as_text() != Some("completed")
+        self.ends[s.id] = (changed, open)
+        return open
+    }
+
+    fn named(self, id: str): Session? {
+        for s in self.all {
+            if s.id == id {
+                return Some(s.copy())
+            }
+        }
+        return None
+    }
+
+    // ---- What is said.
+
+    /// What is new of the session since `have` things said, or all that is here when it wasn't the one read.
+    @blocking
+    pub fn said(mut self, id: str, have: i64): Said? {
+        if self.reading.id != id {
+            const s = self.named(id) ?? return None
+            self.reading = Reading { id: id.copy(), dir: s.dir.copy() }
+            const got = self.ask("thread/turns/list", turns_of(id, TURNS, "", "full")).ok()
+            if got == None {
+                self.reading = Reading {}
+                return None
+            }
+            const v = got ?? json.object()
+            self.reading.before = v.get("nextCursor").as_text() ?? ""
+            self.merge(v)
+            while self.count() < ENOUGH && self.reading.before.len > 0 && self.back() {}
+            return Some(self.from(self.reading.first))
+        }
+        const v = self.ask("thread/turns/list", turns_of(id, 2, "", "full")).ok() ?? return None
+        const at = self.merge(v)
+        const end = self.reading.first + self.count()
+        if have < self.reading.first || have > end {
+            return Some(self.from(self.reading.first))
+        }
+        // What was being done may be done now: from the first thing that isn't as it was.
+        const from = math.min(at, have)
+        return if from < end { Some(self.from(from)) } else { None }
+    }
+
+    /// What was said before the part that is here.
+    @blocking
+    pub fn older(mut self, id: str, before: i64): Said? {
+        if self.reading.id != id || self.reading.first != before {
+            return None
+        }
+        const had = self.count()
+        while self.count() < had + ENOUGH && self.reading.before.len > 0 && self.back() {}
+        const all = self.from(self.reading.first)
+        return Some(Said { from: all.from, items: all.items[0..all.items.len - had].copy(), more: all.more })
+    }
+
+    /// What it does this moment and what it wants to, as far as it wrote that down.
+    pub fn now(self): (String, String) {
+        return (self.reading.doing.copy(), self.reading.wants.copy())
+    }
+
+    /// What you wrote to it that no window has taken up.
+    pub fn queued(self, id: str): List<String> {
+        return self.sent.get(id).copy() ?? []
+    }
+
+    pub fn let_go(mut self) {
+        self.reading = Reading {}
+    }
+
+    /// Ends the server that was started here.
+    @blocking
+    pub fn close(mut self) {
+        self.let_go()
+        self.end_own()
+        self.its.clear()
+        self.looked_ms = 0
+    }
+
+    fn count(self): i64 {
+        var n = 0
+        for t in self.reading.turns {
+            n += t.items.len
+        }
+        return n
+    }
+
+    fn from(self, at: i64): Said {
+        var out: List<Item> = []
+        var k = self.reading.first
+        for t in self.reading.turns {
+            for x in t.items {
+                if k >= at {
+                    out.push(x.copy())
+                }
+                k += 1
+            }
+        }
+        return Said { from: at, items: out, more: self.reading.before.len > 0 }
+    }
+
+    @blocking
+    fn back(mut self): bool {
+        const v = self.ask("thread/turns/list", turns_of(self.reading.id, TURNS, self.reading.before, "full")).ok() ?? return false
+        var turns: List<Turn> = []
+        for t in reversed(v.items_of("data")) {
+            const (items, _, _) = items_of(t, self.reading.dir)
+            self.reading.first -= items.len
+            turns.push(Turn { id: t.get("id").as_text() ?? "", items: items })
+        }
+        for t in self.reading.turns {
+            turns.push(t.copy())
+        }
+        self.reading.turns = turns
+        self.reading.before = v.get("nextCursor").as_text() ?? ""
+        return true
+    }
+
+    /// Takes the newest turns in, and says from where on things are not as they were.
+    fn merge(mut self, v: json.Value): i64 {
+        var same = self.reading.first + self.count()
+        for t in reversed(v.items_of("data")) {
+            const id = t.get("id").as_text() ?? ""
+            const (items, doing, wants) = items_of(t, self.reading.dir)
+            self.reading.doing = doing
+            self.reading.wants = wants
+            for x in items {
+                if x.kind == Kind.You {
+                    self.taken(self.reading.id.copy(), x.text)
+                }
+            }
+            var at = self.reading.first
+            var k = -1
+            for i, had in self.reading.turns {
+                if had.id == id {
+                    k = i
+                    break
+                }
+                at += had.items.len
+            }
+            if k < 0 {
+                same = math.min(same, at)
+                self.reading.turns.push(Turn { id: id, items: items })
+                continue
+            }
+            const was = self.reading.turns[k].items.copy()
+            for i, x in items {
+                if i >= was.len || !alike(x, was[i]) {
+                    same = math.min(same, at + i)
+                    break
+                }
+            }
+            if items.len < was.len {
+                same = math.min(same, at + items.len)
+            }
+            self.reading.turns[k].items = items
+        }
+        return same
+    }
+
+    fn taken(mut self, id: str, text: str) {
+        if const all = self.sent.get(id).copy() {
+            self.sent[id] = all.iter().filter((t) => t != text).map((t) => t.copy()).to_list()
+        }
+    }
+
+    // ---- Writing to one.
+
+    /// Whether what you write here can go to it, or why not, and the command that opens it.
+    pub fn open_to(self, s: Session): (bool, String, String) {
+        return (true, String.new(), "codex resume {s.id}")
+    }
+
+    @blocking
+    pub fn say(mut self, id: str, text: str): Result<void> {
+        var args: List<String> = ["queue", "--thread={id}", "--message={text}"]
+        if self.its.len > 0 {
+            // Codex's own server takes it up at once, also when no window has the session open.
+            args.push("--resume")
+        }
+        _ = self.codex(args, 30000)?
+        var all = self.sent.get(id).copy() ?? []
+        all.push(text.copy())
+        self.sent[id] = all
+        return
+    }
+}
+
+fn reversed(items: [json.Value]): List<json.Value> {
+    var out: List<json.Value> = []
+    var k = items.len - 1
+    while k >= 0 {
+        out.push(items[k].copy())
+        k -= 1
+    }
+    return out
+}
+
+fn alike(a: Item, b: Item): bool {
+    return a.kind == b.kind && a.text == b.text && a.more == b.more && a.ok == b.ok && a.plus == b.plus && a.minus == b.minus
+}
+
+fn last_line(text: str): String {
+    const all = text.trim().split("\n").to_list()
+    return all[all.len - 1].trim().replace("Error: ", "").shorten(300)
+}
+
+fn turns_of(id: str, n: i64, before: str, view: str): json.Value {
+    var p = json.object()
+    p.set("threadId", json.text(id))
+    p.set("limit", json.int(n))
+    p.set("sortDirection", json.text("desc"))
+    p.set("itemsView", json.text(view))
+    if before.len > 0 {
+        p.set("cursor", json.text(before))
+    }
+    return p
+}
+
+/// "GPT-5.6 Codex" of "gpt-5.6-codex".
+pub fn model_name(id: str): String {
+    if !id.starts_with("gpt-") {
+        return id.copy()
+    }
+    const parts = id[4..id.len].split("-").to_list()
+    return "GPT-{parts[0]}{parts[1..parts.len].iter().map((p) => if p.len > 0 { " {p[0..1].to_upper()}{p[1..p.len]}" } else { String.new() }).to_list().join("")}"
+}
+
+/// A turn's things said and done, what it is doing, and what it wants to do.
+fn items_of(t: json.Value, dir: str): (List<Item>, String, String) {
+    var out: List<Item> = []
+    const over = t.get("completedAt").as_int() != None
+    var doing = if over { String.new() } else { "Thinking".copy() }
+    var wants = String.new()
+    for x in t.items_of("items") {
+        const going = x.get("status").as_text() == Some("inProgress")
+        match x.get("type").as_text() ?? "" {
+            "userMessage" => {
+                var words: List<String> = []
+                for c in x.items_of("content") {
+                    words.push(if c.get("type").as_text() == Some("text") { c.get("text").as_text() ?? "" } else if (c.get("type").as_text() ?? "").to_lower().contains("image") { "(a picture)".copy() } else { c.get("name").as_text() ?? "" })
+                }
+                const text = words.iter().filter((w) => w.len > 0).map((w) => w.copy()).to_list().join("\n").trim().copy()
+                if text.len > 0 {
+                    out.push(Item { kind: You, text: text })
+                }
+            }
+            "agentMessage" | "plan" => {
+                const text = (x.get("text").as_text() ?? "").trim().copy()
+                if text.len > 0 {
+                    out.push(Item { kind: Said, text: text })
+                }
+            }
+            "commandExecution" => {
+                const line = codex.unwrapped(x.get("command").as_text() ?? "")
+                if going {
+                    doing = "Running {line.shorten(60)}"
+                    wants = line
+                } else {
+                    const code = x.get("exitCode").as_int() ?? (if x.get("status").as_text() == Some("completed") { 0 } else { 1 })
+                    const declined = x.get("status").as_text() == Some("declined")
+                    out.push(Item { kind: Ran, text: line, more: if declined { "You said no to this.".copy() } else { tools.readable(x.get("aggregatedOutput").as_text() ?? "", 8000) }, ok: code == 0 && !declined })
+                }
+            }
+            "fileChange" => {
+                for c in x.items_of("changes") {
+                    var at = c.get("path").as_text() ?? ""
+                    if at.starts_with("{dir}/") {
+                        at = at[dir.len + 1..at.len].copy()
+                    }
+                    if going {
+                        doing = "Editing {at}"
+                        wants = "Change {at}"
+                        continue
+                    }
+                    if x.get("status").as_text() != Some("completed") && x.has("status") {
+                        out.push(Item { kind: Step, text: "Didn't change", more: at, ok: false })
+                        continue
+                    }
+                    const diff = c.get("diff").as_text() ?? ""
+                    const kind = c.get("kind").get("type").as_text() ?? (c.get("kind").as_text() ?? "update")
+                    const n = if kind == "add" && !diff.contains("@@") { tools.lines_changed("", diff) } else { work.counts(work.diff_lines(diff, most: 20000)) }
+                    out.push(Item { kind: Edited, text: at, plus: n.0, minus: n.1 })
+                }
+            }
+            "webSearch" => out.push(Item { kind: Step, text: "Searched the web for", more: x.get("query").as_text() ?? "" })
+            "mcpToolCall" | "dynamicToolCall" => {
+                const name = "{if x.has("server") { "{x.get("server").as_text() ?? ""}: " } else { "" }}{x.get("tool").as_text() ?? ""}"
+                if going {
+                    doing = "Using {name}"
+                    wants = name
+                } else {
+                    out.push(Item { kind: Step, text: "Used", more: name, ok: x.get("status").as_text() != Some("failed") })
+                }
+            }
+            "collabAgentToolCall" | "subAgentActivity" => if !going {
+                out.push(Item { kind: Step, text: "Had a helper", more: (x.get("prompt").as_text() ?? "").shorten(120) })
+            }
+            "contextCompaction" => out.push(Item { kind: Note, text: "What was said before was put into a summary." })
+            "enteredReviewMode" => out.push(Item { kind: Note, text: "Reviewing {(x.get("review").as_text() ?? "the changes").shorten(200)}" })
+            "exitedReviewMode" => out.push(Item { kind: Said, text: x.get("review").as_text() ?? "" })
+            _ => {}
+        }
+    }
+    const why = t.get("error").get("message").as_text() ?? ""
+    if why.len > 0 {
+        out.push(Item { kind: Note, text: why.shorten(600), ok: false })
+    } else if over && t.get("status").as_text() == Some("interrupted") {
+        out.push(Item { kind: Note, text: "Stopped." })
+    }
+    return (out, doing, wants)
+}
+
+// ---- Codex's own server, at its socket: JSON-RPC in WebSocket frames.
+
+struct End {
+    fd: i32
+
+    fn drop(mut self) {
+        unsafe {
+            pd_close(self.fd)
+        }
+    }
+}
+
+struct Shared {
+    end: shared End
+    /// What came and isn't a whole frame yet.
+    got: List<u8> = []
+    next: i64 = 1
+    gone: bool = false
+
+    /// The answer's head once all of it came, and what came after it.
+    fn head(self): (String, List<u8>) {
+        const got = self.got.copy()
+        for k in 3..got.len {
+            if got[k] == 10 && got[k - 1] == 13 && got[k - 2] == 10 {
+                return (String.from_utf8_lossy(got[0..k]), got[k + 1..got.len].copy())
+            }
+        }
+        return (String.new(), [])
+    }
+
+    @blocking
+    fn request(mut self, method: str, params: json.Value, ms: i64): Result<json.Value> {
+        const id = self.next
+        self.next = id + 1
+        var m = json.object()
+        m.set("jsonrpc", json.text("2.0"))
+        m.set("id", json.int(id))
+        m.set("method", json.text(method))
+        m.set("params", params.copy())
+        if !self.frame(1, m.to_json().bytes().to_list()) {
+            self.gone = true
+            return error("Codex's server ended")
+        }
+        const until = time.now_ms() + ms
+        var whole: List<u8> = []
+        while true {
+            while const f = self.taken() {
+                match f.0 {
+                    9 => _ = self.frame(10, f.2)
+                    8 => {
+                        self.gone = true
+                        return error("Codex's server ended")
+                    }
+                    0 | 1 => {
+                        whole.extend(f.2)
+                        if f.1 {
+                            const v = json.parse(String.from_utf8_lossy(whole)).ok()
+                            whole.clear()
+                            // Its own requests and its news are for the windows, and none of them is answered here.
+                            if const a = v {
+                                if !a.has("method") && a.get("id").as_int() == Some(id) {
+                                    return if a.has("error") { error("Codex: {a.get("error").get("message").as_text() ?? "an error"}") } else { a.get("result") }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if self.gone {
+                return error("Codex's server ended")
+            }
+            if time.now_ms() > until {
+                return error("Codex didn't answer {method} in {ms / 1000} seconds")
+            }
+            self.more(5)
+        }
+        return error("unreachable")
+    }
+
+    /// The next whole frame that came: its kind, whether it ends a message, and what is in it.
+    fn taken(mut self): (i64, bool, List<u8>)? {
+        if self.got.len < 2 {
+            return None
+        }
+        var (size, at) = (self.got[1] as i64 % 128, 2)
+        const long = if size == 126 { 2 } else if size == 127 { 8 } else { 0 }
+        if self.got.len < 2 + long {
+            return None
+        }
+        if long > 0 {
+            size = 0
+            for k in 0..long {
+                size = size * 256 + self.got[2 + k] as i64
+            }
+            at += long
+        }
+        if size > 200000000 {
+            self.gone = true
+            return None
+        }
+        if self.got.len < at + size {
+            return None
+        }
+        const out = (self.got[0] as i64 % 16, self.got[0] >= 128, self.got[at..at + size].copy())
+        self.got = self.got[at + size..self.got.len].copy()
+        return Some(out)
+    }
+
+    /// Takes in what has come, or waits `ms` for it.
+    @blocking
+    fn more(mut self, ms: i64) {
+        var part = List<u8>.filled(0, 262144)
+        var some = false
+        while true {
+            var n = 0
+            unsafe {
+                n = pd_read(self.end.fd, &part[0], part.len)
+            }
+            if n > 0 {
+                self.got.extend(part[0..n])
+                some = true
+                continue
+            }
+            if n == 0 || n < -1 {
+                self.gone = true
+            }
+            break
+        }
+        if !some {
+            subagents.rest(ms)
+        }
+    }
+
+    @blocking
+    fn frame(self, kind: i64, body: [u8]): bool {
+        var out: List<u8> = [(128 + kind) as u8]
+        if body.len < 126 {
+            out.push((128 + body.len) as u8)
+        } else if body.len < 65536 {
+            out.extend([254, (body.len / 256) as u8, (body.len % 256) as u8])
+        } else {
+            out.push(255)
+            var k = 7
+            while k >= 0 {
+                var n = body.len
+                for _ in 0..k {
+                    n /= 256
+                }
+                out.push((n % 256) as u8)
+                k -= 1
+            }
+        }
+        const mask = crypto.random_bytes(4)
+        out.extend(mask)
+        for k, b in body {
+            out.push(b ^ mask[k % 4])
+        }
+        return self.write(out)
+    }
+
+    @blocking
+    fn write(self, bytes: [u8]): bool {
+        const until = time.now_ms() + 5000
+        var at = 0
+        while at < bytes.len {
+            var n = 0
+            unsafe {
+                n = pd_write(self.end.fd, &bytes[at], bytes.len - at)
+            }
+            if n > 0 {
+                at += n
+            } else if n < -1 || time.now_ms() > until {
+                return false
+            } else {
+                subagents.rest(2)
+            }
+        }
+        return true
+    }
+}
+
+/// The server at `at`, when it answers there.
+@blocking
+fn reach(at: str): Shared? {
+    const c = at.to_c()
+    var fd: i32 = -1
+    unsafe {
+        fd = pd_connect(c.ptr)
+    }
+    if fd < 0 {
+        return None
+    }
+    var s = Shared { end: shared End { fd: fd } }
+    const key = encoding.base64(crypto.random_bytes(16))
+    if !s.write("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".bytes().to_list()) {
+        return None
+    }
+    const until = time.now_ms() + 5000
+    while true {
+        const (answer, rest) = s.head()
+        if answer.len > 0 {
+            if !answer.contains(" 101 ") {
+                return None
+            }
+            s.got = rest
+            break
+        }
+        if s.gone || time.now_ms() > until {
+            return None
+        }
+        s.more(20)
+    }
+    var info = json.object()
+    var client = json.object()
+    client.set("name", json.text("pilot"))
+    client.set("title", json.text("Pilot"))
+    client.set("version", json.text("1"))
+    info.set("clientInfo", client)
+    _ = s.request("initialize", info, 10000).ok()?
+    var note = json.object()
+    note.set("jsonrpc", json.text("2.0"))
+    note.set("method", json.text("initialized"))
+    return if s.frame(1, note.to_json().bytes().to_list()) { Some(s) } else { None }
+}
+
+/// Codex on this Mac, as Pilot's settings have it.
+@blocking
+pub fn here(setup: providers.Setup): Sessions {
+    return Sessions { program: providers.find("codex", setup.codex_path) ?? "", home: setup.codex_home.copy() }
+}
+
+test "a turn is what was said and done in it" {
+    const t = json.parse("\{\"id\":\"t\",\"status\":\"inProgress\",\"completedAt\":null,\"items\":[\{\"type\":\"userMessage\",\"content\":[\{\"type\":\"text\",\"text\":\"Run the tests\"\}]\},\{\"type\":\"reasoning\",\"summary\":[]\},\{\"type\":\"commandExecution\",\"command\":\"/bin/zsh -lc 'npm test'\",\"status\":\"completed\",\"exitCode\":1,\"aggregatedOutput\":\"1 failed\"\},\{\"type\":\"fileChange\",\"status\":\"completed\",\"changes\":[\{\"path\":\"/w/src/a.ts\",\"kind\":\{\"type\":\"update\"\},\"diff\":\"@@ -1 +1,2 @@\\n-a\\n+b\\n+c\\n\"\}]\},\{\"type\":\"commandExecution\",\"command\":\"npm publish\",\"status\":\"inProgress\"\}]\}").ok() ?? panic("not JSON")
+    const (items, doing, wants) = items_of(t, "/w")
+    assert items.len == 3 && items[0].text == "Run the tests" && items[1].text == "npm test" && !items[1].ok
+    assert items[2].text == "src/a.ts" && items[2].plus == 2 && items[2].minus == 1
+    assert doing == "Running npm publish" && wants == "npm publish"
+    assert model_name("gpt-5.6-codex") == "GPT-5.6 Codex" && model_name("o9") == "o9"
+}
