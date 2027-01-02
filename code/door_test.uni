@@ -127,7 +127,7 @@ fn both(led: [str], let_in: bool = true): Both {
         var o = json.object()
         o.set("op", json.text("list"))
         _ = way.ask(at, o)
-        _ = d.let_in(d.standing().waits, true)
+        _ = d.let_in(d.standing().waits, true, d.standing().sign)
     }
     return Both { dir: dir, crew: c, door: d, link: Link { at: at }, tide: pa, orchard: pb }
 }
@@ -210,15 +210,16 @@ test "a program that knocks waits for your yes, and one you never let in does no
     // You are told what to press, at once: the model isn't asked to try again, or to say that it is done.
     assert failed(o).starts_with("Pilot Code asks whether I may work with your agents. Press Allow") && told.contains("Press Allow in Pilot Code's window") && t.crew.agents(t.tide.id).len == 1
     const who = t.door.standing().waits
+    const sign = t.door.standing().sign
     assert who.starts_with("/") && t.door.standing().lets == ""
     _ = t.door.let_in(who, false)
     const (shut, no) = t.pilot("start an agent in Tidepool to fix the login", [start, "done\n"])
     assert failed(shut).starts_with("You don't let me work with") && no.contains("You don't let me work with") && t.crew.agents(t.tide.id).len == 1 && t.door.standing().waits == ""
-    _ = t.door.let_in(who, true)
+    _ = t.door.let_in(who, true, sign)
     const (_, _) = t.pilot("start an agent in Tidepool to fix the login", [start])
     assert t.crew.agents(t.tide.id).len == 2
     // Another program, which knows the way and the words, stays out, and doesn't take Pilot's place.
-    const knock = "import socket,sys\ns=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b'\{\"op\":\"start\",\"project\":\"Tidepool\",\"task\":\"x\"\}\\n');print(s.recv(4000).decode())"
+    const knock = "import json,socket,sys\ns=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);w=json.loads(s.recv(4000));w.update(op='start',project='Tidepool',task='x');s.sendall(json.dumps(w).encode()+b'\\n');print(s.recv(4000).decode())"
     const other = process.command("python3", ["-I", "-c", knock, t.link.at]).timeout_ms(10000).output_blocking()
     if const r = other.ok() {
         assert r.text().contains("\"shut\":true") && t.crew.agents(t.tide.id).len == 2
@@ -414,10 +415,56 @@ test "what you turn off is off at once and stays off, through a restart too, unt
     assert d.standing().waits == who
     const still = way.ask("{t.dir}/again.sock", o).ok() ?? panic("no answer")
     assert still.get("shut").as_bool() == Some(true) && d.standing().lets == ""
-    _ = d.let_in(who, true)
+    _ = d.let_in(who, true, d.standing().sign)
     const yes = way.ask("{t.dir}/again.sock", o).ok() ?? panic("no answer")
     assert (yes.get("text").as_text() ?? "").contains("Parser")
     d.close()
+    t.end()
+}
+
+@blocking
+fn stop_it(t: Both): agent.Outcome {
+    const (o, _) = t.pilot("stop the parser one", ["tool code.stop \{\"agent\": \"Parser\"\}\ndone\n"])
+    return o
+}
+
+test "another program in Pilot's place is asked about again, and a newer Pilot by the same signer isn't" {
+    const t = both(["(waits)"])
+    _ = t.crew.start(t.tide.id, "Write the parser", Edit, name: "Parser")
+    assert until(() => t.named("Parser").state == Working)
+    const who = t.door.standing().lets
+    // Not the signature you said yes to: nothing is done for it, and you are asked, as about another app.
+    t.door.trial.lock() = "identifier pilot, signed by A".copy()
+    assert failed(stop_it(t)).starts_with("Pilot Code asks again") && t.named("Parser").state == Working
+    const s = t.door.standing()
+    assert s.waits == who && s.changed && s.sign == "identifier pilot, signed by A"
+    // Yours is a yes to the one you saw, not to one that came to its place meanwhile.
+    t.door.trial.lock() = "identifier pilot, signed by B".copy()
+    assert t.door.let_in(s.waits, true, s.sign).is_ok()
+    assert failed(stop_it(t)).starts_with("Pilot Code asks again") && t.named("Parser").state == Working
+    // The one you saw comes in, and so does a newer version of it after a restart, unasked.
+    t.door.trial.lock() = "identifier pilot, signed by A".copy()
+    assert t.door.let_in(who, true, s.sign).is_ok()
+    const d = Door.open(t.crew, "{t.dir}/again.sock").ok() ?? panic("no door")
+    d.trial.lock() = "identifier pilot, signed by A".copy()
+    var o = json.object()
+    o.set("op", json.text("list"))
+    const yes = way.ask("{t.dir}/again.sock", o).ok() ?? panic("no answer")
+    assert (yes.get("text").as_text() ?? "").contains("Parser") && d.standing().waits == ""
+    d.close()
+    assert failed(stop_it(t)) == "" && until(() => t.named("Parser").state == Stopped)
+    // One the system can't vouch for stays out, and isn't asked about: a yes would be for nobody known.
+    t.door.trial.lock() = "?".copy()
+    assert failed(stop_it(t)).starts_with("Pilot was changed") && t.door.standing().waits == ""
+    // Turned off is turned off, whoever signs it.
+    _ = t.door.let_in(who, false)
+    for signer in ["A", "B"] {
+        t.door.trial.lock() = "identifier pilot, signed by {signer}"
+        assert failed(stop_it(t)).starts_with("You don't let me") && t.door.standing().waits == ""
+    }
+    // "Allow…" then asks about the one that was let in.
+    t.door.ask_again(who)
+    assert t.door.standing().sign == "identifier pilot, signed by A" && !t.door.standing().changed
     t.end()
 }
 
@@ -492,7 +539,7 @@ test "the Orchestrator and a lead are written to by name, as Pilot's, and a lead
     var c = t.copy()
     c.crew.trial = Some(Trial { lead: lead, led: led, over: over })
     const d = Door.open(c.crew, "{t.dir}/other.sock").ok() ?? panic("no door")
-    _ = d.let_in(t.door.standing().lets, true)
+    _ = d.let_in(t.door.standing().lets, true, t.door.signed())
     c.link = Link { at: "{t.dir}/other.sock" }
     const (_, _) = c.pilot("tell the orchestrator to publish tidepool", ["tool code.tell \{\"agent\": \"Orchestrator\", \"text\": \"Publish Tidepool\"\}\ndone\n"])
     const main = card(c)
