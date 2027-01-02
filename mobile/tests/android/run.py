@@ -1,38 +1,11 @@
 #!/usr/bin/env python3
-"""The phone app on an Android emulator: what its pages look like, and what it says. Pictures go into the log as
-text (pictures.py reads them out again), since they hold made-up chats alone."""
-import base64
+"""The phone app on an Android emulator, by the scripts of steps: run.py APK STAND_IN. With made-up chats alone."""
 import subprocess
 import sys
+import tempfile
 import time
 
-APP = "dev.uni.examples.pilot.phone"
-START = f"{APP}/android.app.NativeActivity"
-
-
-def adb(*args, check=True):
-    r = subprocess.run(["adb", *args], capture_output=True)
-    if check and r.returncode != 0:
-        sys.exit(f"adb {args}: {r.stdout.decode()}{r.stderr.decode()}")
-    return r.stdout
-
-
-def shell(words, check=True):
-    return adb("shell", words, check=check).decode(errors="replace")
-
-
-def picture(name):
-    png = adb("exec-out", "screencap", "-p")
-    print(f"picture {name} {len(png)}")
-    text = base64.b64encode(png).decode()
-    for i in range(0, len(text), 4000):
-        print(f"#{name}# {text[i:i + 4000]}")
-    sys.stdout.flush()
-
-
-def tap(x, y):
-    """In the pictures' own points, of which there are 360 across."""
-    shell(f"input tap {int(x * 2)} {int(y * 2)}")
+from steps import APP, START, Screen, adb, here, play, shell
 
 
 def log(since):
@@ -40,25 +13,43 @@ def log(since):
 
 
 def main():
-    apk = sys.argv[1]
+    apk, stand_in = sys.argv[1], sys.argv[2]
     shell("wm size 720x1560")
     shell("wm density 320")
     shell("settings put system screen_off_timeout 1800000")
+    shell("settings put system accelerometer_rotation 0")
     shell("settings put secure show_ime_with_hard_keyboard 1")
+    shell("locksettings set-pin 1234", check=False)
     time.sleep(3)
     adb("install", "-r", apk)
     since = shell("date '+%m-%d %H:%M:%S.000'").strip()
     print(shell(f"am start -W -n {START}"))
-    time.sleep(4)
-    picture("first")
-    tap(180, 690)
-    time.sleep(3)
-    picture("around")
+    screen = Screen()
+    went = play(screen, (here / "../ui/steps/around.steps").read_text(), "around")
+
+    # The made-up Pilot on the computer, which the emulator reaches as 10.0.2.2.
+    out = tempfile.NamedTemporaryFile("w+", suffix=".log")
+    pilot = subprocess.Popen([stand_in, tempfile.mkdtemp(), "--port", "8811", "--at", "http://10.0.2.2:8811", "--line"], cwd=here / "../../..", stdout=out, stderr=out)
+    link = ""
+    for _ in range(50):
+        link = next((w.split("\t")[1].strip() for w in open(out.name) if w.startswith("code\t")), "")
+        if link:
+            break
+        time.sleep(0.2)
+    shell(f"am force-stop {APP}")
+    shell(f"am start -W -n {START}")
+    went = play(screen, (here / "chat.steps").read_text().replace("LINK", link), "chat") and went
+    pilot.terminate()
+    print("the made-up Pilot said:")
+    print(open(out.name).read()[-3000:])
+
     print("running:", shell(f"pidof {APP}", check=False).strip() or "no")
-    said = log(since)
-    for line in said.splitlines():
-        if "Pilot Trial" in line or "AndroidRuntime" in line or "DEBUG" in line or "uni " in line or "ActivityManager" in line:
+    print(shell(f"dumpsys meminfo {APP}", check=False))
+    for line in log(since).splitlines():
+        if any(w in line for w in ("Pilot Trial", "AndroidRuntime", "DEBUG", "uni ", "ActivityManager", "System.err")):
             print(line)
+    print("ALL WENT" if went else "SOMETHING WENT WRONG")
+    sys.exit(0 if went else 1)
 
 
 main()
