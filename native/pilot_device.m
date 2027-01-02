@@ -1063,9 +1063,9 @@ static int usage_of(unichar c, BOOL *shift) {
                                    to.y < .06 ? MAX(from.y, .56) : to.y > .94 ? MIN(from.y, .3) : from.y);
         [device touch:at.x y:at.y phase:UP];
         [self set_down:room];
+        [self lift_after:event];
         return;
     }
-    uint64_t mine = ++turn;
     if (!moving) {
         moving = YES;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -1075,11 +1075,17 @@ static int usage_of(unichar c, BOOL *shift) {
           [self->device touch:self->at.x y:self->at.y phase:MOVED];
         });
     }
-    if (event.phase == NSEventPhaseNone) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-          if (self->scrolling && self->turn == mine) [self lift];
-        });
-    }
+    [self lift_after:event];
+}
+
+/* A wheel doesn't tell when it is done: with no more of it for a moment the finger is lifted, also one
+   that was only just put down, since a finger that stays down is a long press. */
+- (void)lift_after:(NSEvent *)event {
+    uint64_t mine = ++turn;
+    if (event.phase != NSEventPhaseNone) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      if (self->scrolling && self->turn == mine) [self lift];
+    });
 }
 
 - (void)set_down:(CGPoint)p {
