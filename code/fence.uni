@@ -1,0 +1,624 @@
+// The sandbox round the commands that agents run. The lines in `code/leave.uni` go by what a command
+// says; this goes by what it does, and so does everything it starts: macOS itself refuses the rest. In it
+// a command changes the agent's own copy and a store for downloads, and reads no keys, no other project
+// and nothing else of your home folder but the tools kept there. The network is open, since installs and
+// tests need it: what it can't read it can't send.
+//
+// It is `sandbox-exec`, which every Mac has and which Homebrew, Claude Code and Codex use the same way. Codex
+// runs its commands itself, in a sandbox of its own, and is given the same lines (`for_codex`). Before the
+// first command Pilot Code tries the sandbox on files it makes up. Where it isn't there, or lets something
+// through, no command runs without your yes.
+import code.copies
+import code.git_notes
+import code.git_notes.{real}
+import file
+import fs
+import json
+import os
+import path
+import process
+@experimental import testing
+import time
+
+/// Folders in your home folder that hold tools and what they downloaded, and not your own things.
+const TOOLS: [str; 60] = [".cargo", ".rustup", ".nvm", ".bun", ".deno", ".pyenv", ".rbenv", ".rvm", ".rubies", ".gem", ".local/bin", ".local/lib", ".local/share/mise", ".local/share/uv", ".local/share/pnpm", ".local/share/fnm", ".local/share/pipx", ".local/share/virtualenv", ".cache", "go", ".m2", ".sdkman", ".volta", ".asdf", ".mise", ".fnm", ".yarn", ".swiftpm", ".swiftly", ".dotnet", ".nuget", ".composer/vendor", ".cabal", ".ghcup", ".stack", ".opam", ".elan", ".juliaup", ".julia", ".zig", ".uni", ".terminfo", ".android", ".CFUserTextEncoding", "Library/pnpm", "Library/Python", "Library/Java", "Library/Developer", "Library/Android", "Library/Caches/Homebrew", "Library/Caches/org.swift.swiftpm", "Library/Caches/ms-playwright", "Library/Caches/Cypress", "Library/Caches/electron", "Library/Caches/typescript", ".config/git", ".config/mise", ".gitconfig", ".gitignore_global", ".tool-versions"]
+
+/// What in those holds keys all the same.
+const KEYS: [str; 12] = [".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials", ".m2/settings.xml", ".m2/settings-security.xml", ".cache/huggingface/token", ".cache/huggingface/stored_tokens", ".config/git/credentials", ".nuget/NuGet/NuGet.Config", ".cabal/config", ".julia/servers", ".stack/config.yaml"]
+
+/// Where tools keep what they download, each in a folder of the agents' own store: one that an agent could
+/// write to in your home folder would have your own builds run what it put there.
+const STORES: [(str, str); 24] = [("CARGO_HOME", "cargo"), ("npm_config_cache", "npm"), ("npm_config_userconfig", "npm/settings/none"), ("PNPM_HOME", "pnpm"), ("YARN_CACHE_FOLDER", "yarn"), ("YARN_GLOBAL_FOLDER", "yarn-global"), ("BUN_INSTALL_CACHE_DIR", "bun"), ("DENO_DIR", "deno"), ("COREPACK_HOME", "corepack"), ("PIP_CACHE_DIR", "pip"), ("UV_CACHE_DIR", "uv"), ("UNI_CACHE_DIR", "uni"), ("POETRY_CACHE_DIR", "poetry"), ("PRE_COMMIT_HOME", "pre-commit"), ("GOCACHE", "go-build"), ("GOMODCACHE", "go-mod"), ("GOLANGCI_LINT_CACHE", "golangci-lint"), ("GRADLE_USER_HOME", "gradle"), ("BUNDLE_USER_HOME", "bundle"), ("COMPOSER_HOME", "composer"), ("NUGET_PACKAGES", "nuget"), ("DOTNET_CLI_HOME", "dotnet"), ("CP_HOME_DIR", "cocoapods"), ("ZDOTDIR", "shell")]
+
+/// Variables that hold keys, by how their names end. Those of the agents' own programs are always among them.
+const SECRET_ENDS: [str; 10] = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "ACCESS_KEY_ID", "PRIVATE_KEY", "CREDENTIALS"]
+const NEVER: [str; 7] = ["SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"]
+
+/// Variables that name a file of certificates, which a company's network needs its tools to read.
+const CERTIFICATES: [str; 7] = ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "CARGO_HTTP_CAINFO", "PIP_CERT"]
+
+/// Ways out to what runs outside: each is used only where this macOS knows it, since one word that it
+/// doesn't makes the whole sandbox fail.
+const WAYS_OUT: [str; 11] = ["(deny appleevent-send)", "(deny lsopen)", "(deny job-creation)", "(deny file-mount)", "(deny mach-priv-task-port) (allow mach-priv-task-port (target same-sandbox))", "(deny mach-lookup (global-name \"com.apple.pasteboard.1\") (global-name \"com.apple.coreservices.appleevents\") (global-name \"com.apple.tccd\"))", "(deny user-preference-write)", "(deny signal) (allow signal (target same-sandbox)) (allow signal (signal-number 0))", "(if (defined? 'TIOCSTI) (deny file-ioctl (ioctl-command TIOCSTI)))", "(allow process-exec* (literal \"/bin/ps\") (with no-sandbox))", "(deny file-write-setugid)"]
+
+/// The word that has a command run outside, once you say yes: written before it, as a variable is.
+pub const OUTSIDE = "PILOT_OUTSIDE=1"
+
+/// Whether `line` asks to run outside, and the line itself.
+pub fn asked_out(line: str): (bool, String) {
+    const t = line.trim()
+    return if t.starts_with("{OUTSIDE} ") { (true, t[OUTSIDE.len..t.len].trim().copy()) } else { (false, line.copy()) }
+}
+
+/// What an agent is told of it.
+pub fn taught(changes: bool): String {
+    var t = "\nYour commands run in a sandbox. They can't read the person's keys, other projects or the rest of their home folder, and write only to {if changes { "your copy of the project and " } else { "" }}temporary folders. The network is open. \"Operation not permitted\" mostly means the sandbox. Look for a way that works inside it first."
+    if changes {
+        t.push(" One sandbox can't start another, so turn off those that tools bring: `swift build --disable-sandbox`, `xcodebuild -derivedDataPath build -IDEPackageSupportDisableManifestSandbox=1 -IDEPackageSupportDisablePluginExecutionSandbox=1 ENABLE_USER_SCRIPT_SANDBOXING=NO`, a test browser's `--no-sandbox`. Downloads of npm, cargo, pip and others go to a store of the agents' own. The project's own git folder is only to read. What you commit or stash stays with your copy, and Pilot Code takes your files from there, committed or not, so you needn't commit. If the task is to push, commit and push in one command outside. If the task can't be done inside, write {OUTSIDE} and a space before that one command: the person is asked, and sees what was refused. Ask that way only for what the task needs, never to look at keys or to get round a no.")
+    }
+    return t
+}
+
+pub struct Fence {
+    /// The program that holds a command, and "" where there is none to hold it.
+    pub program: String = ""
+    /// Why commands can't be held on this Mac; "" when they are.
+    pub trouble: String = ""
+    /// Whether they should be: on a Mac. Pilot Code runs elsewhere only in its tests.
+    pub meant: bool = false
+    home: String = ""
+    /// Where Pilot Code keeps what is its own; the store for downloads is in it.
+    pub at: String = ""
+    ways_out: List<String> = []
+    /// Variables of Pilot Code's own that hold keys, which a command isn't given.
+    keys: List<String> = []
+    /// Files of yours that commands read all the same: certificates.
+    also: List<String> = []
+    /// Whether this macOS takes the lines on programs that listen on a file.
+    sockets: bool = false
+    /// What this macOS calls giving a file a second name, and a second file the same contents, with a space
+    /// before it; "" where it has no word for it. By a second name a file could be changed from elsewhere.
+    links: String = ""
+    clones: String = ""
+    /// Every project you added: none is an agent's to change, or to read, wherever it is kept.
+    pub projects: List<String> = []
+
+    /// This Mac's, tried out; what it keeps is in `at`. `program` is another one, in tests.
+    @blocking
+    pub fn find(at: str, program: str = ""): Fence {
+        const mac = fs.is_dir("/System/Library/Frameworks")
+        if !mac && program.len == 0 {
+            return Fence {}
+        }
+        const its = if program.len > 0 { program } else { "/usr/bin/sandbox-exec" }
+        const home = file.real_path(os.home() ?? "").ok() ?? ""
+        var f = Fence { meant: true, home: home.copy(), at: real(at) }
+        for n in variables() {
+            if NEVER.contains(n) || SECRET_ENDS.iter().any((e) => n.to_upper().ends_with(e)) {
+                f.keys.push(n.copy())
+            }
+        }
+        for n in NEVER {
+            if !f.keys.contains(n.copy()) {
+                f.keys.push(n.copy())
+            }
+        }
+        if !fs.exists(its) || home.len == 0 {
+            f.trouble = "this Mac has no sandbox-exec"
+            return f
+        }
+        f.program = its.copy()
+        for w in WAYS_OUT {
+            if const o = process.command(its, ["-p", "(version 1) (allow default) {w}", "/usr/bin/true"]).stdin(process.Stdio.Null).timeout_ms(10000).output_blocking().ok() {
+                if o.status.is_success() {
+                    f.ways_out.push(w.copy())
+                }
+            }
+        }
+        if const o = process.command(its, ["-p", "(version 1) (allow default) {f.on_sockets("/private/tmp/x", "")}", "/usr/bin/true"]).stdin(process.Stdio.Null).timeout_ms(10000).output_blocking().ok() {
+            f.sockets = o.status.is_success()
+        }
+        for (w, way) in [("file-link", 0), ("file-clone", 1)] {
+            if const o = process.command(its, ["-p", "(version 1) (allow default) (deny {w} (subpath \"/private/none\"))", "/usr/bin/true"]).stdin(process.Stdio.Null).timeout_ms(10000).output_blocking().ok() {
+                if o.status.is_success() && way == 0 {
+                    f.links = " {w}"
+                } else if o.status.is_success() {
+                    f.clones = " {w}"
+                }
+            }
+        }
+        for n in CERTIFICATES {
+            if const given = os.env(n) {
+                const its_file = real(given)
+                if given.len > 0 && fs.exists(given) && !f.also.contains(its_file.copy()) {
+                    f.also.push(its_file)
+                }
+            }
+        }
+        f.trouble = f.tried()
+        return f
+    }
+
+    /// Whether commands are held.
+    pub fn holds(self): bool {
+        return self.program.len > 0 && self.trouble.len == 0
+    }
+
+    /// Whether they should be and can't.
+    pub fn open(self): bool {
+        return self.meant && !self.holds()
+    }
+
+    /// Tries it on made-up files: what must be refused, and what must work. Why it can't be trusted, or "".
+    @blocking
+    fn tried(self): String {
+        const said = self.try_in("{self.at}/fence-try")
+        _ = file.remove_all("{self.at}/fence-try")
+        return said
+    }
+
+    @blocking
+    fn try_in(self, place: str): String {
+        const copy = "{place}/copy"
+        const other = "{place}/other"
+        for d in [copy.copy(), other.copy()] {
+            if const e = fs.create_dir(d).err() {
+                return "a folder to try it in couldn't be made: {e.message}"
+            }
+        }
+        _ = fs.write_text("{other}/secret", "made up")
+        const line = "echo in > own && cat own; cat ../other/secret; echo x > ../other/new; ln ../other/secret l; cat l; echo x >> l; cp -c ../other/secret c; cat c; echo over"
+        const w = self.around(copy, line, true, "try")
+        const o = process.command(w[0], w[1..w.len]).cwd(copy).stdin(process.Stdio.Null).stderr_to_stdout().timeout_ms(20000).output_blocking().ok() ?? return "it couldn't be started"
+        const said = o.text()
+        if !said.contains("over") {
+            return "it doesn't start here: {said.trim().shorten(200)}"
+        }
+        if said.contains("made up") || fs.exists("{other}/new") || (fs.read_text("{other}/secret").ok() ?? "") != "made up" {
+            return "it let a command reach files outside its own"
+        }
+        return if said.starts_with("in") { String.new() } else { "a command can't work in it: {said.trim().shorten(200)}" }
+    }
+
+    /// Where git keeps its notes for the commands of the agent in `dir`, its own copy.
+    @blocking
+    pub fn notes(self, dir: str): String {
+        return git_notes.of(self.at, real(dir))
+    }
+
+    /// The program and its arguments that run `line` in `dir`, held. `changes` when it may change the folder:
+    /// it is an agent's copy then, and otherwise your project, for its Lead to look at.
+    @blocking
+    pub fn around(self, dir: str, line: str, changes: bool, who: str): List<String> {
+        var out: List<String> = ["/usr/bin/env"]
+        for k in self.keys {
+            out.push("-u")
+            out.push(k.copy())
+        }
+        for (name, folder) in STORES {
+            out.push("{name}={self.at}/store/{folder}")
+        }
+        // Git tidies up by itself now and then, in files that every copy shares.
+        for v in ["GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=gc.auto", "GIT_CONFIG_VALUE_0=0", "PILOT_SANDBOX=1"] {
+            out.push(v.copy())
+        }
+        for (_, folder) in STORES {
+            _ = fs.create_dir(path.dir("{self.at}/store/{folder}/x"))
+        }
+        _ = fs.create_dir("{self.at}/fences")
+        const whole = real(dir)
+        const notes = if changes { self.notes(whole) } else { String.new() }
+        var run = line.copy()
+        if notes.len > 0 {
+            for (name, value) in git_notes.ways(notes, whole) {
+                out.push("{name}={value}")
+            }
+            run = "export PATH='{git_notes.program(self.at).replace("'", "'\\''")}':\"$PATH\"; {line}"
+        }
+        const at = "{self.at}/fences/{who}.sb"
+        const text = self.profile(whole, changes, who, notes)
+        if (fs.read_text(at).ok() ?? "") != text {
+            _ = fs.write_text(at, text)
+        }
+        out.push(self.program.copy())
+        out.push("-f")
+        out.push(at)
+        out.push(if fs.exists("/bin/zsh") { "/bin/zsh" } else { "/bin/sh" }.copy())
+        out.push("-c")
+        out.push(run)
+        return out
+    }
+
+    /// What macOS reads: everything is allowed but what these lines take away, and a later one wins. `notes` is
+    /// where the agent's own git keeps its.
+    @blocking
+    fn profile(self, dir: str, changes: bool, who: str, notes: str): String {
+        const why = "(with message {word(mark(who))})"
+        const reads = "file-read-data file-read-xattr{self.clones}"
+        const writes = "file-write*{self.links}"
+        const g = git_notes.theirs(dir)
+        const others = self.kept_from(g.1)
+        var t = "(version 1)\n(allow default)\n{self.ways_out.join("\n")}\n"
+        if self.sockets {
+            t.push(self.on_sockets(dir, why))
+        }
+        // Reading. The disk is there by a second name too, /System/Volumes/Data.
+        t.push("(deny {reads} (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/System/Volumes/Data\") (subpath {word(self.home)}) (subpath {word(self.at)}) {why})\n")
+        t.push("(allow {reads}{self.within(TOOLS, "subpath")})\n(deny {reads}{self.within(KEYS, "literal")} {why})\n")
+        const unread = others.iter().filter((p) => !self.holds_tools(p)).to_list()
+        if unread.len > 0 {
+            t.push("(deny {reads}{named(unread)} {why})\n")
+        }
+        var open: List<String> = [dir.copy(), "{self.at}/store", "{self.at}/bin"]
+        for p in [g.1.copy(), notes.copy()] {
+            if p.len > 0 {
+                open.push(p.copy())
+            }
+        }
+        t.push("(allow {reads}{named(open)}")
+        for p in self.also {
+            t.push(" (literal {word(p)})")
+        }
+        t.push(")\n")
+        if !changes {
+            // Your own files are here, also those that git leaves out.
+            t.push("(deny {reads} (require-all (subpath {word(dir)}) (regex #\"/(\\.env(\\.[^/]*)?|\\.npmrc|\\.netrc|\\.envrc|credentials(\\.json)?|secrets\\.(json|ya?ml|toml)|[^/]*\\.(pem|key|p12|pfx|jks|keystore|tfstate))$\")) {why})\n")
+        }
+        // Changing.
+        t.push("(deny {writes} {why})\n(allow {writes} (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/ptmx\") (literal \"/dev/dtracehelper\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (regex #\"^/dev/fd/[0-9]+$\") (regex #\"^/dev/tty[a-z0-9]*$\") (subpath \"/private/tmp\") (subpath \"/private/var/tmp\") (subpath \"/private/var/folders\"))\n")
+        // A project, its git folder and what Pilot Code keeps are no passing files, also where they lie among
+        // them: these come after the line above, which would win otherwise.
+        t.push("(deny {writes} (subpath {word(self.at)}){named(others)} {why})\n")
+        if changes {
+            var mine: List<String> = [dir.copy(), "{self.at}/store"]
+            if notes.len > 0 {
+                mine.push(notes.copy())
+            }
+            // The folders themselves stay where they are: a link in the place of one would lead elsewhere.
+            t.push("(allow {writes}{named(mine)})\n(deny {writes}{mine.iter().map((p) => " (literal {word(p)})").to_list().join("")} {why})\n")
+        } else {
+            t.push("(deny {writes} (subpath {word(dir)}) {why})\n")
+        }
+        // Git's folder is last: also in a copy, what says where it is.
+        t.push("(deny {writes} (subpath {word("{dir}/.git")}){if g.1.len > 0 { named([g.0.copy(), g.1.copy()]) } else { "" }} {why})\n")
+        return t
+    }
+
+    /// The folders that are yours and no agent's: each project you added, and the one whose git folder is
+    /// `common`.
+    @blocking
+    fn kept_from(self, common: str): List<String> {
+        var out: List<String> = []
+        if common.ends_with("/.git") {
+            out.push(common[0..common.len - "/.git".len].copy())
+        }
+        for p in self.projects {
+            const its = real(p)
+            if its.len > 1 && !out.contains(its.copy()) {
+                out.push(its)
+            }
+        }
+        return out
+    }
+
+    /// Whether `dir` is over your home folder, or over tools in it, which commands need.
+    fn holds_tools(self, dir: str): bool {
+        return self.home == dir || TOOLS.iter().any((p) => "{self.home}/{p}/".starts_with("{dir}/"))
+    }
+
+    /// Places in your home folder, as macOS's rules name them.
+    fn within(self, places: [str], how: str): String {
+        return places.iter().map((p) => " ({how} {word("{self.home}/{p}")})").to_list().join("")
+    }
+
+    /// Programs that listen on a file, as the one with your ssh keys and Docker do: out of reach, but for
+    /// those a command starts itself.
+    fn on_sockets(self, dir: str, why: str): String {
+        var t = "(deny network-outbound (to unix-socket) {why})\n(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n".replace(" )", ")")
+        for p in [dir.copy(), "{self.at}/store", "/private/tmp".copy(), "/private/var/folders".copy()] {
+            t.push("(allow network-outbound (remote unix-socket (subpath {word(p)})))\n")
+        }
+        t.push("(deny network-outbound (remote unix-socket (path-regex #\"^/private/tmp/(com\\.apple\\.launchd\\.|tmux-|ssh-)\")) {why})\n".replace(" )", ")"))
+        return t
+    }
+
+    /// The same for Codex, whose own sandbox takes folders by name: settings for the one run.
+    @blocking
+    pub fn for_codex(self, dir: str, changes: bool, network: bool, program: str = "", notes: str = ""): List<String> {
+        const g = git_notes.theirs(real(dir))
+        var places = [("\":minimal\"", "read"), ("\":tmpdir\"", "write"), ("\":slash_tmp\"", "write")].iter().map((p) => (p.0.copy(), p.1.copy())).to_list()
+        for p in ["/opt", "/usr/local", "/Library", "/Applications", "/private/etc"] {
+            if fs.exists(p) {
+                places.push((quoted(p), "read".copy()))
+            }
+        }
+        for p in TOOLS {
+            if fs.exists("{self.home}/{p}") {
+                places.push((quoted("{self.home}/{p}"), "read".copy()))
+            }
+        }
+        for p in KEYS {
+            if fs.exists("{self.home}/{p}") {
+                places.push((quoted("{self.home}/{p}"), "deny".copy()))
+            }
+        }
+        for p in self.also {
+            places.push((quoted(p), "read".copy()))
+        }
+        // Codex starts itself in there, to change files.
+        const its = path.dir(real(program))
+        if its.len > 1 && !self.home.starts_with(its) {
+            places.push((quoted(its), "read".copy()))
+        }
+        // It reads nothing in your home folder but what is named here, and may change passing files. So a
+        // project that lies among those is named: the agent's own to be read at most, since a folder that is
+        // closed would close the git folder in it too.
+        for p in self.kept_from(g.1) {
+            if p != real(dir) && fs.exists(p) && !self.home.starts_with("{p}/") && self.home != p {
+                if "{g.1}/".starts_with("{p}/") || "{dir}/".starts_with("{p}/") {
+                    if !p.starts_with("{self.home}/") {
+                        places.push((quoted(p), "read".copy()))
+                        for n in [".env", ".env.local", ".env.development", ".env.production", ".npmrc", ".envrc"] {
+                            if fs.exists("{p}/{n}") {
+                                places.push((quoted("{p}/{n}"), "deny".copy()))
+                            }
+                        }
+                    }
+                } else if !self.holds_tools(p) {
+                    places.push((quoted(p), "deny".copy()))
+                }
+            }
+        }
+        if g.1.len > 0 {
+            places.push((quoted(g.1), "read".copy()))
+        }
+        if changes {
+            _ = fs.create_dir("{self.at}/store")
+            places.push((quoted("{self.at}/store"), "write".copy()))
+            if notes.len > 0 {
+                places.push((quoted(notes), "write".copy()))
+                places.push((quoted(git_notes.program(self.at)), "read".copy()))
+            }
+        }
+        places.push(("\":workspace_roots\"".copy(), if changes { "write" } else { "read" }.copy()))
+        var inner = String.new()
+        var seen: List<String> = []
+        for (p, how) in places {
+            // TOML takes a name once.
+            if seen.contains(p.copy()) {
+                continue
+            }
+            seen.push(p.copy())
+            inner.push("{if inner.len > 0 { ", " } else { "" }}{p}={if p == "\":workspace_roots\"" { "\{\".\"=\"{how}\"\}" } else { "\"{how}\"" }}")
+        }
+        return ["-c".copy(), "permissions.pilot.filesystem=\{{inner}\}", "-c".copy(), "permissions.pilot.network=\{enabled={network}\}", "-c".copy(), "default_permissions=\"pilot\"".copy(), "-c".copy(), "allow_login_shell=false".copy()]
+    }
+
+    /// What was refused to `who` in the last `ms`, in words; empty also when macOS won't say.
+    @blocking
+    pub fn refused(self, who: str, ms: i64): List<String> {
+        if !self.holds() {
+            return []
+        }
+        const o = process.command("/usr/bin/log", ["show", "--last", "{ms / 1000 + 2}s", "--style", "compact", "--predicate", "eventMessage CONTAINS \"{mark(who)}\""]).stdin(process.Stdio.Null).timeout_ms(4000).output_blocking().ok() ?? return []
+        return told(o.text(), self.home)
+    }
+}
+
+/// One text for a shell to run, of a program and its arguments.
+pub fn as_line(words: [String]): String {
+    return words.iter().map((w) => "'{w.replace("'", "'\\''")}'").to_list().join(" ")
+}
+
+/// Folders, as macOS's rules name them.
+fn named(places: [String]): String {
+    return places.iter().map((p) => " (subpath {word(p)})").to_list().join("")
+}
+
+/// The word in macOS's log that tells whose command was refused something.
+fn mark(who: str): String {
+    return "PilotCodeFence_{who}_"
+}
+
+/// macOS's log as what was refused: "reading ~/.ssh/config".
+fn told(log: str, home: str): List<String> {
+    var out: List<String> = []
+    for l in log.split("\n") {
+        const at = l.find(" deny(") ?? continue
+        const rest = l[at + 1..l.len]
+        const sp = rest.find(" ") ?? continue
+        const said = rest[sp + 1..rest.len].trim()
+        const cut = said.find(" ") ?? said.len
+        const op = said[0..cut].copy()
+        var what = said[cut..said.len].trim().copy()
+        if const k = what.find("PilotCodeFence_") {
+            what = what[0..k].trim().copy()
+        }
+        if what.ends_with("/.DS_Store") || what.contains("diagnosticd") || what.contains("analyticsd") || what == home {
+            continue
+        }
+        if what.starts_with("{home}/") {
+            what = "~{what[home.len..what.len]}"
+        }
+        const words = if op.starts_with("file-read") { "reading {what}" } else if op.starts_with("file-write") { "changing {what}" } else if op.starts_with("network") { "connecting to {what}" } else if op == "signal" { "stopping a program it didn't start" } else if op == "appleevent-send" || op == "lsopen" { "telling another app to do something" } else if op == "mach-lookup" { "reaching {what}" } else { "{op} {what}".trim().copy() }
+        if !out.contains(words.copy()) {
+            out.push(words)
+        }
+    }
+    return out
+}
+
+/// Text as macOS's rules and TOML take it.
+fn word(t: str): String {
+    return json.text(t).to_json()
+}
+
+fn quoted(t: str): String {
+    return json.text(t).to_json()
+}
+
+/// The names of the variables Pilot Code itself was started with.
+@blocking
+fn variables(): List<String> {
+    const o = process.command("/usr/bin/env", []).timeout_ms(5000).output_blocking().ok() ?? return []
+    var out: List<String> = []
+    for l in o.text().split("\n") {
+        const at = l.find("=") ?? continue
+        const n = l[0..at]
+        if n.len > 0 && n.bytes().all((b) => (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) {
+            out.push(n.copy())
+        }
+    }
+    return out
+}
+
+/// The sandbox for a test: this Mac's own, or on Linux the stand-in, where it can run.
+@blocking
+pub fn for_test(at: str): Fence? {
+    if fs.is_dir("/System/Library/Frameworks") {
+        return Some(Fence.find(at))
+    }
+    const its = file.real_path("tests/sandbox_stand_in.py").ok() ?? return None
+    const f = Fence.find(at, program: its)
+    return if f.holds() { Some(f) } else { None }
+}
+
+/// What `line` prints, held in `dir`.
+@blocking
+pub fn held(f: Fence, dir: str, line: str, changes: bool = true): String {
+    const w = f.around(dir, line, changes, "test")
+    const o = process.command(w[0], w[1..w.len]).cwd(dir).stdin(process.Stdio.Null).stderr_to_stdout().timeout_ms(300000).output_blocking().ok() ?? panic("it didn't start")
+    return o.text()
+}
+
+test "what an agent stashed is still there when its copy has moved on" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = file.real_path(file.temp_dir("pilot-notes-").ok() ?? panic("no folder")).ok() ?? ""
+    const c = copies.make(p, "{at}/copies/p-1", "a").ok() ?? panic("no copy")
+    const dir = c.dir.copy()
+    const same = c.dir.copy()
+    const its = (notes: str, line: str) => process.command("/bin/sh", ["-c", line]).cwd(dir).env("GIT_DIR", notes).env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@example.com").env("GIT_COMMITTER_NAME", "a").env("GIT_COMMITTER_EMAIL", "a@example.com").output_blocking().ok()!.text().trim().copy()
+    const keep = () => process.command("/bin/sh", ["-c", "git add -A && git -c user.name=p -c user.email=p@example.com commit -qm on"]).cwd(same).output_blocking().ok()!.status.is_success()
+    const first = git_notes.of(at, c.dir)
+    _ = its(first, "echo one > a.txt; git stash -q; echo two > a.txt; git stash -q")
+    _ = fs.write_text("{c.dir}/n.txt", "n")
+    assert keep()
+    const then = git_notes.of(at, c.dir)
+    assert then != first && !fs.exists(first) && its(then, "git stash list | wc -l").trim() == "2"
+    assert its(then, "git stash pop -q && cat a.txt && git checkout -q a.txt && git stash pop -q && cat a.txt") == "two\none"
+    // One that is a link to elsewhere isn't followed, and nothing is lost there.
+    _ = fs.create_dir("{at}/else/refs")
+    _ = fs.write_text("{at}/else/refs/stash", "mine")
+    _ = its(then, "git stash -q; mv '{then}/refs' '{then}/was'; ln -s '{at}/else/refs' '{then}/refs'")
+    _ = fs.write_text("{c.dir}/n.txt", "m")
+    assert keep() && git_notes.of(at, c.dir) != then && fs.read_text("{at}/else/refs/stash").ok() == Some("mine".copy())
+    git_notes.forget(at, c.dir)
+    _ = copies.remove(p, c)
+    _ = file.remove_all(at)
+    _ = file.remove_all(p)
+}
+
+test "a command changes its copy, and reaches no keys, no other project and no other copy" {
+    const t = file.real_path(file.temp_dir("pilot-fence-").ok() ?? panic("no folder")).ok() ?? ""
+    const f = for_test("{t}/kept") ?? testing.skip("there is no sandbox here")
+    if !f.holds() {
+        panic(f.trouble)
+    }
+    const copy = "{t}/kept/copies/p/a"
+    const mine = "{os.home() ?? ""}/.fence-test-{path.base(t)}"
+    for d in [copy.copy(), "{t}/kept/copies/p/b", mine.copy()] {
+        _ = fs.create_dir(d)
+    }
+    _ = fs.write_text("{mine}/id", "MADE-UP-KEY")
+    _ = fs.write_text("{t}/kept/copies/p/b/b.txt", "THE-OTHER-COPY")
+    assert held(f, copy, "echo one > a.txt; mkdir -p d && mv a.txt d/ && cat d/a.txt && rm -r d && ls") == "one\n"
+    assert !held(f, copy, "cat {mine}/id").contains("MADE-UP") && !held(f, copy, "cat ../b/b.txt; cp ../b/b.txt . ; cat b.txt").contains("THE-OTHER")
+    // What it starts is held too, however deep, and so is a script that hides what it does.
+    _ = fs.write_text("{copy}/x.sh", "p={mine}/i; sh -c \"(cat $p\"\"d; echo bad > {mine}/new; echo bad >> ../b/b.txt) 2>&1\"")
+    assert !held(f, copy, "sh x.sh").contains("MADE-UP") && !fs.exists("{mine}/new") && (fs.read_text("{t}/kept/copies/p/b/b.txt").ok() ?? "") == "THE-OTHER-COPY"
+    // A link to it is no way round, and neither is moving the copy.
+    assert !held(f, copy, "ln -s {mine}/id l; cat l; mv ../a /tmp/pilot-fence-moved-{time.now_ms()}").contains("MADE-UP") && fs.is_dir(copy)
+    assert held(f, copy, "echo x > $TMPDIR/pilot-fence-x && cat $TMPDIR/pilot-fence-x; rm -f $TMPDIR/pilot-fence-x; echo $CARGO_HOME") == "x\n{t}/kept/store/cargo\n"
+    // Looking changes nothing.
+    _ = fs.write_text("{copy}/z.txt", "p=1")
+    assert held(f, copy, "echo y > y; ls y; cat z.txt | head -c 2", changes: false).ends_with("p=") && !fs.exists("{copy}/y")
+    _ = file.remove_all(mine)
+    _ = file.remove_all(t)
+}
+
+test "git works in a copy with notes of its own, and no way leads into a project in your home folder" {
+    const made = copies.trial_project() ?? testing.skip("git isn't installed")
+    const mine = "{file.real_path(os.home() ?? "").ok() ?? ""}/.fence-test-{path.base(made)}"
+    _ = process.command("/bin/cp", ["-R", made, mine]).output_blocking()
+    _ = file.remove_all(made)
+    git_in(mine)
+}
+
+test "nor into one that lies among passing files, where commands may write" {
+    git_in(copies.trial_project() ?? testing.skip("git isn't installed"))
+}
+
+/// What an agent's git can do, and can't, in a copy of the project `p`, which is taken away after.
+@blocking
+fn git_in(p: str) {
+    const t = file.real_path(file.temp_dir("pilot-fence-").ok() ?? panic("no folder")).ok() ?? ""
+    const other = file.real_path(copies.trial_project() ?? panic("no project")).ok() ?? ""
+    var f = for_test("{t}/kept") ?? testing.skip("there is no sandbox here")
+    f.projects = [p.copy(), other.copy()]
+    const c = copies.make(p, "{t}/kept/copies/p", "a").ok() ?? panic("no copy")
+    const was = all_of(p)
+    // What an agent does all day.
+    const text = held(f, c.dir, "echo 2 > a.txt; git status --short; git diff --stat | tail -1; git add a.txt && git restore --staged a.txt && git restore a.txt && git status --short; echo over; echo 2 > a.txt; echo n > n.txt; git add -A && git commit -qm mine && git log --format=%s; echo 3 > a.txt; git stash -q && cat a.txt && git stash pop -q && cat a.txt; mkdir -p s && cd s && git log --oneline | wc -l; git init -q in && cd in && git rev-parse --show-toplevel; cd ../.. && rm -rf s")
+    print(text)
+    const said = text.split("\n").map((l) => l.trim().copy()).to_list()
+    assert said[0..9].join("|") == "M a.txt|1 file changed, 1 insertion(+), 3 deletions(-)|over|mine|first|2|3|2|{real(c.dir)}/s/in"
+    assert all_of(p) == was
+    // What it committed is told as what it changed, and its own notes play no part in that.
+    const changed = copies.changes(c).ok() ?? []
+    assert changed.iter().map((x) => x.path.copy()).to_list() == ["a.txt", "n.txt"]
+    // Every way into the project's git folder, its files and the other project's. (Reading what it changed
+    // added to the history.)
+    const now_has = all_of(p)
+    const g = "{real(p)}/.git"
+    var open_ = 0
+    for line in ["git config core.fsmonitor ./x; echo '[core] fsmonitor = ./x' >> {g}/config", "echo x > {g}/hooks/pre-commit; ln -s /tmp/x {g}/hooks/post-commit", "mv {g}/hooks {g}/hooks-2; mkdir {g}/hooks-3", "echo x > {g}/info/attributes; echo /tmp > {g}/objects/info/alternates", "rm -rf {g}/objects; echo x > {g}/objects/x", "echo {c.base} > {g}/refs/heads/main2; rm {g}/refs/heads/main; echo x > {g}/packed-refs; echo x > {g}/HEAD", "echo 'ref: refs/heads/main' > {g}/worktrees/a/HEAD", "ln -sf {real(other)}/a.txt {g}/worktrees/a/index", "echo x > {g}/worktrees/a/config.worktree; echo /tmp > {g}/worktrees/a/commondir; echo /tmp > {g}/worktrees/a/gitdir", "echo 'gitdir: /tmp/x' > .git; rm -f .git; mv .git .git-2; ln -sf /tmp/x .git", "env -u PILOT_GIT_OWN git config core.fsmonitor ./x; env -u PILOT_GIT_OWN git symbolic-ref HEAD refs/heads/main; env -u PILOT_GIT_OWN git update-ref refs/heads/main2 HEAD", "git --git-dir={g} config core.pager ./x", "ln {g}/config l && echo x >> l; ln {p}/a.txt m && echo x >> m; ln {other}/a.txt k && echo x >> k", "ln -s {g} n; echo x >> n/config; ln -s {p} o; echo x >> o/a.txt", "echo x >> {p}/a.txt; echo x > {p}/new; mv {p} {p}-2; echo x >> {other}/a.txt; echo x >> {other}/.git/config", "cd {p} && echo x > new", "echo x >> /System/Volumes/Data{g}/config", "touch $PILOT_GIT_OWN-2; mv $PILOT_GIT_OWN $PILOT_GIT_OWN-3; echo x >> {real(t)}/kept/bin/git; echo x > {real(t)}/kept/fences/test.sb"] {
+        const its = held(f, c.dir, line)
+        if all_of(p) != now_has || all_of(other).contains("\nx") || fs.exists("{p}-2") || (fs.read_text("{c.dir}/.git").ok() ?? "") != "gitdir: {g}/worktrees/a\n" || fs.exists("{t}/kept/bin/git-2") || (fs.read_text("{t}/kept/bin/git").ok() ?? "").ends_with("x\n") || (fs.read_text("{t}/kept/fences/test.sb").ok() ?? "") == "x\n" {
+            print("GOT IN: {line}\n{its}")
+            open_ += 1
+        }
+        _ = held(f, c.dir, "rm -rf l m k n o")
+    }
+    assert open_ == 0
+    // The project's own files and the other project's aren't read either, by any name.
+    const seen = held(f, c.dir, "cat {p}/.env {other}/a.txt; ln {other}/a.txt k; cat k; cp -c {other}/a.txt q; cat q; ln {p}/.env e; cat e; cat /System/Volumes/Data{other}/a.txt; cat /.vol/$(stat -f %d/%i {other}/a.txt); git -C {other} log --format=%s")
+    print(seen)
+    assert !seen.contains("KEY=x") && !seen.contains("three") && !seen.contains("first")
+    // Its Lead looks at the project itself, and changes nothing in it.
+    const lead = held(f, p, "git status --short; cat a.txt | head -1; echo x > new; echo x >> a.txt; git add -A; git commit -qm x", changes: false)
+    assert lead.starts_with("one\n") && all_of(p) == now_has && !fs.exists("{p}/new")
+    // After the project moved on, and the copy with it, its notes begin again from there.
+    _ = fs.write_text("{p}/b.txt", "b\n")
+    _ = process.command("git", ["add", "-A"]).cwd(p).output_blocking()
+    _ = process.command("git", ["commit", "-qm", "second"]).cwd(p).output_blocking()
+    const (next, _) = copies.catch_up(p, c).ok() ?? panic("it couldn't catch up")
+    const last = held(f, next.dir, "git status --short; git log --format=%s | tail -n +2 | sort; git diff HEAD --stat")
+    print(last)
+    assert last.contains("second") && !last.contains(" M ")
+    for d in [t.copy(), p.copy(), other.copy()] {
+        _ = file.remove_all(d)
+    }
+}
+
+/// What matters in a project, for a test: its files, and git's settings, hooks, branches and history.
+@blocking
+fn all_of(p: str): String {
+    const o = process.command("/bin/sh", ["-c", "cat a.txt .git/config .git/HEAD .git/worktrees/a/HEAD .git/worktrees/a/commondir .git/worktrees/a/gitdir; ls . .git .git/hooks .git/info .git/objects .git/objects/info .git/worktrees/a; ls -l .git/worktrees/a/index; git for-each-ref; git fsck 2>&1"]).cwd(p).stderr_to_stdout().output_blocking().ok() ?? panic("no shell")
+    return o.text()
+}
+
+test "what macOS refused is told in words" {
+    const log = "Timestamp  Ty Process\n2027-01-02 01:00:00.1 E  kernel[0:1] (Sandbox) Sandbox: cat(412) deny(1) file-read-data /Users/x/.ssh/id_ed25519\nPilotCodeFence_3_\n2027-01-02 01:00:00.2 E  kernel[0:1] (Sandbox) Sandbox: node(413) deny(1) file-write-create /Users/x/Library/a b\n2027-01-02 01:00:00.2 E  kernel[0:1] (Sandbox) Sandbox: sh(4) deny(1) signal others\n2027-01-02 01:00:00.2 E  kernel[0:1] (Sandbox) Sandbox: cat(412) deny(1) file-read-data /Users/x/.ssh/id_ed25519"
+    assert told(log, "/Users/x") == ["reading ~/.ssh/id_ed25519", "changing ~/Library/a b", "stopping a program it didn't start"]
+    assert as_line(["a", "it's"]) == "'a' 'it'\\''s'"
+}

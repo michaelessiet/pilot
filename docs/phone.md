@@ -112,6 +112,30 @@ the phone, and the first answer counts. Each question has a number and an answer
 that is over, or has made way for another, does nothing and says so. For a command from the phone Pilot waits ten
 minutes, and no answer is a no. *Always Allow* is offered on the Mac only.
 
+## Pilot Code from your phone
+
+Pilot's app for phones has a section for Pilot Code: your projects and their agents, what each says and asks, and their
+changes. It talks to Pilot Code itself, so it works with Pilot closed. The page in a browser doesn't have it.
+
+1. Add the phone in Pilot, as above, with *How it is reached* on **Pilot's tunnel**. It is added once, for both.
+2. A tunnel end put up before January 2027 has no way in for Pilot Code: [update it](../relay/README.md#update-it).
+3. In Pilot Code, **Models and keys › On your phone**, switch it on. It is off until you do.
+
+The Mac has to be awake with Pilot Code open. Pilot Code opens a connection of its own to the same tunnel end, with
+the same key of this Mac's, and everything is sealed in the same way ([`code/phone.uni`](../code/phone.uni)). It reads
+Pilot's list of phones and never changes it: a phone removed in Pilot is out of Pilot Code at once, and a phone can only be
+added in Pilot, with Touch ID.
+
+From the phone you can write to an agent, a project's lead or the Orchestrator; start, stop and remove an agent; choose
+whether it looks only, asks first or edits freely; answer its questions; read its changes; send them back with a word; and
+merge them. An answer names the question you saw, and a merge the changes you read and the branch they go into: if any of
+them has moved on, nothing happens and it says so. What you ask for is done once, also when a bad connection makes the phone
+ask again or Pilot Code is closed and opened meanwhile. These are taps on your phone alone. No agent, and not Pilot either,
+has a way to them. The project's conversation says which phone a merge came from.
+
+Not from a phone: switching Auto on, *Always*, adding a project by its folder, models, keys and connections. A diff over 80
+KB is read on the Mac, and so is a question over 12,000 letters, which the phone can only refuse.
+
 ## What it can't promise
 
 - **The phone's word for Face ID.** Pilot checks that the passkey says its owner was recognized. A phone that was

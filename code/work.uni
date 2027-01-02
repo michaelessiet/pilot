@@ -4,6 +4,7 @@
 // on threads of its own: nothing here waits. With no crew (`Work.made_up`), the same asks change the
 // made-up team in place, for the pictures and the tests.
 import code.choice
+import code.awake
 import code.connect
 import code.connect.{Found, Link, Reached}
 import code.copies
@@ -12,7 +13,10 @@ import code.desk.{Answer, News}
 import code.door
 import code.door.{Door, Standing}
 import code.hub
+import code.left.{Left}
 import code.hub.{Local, Use}
+import code.phone
+import code.phone.{Phones, Setting}
 import code.sample
 import code.store
 import code.team
@@ -21,11 +25,14 @@ import math
 import pilot.door as way
 import pilot.hosted
 import pilot.providers
-import pilot.providers.{Status}
+import pilot.providers.{Model, Status}
+import pilot.relay
+import pilot.remote.{Call}
 import pilot.servers
 import pilot.setup
 import pilot.setup.{Settings}
 @experimental import testing
+import process
 import time
 
 /// Something asked of the crew.
@@ -47,11 +54,20 @@ pub enum Ask {
     ForgetProject(project: i64)
     Remove(agent: i64)
     Changes(agent: i64)
+    /// What was said, of an agent whose conversation isn't in memory.
+    Talk(agent: i64)
     /// Which branch a project is on now.
     Branch(project: i64)
-    Merge(agent: i64)
+    /// Into the branch you were shown.
+    Merge(agent: i64, into: String)
     /// The models and accounts there are; `ask` has the services asked for theirs.
     Models(ask: bool)
+    /// A service's key, empty to take it away; the page where one is made.
+    Key(provider: String, value: String)
+    KeyPage(provider: String)
+    /// Models of a service by name, and one to add to the menus.
+    Offers(provider: String, words: String)
+    AddModel(provider: String, id: String)
     /// The connections there are; `reach` has each one reached, to see how it stands.
     Links(reach: bool)
     Reach(link: String)
@@ -62,6 +78,9 @@ pub enum Ask {
     PlugProject(project: i64, link: String, on: bool)
     PlugAgent(agent: i64, link: String, on: bool)
     /// Your yes or no to Pilot working with the agents (`code/door.uni`).
+    /// Pilot Code on your phone, on or off; and how that is set now, which Pilot may have changed.
+    OnPhone(on: bool)
+    PhoneSet
     LetIn(program: String, yes: bool, sign: String)
     /// Has Pilot Code ask you about it again.
     AskAgain(program: String)
@@ -71,6 +90,8 @@ pub enum Ask {
 pub enum Told {
     /// Everything that was kept, as the window opens.
     All(projects: List<Project>, over: Agent)
+    /// An agent's conversation as it was kept.
+    Talk(agent: i64, items: List<Item>)
     /// The folder new projects are made in; empty while you haven't said.
     Folder(dir: String)
     Opened(project: Project)
@@ -84,11 +105,16 @@ pub enum Told {
     Found(services: List<Status>, local: List<Local>, pilot: String, code: String)
     OnBranch(project: i64, branch: String)
     Linked(links: List<Link>, missing: String)
+    Offered(models: List<Model>)
     /// How one connection stands now.
     Stands(link: Link)
     InLibrary(found: List<Found>)
     /// Whether Pilot waits to be let in, or is.
     Knocked(now: Standing)
+    /// What answers phones, as the window opens; how it is set; and who may come in.
+    Answers(phones: Phones)
+    PhoneIs(now: Setting)
+    PhoneStands(now: phone.Standing)
     /// Something you asked for that couldn't be done, and why.
     Trouble(text: String)
 }
@@ -101,6 +127,8 @@ pub struct Line {
     pub doors: Channel<Ask> = Channel<Ask>.new()
     pub slow: Channel<Ask> = Channel<Ask>.new()
     pub told: Channel<Told> = Channel<Told>.new()
+    /// What agents' commands leave running, for when the program ends.
+    left: Left = Left {}
 }
 
 pub struct Work {
@@ -117,6 +145,8 @@ pub struct Work {
     pub clashes: List<String> = []
     pub services: List<Status> = []
     pub local: List<Local> = []
+    /// Models found by name in a service's list.
+    pub offers: List<Model> = []
     /// Who uses which model: Pilot, Pilot Code, then the projects with one of their own.
     pub uses: List<Use> = [Use { name: "Pilot" }, Use { name: "Pilot Code" }]
     /// The connections Pilot has, and what a search in the library found.
@@ -129,6 +159,14 @@ pub struct Work {
     pub writing: Map<i64, String> = Map<i64, String> {}
     /// Pilot at the door, as it waits or was let in.
     pub knock: Standing = Standing {}
+    /// Pilot Code on your phone: what answers there, how it is set, who may come in, and how the way
+    /// there is (`up` or `down`, and the address or why).
+    pub phones: Phones? = None
+    pub phone: Setting = Setting {}
+    pub phone_stands: phone.Standing = phone.Standing {}
+    pub phone_way: relay.Told = relay.Told { kind: "" }
+    /// The agent whose conversation was read last, until something new is heard from it.
+    just_read: i64 = 0
     /// What couldn't be done, until it is read.
     pub trouble: String = ""
     /// Whether what was kept has been read.
@@ -160,6 +198,12 @@ pub struct Work {
         return Work { line: Some(l), ready: true }
     }
 
+    /// What agents' commands leave running: it ends with Pilot Code.
+    pub fn left(self): Left {
+        const l = self.line ?? return Left {}
+        return l.left.copy()
+    }
+
     /// Where the crew tells things, for the window's stream; none for the made-up team.
     pub fn told(self): Channel<Told>? {
         const l = self.line ?? return None
@@ -180,9 +224,11 @@ pub struct Work {
         const slow = match a {
             AddProject(_) => true
             Changes(_) => true
-            Merge(_) => true
+            Merge(_, _) => true
             Remove(_) => true
+            ForgetProject(_) => true
             Models(_) => true
+            Key(_, _) => true
             Search(_) => true
             _ => false
         }
@@ -431,6 +477,25 @@ pub struct Work {
     }
 
     /// Has the changes of an agent read, into `changed`.
+    /// Has an agent's conversation read when it isn't in memory, and lets go of the one that was open before
+    /// when its work is merged: those only grow in number.
+    pub fn read_talk(mut self, agent: i64, before: i64) {
+        if self.made_up {
+            return
+        }
+        if const at = self.place(before) {
+            const (i, k) = at
+            if before != agent && self.projects[i].agents[k].state == Done && !self.projects[i].agents[k].lead {
+                self.projects[i].agents[k].items = []
+                self.projects[i].agents[k].unread = true
+            }
+        }
+        const at = self.place(agent) ?? return
+        if self.projects[at.0].agents[at.1].unread {
+            self.ask(Ask.Talk(agent))
+        }
+    }
+
     pub fn read_changes(mut self, agent: i64) {
         if self.changes_of != agent {
             self.changed.clear()
@@ -444,7 +509,8 @@ pub struct Work {
     }
 
     pub fn merge(mut self, agent: i64) {
-        self.ask(Merge(agent))
+        const at = self.place(agent)
+        self.ask(Merge(agent, if const (i, _) = at { self.projects[i].branch.copy() } else { String.new() }))
         if self.made_up {
             const (i, k) = self.place(agent) ?? return
             self.projects[i].agents[k].state = Done
@@ -454,6 +520,23 @@ pub struct Work {
     /// Has the accounts and models looked up, for the page of models.
     pub fn look_up_models(self, ask: bool) {
         self.ask(Models(ask))
+    }
+
+    /// Keeps a service's key, or takes it away when it is empty.
+    pub fn keep_key(self, provider: str, value: str) {
+        self.ask(Key(provider.copy(), value.copy()))
+    }
+
+    pub fn open_key_page(self, provider: str) {
+        self.ask(KeyPage(provider.copy()))
+    }
+
+    pub fn find_model(self, provider: str, words: str) {
+        self.ask(Offers(provider.copy(), words.copy()))
+    }
+
+    pub fn add_model(self, provider: str, id: str) {
+        self.ask(AddModel(provider.copy(), id.copy()))
     }
 
     // ---- Connections.
@@ -551,6 +634,56 @@ pub struct Work {
         }
     }
 
+    /// Lets the phones Pilot knows in here too, or no longer.
+    pub fn use_phone(mut self, on: bool) {
+        self.phone.on = on
+        self.ask(OnPhone(on))
+        if !on {
+            self.phone_way = relay.Told { kind: "" }
+            if const p = self.phones {
+                p.calls.send(Call.Site(""))
+            }
+        }
+    }
+
+    /// Has the setting read again: Pilot has the tunnel's address.
+    pub fn look_at_phone(self) {
+        self.ask(PhoneSet)
+    }
+
+    /// How that stands, in a line, and whether there is something for you to do.
+    pub fn phone_says(self): (String, bool) {
+        if !self.phone.on {
+            return ("Work with your agents from Pilot on your phone, also while Pilot is closed here.".copy(), false)
+        }
+        if self.phone.address.len == 0 {
+            return ("Pilot has no tunnel yet. Set one up in Pilot, under Settings › Phone.".copy(), true)
+        }
+        if self.phone_way.kind != "up" {
+            return (if self.phone_way.text.len > 0 { self.phone_way.text.copy() } else { "Connecting to Pilot's tunnel…".copy() }, self.phone_way.text.len > 0)
+        }
+        const names = self.phone_stands.phones
+        if names.len == 0 {
+            return ("Ready. Add your phone in Pilot, under Settings › Phone.".copy(), true)
+        }
+        return ("Ready for {names.join(", ")}. Phones are added and removed in Pilot.", false)
+    }
+
+    /// The tunnel phones are to come by; empty for none.
+    pub fn phone_address(self): String {
+        return if self.phone.on && self.phones != None { self.phone.address.copy() } else { String.new() }
+    }
+
+    /// How the way there is now.
+    pub fn phone_told(mut self, t: relay.Told) {
+        if t.kind == "up" {
+            if const p = self.phones {
+                p.calls.send(Call.Tunnel(t.text.copy()))
+            }
+        }
+        self.phone_way = t.copy()
+    }
+
     // ---- What is told.
 
     pub fn got(mut self, t: Told) {
@@ -567,6 +700,14 @@ pub struct Work {
                 self.name_uses()
             }
             Heard(n) => self.heard(n)
+            Talk(agent, items) => {
+                if const at = self.place(agent) {
+                    const (i, k) = at
+                    self.projects[i].agents[k].items = items.copy()
+                    self.projects[i].agents[k].unread = false
+                    self.just_read = agent
+                }
+            }
             Changed(agent, files) => {
                 if self.changes_of == agent {
                     self.changed = files.copy()
@@ -586,6 +727,7 @@ pub struct Work {
                 self.uses[0].pick = pilot.copy()
                 self.uses[1].pick = code.copy()
             }
+            Offered(models) => self.offers = models.copy()
             OnBranch(project, branch) => {
                 for i in 0..self.projects.len {
                     if self.projects[i].id == project && self.projects[i].branch != branch {
@@ -620,6 +762,9 @@ pub struct Work {
                 self.searching = false
             }
             Knocked(now) => self.knock = now.copy()
+            Answers(phones) => self.phones = Some(phones.copy())
+            PhoneIs(now) => self.phone = now.copy()
+            PhoneStands(now) => self.phone_stands = now.copy()
             Trouble(text) => {
                 self.trouble = text.copy()
                 self.searching = false
@@ -666,6 +811,7 @@ pub struct Work {
                 const plus = self.projects[i].agents[k].plus + self.projects[i].agents[k].minus
                 // Its conversation stays with it.
                 var now = a.copy()
+                now.unread = self.projects[i].agents[k].unread
                 now.items = self.projects[i].agents[k].items.copy()
                 if now.since_ms > 0 {
                     now.time = team.spent(now.worked_ms + math.max(0, time.now_ms() - now.since_ms))
@@ -690,6 +836,20 @@ pub struct Work {
                 if x.kind == Said {
                     _ = self.writing.remove(id)
                 }
+                if self.projects[i].agents[k].unread {
+                    // It is on the disk, and read with the rest.
+                    return
+                }
+                if self.just_read == id {
+                    // What was on its way as the conversation was read may be in it already.
+                    const its = self.projects[i].agents[k].items.len
+                    for j in (if its > 3 { its - 3 } else { 0 })..its {
+                        if self.projects[i].agents[k].items[j] == x {
+                            return
+                        }
+                    }
+                    self.just_read = 0
+                }
                 self.projects[i].agents[k].items.push(x.copy())
             }
             Unsaid(id) => {
@@ -700,6 +860,7 @@ pub struct Work {
                 self.writing[id] = "{before}{text}"
             }
             Always(project, key) => self.ask(Allow(project, key.copy()))
+            Unkept(why) => self.trouble = "What your agents say and do isn't being kept right now, so it would be gone once Pilot Code closes: {why}. Is the disk full?".copy()
         }
     }
 }
@@ -712,14 +873,33 @@ fn start(own at: String, line: Line) {
     const slow = line.slow
     const told = line.told
     const doors = line.doors
-    spawn(() => serve(at, quick, slow, told, doors)).detach()
+    const left = line.left.copy()
+    spawn(() => serve(at, quick, slow, told, doors, left)).detach()
 }
 
 @blocking
-fn serve(at: str, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>, doors: Channel<Ask>) {
-    const (crew, all) = Crew.open(at, settings_now())
+fn serve(at: str, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>, doors: Channel<Ask>, left: Left) {
+    // Held until the program ends.
+    const mine = store.hold(at)
+    const ready = opens(at, mine.err())
+    const notes = match ready {
+        Ok(n) => n.copy()
+        Err(e) => {
+            const why = e.message.copy()
+            told.send(Told.All([], Agent { id: team.OVER_ALL, name: team.ORCHESTRATOR.copy(), over_all: true, state: Waiting }))
+            told.send(Trouble(why.copy()))
+            const again = why.copy()
+            spawn(() => refuse_all(slow, told, again)).detach()
+            refuse_all(quick, told, why)
+            return
+        }
+    }
+    const (crew, all) = Crew.open(at, settings_now(), left: left)
     told.send(Told.All(all, crew.over_all()))
     told.send(Folder(choice.folder_of(choice.file_of(settings_now()))))
+    for n in notes {
+        told.send(Trouble(n.copy()))
+    }
     const d = match Door.open(crew, way.place()) {
         Ok(d) => Some(d.copy())
         Err(e) => {
@@ -727,13 +907,55 @@ fn serve(at: str, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>, 
             None
         }
     }
-    attend(crew, quick, slow, told, doors, d)
+    const p = Phones.open(crew, phone.home())
+    told.send(Answers(p.copy()))
+    told.send(phone_now(crew, p))
+    attend(crew, quick, slow, told, doors, d, p)
 }
 
 @blocking
-fn attend(crew: Crew, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>, doors: Channel<Ask>, d: Door? = None) {
-    const news = crew.news
-    spawn(() => pass_on(news, told)).detach()
+fn opens(at: str, taken: Error?): Result<List<String>> {
+    if const e = taken {
+        return error(e.message.copy())
+    }
+    return store.prepare(at)
+}
+
+/// What can't be read is left alone, and whatever is asked is answered with why.
+@blocking
+fn refuse_all(asks: Channel<Ask>, told: Channel<Told>, why: str) {
+    while const a = asks.receive_blocking() {
+        match a {
+            // Asked by the window itself.
+            Branch(_) => {}
+            Links(_) => {}
+            Models(_) => {}
+            _ => told.send(Trouble(why.copy()))
+        }
+    }
+}
+
+/// How Pilot Code on your phone is set.
+@blocking
+fn phone_now(crew: Crew, p: Phones): Told {
+    const s = now_of(crew)
+    p.awake.store(s.remote_awake)
+    return PhoneIs(Setting { on: phone.is_on(choice.file_of(s)), address: if s.remote_relay.len > 0 { s.remote_relay.copy() } else { setup.TUNNEL.copy() } })
+}
+
+@blocking
+fn attend(crew: Crew, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Told>, doors: Channel<Ask>, d: Door? = None, p: Phones? = None) {
+    const its = crew.copy()
+    const to = p.copy()
+    spawn(() => pass_on(its, told, to)).detach()
+    if const at = p {
+        const stands = at.told
+        spawn(() => {
+            while const s = stands.receive_blocking() {
+                told.send(PhoneStands(s))
+            }
+        }).detach()
+    }
     if const at = d {
         const stands = at.told
         spawn(() => {
@@ -745,8 +967,11 @@ fn attend(crew: Crew, quick: Channel<Ask>, slow: Channel<Ask>, told: Channel<Tol
         spawn(() => answer_doors(door, doors, told)).detach()
     }
     const other = crew.copy()
-    spawn(() => answer_all(other, slow, told)).detach()
-    answer_all(crew, quick, told)
+    const too = p.copy()
+    spawn(() => answer_all(other, slow, told, too)).detach()
+    const awakes = crew.copy()
+    spawn(() => awake.watch(awakes)).detach()
+    answer_all(crew, quick, told, p)
 }
 
 /// Pilot's settings as they are in its file, which is not made here.
@@ -764,8 +989,15 @@ fn now_of(crew: Crew): Settings {
 }
 
 @blocking
-fn pass_on(news: Channel<News>, told: Channel<Told>) {
-    while const n = news.receive_blocking() {
+fn pass_on(crew: Crew, told: Channel<Told>, p: Phones?) {
+    while const n = crew.news.receive_blocking() {
+        if const to = p {
+            to.heard(n)
+            match n {
+                Made(_) => to.sync(crew)
+                _ => {}
+            }
+        }
         told.send(Heard(n))
     }
 }
@@ -785,10 +1017,17 @@ fn answer_doors(d: Door, asks: Channel<Ask>, told: Channel<Told>) {
 }
 
 @blocking
-fn answer_all(crew: Crew, asks: Channel<Ask>, told: Channel<Told>) {
+fn answer_all(crew: Crew, asks: Channel<Ask>, told: Channel<Told>, p: Phones? = None) {
     while const a = asks.receive_blocking() {
         if const why = answer_one(crew, a, told).err() {
             told.send(Trouble(why.message.copy()))
+        }
+        if const to = p {
+            match a {
+                AddProject(_) | ForgetProject(_) | Remove(_) | Branch(_) => to.sync(crew)
+                OnPhone(_) | PhoneSet => told.send(phone_now(crew, to))
+                _ => {}
+            }
         }
     }
 }
@@ -819,18 +1058,41 @@ fn answer_one(crew: Crew, a: Ask, told: Channel<Told>): Result<void> {
         HaltGiven => crew.stop_given()
         Allow(project, key) => crew.always(project, key)
         AddProject(dir) => told.send(Opened(crew.add_project(dir)?))
-        ForgetProject(id) => crew.forget_project(id)
-        Remove(id) => crew.remove(id)
+        ForgetProject(id) => crew.forget_project(id)?
+        Remove(id) => crew.remove(id)?
         Branch(id) => told.send(OnBranch(id, crew.see_branch(id)))
+        Talk(id) => told.send(Told.Talk(id, store.talk(crew.at, id)))
         Changes(id) => {
             told.send(Told.Changed(id, crew.changes(id)?))
             told.send(Fits(id, crew.clashes(id)?))
         }
-        Merge(id) => {
-            const m = crew.merge(id)?
+        Merge(id, into) => {
+            const went = crew.merge(id, into: into)
+            if const its = crew.agent(id) {
+                told.send(OnBranch(its.project, crew.see_branch(its.project)))
+            }
+            const m = went?
             told.send(if m.clashes.len > 0 { Clashed(id, m.clashes.copy()) } else { Merged(id) })
         }
         Models(ask) => told.send(found(now_of(crew), ask))
+        Key(provider, value) => {
+            choice.keep_key(provider, value)?
+            if value.len > 0 && provider == providers.NEXUS {
+                // The one that picks a model for each turn, so that there is one to start with.
+                choice.add_model(now_of(crew), provider, providers.AUTO)?
+            }
+            told.send(found(now_of(crew), true))
+        }
+        KeyPage(provider) => {
+            if providers.hosted(provider) {
+                _ = process.command("open", [hosted.key_page(provider)]).output_blocking()
+            }
+        }
+        Offers(provider, words) => told.send(Offered(choice.offers(provider, words)))
+        AddModel(provider, id) => {
+            choice.add_model(now_of(crew), provider, id)?
+            told.send(found(now_of(crew), false))
+        }
         Links(reach) => {
             const all = crew.pool.listed()
             told.send(Linked(all.copy(), crew.pool.missing()))
@@ -857,6 +1119,8 @@ fn answer_one(crew: Crew, a: Ask, told: Channel<Told>): Result<void> {
         }
         PlugProject(project, link, on) => crew.plug_project(project, link, on)
         PlugAgent(agent, link, on) => crew.plug_agent(agent, link, on)
+        PhoneSet => {}
+        OnPhone(on) => choice.keep_phone(choice.file_of(now_of(crew)), on)?
         LetIn(_, _, _) => {}
         AskAgain(_) => {}
     }

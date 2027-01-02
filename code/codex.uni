@@ -1,16 +1,18 @@
 // An agent on Codex: the user's own Codex, with their account and its tools, in the agent's copy of
 // the project, through its app-server (JSON-RPC, a message a line), as its own apps do. Codex runs
-// what it can in its sandbox by itself: it can read, and write in the copy alone. What needs more it
-// asks for, and that is settled as for every agent (`code/leave.uni`). The conversation is Codex's own
-// thread, gone on with by its id.
+// what it can by itself, in its own sandbox, which is given the limits that every agent's commands have
+// (`code/fence.uni`). What needs more it asks for, and that is settled as for every agent
+// (`code/leave.uni`). The conversation is Codex's own thread, gone on with by its id.
 import code.bridge
 import code.bridge.{Bridge}
 import code.desk
+import code.fence
 import code.desk.{Desk, Engine, Letter}
 import code.plain
 import code.team.{Agent, Item, Mode}
 import code.tools
 import code.tools.{Heard, Reader}
+import code.git_notes
 import code.wire
 import code.wire.{Wire}
 import fs
@@ -38,11 +40,18 @@ pub struct Codex implements Engine {
     /// Messages read while waiting for an answer.
     kept: List<json.Value> = []
     mode: Mode = Edit
+    /// Whether its sandbox took the limits: an older Codex doesn't know them.
+    limited: bool = false
+    /// Where its commands' own git keeps its notes.
+    notes: String = ""
 
     @blocking
     pub fn turn(mut self, letters: [Letter], mut d: Desk): Result<void> {
         const a = d.agent()
-        if self.wire.is_open() && (self.mode != a.mode || !self.bridge.lists(d.plugs)) {
+        const limits = d.fence.holds() && !a.over_all
+        const changes = a.works() && a.mode != Look
+        const notes = if limits && changes { d.fence.notes(a.dir) } else { String.new() }
+        if self.wire.is_open() && (self.mode != a.mode || self.notes != notes || !self.bridge.lists(d.plugs)) {
             self.close()
         }
         if !self.wire.is_open() {
@@ -54,13 +63,24 @@ pub struct Codex implements Engine {
             if a.over_all {
                 args.extend(bare(self.env.get("CODEX_HOME") ?? "{os.home() ?? ""}/.codex"))
             }
+            var first = String.new()
+            self.notes = notes.copy()
+            if limits {
+                args.extend(d.fence.for_codex(a.dir, changes, a.mode == Auto, program: self.path, notes: notes))
+            }
+            if notes.len > 0 {
+                first = git_notes.program(d.fence.at)
+                for (name, value) in git_notes.ways(notes, a.dir) {
+                    self.env[name.copy()] = value.copy()
+                }
+            }
             args.extend(self.lend(a, d)?)
-            self.wire = Wire.open(self.path, args, self.env, a.dir, d.programs)?
+            self.wire = Wire.open(self.path, args, self.env, a.dir, d.programs, first: first)?
             var info = json.object()
             info.set("clientInfo", wire.object([("name", "pilot-code"), ("title", "Pilot Code"), ("version", "1")]))
             _ = self.ask("initialize", info, 30000)?
             self.tell("initialized", json.object())?
-            self.begin(a, mut d)?
+            self.begin(a, limits, mut d)?
         }
         var p = self.input(desk.told(letters))
         if self.effort.len > 0 {
@@ -221,7 +241,7 @@ pub struct Codex implements Engine {
 
     /// Goes on with the agent's thread, or starts one when it has none or Codex no longer knows it.
     @blocking
-    fn begin(mut self, a: Agent, mut d: Desk): Result<void> {
+    fn begin(mut self, a: Agent, limits: bool, mut d: Desk): Result<void> {
         const reads = a.mode == Look || !a.works()
         var words = plain.who(a)
         if a.lead {
@@ -229,7 +249,10 @@ pub struct Codex implements Engine {
         } else if a.over_all {
             words.push("\n{tools.taught_over()}")
         }
-        var p = wire.object([("cwd", a.dir), ("approvalPolicy", if reads { "never" } else if a.mode == Ask { "untrusted" } else { "on-request" }), ("sandbox", if reads || a.mode == Ask { "read-only" } else { "workspace-write" }), ("developerInstructions", words)])
+        var p = wire.object([("cwd", a.dir), ("approvalPolicy", if reads { "never" } else if a.mode == Ask || d.fence.open() { "untrusted" } else { "on-request" }), ("developerInstructions", words)])
+        if !limits {
+            p.set("sandbox", json.text(if reads || a.mode == Ask { "read-only" } else { "workspace-write" }))
+        }
         if self.model.len > 0 {
             p.set("model", json.text(self.model))
         }
@@ -238,16 +261,28 @@ pub struct Codex implements Engine {
             again.set("threadId", json.text(a.session))
             if const r = self.ask("thread/resume", again, 60000).ok() {
                 self.thread = r.get("thread").get("id").as_text() ?? a.session.copy()
-                return
+                return self.took(r, limits, mut d)
             }
         }
         const r = self.ask("thread/start", p, 60000)?
         self.thread = r.get("thread").get("id").as_text() ?? return error("Codex gave no thread")
+        self.took(r, limits, mut d)?
         const id = self.thread.copy()
         d.seat.change((mut x) => {
             x.session = id.copy()
             x.session_of = providers.CODEX.copy()
         })
+        return
+    }
+
+    /// Whether Codex works within the limits it was given. One that doesn't know them could read all your
+    /// files with any command, so it isn't started.
+    @blocking
+    fn took(mut self, r: json.Value, limits: bool, mut d: Desk): Result<void> {
+        self.limited = r.get("activePermissionProfile").get("id").as_text() == Some("pilot")
+        if limits && !self.limited {
+            return error("This Codex doesn't take the limits that keep its commands from your other files and keys. Update Codex, then write to the agent again.")
+        }
         return
     }
 
@@ -299,7 +334,9 @@ pub struct Codex implements Engine {
         var may: Result<void>? = None
         if method == "item/commandExecution/requestApproval" {
             const line = unwrapped(q.get("command").as_text() ?? "")
-            may = Some(if line.len > 0 { d.may_run(line) } else { d.may_use(q.get("reason").as_text() ?? "the network") })
+            // With a reason it asks to run outside its sandbox, and so it does when nothing else needs asking.
+            const outside = self.limited && (q.get("reason").as_text() != None || self.mode != Ask)
+            may = Some(if line.len == 0 { d.may_use(q.get("reason").as_text() ?? "the network") } else if outside { d.may_run("{fence.OUTSIDE} {line}") } else { d.may_run(line, inside: self.limited) })
         } else if method == "item/fileChange/requestApproval" {
             // Without a folder of its own to open, it is its own copy it wants to change.
             may = Some(d.may_change(q.get("grantRoot").as_text() ?? "these files"))
@@ -320,6 +357,7 @@ fn hear(h: Heard, mut d: Desk) {
     match h {
         Words(t) => d.words(t)
         Asked(c) => d.orders.push(c.copy())
+        Thought => d.unsay()
     }
 }
 

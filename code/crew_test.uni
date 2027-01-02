@@ -30,6 +30,18 @@ fn opened(at: str, lead: [str], led: [str]): Crew {
     return c
 }
 
+/// Waits until an agent's model has been asked: a Stop before that leaves its first reply for later.
+@blocking
+fn at_it(c: Crew) {
+    const asked = (c.trial ?? panic("no trial")).led_asked
+    for _ in 0..800 {
+        if asked.try_receive() != None {
+            break
+        }
+        subagents.rest(10)
+    }
+}
+
 /// Waits until `agent` is at rest in `state`.
 @blocking
 fn came(c: Crew, id: i64, state: State): bool {
@@ -38,6 +50,18 @@ fn came(c: Crew, id: i64, state: State): bool {
             if a.state == state && !c.busy(id) {
                 return true
             }
+        }
+        subagents.rest(20)
+    }
+    return false
+}
+
+/// Waits until `agent` is at its model, with the first words not yet come.
+@blocking
+fn until_thinking(c: Crew, id: i64): bool {
+    for _ in 0..400 {
+        if (c.agent(id) ?? Agent {}).doing == "Thinking" {
+            return true
         }
         subagents.rest(20)
     }
@@ -97,12 +121,12 @@ test "an agent you stop stays stopped, and goes on with your next words" {
     const c = opened(at, [], ["(waits)", "Back at it."])
     const project = c.add_project(p).ok() ?? panic("no project")
     const id = c.start(project.id, "Look around, please", Edit)
-    subagents.rest(300)
+    at_it(c)
     c.stop(id)
     assert came(c, id, Stopped)
     c.say(id, "Go on")
     assert came(c, id, Waiting)
-    c.remove(id)
+    assert c.remove(id).is_ok()
     assert c.agent(id) == None && c.agents(project.id).len == 1
     _ = file.remove_all(at)
     _ = file.remove_all(p)
@@ -170,7 +194,7 @@ test "Stop ends a request to a slow model at once, before its first word and aft
         c.stop(id)
         assert came(c, id, Stopped)
         const took = time.now_ms() - began
-        print("stopped in {took < 1000}, hung up {hung.receive_timeout_blocking(5000).ok() != None}")
+        print("stopped in {took} ms, hung up {hung.receive_timeout_blocking(5000).ok() != None}")
         assert took < 1000
         assert (c.agent(id) ?? Agent {}).doing == "Stopped"
         c.say(id, "go on")
@@ -196,14 +220,11 @@ test "a Stop pressed right after you write isn't lost, and what you write right 
         c.stop(id)
         assert came(c, id, Stopped)
     }
-    c.remove(id)
+    assert c.remove(id).is_ok()
     const d = opened(at, [], ["(waits)", "Back at it."])
     const p2 = d.project(project.id) ?? panic("no project")
     const other = d.start(p2.id, "Look around, please", Edit)
-    while (d.agent(other) ?? Agent {}).doing != "Thinking" {
-        subagents.rest(2)
-    }
-    subagents.rest(50)
+    at_it(d)
     d.stop(other)
     d.say(other, "go on")
     assert came(d, other, Waiting)
@@ -356,4 +377,123 @@ fn until(c: Crew, id: i64, is: fn(Agent): bool) {
 @blocking
 fn whole(at: str, id: i64): String {
     return store.memory(at, id).items().iter().map((m) => m.get("text").as_text() ?? "").to_list().join("\n")
+}
+
+test "an agent whose work can't be kept stays, and so does its project; what is kept can be found in git" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    const c = opened(at, [], ["@write b.txt\nmine\n@end write\n", "Done.", "Back at it."])
+    const project = c.add_project(p).ok() ?? panic("no project")
+    const id = c.start(project.id, "Write b", Edit)
+    assert came(c, id, Review)
+    const dir = (c.agent(id) ?? Agent {}).dir
+    // Git can't write: the index is held by something that died.
+    const where = process.command("git", ["rev-parse", "--absolute-git-dir"]).cwd(dir).output_blocking().ok() ?? panic("no git")
+    const lock = "{where.text().trim()}/index.lock"
+    _ = fs.write_text(lock, "")
+    while c.news.try_receive() != None {}
+    assert (c.remove(id).err() ?? panic("removed")).message.contains("couldn't be kept") && c.agent(id) != None
+    var back = 0
+    while const n = c.news.try_receive() {
+        match n {
+            Born(a) => back = a.items.len
+            _ => {}
+        }
+    }
+    assert back > 0 && fs.exists("{dir}/b.txt")
+    assert c.forget_project(project.id).is_error() && c.project(project.id) != None && c.agent(id) != None
+    _ = fs.remove(lock)
+    assert c.forget_project(project.id).is_ok() && c.project(project.id) == None && c.agents(project.id).len == 0 && !fs.exists(dir)
+    const kept = process.command("git", ["show", "refs/pilot/gone/write-b:b.txt"]).cwd(p).output_blocking().ok() ?? panic("no git")
+    assert kept.text() == "mine\n" && !fs.exists("{at}/agents/{id}") && !fs.exists("{at}/agents/{project.agents[0].id}")
+    _ = file.remove_all(at)
+    _ = file.remove_all(p)
+}
+
+test "an agent whose copy was lost goes on from its branch, and one whose project moved says so" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    const c = opened(at, [], ["Looked.", "Looked again.", "Never said."])
+    const project = c.add_project(p).ok() ?? panic("no project")
+    const id = c.start(project.id, "Look around", Edit)
+    assert came(c, id, Waiting)
+    const a = c.agent(id) ?? panic("no agent")
+    _ = file.remove_all(a.dir)
+    c.say(id, "Again")
+    assert came(c, id, Waiting) && (c.agent(id) ?? Agent {}).branch == a.branch && fs.exists("{a.dir}/a.txt")
+    assert store.talk(at, id).iter().any((x) => x.text.contains("was gone"))
+    _ = fs.rename(p, "{p}-moved")
+    c.say(id, "Once more")
+    assert came(c, id, Failed) && store.talk(at, id).iter().any((x) => x.text.contains("folder isn't there any more"))
+    _ = file.remove_all(at)
+    _ = file.remove_all("{p}-moved")
+}
+
+test "an agent whose model answers with nothing couldn't go on, and never looks finished" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    const c = opened(at, ["@start Digits\nChange two to 2 in a.txt\n@end start\n", "Digits sent nothing. I'll leave it there."], ["", "", "", "@edit a.txt\n@old\ntwo\n@new\n2\n@end edit\n", "Two is 2."])
+    const project = c.add_project(p).ok() ?? panic("no project")
+    const lead = project.agents[0].id
+    c.say(lead, "Change two to 2 in a.txt")
+    assert came(c, lead + 1, Failed) && came(c, lead, Waiting)
+    assert store.talk(at, lead + 1).iter().any((x) => x.kind == Note && !x.ok && x.text.contains("empty answer 3 times"))
+    // Its lead hears that it couldn't go on, and not that it has answered.
+    const told = store.memory(at, lead).to_json()
+    assert told.contains("Digits couldn't go on.") && !told.contains("has answered, and changed nothing")
+    c.say(lead + 1, "Again")
+    assert came(c, lead + 1, Review)
+    _ = file.remove_all(at)
+    _ = file.remove_all(p)
+}
+
+test "two agents with different parts start at the same moment, and a copy of either is refused" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    const lines = "Read a.txt and report how many lines it has. Change nothing."
+    const words = "Read a.txt and report how many words it has. Change nothing."
+    const c = opened(at, ["@start Lines\n{lines}\n@end start\n@start Words\n{words}\n@end start\n@start Words again\nRead a.txt, and say how many words it has. Change nothing else.\n@end start\n", "Both are at it."], ["(waits)", "(waits)"])
+    const project = c.add_project(p).ok() ?? panic("no project")
+    const lead = project.agents[0].id
+    c.say(lead, "Start two agents at the same time, Lines and Words. Lines says how many lines a.txt has, Words how many words. They change nothing.")
+    for id in [lead + 1, lead + 2] {
+        for _ in 0..400 {
+            if (c.agent(id) ?? Agent {}).doing == "Thinking" {
+                break
+            }
+            subagents.rest(10)
+        }
+    }
+    // Both at work at once, each in a copy of its own.
+    const a = c.agent(lead + 1) ?? panic("no Lines")
+    const b = c.agent(lead + 2) ?? panic("no Words")
+    assert a.state == Working && b.state == Working && a.name == "Lines" && b.name == "Words" && a.dir != b.dir && a.branch != b.branch
+    assert came(c, lead, Waiting) && c.agents(project.id).len == 3
+    assert store.talk(at, lead).iter().any((x) => x.kind == Note && x.text == "Words again wasn't started: Words has that work already.")
+    for id in [lead + 1, lead + 2] {
+        c.stop(id)
+        assert came(c, id, Stopped)
+    }
+    _ = file.remove_all(at)
+    _ = file.remove_all(p)
+}
+
+test "what an agent left running ends as it is removed, and all of it with Pilot Code" {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    const c = opened(at, [], ["@run sleep 300 & echo started\n", "It runs.", "@run sleep 300 & echo started\n", "It runs."])
+    const project = c.add_project(p).ok() ?? panic("no project")
+    const one = c.start(project.id, "Start a server", Edit)
+    assert came(c, one, Waiting)
+    const two = c.start(project.id, "Look around, please", Edit)
+    assert came(c, two, Waiting) && c.left.count() == 2 && c.left.count(agent: one) == 1
+    assert c.remove(one).is_ok() && c.left.count() == 1 && c.left.count(agent: one) == 0
+    c.left.end()
+    assert c.left.count() == 0
+    // From then on nothing starts any more.
+    const late = shared process.command("/bin/sh", ["-c", "sleep 60"]).new_process_group().spawn().ok()!
+    c.left.hold(two, late)
+    assert !(late.wait_blocking().ok()!).is_success()
+    _ = file.remove_all(at)
+    _ = file.remove_all(p)
 }

@@ -1,0 +1,232 @@
+// Git for an agent's commands. A copy is a worktree, and git keeps its notes in the project's own git
+// folder, with your settings, hooks, branches and the whole history. A command may read there and write
+// nothing. So that an agent can still stage, commit, stash and restore, it has notes of its own, beside the
+// copies: they begin as the project's, and read its history where it is. A program named git, which finds
+// them, comes first where the agent's commands look for one (`PROGRAM`). Called by any other way, git finds
+// the project's notes and can only look.
+//
+// Pilot Code, and you, never use these notes: an agent can write settings in them that start programs. What
+// an agent did is told by its files (`code/copies.uni`), whatever it committed here.
+import file
+import fs
+import json
+import path
+import process
+import time
+
+/// The git folder of `dir` itself, and the one that all copies share: the same in a project, and "" without.
+@blocking
+pub fn theirs(dir: str): (String, String) {
+    const at = "{dir}/.git"
+    if fs.is_dir(at) {
+        return (at.copy(), at.copy())
+    }
+    const says = fs.read_text(at).ok() ?? return (String.new(), String.new())
+    if !says.starts_with("gitdir: ") {
+        return (String.new(), String.new())
+    }
+    const given = says["gitdir: ".len..says.len].trim()
+    const own_ = real(if given.starts_with("/") { given.copy() } else { "{dir}/{given}" })
+    const common = (fs.read_text("{own_}/commondir").ok() ?? "").trim().copy()
+    return (own_.copy(), if common.len == 0 { own_ } else { real(if common.starts_with("/") { common } else { "{own_}/{common}" }) })
+}
+
+/// A folder by its real name, which is what macOS goes by; one that isn't there yet by its nearest that is.
+@blocking
+pub fn real(at: str): String {
+    if const r = file.real_path(at).ok() {
+        return r
+    }
+    const up = path.dir(at)
+    return if up.len == 0 || up == at { at.copy() } else { "{real(up)}/{path.base(at)}" }
+}
+
+/// What agents call as git. The two variables say where their own notes are, and for which git folder.
+const PROGRAM = """
+    #!/bin/sh
+    # Git as agents have it: in their own copy it uses notes of their own, and elsewhere it is git as it is.
+    # Written by Pilot Code (code/git_notes.uni).
+    here=$(cd "$(dirname "$0")" && pwd -P)
+    real=
+    IFS=:
+    for d in $PATH; do
+        if [ -x "$d/git" ] && [ "$(cd "$d" && pwd -P)" != "$here" ]; then
+            real=$d/git
+            break
+        fi
+    done
+    unset IFS
+    if [ -z "$real" ]; then
+        echo "git: command not found" >&2
+        exit 127
+    fi
+    if [ ! -d "$PILOT_GIT_OWN" ] || [ -n "$GIT_DIR" ]; then
+        exec "$real" "$@"
+    fi
+    at=.
+    skip=
+    for w in "$@"; do
+        if [ -n "$skip" ]; then
+            if [ "$skip" = -C ]; then
+                case $w in /*) at=$w ;; *) at=$at/$w ;; esac
+            fi
+            skip=
+            continue
+        fi
+        case $w in
+            -C | -c) skip=$w ;;
+            --git-dir* | --work-tree* | --bare | init | clone) exec "$real" "$@" ;;
+            -*) ;;
+            *) break ;;
+        esac
+    done
+    if [ "$("$real" -C "$at" rev-parse --absolute-git-dir 2>/dev/null)" = "$PILOT_GIT_THEIRS" ]; then
+        GIT_DIR=$PILOT_GIT_OWN
+        export GIT_DIR
+    fi
+    exec "$real" "$@"
+    """
+
+/// Where the notes of the agent that works in `dir` are, under `at`.
+fn place(at: str, dir: str): String {
+    return "{at}/git/{path.base(path.dir(dir))}/{path.base(dir)}"
+}
+
+/// An agent's own notes for its copy `dir`, made when there are none yet for the commit it is on; "" when it
+/// can't have any, and then git can only look.
+@blocking
+pub fn of(at: str, dir: str): String {
+    const (own_, common) = theirs(dir)
+    if own_.len == 0 || own_ == common {
+        return String.new()
+    }
+    const head = (said(dir, ["rev-parse", "--verify", "-q", "HEAD"]) ?? return String.new()).trim().copy()
+    const all = place(at, dir)
+    const its = "{all}/{head}"
+    if fs.is_dir(its) {
+        return its
+    }
+    // Made under another name first, one that no agent's command may write to, and whole when it has its own.
+    const making = "{at}/git/making-{path.base(all)}-{time.now_ms()}"
+    if make(making, dir, own_, common).is_error() {
+        _ = file.remove_all(making)
+        return String.new()
+    }
+    // Of those of the commit before, only what was stashed is of use still: it is in no file of the copy.
+    for name in fs.list_dir(all).ok() ?? [] {
+        stashed("{all}/{name}", making)
+    }
+    _ = file.remove_all(all)
+    _ = fs.create_dir(all)
+    if fs.rename(making, its).is_error() {
+        _ = file.remove_all(making)
+        return if fs.is_dir(its) { its } else { String.new() }
+    }
+    return its
+}
+
+/// Takes what an agent stashed over from its notes `old` to its new ones, `to`. The agent could change all in
+/// `old`, so nothing is written into what comes from there, and nothing is read through a link.
+@blocking
+fn stashed(old: str, to: str) {
+    const its = real(old)
+    if its != "{real(path.dir(old))}/{path.base(old)}" || real("{old}/objects") != "{its}/objects" {
+        return
+    }
+    for f in ["refs/stash", "logs/refs/stash"] {
+        const i = file.info("{old}/{f}").ok() ?? return
+        if real("{old}/{f}") != "{its}/{f}" || !i.is_file() || i.size > 1000000 {
+            return
+        }
+    }
+    const top = (fs.read_text("{old}/refs/stash").ok() ?? "").trim().copy()
+    const all = fs.read_text("{old}/logs/refs/stash").ok() ?? ""
+    if (top.len != 40 && top.len != 64) || top.chars().any((ch) => !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+        return
+    }
+    if file.remove_all("{to}/objects").is_error() || fs.rename("{old}/objects", "{to}/objects").is_error() {
+        return
+    }
+    _ = fs.create_dir("{to}/logs/refs")
+    _ = fs.write_text("{to}/logs/refs/stash", all)
+    _ = fs.write_text("{to}/refs/stash", "{top}\n")
+}
+
+@blocking
+fn make(to: str, dir: str, own_: str, common: str): Result<void> {
+    for d in ["objects/info", "objects/pack", "refs/heads", "refs/tags", "info"] {
+        fs.create_dir("{to}/{d}")?
+    }
+    var settings = fs.read_text("{common}/config")?
+    if settings.to_lower().contains("refstorage") {
+        return error("git keeps this project's branches in a way of its own")
+    }
+    settings.push("\n{fs.read_text("{own_}/config.worktree").ok() ?? ""}\n[extensions]\n\tworktreeConfig = false\n[core]\n\tbare = false\n\tworktree = {json.text(dir).to_json()}\n[gc]\n\tauto = 0\n")
+    fs.write_text("{to}/config", settings)?
+    fs.write_text("{to}/HEAD", fs.read_text("{own_}/HEAD")?)?
+    fs.write_text("{to}/objects/info/alternates", "{common}/objects\n")?
+    var names = String.new()
+    for l in (said(dir, ["for-each-ref", "--format=%(objectname) %(refname)"]) ?? "").split("\n") {
+        // Your stashes, and the work of agents that are gone, are no agent's.
+        if l.len > 0 && !l.ends_with(" refs/stash") && !l.contains(" refs/pilot/") {
+            names.push("{l}\n")
+        }
+    }
+    fs.write_text("{to}/packed-refs", names)?
+    for (from, name) in [("{own_}/index", "index"), ("{common}/shallow", "shallow"), ("{common}/info/exclude", "info/exclude"), ("{common}/info/attributes", "info/attributes"), ("{own_}/info/sparse-checkout", "info/sparse-checkout")] {
+        if fs.exists(from) {
+            const o = process.command("/bin/cp", [from, "{to}/{name}"]).timeout_ms(60000).output_blocking()?
+            if !o.status.is_success() {
+                return error(o.error_text().trim().copy())
+            }
+        }
+    }
+    for f in fs.list_dir(own_)? {
+        if f.starts_with("sharedindex.") {
+            _ = process.command("/bin/cp", ["{own_}/{f}", "{to}/{f}"]).timeout_ms(60000).output_blocking()
+        }
+    }
+    if fs.is_dir("{common}/hooks") {
+        file.symlink("{common}/hooks", "{to}/hooks")?
+    }
+    return
+}
+
+/// What git says in `dir`, for what only looks.
+@blocking
+fn said(dir: str, args: [str]): String? {
+    var c = process.command("git", args).cwd(dir).env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C").timeout_ms(60000)
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"] {
+        c = c.env_remove(name)
+    }
+    const o = c.output_blocking().ok()?
+    return if o.status.is_success() { Some(o.text()) } else { None }
+}
+
+/// The folder with the program, written when it isn't there or is an older one.
+@blocking
+pub fn program(at: str): String {
+    const its = "{at}/bin/git"
+    if (fs.read_text(its).ok() ?? "") != PROGRAM {
+        _ = fs.create_dir("{at}/bin")
+        const new = "{its}-{time.now_ms()}"
+        _ = fs.write_text(new, PROGRAM)
+        _ = file.set_mode(new, 0o755)
+        _ = fs.rename(new, its)
+    }
+    return "{at}/bin"
+}
+
+/// The variables that lead `PROGRAM` to `notes`, for an agent in `dir`.
+@blocking
+pub fn ways(notes: str, dir: str): List<(String, String)> {
+    return [("PILOT_GIT_OWN".copy(), notes.copy()), ("PILOT_GIT_THEIRS".copy(), theirs(dir).0.copy())]
+}
+
+/// Takes the notes of the copy `dir` away, when the copy itself goes.
+@blocking
+pub fn forget(at: str, dir: str) {
+    if dir.len > 0 && path.base(dir).len > 0 {
+        _ = file.remove_all(place(at, dir))
+    }
+}

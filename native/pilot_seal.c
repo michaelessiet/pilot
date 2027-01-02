@@ -92,9 +92,13 @@ int32_t pr_open(const uint8_t *key, const uint8_t *nonce, const uint8_t *aad, in
 
 #ifndef __APPLE__
 /* What only a Mac has: Touch ID (native/pilot_touch.m) AVFoundation (pilot_frames.m),
-   the screen (pilot_view.m) and WebKit (pilot_browser.m). */
+   the screen (pilot_view.m), WebKit (pilot_browser.m) and its sleep (pilot_awake.m). */
 int32_t pr_owner_kind(void) {
     return 0;
+}
+
+void pr_awake(int32_t on) {
+    (void)on;
 }
 
 int32_t pr_owner_ask(const char *reason) {

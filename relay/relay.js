@@ -8,6 +8,10 @@
 //
 //   A name of its own for each Mac   DOMAIN = "example.com"   https://<name>.example.com
 //   One Mac at the Worker's address  DOMAIN = ""              the first name in MACS
+//
+// Two programs on a Mac may be reached, each by a connection of its own: Pilot at `/`, and Pilot Code
+// at `/code/`. They share the Mac's key, its name and what may pass in a day, and nothing else, so
+// either is there when the other is closed.
 
 import { DurableObject } from 'cloudflare:workers';
 import pages from './pages.json';
@@ -16,6 +20,8 @@ const NAME = /^[0-9a-f]{32}$/;
 /** What a phone may send, and the largest it may be: a piece of a file and its wrapping. */
 const POSTS = new Set(['/pair/1', '/pair/2', '/visit', '/back/1', '/back/2', '/say']);
 const MOST_OPEN = 16384, MOST = 1200000;
+/** Pilot Code's place, and what may be asked there: it has no page, and phones are added in Pilot. */
+const CODE = '/code', CODE_POSTS = new Set(['/visit', '/say']);
 /** Lines from browsers to one Mac, and connections that haven't shown yet whose they are. */
 const MOST_LINES = 16, MOST_NEW = 4;
 const WAIT_MS = 40000, MOST_WAITING = 64;
@@ -64,9 +70,12 @@ export default {
     const url = new URL(req.url), name = macAt(url.hostname, env);
     const socket = (req.headers.get('upgrade') || '').toLowerCase() === 'websocket';
     if (!name) return plain(404, "Pilot's tunnel ends here, and this address is no Mac's.\nhttps://github.com/michaelessiet/pilot\n");
-    if (socket ? !['/mac', '/line'].includes(url.pathname) : req.method === 'POST' ? !POSTS.has(url.pathname) : !['GET', 'HEAD'].includes(req.method) || !/^\/[\w.-]{0,60}$/.test(url.pathname)) return plain(404, 'Not found');
+    const code = url.pathname.startsWith(CODE + '/');
+    if (code) url.pathname = url.pathname.slice(CODE.length);
+    if (socket ? !['/mac', '/line'].includes(url.pathname) : req.method === 'POST' ? !(code ? CODE_POSTS : POSTS).has(url.pathname) : code || !['GET', 'HEAD'].includes(req.method) || !/^\/[\w.-]{0,60}$/.test(url.pathname)) return plain(404, 'Not found');
     if (Number(req.headers.get('content-length') || 0) > (url.pathname === '/say' ? MOST : MOST_OPEN)) return plain(413, 'Too large');
-    return env.ROOMS.get(env.ROOMS.idFromName(name)).fetch(new Request(req, { headers: named(req.headers, name) }));
+    // A room for each program: what one does never ends the other's connections.
+    return env.ROOMS.get(env.ROOMS.idFromName(code ? name + CODE : name)).fetch(new Request(url, new Request(req, { headers: named(req.headers, name) })));
   },
 };
 
@@ -76,7 +85,7 @@ function named(headers, name) {
   return out;
 }
 
-/** One Mac's end of the tunnel. */
+/** One program's end of the tunnel, on one Mac. */
 export class Room extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);

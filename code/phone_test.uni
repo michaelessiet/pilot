@@ -1,0 +1,371 @@
+// Pilot Code from a phone: one that Pilot let in, made up here, and a crew whose model says what it is
+// given to.
+import code.copies
+import code.crew.{Crew, Trial}
+import code.phone.{Phones}
+import code.store
+import code.team
+import code.team.{Agent, State}
+import date
+import file
+import fs
+import http
+import json
+import pilot.devices
+import pilot.devices.{TestPhone}
+import pilot.passkey.{Site}
+import pilot.remote.{Call}
+import pilot.seal
+import pilot.setup.{Settings}
+import pilot.subagents
+import process
+@experimental import testing
+import time
+
+const SITE = "https://pilot.example.workers.dev"
+
+struct Far {
+    dir: String
+    phones: Phones
+    me: TestPhone
+    n: i64 = 0
+    boot: String = ""
+
+    /// A request as the tunnel gives it; its answer comes later.
+    fn ask(self, path: str, own body: List<u8>): Channel<http.Response> {
+        const back = Channel<http.Response>.new()
+        self.phones.calls.send(Call.Web(http.Request { method: "POST", target: path.copy(), body: body }, back))
+        return back
+    }
+
+    @blocking
+    fn visit(mut self): i64 {
+        const once = seal.pair()
+        const r = answer(self.ask("/visit", self.me.asks(once).to_json().bytes().to_list()))
+        if r.status == 200 && !self.me.came(once, r.json().ok() ?? json.object()) {
+            return 0
+        }
+        return r.status
+    }
+
+    fn start(mut self, text: str): (i64, Channel<http.Response>) {
+        self.n += 1
+        var all: List<u8> = [0, 0, ((text.len >> 8) & 255) as u8, (text.len & 255) as u8]
+        all.extend(text.bytes().to_list())
+        return (self.n, self.ask("/say", self.me.send(self.n, all)))
+    }
+
+    @blocking
+    fn end(self, n: i64, back: Channel<http.Response>): json.Value {
+        const r = answer(back)
+        const data = self.me.hears(n, r.body) ?? return json.parse("\{\"status\":{r.status}\}").ok() ?? json.object()
+        const size = ((data[2] as i64) << 8) + (data[3] as i64) + ((data[1] as i64) << 16)
+        return json.parse(String.from_utf8_lossy(data[4..4 + size])).ok() ?? json.object()
+    }
+
+    /// Says something and waits for the answer: `{status, data}`.
+    @blocking
+    fn say(mut self, text: str): json.Value {
+        const (n, back) = self.start(text)
+        return self.end(n, back)
+    }
+
+    /// Does something: the answer, or why not.
+    @blocking
+    fn act(mut self, what: str): (bool, json.Value) {
+        const v = self.say("\{\"do\":\"code/act\",\"key\":\"k{self.n}\",{what}\}")
+        return (v.get("status").as_text() == Some("ok".copy()), v.get("data").copy())
+    }
+
+    /// What is new after `since`, with `talk` open.
+    @blocking
+    fn watch(mut self, since: i64, agent: i64, have: i64 = -1): json.Value {
+        return self.say("\{\"do\":\"code/watch\",\"boot\":\"{self.boot}\",\"since\":{since},\"open\":\{\"agent\":{agent},\"have\":{have}\}\}").get("data").copy()
+    }
+
+    @blocking
+    fn card(mut self, agent: i64): json.Value {
+        return self.watch(0, agent).get("board").get("parts").get("agent {agent}").copy()
+    }
+
+    /// Waits until the phone is shown that an agent is in `state`.
+    @blocking
+    fn shows(mut self, agent: i64, state: str): bool {
+        for _ in 0..400 {
+            if self.card(agent).get("state").as_text() == Some(state.copy()) {
+                return true
+            }
+            subagents.rest(20)
+        }
+        return false
+    }
+}
+
+@blocking
+fn answer(back: Channel<http.Response>): http.Response {
+    const got = back.receive_timeout_blocking(20000).ok() ?? None
+    return if const r = got { r.copy() } else { http.text(0, "") }
+}
+
+/// A project, a crew whose agents say `led`, and a phone that Pilot let in, at a tunnel that is up.
+@blocking
+fn far(led: [str]): (Far, Crew, String) {
+    const p = copies.trial_project() ?? testing.skip("git isn't installed")
+    const at = "{p}-home"
+    _ = fs.create_dir(at)
+    var door = devices.open_door(at, keychain: false)
+    door.site = Site { origin: SITE.copy(), host: "pilot.example.workers.dev", line: true }
+    var me = devices.test_pair(mut door, time.now_ms()) ?? panic("the phone wasn't let in")
+    var (c, _) = Crew.open("{at}/code", Settings { file: "{at}/none.toml", provider: "local", model: "m" })
+    const to_led = Channel<String>.new()
+    for r in led {
+        to_led.send(r.copy())
+    }
+    c.trial = Some(Trial { lead: Channel<String>.new(), led: to_led })
+    _ = c.add_project(p).ok() ?? panic("no project")
+    me.to = "code"
+    return (Far { dir: p, phones: opened(c, at), me: me }, c, at)
+}
+
+/// The way in for phones, at a tunnel that is up.
+@blocking
+fn opened(c: Crew, at: str): Phones {
+    const phones = Phones.open(c, at, keychain: false)
+    const its = phones.copy()
+    const crew = c.copy()
+    spawn(() => {
+        while const n = crew.news.receive_blocking() {
+            its.heard(n)
+        }
+    }).detach()
+    phones.calls.send(Call.Site("key"))
+    phones.calls.send(Call.Tunnel(SITE.copy()))
+    return phones
+}
+
+@blocking
+fn gone(f: Far, at: str) {
+    f.phones.calls.close()
+    _ = file.remove_all(at)
+    _ = file.remove_all(f.dir)
+}
+
+/// The id of the agent called `name`, once it is there.
+@blocking
+fn agent_of(c: Crew, name: str): i64 {
+    for _ in 0..400 {
+        for a in c.agents(1) {
+            if a.name == name {
+                return a.id
+            }
+        }
+        subagents.rest(20)
+    }
+    return 0
+}
+
+test "from a phone: start an agent, answer it, read its changes and merge just those" {
+    var (f, c, at) = far(["I'll change it.\n@edit a.txt\n@old\ntwo\n@new\n2\n@end edit\n", "@run git push\n", "Two is a digit now.", "@edit a.txt\n@old\none\n@new\n1\n@end edit\n", "One too."])
+    assert f.visit() == 200
+    const first = f.watch(0, 0)
+    const parts = first.get("board").get("parts")
+    const projects = json.parse(parts.get("projects").to_json()).ok() ?? json.object()
+    assert projects.items().len == 1 && projects.items()[0].get("branch").as_text() == Some("main".copy())
+    // Nothing of where things are on the Mac, nor whose conversation it is at a service.
+    assert !first.to_json().contains("session") && !first.to_json().contains("{at}/code")
+    const (ok, id_) = f.act("\"kind\":\"start\",\"project\":1,\"text\":\"Make two a digit\"")
+    const id = id_.as_int() ?? 0
+    assert ok && id > 0 && (c.agent(id) ?? Agent {}).mode == Edit
+    assert f.shows(id, "asking")
+    const asks = f.card(id)
+    assert asks.get("wants").as_text() == Some("git push".copy())
+    const q = asks.get("question").as_int() ?? 0
+    // An answer to another question does nothing, and one to this is taken once.
+    assert !f.act("\"kind\":\"answer\",\"id\":{id},\"question\":{q + 1},\"yes\":true").0 && !f.act("\"kind\":\"answer\",\"id\":{id},\"yes\":true").0
+    assert (c.agent(id) ?? Agent {}).state == Asking
+    assert f.act("\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":false").0
+    assert f.shows(id, "review")
+    assert !f.act("\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":true").0
+    const talk = f.watch(0, id).get("talk").copy()
+    assert talk.get("total").as_int() == Some(talk.items_of("items").len) && talk.items_of("items")[0].get("t").as_text() == Some("Make two a digit".copy())
+    const ch = f.say("\{\"do\":\"code/changes\",\"agent\":{id}\}").get("data").copy()
+    assert ch.items_of("files").len == 1 && (ch.items_of("files")[0].get("diff").as_text() ?? "").contains("+2") && ch.items_of("clashes").len == 0
+    const mark = ch.get("mark").as_text() ?? ""
+    // It goes on after that: what was read isn't what would be merged.
+    assert f.act("\"kind\":\"say\",\"id\":{id},\"text\":\"And one\"").0
+    for _ in 0..400 {
+        if !c.busy(id) && store.talk("{at}/code", id).iter().any((x) => x.text == "One too.") {
+            break
+        }
+        subagents.rest(20)
+    }
+    const (stale, why) = f.act("\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\"")
+    assert !stale && (why.as_text() ?? "").contains("read it again") && !f.act("\"kind\":\"merge\",\"id\":{id}").0 && (fs.read_text("{f.dir}/a.txt").ok() ?? "") == "one\ntwo\nthree\n"
+    const again = f.say("\{\"do\":\"code/changes\",\"agent\":{id}\}").get("data").get("mark").as_text() ?? ""
+    assert f.act("\"kind\":\"merge\",\"id\":{id},\"mark\":\"{again}\"").0
+    assert (fs.read_text("{f.dir}/a.txt").ok() ?? "") == "1\n2\nthree\n" && f.shows(id, "done")
+    gone(f, at)
+}
+
+test "a phone waits for news and gets it at once, asks once, and isn't given Auto" {
+    var (f, c, at) = far(["Hello there.", "Hello again."])
+    assert f.visit() == 200
+    const n = f.watch(0, 0).get("board")
+    const since = n.get("n").as_int() ?? 0
+    f.boot = n.get("boot").as_text() ?? ""
+    const from = time.now_ms()
+    const (w, held) = f.start("\{\"do\":\"code/watch\",\"boot\":\"{f.boot}\",\"since\":{since}\}")
+    assert !f.act("\"kind\":\"start\",\"project\":1,\"mode\":\"auto\",\"text\":\"Look\"").0 && c.agents(1).len == 1
+    const same = "\{\"do\":\"code/act\",\"key\":\"one\",\"kind\":\"start\",\"project\":1,\"mode\":\"look\",\"text\":\"Look around\"\}"
+    const a = f.say(same).get("data").as_int()
+    const b = f.say(same).get("data").as_int()
+    assert a == b && c.agents(1).len == 2
+    const news = f.end(w, held)
+    assert news.get("data").get("board").get("parts").has("agent {a ?? 0}") && time.now_ms() - from < 5000
+    // What was sent for Pilot does nothing here.
+    assert f.say("\{\"do\":\"act\",\"kind\":\"send\",\"text\":\"hi\"\}").get("status").as_text() == Some("error".copy())
+    gone(f, at)
+}
+
+test "a phone removed in Pilot is out at once, in the middle of a visit, and its question stays" {
+    var (f, c, at) = far(["@run git push\n"])
+    const id = c.start(1, "Publish", Ask)
+    assert f.visit() == 200 && f.shows(id, "asking")
+    const q = f.card(id).get("question").as_int() ?? 0
+    const n = f.watch(0, 0).get("board")
+    const (_, held) = f.start("\{\"do\":\"code/watch\",\"boot\":\"{n.get("boot").as_text() ?? ""}\",\"since\":{n.get("n").as_int() ?? 0}\}")
+    var door = devices.open_door(at, keychain: false)
+    door.remove(f.me.id)
+    assert answer(held).status == 401
+    const (_, back) = f.start("\{\"do\":\"code/act\",\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":true\}")
+    assert answer(back).status == 401 && f.visit() == 403
+    assert (c.agent(id) ?? Agent {}).state == Asking
+    c.stop(id)
+    // Coming here wrote nothing to Pilot's list.
+    assert !(fs.read_text("{at}/devices.json").ok() ?? "").contains(f.me.id)
+    gone(f, at)
+}
+
+/// Starts an agent that changes one word, and waits until it is ready to be read.
+@blocking
+fn ready(mut f: Far, c: Crew): i64 {
+    const id = f.act("\"kind\":\"start\",\"project\":1,\"text\":\"Make two a digit\"").1.as_int() ?? 0
+    assert f.shows(id, "review")
+    return id
+}
+
+const TWO = "@edit a.txt\n@old\ntwo\n@new\n2\n@end edit\n"
+
+@blocking
+fn git(dir: str, args: [str]): String {
+    var all: List<str> = ["-C", dir]
+    all.extend(args)
+    const o = process.command("git", all).output_blocking().ok() ?? return String.new()
+    return o.text().trim().copy()
+}
+
+test "one merge, however often and from wherever it is asked, and only onto the branch you saw" {
+    var (f, c, at) = far([TWO, "Done."])
+    assert f.visit() == 200
+    const id = ready(mut f, c)
+    const ch = f.say("\{\"do\":\"code/changes\",\"agent\":{id}\}").get("data").copy()
+    const mark = ch.get("mark").as_text() ?? ""
+    assert ch.get("onto").as_text() == Some("main".copy()) && mark.len > 0
+    // The project went to another branch on the Mac.
+    _ = git(f.dir, ["checkout", "-q", "-b", "release"])
+    const (ok, why) = f.act("\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\",\"onto\":\"main\"")
+    assert !ok && (why.as_text() ?? "").contains("release")
+    _ = git(f.dir, ["checkout", "-q", "main"])
+    const before = i64.parse(git(f.dir, ["rev-list", "--count", "HEAD"])) ?? 0
+    // Three at once: two from the phone under names of their own, one from the window.
+    const (n, one) = f.start("\{\"do\":\"code/act\",\"key\":\"x\",\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\",\"onto\":\"main\"\}")
+    const (m, two) = f.start("\{\"do\":\"code/act\",\"key\":\"y\",\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\",\"onto\":\"main\"\}")
+    const crew = c.copy()
+    const window = spawn(() => crew.merge(id).is_ok())
+    _ = f.end(n, one)
+    _ = f.end(m, two)
+    _ = window.wait()
+    assert (i64.parse(git(f.dir, ["rev-list", "--count", "HEAD"])) ?? 0) == before + 1 && git(f.dir, ["status", "--porcelain"]) == ""
+    assert f.shows(id, "done") && f.act("\"kind\":\"merge\",\"id\":{id},\"mark\":\"{mark}\"").0
+    // A phone that can't find out what came of a merge is told that it is done, and the lead's page says by whom.
+    gone(f, at)
+}
+
+test "Pilot Code closed and opened again: nothing is done twice, and an old yes meets no new question" {
+    var (f, c, at) = far(["@run git push\n"])
+    assert f.visit() == 200
+    const same = "\{\"do\":\"code/act\",\"key\":\"one\",\"kind\":\"start\",\"project\":1,\"text\":\"Publish it\"\}"
+    const id = f.say(same).get("data").as_int() ?? 0
+    assert f.shows(id, "asking")
+    const q = f.card(id).get("question").as_int() ?? 0
+    f.phones.calls.close()
+    c.stop(id)
+    for _ in 0..200 {
+        if !c.busy(id) {
+            break
+        }
+        subagents.rest(20)
+    }
+    // It went away while it did something: what came of that isn't in its file.
+    const kept = fs.read_text("{at}/code/phone-asked.jsonl").ok() ?? ""
+    _ = fs.write_text("{at}/code/phone-asked.jsonl", "{kept}\{\"who\":\"{f.me.id} half\"\}\n")
+    const led = Channel<String>.new()
+    led.send("@run git push --force\n")
+    var (d, _) = Crew.open("{at}/code", Settings { file: "{at}/none.toml", provider: "local", model: "m" })
+    d.trial = Some(Trial { lead: Channel<String>.new(), led: led })
+    f.phones = opened(d, at)
+    assert f.visit() == 200
+    assert f.say(same).get("data").as_int() == Some(id) && d.agents(1).len == 2
+    const half = f.say("\{\"do\":\"code/act\",\"key\":\"half\",\"kind\":\"start\",\"project\":1,\"text\":\"Again\"\}")
+    assert half.get("status").as_text() == Some("error".copy()) && (half.get("data").as_text() ?? "").contains("closed while") && d.agents(1).len == 2
+    assert f.act("\"kind\":\"say\",\"id\":{id},\"text\":\"Go on\"").0 && f.shows(id, "asking")
+    const now = f.card(id).get("question").as_int() ?? 0
+    assert now > q && !f.act("\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":true").0
+    assert (d.agent(id) ?? Agent {}).state == Asking
+    d.stop(id)
+    gone(f, at)
+}
+
+test "a question too long for a phone isn't answered there" {
+    var (f, c, at) = far(["@run echo {"x".repeat(20000)} && git push\n"])
+    assert f.visit() == 200
+    const id = c.start(1, "Publish", Ask)
+    assert f.shows(id, "asking")
+    const a = f.card(id)
+    assert a.get("long").as_bool() == Some(true) && (a.get("wants").as_text() ?? "").len < 13000
+    const q = a.get("question").as_int() ?? 0
+    assert !f.act("\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":true").0 && (c.agent(id) ?? Agent {}).state == Asking
+    assert f.act("\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":false").0
+    c.stop(id)
+    gone(f, at)
+}
+
+test "the tunnel says a phone's words again, holds them back, and mixes two phones up: nothing comes of it" {
+    var (f, c, at) = far(["@run git push\n"])
+    const id = c.start(1, "Publish", Ask)
+    assert f.visit() == 200 && f.shows(id, "asking")
+    const q = f.card(id).get("question").as_int() ?? 0
+    // The same bytes, said again: taken once.
+    const text = "\{\"do\":\"code/act\",\"key\":\"m\",\"kind\":\"mode\",\"id\":{id},\"mode\":\"edit\"\}"
+    var all: List<u8> = [0, 0, 0, text.len as u8]
+    all.extend(text.bytes().to_list())
+    f.n += 1
+    const box = f.me.send(f.n, all)
+    assert answer(f.ask("/say", box.copy())).status == 200 && answer(f.ask("/say", box)).status == 409
+    // A yes that says it was said long before this visit could have got so old.
+    const (_, held) = f.start("\{\"do\":\"code/act\",\"key\":\"y\",\"t\":-90000,\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":true\}")
+    assert answer(held).status == 401 && (c.agent(id) ?? Agent {}).state == Asking
+    // Said again by the phone in time, under the same name, it counts.
+    const done = f.say("\{\"do\":\"code/act\",\"key\":\"y\",\"t\":0,\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":false\}")
+    assert done.get("status").as_text() == Some("ok".copy())
+    // Another phone's answer under the name the first one used is its own, not the first one's.
+    var door = devices.open_door(at, keychain: false)
+    door.site = Site { origin: SITE.copy(), host: "pilot.example.workers.dev", line: true }
+    var other = devices.test_pair(mut door, time.now_ms()) ?? panic("not let in")
+    other.to = "code"
+    var g = Far { dir: f.dir.copy(), phones: f.phones.copy(), me: other }
+    assert g.visit() == 200
+    const twice = g.say("\{\"do\":\"code/act\",\"key\":\"y\",\"kind\":\"answer\",\"id\":{id},\"question\":{q},\"yes\":true\}")
+    assert twice.get("status").as_text() == Some("error".copy())
+    gone(f, at)
+}

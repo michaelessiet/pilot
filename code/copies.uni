@@ -16,20 +16,41 @@ pub struct Copy {
     pub dir: String = ""
     pub branch: String = ""
     pub base: String = ""
+    /// Where your shell finds programs, which a hook, a filter or a signature of yours may need; empty for
+    /// where Pilot Code found them as it started.
+    pub programs: String = ""
 }
+
+/// Long enough for a large project on a slow disk, and for hooks that run its tests.
+const LONG_MS = 1800000
+
+/// How Pilot Code commits on an agent's branch: under its own name, with no hook and no signature of yours,
+/// so that there is nothing for the work to get lost on. What comes into your branch is a commit of yours.
+const ITS_OWN: [str; 8] = ["-c", "user.name=Pilot Code", "-c", "user.email=pilot@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+
+/// A diff as it is read here, whatever you set for your own.
+const PLAIN_DIFF: [str; 9] = ["--literal-pathspecs", "diff", "--cached", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"]
 
 /// Files git leaves out that a project still needs to run, brought along when they are there.
 const CARRIED: [str; 4] = ["node_modules", ".env", ".env.local", ".env.development"]
 
+/// Runs git in `dir`. What it says is read here, so it speaks English;
+/// not in a commit of yours, where your hooks run as they do in your Terminal.
 @blocking
-fn run(dir: str, args: [str], mine: bool = false, ms: i64 = 120000): Result<process.Output> {
+fn run(dir: str, args: [str], path: str = "", yours: bool = false): Result<process.Output> {
     if dir.len == 0 {
         // Git would work in the folder Pilot Code was started from.
         return error("there is no folder to work in")
     }
-    var c = process.command("git", args).cwd(dir).env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").timeout_ms(ms)
-    if mine {
-        c = c.env("GIT_OPTIONAL_LOCKS", "0")
+    var c = process.command("git", args).cwd(dir).env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").timeout_ms(LONG_MS)
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE"] {
+        c = c.env_remove(name)
+    }
+    if path.len > 0 {
+        c = c.env("PATH", path)
+    }
+    if !yours {
+        c = c.env("LC_ALL", "C")
     }
     return c.output_blocking()
 }
@@ -43,8 +64,8 @@ fn worked(o: Result<process.Output>): bool {
 
 /// What git printed, or why it didn't do it.
 @blocking
-fn git(dir: str, args: [str]): Result<String> {
-    const o = run(dir, args)?
+fn git(dir: str, args: [str], path: str = "", yours: bool = false): Result<String> {
+    const o = run(dir, args, path: path, yours: yours)?
     if !o.status.is_success() {
         const why = o.error_text().trim().copy()
         return error(if why.len > 0 { why } else if o.text().trim().len > 0 { o.text().trim().copy() } else { "git {args[0]} failed".copy() })
@@ -56,10 +77,10 @@ fn git(dir: str, args: [str]): Result<String> {
 /// one that is being written: of agents started at the same moment, one "couldn't go on". So it is asked
 /// again, for as long as that is why.
 @blocking
-fn git_copies(project: str, args: [str]): Result<String> {
+fn git_copies(project: str, args: [str], path: str = ""): Result<String> {
     var tries = 0
     while true {
-        const e = match git(project, args) {
+        const e = match git(project, args, path: path) {
             Ok(said) => return said
             Err(e) => e.copy()
         }
@@ -78,13 +99,37 @@ pub fn trouble(dir: str): String {
     if !fs.is_dir(dir) {
         return "The folder isn't there any more.".copy()
     }
-    if !work.is_repo(dir) {
+    const v = match git(dir, ["version"]) {
+        Ok(v) => v.copy()
+        Err(_) => return NO_GIT.copy()
+    }
+    if !new_enough(v) {
+        return "Your {v.trim()} is too old for agents to work side by side: they need git 2.38 or newer. On a Mac, xcode-select --install in Terminal brings one, and so does Homebrew.".copy()
+    }
+    if const e = git(dir, ["rev-parse", "--is-inside-work-tree"]).err() {
+        if e.message.contains("dubious ownership") {
+            return "This folder belongs to another user of this Mac, and git won't work in it until you say it may. In Terminal: git config --global --add safe.directory \"{dir}\"".copy()
+        }
         return "This folder isn't kept in git yet, which agents need for copies of their own.".copy()
     }
     if git(dir, ["rev-parse", "--verify", "-q", "HEAD"]).is_error() {
         return "This project has no commit yet. Make a first one, and agents can work on copies of it.".copy()
     }
     return String.new()
+}
+
+const NO_GIT = "Git isn't on this Mac yet, and agents need it for copies of their own. In Terminal, run xcode-select --install, which brings Apple's, and then try again."
+
+/// Whether git is one that tells what would clash without touching anything: 2.38, of October 2022.
+fn new_enough(said: str): bool {
+    for w in said.split(" ") {
+        const n = w.trim().split(".").to_list()
+        if n.len >= 2 {
+            const big = i64.parse(n[0]).ok() ?? continue
+            return big > 2 || (big == 2 && (i64.parse(n[1]).ok() ?? 0) >= 38)
+        }
+    }
+    return true
 }
 
 /// The repository's own folder: what was picked may be one inside it.
@@ -115,8 +160,12 @@ pub fn branch(dir: str): String {
 /// Pilot Code's. An agent that has none yet, or a lead, whose folder is the project itself, has no copy.
 @blocking
 fn own_copy(c: Copy): Result<void> {
-    if c.dir.len == 0 || !c.branch.starts_with("pilot/") || fs.is_dir("{c.dir}/.git") || branch(c.dir) != c.branch {
+    if c.dir.len == 0 || !c.branch.starts_with("pilot/") || fs.is_dir("{c.dir}/.git") || !fs.exists("{c.dir}/.git") {
         return error("it has no copy of its own")
+    }
+    const on = branch(c.dir)
+    if on != c.branch {
+        return error("It left its branch, {c.branch}, {if on.len > 0 { "for {on}" } else { "for none" }}. Ask it to go back to {c.branch} with its work. Its copy is {c.dir}.")
     }
     return
 }
@@ -142,7 +191,7 @@ pub fn slug(words: str): String {
 
 /// Makes a copy of `project` under `home` for work named `name`, from what its branch has now.
 @blocking
-pub fn make(project: str, home: str, name: str): Result<Copy> {
+pub fn make(project: str, home: str, name: str, programs: str = ""): Result<Copy> {
     const why = trouble(project)
     if why.len > 0 {
         return error(why)
@@ -166,16 +215,29 @@ pub fn make(project: str, home: str, name: str): Result<Copy> {
                 }
                 return error(e.message)
             }
-            if const e = git_copies(project, ["worktree", "add", "-q", dir, branch]).err() {
+            if const e = git_copies(project, ["worktree", "add", "-q", dir, branch], path: programs).err() {
                 _ = git(project, ["update-ref", "-d", its_ref, base])
                 return error(e.message)
             }
             carry(project, dir)
-            return Copy { dir: dir, branch: branch, base: base }
+            return Copy { dir: dir, branch: branch, base: base, programs: programs.copy() }
         }
         n += 1
     }
     return error("there are too many copies named {word}")
+}
+
+/// Makes the folder of a copy that is gone again, from its branch: what was kept there is there, and nothing
+/// else can be.
+@blocking
+pub fn again(project: str, c: Copy): Result<void> {
+    if c.dir.len == 0 || fs.exists(c.dir) || !c.branch.starts_with("pilot/") {
+        return error("its copy can't be made again")
+    }
+    _ = git_copies(project, ["worktree", "prune"])
+    _ = git_copies(project, ["worktree", "add", "-q", c.dir, c.branch], path: c.programs)?
+    carry(project, c.dir)
+    return
 }
 
 /// Brings what git leaves out: as a clone on a Mac, which takes no room until it changes.
@@ -193,13 +255,81 @@ fn carry(from: str, to: str) {
     }
 }
 
+fn told(rest: [str]): List<String> {
+    return words(PLAIN_DIFF, rest)
+}
+
+fn words(a: [str], b: [str]): List<String> {
+    var out: List<String> = []
+    for w in a {
+        out.push(w.copy())
+    }
+    for w in b {
+        out.push(w.copy())
+    }
+    return out
+}
+
+/// Has git take in all that is in the copy. In a repository that it has met there before, git would look
+/// for changes by that one's own settings, which an agent can write and which can name programs to start:
+/// those are left out, and only the commit they are on is taken down.
+@blocking
+fn take_in(c: Copy): Result<void> {
+    var args: List<String> = ["-c", "core.fsmonitor=false", "add", "-A", "--", "."]
+    var within: List<String> = []
+    for l in git(c.dir, ["ls-files", "-s", "-z"])?.split("\0") {
+        if l.starts_with("160000 ") {
+            const at = l[(l.find("\t") ?? continue) + 1..l.len].copy()
+            if fs.exists("{c.dir}/{at}/.git") {
+                args.push(":(exclude,literal){at}")
+                within.push(at)
+            } else if (fs.list_dir("{c.dir}/{at}").ok() ?? []).len > 0 {
+                // Its own .git is gone and its files are there: git wouldn't look at them for what it noted before.
+                _ = git(c.dir, ["update-index", "--force-remove", "--", at])?
+            }
+        }
+    }
+    if const e = git(c.dir, args, path: c.programs).err() {
+        return error(if e.message.contains("does not have a commit checked out") { "{INSIDE} {e.message}" } else { e.message.copy() })
+    }
+    for at in within {
+        const on = (git("{c.dir}/{at}", ["rev-parse", "--verify", "-q", "HEAD"]).ok() ?? "").trim().copy()
+        if on.len > 0 {
+            _ = git(c.dir, ["update-index", "--cacheinfo", "160000,{on},{at}"])?
+        }
+    }
+    return
+}
+
+const INSIDE = "There is a repository inside its copy, which git won't look into, so the files there would stay behind. Ask the agent to take that folder's own .git away."
+
+/// Why the work wouldn't come along whole, when an agent made a repository inside its copy: git keeps only
+/// that one is there, and none of its files. A submodule, which the project lists, is as it should be.
+@blocking
+fn whole(c: Copy): Result<void> {
+    const t = git(c.dir, told(["--raw", "-z", c.base]))?.split("\0").to_list()
+    var i = 0
+    while i + 1 < t.len {
+        const modes = t[i].split(" ").to_list()
+        if modes.len > 1 && modes[1] == "160000" && modes[0] != ":160000" {
+            const listed = fs.read_text("{c.dir}/.gitmodules").ok() ?? ""
+            const at = t[i + 1].copy()
+            if !listed.split("\n").any((l) => l.trim().starts_with("path") && l.trim().ends_with("= {at}")) {
+                return error("{INSIDE} The folder is {at}.")
+            }
+        }
+        i += 2
+    }
+    return
+}
+
 /// Every file that differs from where the copy started, committed or not, with its diff.
 @blocking
 pub fn changes(c: Copy): Result<List<Changed>> {
     own_copy(c)?
-    _ = git(c.dir, ["add", "-A"])?
-    const counts = git(c.dir, ["diff", "--cached", "--no-renames", "--numstat", "-z", c.base])?
-    const states = git(c.dir, ["diff", "--cached", "--no-renames", "--name-status", "-z", c.base])?
+    take_in(c)?
+    const counts = git(c.dir, told(["--numstat", "-z", c.base]))?
+    const states = git(c.dir, told(["--name-status", "-z", c.base]))?
     var out: List<Changed> = []
     for line in counts.split("\0") {
         const f = line.split("\t").to_list()
@@ -223,19 +353,29 @@ pub fn changes(c: Copy): Result<List<Changed>> {
 /// One file's diff.
 @blocking
 pub fn diff(c: Copy, path: str): String {
-    return git(c.dir, ["diff", "--cached", "--no-renames", "--no-color", c.base, "--", path]).ok() ?? ""
+    return git(c.dir, told([c.base, "--", path]), path: c.programs).ok() ?? ""
 }
 
 /// Keeps all that is in the copy as a commit on its branch; false when there was nothing to keep.
 @blocking
 fn keep(c: Copy, message: str): Result<bool> {
     own_copy(c)?
-    _ = git(c.dir, ["add", "-A"])?
+    take_in(c)?
+    whole(c)?
     if run(c.dir, ["diff", "--cached", "--quiet"])?.status.is_success() {
         return false
     }
-    _ = git(c.dir, ["commit", "-q", "--no-verify", "-m", message])?
+    _ = git(c.dir, words(ITS_OWN, ["commit", "-q", "--no-verify", "-m", message]), path: c.programs)?
     return true
+}
+
+/// Stands for exactly what is in the copy, committed or not, and what it started from: another as soon as a
+/// letter of it is.
+@blocking
+pub fn mark(c: Copy): Result<String> {
+    own_copy(c)?
+    _ = git(c.dir, ["add", "-A"])?
+    return "{c.base.trim()} {git(c.dir, ["write-tree"])?.trim()}"
 }
 
 /// The files that would clash if the copy came into `project`'s branch now; none when it would go
@@ -243,11 +383,11 @@ fn keep(c: Copy, message: str): Result<bool> {
 @blocking
 pub fn clashes(project: str, c: Copy): Result<List<String>> {
     own_copy(c)?
-    _ = git(c.dir, ["add", "-A"])?
+    take_in(c)?
     const tree = git(c.dir, ["write-tree"])?.trim().copy()
     const head = git(c.dir, ["rev-parse", "HEAD"])?.trim().copy()
-    const trial = git(c.dir, ["-c", "user.name=Pilot Code", "-c", "user.email=pilot@localhost", "commit-tree", tree, "-p", head, "-m", "trial"])?.trim().copy()
-    const o = run(project, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", trial])?
+    const trial = git(c.dir, words(ITS_OWN, ["commit-tree", tree, "-p", head, "-m", "trial"]))?.trim().copy()
+    const o = run(project, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "HEAD", trial])?
     if o.status.code == 0 {
         return []
     }
@@ -255,7 +395,7 @@ pub fn clashes(project: str, c: Copy): Result<List<String>> {
         return error(o.error_text().trim().copy())
     }
     var out: List<String> = []
-    for line in o.text().split("\n").skip(1) {
+    for line in o.text().split("\0").skip(1) {
         if line.trim().len > 0 && !out.contains(line.copy()) {
             out.push(line.copy())
         }
@@ -269,13 +409,19 @@ pub struct Merged {
     pub clashes: List<String> = []
 }
 
-/// Brings the copy's work into the branch `project` has checked out, as one commit of yours.
-/// Nothing of yours is touched when it can't go in whole: not when files clash, and not when git
-/// would write over something you haven't committed.
+/// Brings the copy's work into the branch `project` has checked out, as one commit of yours: `into`, when
+/// you were shown which that is. Nothing of yours is touched when it can't go in whole: not when files
+/// clash, and not when git would write over something you haven't committed.
 @blocking
-pub fn merge(project: str, c: Copy, message: str): Result<Merged> {
-    if run(project, ["diff", "--cached", "--quiet"])?.status.code != 0 {
-        return error("You have staged changes in the project. Commit or unstage them first, so they don't end up in this commit.")
+pub fn merge(project: str, c: Copy, message: str, into: str = ""): Result<Merged> {
+    if left_staged(project, c) {
+        // Pilot Code went away in the middle of this very merge. Staged is that work and nothing else, and
+        // the copy still has it all.
+        _ = put_back(project)
+    }
+    const why = unready(project, into)?
+    if why.len > 0 {
+        return error(why)
     }
     const clash = clashes(project, c)?
     if clash.len > 0 {
@@ -283,22 +429,79 @@ pub fn merge(project: str, c: Copy, message: str): Result<Merged> {
     }
     _ = keep(c, message)?
     const before = git(project, ["rev-parse", "HEAD"])?.trim().copy()
-    const o = run(project, ["merge", "--squash", "-q", c.branch])?
+    const o = run(project, ["-c", "merge.ff=true", "merge", "--squash", "--no-autostash", "-q", c.branch], path: c.programs)?
     if !o.status.is_success() {
-        const why = "{o.error_text().trim()}\n{o.text().trim()}".trim().copy()
-        return error(if why.contains("would be overwritten") { "It changes files you have open changes in. Commit or stash yours first. Nothing was merged.\n{why}" } else { why })
+        const said = "{o.error_text().trim()}\n{o.text().trim()}".trim().copy()
+        const undone = put_back(project)
+        return error(if said.contains("would be overwritten") { "It changes files you have open changes in. Commit or stash yours first. Nothing was merged.\n{said}" } else { "{said}{undone}" })
     }
     if run(project, ["diff", "--cached", "--quiet"])?.status.is_success() {
         return Merged { commit: before }
     }
-    const made = git(project, ["commit", "-q", "-m", message])
-    if const e = made.err() {
+    if const e = git(project, ["commit", "-q", "--cleanup=whitespace", "-m", message], path: c.programs, yours: true).err() {
         // A hook said no, or git doesn't know who you are: back to how it was, the work still in
         // the copy.
-        _ = git(project, ["reset", "-q", "--merge"])
-        return error("The commit wasn't made: {e.message}")
+        const undone = put_back(project)
+        return error(if e.message.contains("user.email") { "Git doesn't know your name yet, and a commit carries it. In Terminal, run git config --global user.name \"Your Name\" and git config --global user.email \"you@example.com\", then merge again. Nothing was merged.{undone}" } else { "The commit wasn't made, and nothing was merged: {e.message}{undone}" })
     }
     return Merged { commit: git(project, ["rev-parse", "HEAD"])?.trim().copy() }
+}
+
+/// Whether what is staged in `project` is the copy's work and nothing but that.
+@blocking
+fn left_staged(project: str, c: Copy): bool {
+    const d = run(project, ["diff", "--cached", "--quiet"]).ok() ?? return false
+    if d.status.code != 1 {
+        return false
+    }
+    const staged = git(project, ["write-tree"]).ok() ?? return false
+    const o = run(project, ["merge-tree", "--write-tree", "--no-messages", "HEAD", c.branch]).ok() ?? return false
+    return o.status.code == 0 && o.text().trim() == staged.trim()
+}
+
+/// Why nothing can be merged into `project` as it is now; `""` when it can.
+@blocking
+fn unready(project: str, into: str): Result<String> {
+    const at = git(project, ["rev-parse", "--absolute-git-dir"])?.trim().copy()
+    for (file, what) in [("MERGE_HEAD", "a merge"), ("rebase-merge", "a rebase"), ("rebase-apply", "a rebase"), ("CHERRY_PICK_HEAD", "a cherry-pick"), ("REVERT_HEAD", "a revert"), ("BISECT_LOG", "a bisect")] {
+        if fs.exists("{at}/{file}") {
+            return "The project is in the middle of {what}. Finish or abort it first. Nothing was merged.".copy()
+        }
+    }
+    if fs.exists("{at}/index.lock") {
+        return "Git is at work in the project, or was cut off there: {at}/index.lock is still there. Once nothing else runs git in it, take that file away. Nothing was merged.".copy()
+    }
+    const on = branch(project)
+    if on.len == 0 {
+        return "The project is on no branch now, so the work would belong to none. Switch to one first. Nothing was merged.".copy()
+    }
+    if into.len > 0 && on != into {
+        return "The project is on {on} now, and not on {into} any more. Nothing was merged. Merge again to have it in {on}.".copy()
+    }
+    if run(project, ["diff", "--cached", "--quiet"])?.status.code != 0 {
+        return "You have staged changes in the project. Commit or unstage them first, so they don't end up in this commit.".copy()
+    }
+    return String.new()
+}
+
+/// Puts the project back to how it was before a merge that didn't end in a commit; what is left to do by
+/// hand when that fails. Only files the merge wrote are touched: git began only as they were all committed.
+@blocking
+fn put_back(project: str): String {
+    if const o = run(project, ["reset", "-q", "--merge"]).ok() {
+        if o.status.is_success() && worked(run(project, ["diff", "--cached", "--quiet"])) {
+            return String.new()
+        }
+    }
+    // A hook that tidies files leaves them changed a second time, which the reset above won't write over.
+    const files = (git(project, ["diff", "--cached", "--no-renames", "--name-only", "-z"]).ok() ?? "").split("\0").filter((f) => f.len > 0).to_list()
+    var k = 0
+    while k < files.len {
+        const end = if k + 100 < files.len { k + 100 } else { files.len }
+        _ = git(project, words(["--literal-pathspecs", "restore", "-q", "--source=HEAD", "--staged", "--worktree", "--"], files[k..end]))
+        k = end
+    }
+    return if worked(run(project, ["diff", "--cached", "--quiet"])) { String.new() } else { "\nThe project couldn't be put back whole, so its staged files are the agent's: git restore --staged --worktree on them takes them out. The agent's copy still has the work.".copy() }
 }
 
 /// Brings what the project's branch has gained into the copy, for the agent to settle: the files
@@ -308,10 +511,10 @@ pub fn catch_up(project: str, c: Copy): Result<(Copy, List<String>)> {
     own_copy(c)?
     _ = keep(c, "Work so far")?
     const head = git(project, ["rev-parse", "HEAD"])?.trim().copy()
-    const o = run(c.dir, ["merge", "--no-edit", "--no-verify", "-q", head])?
+    const o = run(c.dir, words(ITS_OWN, ["-c", "merge.ff=true", "merge", "--no-edit", "--no-verify", "--no-autostash", "-q", head]), path: c.programs)?
     var left: List<String> = []
     if !o.status.is_success() {
-        for line in git(c.dir, ["diff", "--name-only", "--diff-filter=U"])?.split("\n") {
+        for line in git(c.dir, ["diff", "--name-only", "--diff-filter=U", "-z"])?.split("\0") {
             if line.trim().len > 0 {
                 left.push(line.copy())
             }
@@ -320,31 +523,58 @@ pub fn catch_up(project: str, c: Copy): Result<(Copy, List<String>)> {
             return error(o.error_text().trim().copy())
         }
         // The merge is finished with the marks still in the files; the agent takes them out.
-        _ = git(c.dir, ["add", "-A"])?
-        _ = git(c.dir, ["commit", "-q", "--no-verify", "-m", "Merge, to be settled"])?
+        take_in(c)?
+        _ = git(c.dir, words(ITS_OWN, ["commit", "-q", "--no-verify", "-m", "Merge, to be settled"]), path: c.programs)?
     }
     // From here on its changes are told against what the project has now.
-    return (Copy { dir: c.dir.copy(), branch: c.branch.copy(), base: head }, left)
+    return (Copy { dir: c.dir.copy(), branch: c.branch.copy(), base: head, programs: c.programs.copy() }, left)
 }
 
-/// Takes a copy away, its folder and its branch. Work in it that wasn't merged is kept first as a
-/// commit that `refs/pilot/gone/` still names, so that it can be brought back.
+/// Takes a copy away, its folder and its branch. Work in it that wasn't merged is kept first as a commit
+/// that a name under `refs/pilot/gone/` still holds, so that it can be brought back. When it can't be kept,
+/// nothing is taken away.
 @blocking
 pub fn remove(project: str, c: Copy): Result<void> {
     if c.branch.len == 0 || !c.branch.starts_with("pilot/") {
         return error("not a copy of Pilot Code's")
     }
     if fs.is_dir(c.dir) {
-        _ = keep(c, "Work left when its copy was removed")
+        if const e = keep(c, "Work left when its copy was removed").err() {
+            return error("Its work couldn't be kept in git, so it is still there, in {c.dir}. {e.message}")
+        }
     }
-    const tip = git(project, ["rev-parse", "--verify", "-q", "refs/heads/{c.branch}"]).ok() ?? ""
-    if tip.trim().len > 0 {
-        _ = git(project, ["update-ref", "refs/pilot/gone/{c.branch["pilot/".len..c.branch.len]}", tip.trim()])
+    const its_ref = "refs/heads/{c.branch}"
+    const tip = (git(project, ["rev-parse", "--verify", "-q", its_ref]).ok() ?? "").trim().copy()
+    if tip.len > 0 {
+        gone(project, c.branch["pilot/".len..c.branch.len], tip)?
     }
     _ = git_copies(project, ["worktree", "remove", "--force", c.dir])
     _ = git_copies(project, ["worktree", "prune"])
-    _ = git_copies(project, ["branch", "-q", "-D", c.branch])
+    if tip.len > 0 && !fs.exists(c.dir) {
+        // Only as it was kept above.
+        _ = git(project, ["update-ref", "-d", its_ref, tip])
+    }
     return
+}
+
+/// Names a commit of a copy that goes away under `refs/pilot/gone/`: by the copy's own name, or with a number
+/// when an earlier copy had it.
+@blocking
+fn gone(project: str, name: str, tip: str): Result<void> {
+    var n = 1
+    while n < 1000 {
+        const at = if n == 1 { "refs/pilot/gone/{name}" } else { "refs/pilot/gone/{name}-{n}" }
+        const made = git(project, ["update-ref", at, tip, ""])
+        const has = (git(project, ["rev-parse", "--verify", "-q", at]).ok() ?? "").trim().copy()
+        if has == tip {
+            return
+        }
+        if has.len == 0 {
+            return error("Its work couldn't be kept in git, so nothing was removed. {(made.err() ?? Error { message: "" }).message}")
+        }
+        n += 1
+    }
+    return error("too many copies were named {name}")
 }
 
 /// A project for the tests: a folder in git with one commit, or none when git isn't here.
@@ -473,6 +703,32 @@ test "your own open changes are never written over, nor put in an agent's commit
     _ = file.remove_all(p)
 }
 
+test "a merge that was cut off goes through the next time, and staged work of yours is left alone" {
+    const p = trial_project() ?? testing.skip("git isn't installed")
+    const home = "{p}-copies"
+    const c = make(p, home, "Cut off")?
+    fs.write_text("{c.dir}/a.txt", "one\n2\nthree\n")?
+    const was = mark(c)?
+    fs.write_text("{c.dir}/b.txt", "more\n")?
+    assert mark(c)? != was
+    _ = keep(c, "Two")?
+    // As far as it got when Pilot Code went away.
+    _ = git(p, ["merge", "--squash", "-q", c.branch])?
+    assert merge(p, c, "Make two a digit")?.commit.len > 0
+    assert fs.read_text("{p}/a.txt")? == "one\n2\nthree\n" && git(p, ["status", "--porcelain"])?.trim() == ""
+    // Merged once more, it changes nothing and makes no commit.
+    const head = git(p, ["rev-parse", "HEAD"])?
+    _ = merge(p, c, "Make two a digit")?
+    assert git(p, ["rev-parse", "HEAD"])? == head
+    const d = make(p, home, "Other")?
+    fs.write_text("{d.dir}/c.txt", "its\n")?
+    fs.write_text("{p}/mine.txt", "mine\n")?
+    _ = git(p, ["add", "mine.txt"])?
+    assert merge(p, d, "Other").is_error() && git(p, ["diff", "--cached", "--name-only"])?.trim() == "mine.txt"
+    _ = file.remove_all(p)
+    _ = file.remove_all(home)
+}
+
 test "a folder without git, or without a commit, says what is missing" {
     const dir = file.temp_dir("pilot-code-none-").ok() ?? panic("no folder")
     assert trouble(dir).contains("git") && trouble("{dir}/gone").contains("isn't there")
@@ -481,6 +737,32 @@ test "a folder without git, or without a commit, says what is missing" {
     }
     _ = file.remove_all(dir)
     assert slug("Fix  the (login) test") == "fix-the-login-test" && slug("漢字") == "work"
+}
+
+test "a repository that an agent makes in its copy starts no program of its choice" {
+    const p = trial_project() ?? testing.skip("git isn't installed")
+    const home = file.temp_dir("pilot-copies-").ok() ?? panic("no folder")
+    const c = make(p, home, "a").ok() ?? panic("no copy")
+    const sub = "{c.dir}/sub"
+    _ = fs.create_dir(sub)
+    _ = git(sub, ["init", "-q"])
+    _ = fs.write_text("{sub}/b.txt", "b\n")
+    _ = fs.write_text("{sub}/.gitattributes", "b.txt filter=f\n")
+    _ = git(sub, ["add", "-A"])
+    _ = git(sub, words(ITS_OWN, ["commit", "-qm", "inside"]))
+    for name in ["core.fsmonitor", "filter.f.clean", "diff.external"] {
+        _ = git(sub, ["config", name, "echo x >> {home}/ran; cat"])
+    }
+    for k in 0..3 {
+        _ = fs.write_text("{sub}/b.txt", "b {k}\n")
+        assert changes(c).is_ok() && keep(c, "x").is_error() && clashes(p, c).is_ok()
+    }
+    assert !fs.exists("{home}/ran")
+    // With its .git gone, its files are the copy's.
+    _ = file.remove_all("{sub}/.git")
+    assert (changes(c).ok() ?? []).iter().any((x) => x.path == "sub/b.txt") && remove(p, c).is_ok()
+    _ = file.remove_all(home)
+    _ = file.remove_all(p)
 }
 
 test "git changes nothing outside an agent's own copy, also for an agent that has none yet" {
@@ -508,4 +790,92 @@ test "a branch is read from a project, from a copy of it, and from one on no bra
     _ = remove(p, c)
     _ = file.remove_all(p)
     _ = file.remove_all("{p}-copies")
+}
+
+test "work that can't be kept is never taken away, and work that is kept can be brought back" {
+    const p = trial_project() ?? testing.skip("git isn't installed")
+    const home = "{p}-copies"
+    // Git that doesn't know who you are, and signs with a key it can't use.
+    for (k, v) in [("user.useConfigOnly", "true"), ("commit.gpgsign", "true"), ("gpg.program", "/bin/false")] {
+        _ = git(p, ["config", k, v])
+    }
+    _ = git(p, ["config", "--unset", "user.name"])
+    _ = git(p, ["config", "--unset", "user.email"])
+    const a = make(p, home, "Same").ok() ?? panic("no copy")
+    _ = fs.write_text("{a.dir}/work.txt", "first")
+    assert remove(p, a).is_ok() && !fs.exists(a.dir)
+    const b = make(p, home, "Same").ok() ?? panic("no copy")
+    assert b.branch == a.branch
+    _ = fs.write_text("{b.dir}/work.txt", "second")
+    assert remove(p, b).is_ok()
+    assert git(p, ["show", "refs/pilot/gone/same:work.txt"]).ok() == Some("first".copy())
+    assert git(p, ["show", "refs/pilot/gone/same-2:work.txt"]).ok() == Some("second".copy())
+    // A repository an agent made inside its copy: git would keep that it was there and none of its files.
+    const c = make(p, home, "Nested").ok() ?? panic("no copy")
+    _ = fs.create_dir("{c.dir}/app")
+    _ = git("{c.dir}/app", ["init", "-q"])
+    _ = fs.write_text("{c.dir}/app/work.txt", "third")
+    assert (changes(c).err() ?? panic("told as nothing")).message.contains("repository inside")
+    _ = git("{c.dir}/app", ["add", "-A"])
+    _ = git("{c.dir}/app", words(ITS_OWN, ["commit", "-q", "-m", "x"]))
+    assert (merge(p, c, "x").err() ?? panic("merged without the files")).message.contains("The folder is app")
+    assert remove(p, c).is_error() && fs.exists("{c.dir}/app/work.txt") && git(p, ["rev-parse", "--verify", c.branch]).is_ok()
+    // An agent that went to another branch: its work isn't where it is looked for, so nothing is done.
+    const d = make(p, home, "Away").ok() ?? panic("no copy")
+    _ = git(d.dir, ["switch", "-q", "-c", "elsewhere"])
+    _ = fs.write_text("{d.dir}/work.txt", "fourth")
+    assert (merge(p, d, "x").err() ?? panic("merged nothing")).message.contains("for elsewhere")
+    assert remove(p, d).is_error() && fs.exists("{d.dir}/work.txt")
+    // A folder that was lost comes back from its branch.
+    const e = make(p, home, "Lost").ok() ?? panic("no copy")
+    _ = fs.write_text("{e.dir}/work.txt", "fifth")
+    assert keep(e, "so far").is_ok() && again(p, e).is_error()
+    _ = file.remove_all(e.dir)
+    assert again(p, e).is_ok() && fs.read_text("{e.dir}/work.txt").ok() == Some("fifth".copy()) && changes(e).is_ok()
+    _ = file.remove_all(home)
+    _ = file.remove_all(p)
+}
+
+test "nothing is merged into a project that is in the middle of something, and a commit that fails leaves no trace" {
+    const p = trial_project() ?? testing.skip("git isn't installed")
+    const home = "{p}-copies"
+    const c = make(p, home, "x").ok() ?? panic("no copy")
+    _ = fs.write_text("{c.dir}/a.txt", "one\ntwo\nthree\nfour\n")
+    _ = fs.write_text("{c.dir}/café [1].txt", "x")
+    _ = fs.write_text("{p}/mine.txt", "not committed")
+    const was = git(p, ["rev-parse", "HEAD"]).ok() ?? ""
+    assert (merge(p, c, "x", into: "other").err() ?? panic("merged")).message.contains("on main now")
+    _ = fs.write_text("{p}/.git/MERGE_HEAD", was)
+    assert (merge(p, c, "x").err() ?? panic("merged")).message.contains("middle of a merge")
+    _ = fs.remove("{p}/.git/MERGE_HEAD")
+    _ = git(p, ["checkout", "-q", "--detach"])
+    assert (merge(p, c, "x").err() ?? panic("merged")).message.contains("no branch")
+    _ = git(p, ["switch", "-q", "main"])
+    // A hook that tidies what it finds and then says no.
+    _ = fs.create_dir("{p}/.git/hooks")
+    _ = file.write_text("{p}/.git/hooks/pre-commit", "#!/bin/sh\necho tidied >> a.txt\necho 'the tests fail' >&2\nexit 1\n", 0o755)
+    assert (merge(p, c, "x").err() ?? panic("merged")).message.contains("the tests fail")
+    assert (git(p, ["status", "--porcelain"]).ok() ?? "?") == "?? mine.txt\n" && fs.read_text("{p}/a.txt").ok() == Some("one\ntwo\nthree\n".copy())
+    assert (git(p, ["rev-parse", "HEAD"]).ok() ?? "") == was
+    _ = fs.remove("{p}/.git/hooks/pre-commit")
+    // Settings of yours that change what git does or prints.
+    for (k, v) in [("merge.ff", "no"), ("merge.autoStash", "true"), ("diff.noprefix", "true"), ("color.ui", "always"), ("diff.external", "/bin/false"), ("commit.cleanup", "strip")] {
+        _ = git(p, ["config", k, v])
+    }
+    assert diff(c, "a.txt").contains("+++ b/a.txt") && diff(c, "café [1].txt").contains("+x")
+    const m = merge(p, c, "#12 Add four", into: "main").ok() ?? panic("no merge")
+    assert m.commit.len == 40 && fs.exists("{p}/café [1].txt") && (git(p, ["log", "-1", "--format=%s"]).ok() ?? "") == "#12 Add four\n"
+    _ = git(p, ["commit", "-q", "--allow-empty", "-m", "more"])
+    const d = make(p, home, "y").ok() ?? panic("no copy")
+    _ = fs.write_text("{d.dir}/café [1].txt", "y")
+    _ = fs.write_text("{p}/café [1].txt", "z")
+    _ = git(p, ["commit", "-q", "-am", "mine"])
+    assert clashes(p, d).ok() == Some(["café [1].txt".copy()])
+    assert catch_up(p, d).is_ok()
+    _ = file.remove_all(home)
+    _ = file.remove_all(p)
+}
+
+test "a git that is too old is told apart" {
+    assert new_enough("git version 2.39.5 (Apple Git-154)\n") && new_enough("git version 2.38.0") && new_enough("git version 3.0") && !new_enough("git version 2.37.1 (Apple Git-137.1)") && new_enough("odd")
 }
