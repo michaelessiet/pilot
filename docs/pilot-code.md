@@ -139,7 +139,8 @@ that the command starts. Commands of every kind of agent run in it, without a qu
 Variables that hold keys, by their names, aren't passed on to a command.
 
 **When something is refused**, the command fails with "Operation not permitted", and the conversation says what it was: "The sandbox
-refused: reading ~/.ssh/config". An agent that needs it can ask to run that one command outside. You see the command and what was refused, and
+refused: reading ~/.ssh/config". An agent that needs it can ask to run that one command outside. You see the command and what was refused,
+also when it asks a turn later. When Pilot Code knows of nothing that was refused, the question says that, and
 your yes is for that time only. What you allow that can only work outside, as `git push`, runs there too, and the question says so.
 
 **If the sandbox can't start**, or lets something through when Pilot Code tries it on made-up files, no command runs without your yes, but for
@@ -172,7 +173,8 @@ It is written in [`code/fence.uni`](../code/fence.uni).
 ## While you do something else
 
 - **What needs you** shows as a number on Pilot Code's icon in the Dock. While its window is behind others, macOS also tells you when an
-  agent asks something, is done or couldn't go on, and a click opens that agent. macOS asks you once whether it may.
+  agent asks something, is done or couldn't go on, and a click opens that agent. A question you left open is told of once you have been
+  gone for 20 seconds. macOS asks you once whether it may, as the first number shows: without your yes it shows neither.
 - **While an agent works, the Mac doesn't go to sleep by itself.** The screen may go dark. Closing the lid still has it sleep, and the
   agents go on when you open it. An agent that waits for you keeps nothing awake.
 - **A server that an agent started goes on between its turns.** It ends when you merge or remove the agent, and when you quit Pilot Code.
