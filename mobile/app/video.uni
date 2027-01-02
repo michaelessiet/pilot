@@ -5,6 +5,8 @@
 @experimental import ui
 import date
 import json
+import math
+import random
 import time
 import app.decode
 import app.line
@@ -17,12 +19,12 @@ const LEAST = 3
 const MOST = 8
 const HEAD = 48
 /// How long after the quickest picture of the last second one is handed on, in milliseconds: room for those
-/// that come a little later, so that they keep the pace at which they were taken.
+/// that come a little later, so that they keep the pace at which they were taken. Nearby they come evenly and
+/// little is enough; over the relay and mobile data they don't, and the room grows with what was seen.
 const EVEN_MS: i64 = 14
+const MOST_EVEN_MS: i64 = 100
 /// How late a picture may be past that before what waits is skipped for the newest.
 const BEHIND_MS: i64 = 34
-/// The most pictures that wait their turn; more, and the oldest go.
-const MOST_WAITING: i64 = 4
 
 /// A piece of the video: `kind` 2 says how to read what follows, 1 is a whole picture, 0 what changed.
 pub struct Piece {
@@ -94,6 +96,48 @@ pub struct Shot {
     pub surface: i64 = 0
     pub n: i64 = 0
     pub at_ms: i64 = 0
+}
+
+/// When a picture is handed on: as far after the one before as it was taken. Each is as late as the quickest of
+/// the last second (`base`, how long after it was taken, by the Mac's clock, one came by this one's), and as much
+/// more as most of them need (`room`). Several that came together are seen one after another, and no two taken a
+/// refresh apart are drawn in the same one, where the first would never be seen.
+pub struct Pace {
+    base: i64? = None
+    room: i64 = EVEN_MS
+    /// How long after they were taken those of this second came.
+    came: List<i64> = []
+
+    /// A picture came `after` milliseconds after it was taken: how long it waits, or how late it is when that is
+    /// less than nothing.
+    pub fn wait(mut self, after: i64): i64 {
+        if self.base == None || after < (self.base ?? 0) {
+            self.base = Some(after)
+        }
+        self.came.push(after)
+        return (self.base ?? 0) + self.room - after
+    }
+
+    /// Once a second: the pace follows the way and the clocks as they change. More room at once, as too little
+    /// shows; less of it slowly, as what was uneven is likely to be so again.
+    pub fn second(mut self) {
+        if self.came.len == 0 {
+            return
+        }
+        self.came.sort()
+        const quickest = self.came[0]
+        // All but the latest one in twenty.
+        const most = self.came[(self.came.len - 1) * 19 / 20]
+        const needs = math.max(EVEN_MS, math.min(most - quickest + 4, MOST_EVEN_MS))
+        self.room = if needs > self.room { needs } else { self.room - (self.room - needs + 4) / 5 }
+        self.base = Some(quickest)
+        self.came.clear()
+    }
+
+    /// The most pictures that wait their turn; more, and the oldest go.
+    pub fn most(self): i64 {
+        return self.room / 16 + 3
+    }
 }
 
 /// What the watching tells the view.
@@ -226,12 +270,7 @@ pub async fn watch(l: shared mut Link, out: ui.Outlet<Seen>) {
     var shown = 0
     var late: i64 = 0
     var queue: List<Shot> = []
-    // Pictures are handed on as far apart as they were taken: each as late as the quickest of the last second
-    // (`base`, how long after it was taken, by the Mac's clock, one was handed on by this one's), and a little
-    // more. Several that came together are seen one after another, and no two taken a refresh apart are drawn
-    // in the same one, where the first would never be seen.
-    var base: i64? = None
-    var quickest: i64? = None
+    var pace = Pace {}
     while true {
         if queue.len == 0 {
             select {
@@ -267,7 +306,7 @@ pub async fn watch(l: shared mut Link, out: ui.Outlet<Seen>) {
             }
             clock = None
         }
-        while queue.len > MOST_WAITING {
+        while queue.len > pace.most() {
             _ = queue.remove(0)
         }
         const now = time.now_ms()
@@ -276,24 +315,13 @@ pub async fn watch(l: shared mut Link, out: ui.Outlet<Seen>) {
             s.bytes.store(0)
             shown = 0
             since = now
-            // The last second's quickest, so that the pace follows the way and the clocks as they change.
-            if quickest != None {
-                base = quickest
-                quickest = None
-            }
+            pace.second()
         }
         if queue.len == 0 {
             continue
         }
         var next = queue.remove(0)
-        const after = time.now_ms() - next.at_ms
-        if base == None || after < (base ?? 0) {
-            base = Some(after)
-        }
-        if quickest == None || after < (quickest ?? 0) {
-            quickest = Some(after)
-        }
-        const wait = (base ?? 0) + EVEN_MS - after
+        const wait = pace.wait(time.now_ms() - next.at_ms)
         if wait > 0 {
             await time.sleep(wait)
         } else if wait < -BEHIND_MS {
@@ -349,6 +377,41 @@ test "answers out of turn are used in theirs, from a whole picture on" {
         _ = o.take(k, packed(0, 70, [1]))
     }
     assert o.is_lost()
+}
+
+/// Goes through `n` seconds of pictures, sixty a second, that come up to `spread` milliseconds late in no order,
+/// and says how many in a hundred of the last half are late by then, and the room they had.
+fn paced(n: i64, spread: i64): (i64, i64) {
+    var p = Pace {}
+    var r = random.seeded(7)
+    var late = 0
+    for k in 0..n * 60 {
+        if k % 60 == 59 {
+            p.second()
+        }
+        // Most come quickly, and some much later.
+        const by = if r.int(0, 3) == 0 { r.int(0, spread) } else { r.int(0, spread / 3) }
+        if p.wait(40 + by) < 0 && k >= n * 30 {
+            late += 1
+        }
+    }
+    return (late * 100 / (n * 30), p.room)
+}
+
+test "the room for pictures follows how unevenly they come" {
+    const (even, little) = paced(10, 6)
+    assert even == 0 && little == EVEN_MS
+    const (far, more) = paced(10, 70)
+    assert far <= 6 && more > 30 && more <= MOST_EVEN_MS
+    // It comes down again, in some seconds.
+    var p = Pace { room: 90 }
+    for _ in 0..25 {
+        for k in 0..60 {
+            _ = p.wait(50 + k % 5)
+        }
+        p.second()
+    }
+    assert p.room == EVEN_MS && p.most() == 3
 }
 
 test "a piece cut short ends the answer, and nothing else" {

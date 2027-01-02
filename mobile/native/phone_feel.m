@@ -26,6 +26,25 @@ void ph_feel(int32_t kind) {
     }
 }
 
+/* Whether Settings has the time in twelve hours; asked again when the region or that switch changes. */
+int32_t ph_twelve(void) {
+    static int known, twelve;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:NSCurrentLocaleDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n;
+            known = 0;
+        }];
+    });
+    if (!known) {
+        @autoreleasepool {
+            twelve = [[NSDateFormatter dateFormatFromTemplate:@"j" options:0 locale:NSLocale.currentLocale] rangeOfString:@"a"].location != NSNotFound;
+            known = 1;
+        }
+    }
+    return twelve;
+}
+
 /* VoiceOver says it when it has said what it is saying. */
 void ph_say(const char *words) {
     @autoreleasepool {
