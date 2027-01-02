@@ -1,0 +1,673 @@
+// The iPhone simulators and Android emulators of this Mac: which there are, how each stands, and how
+// one is started and stopped. Nothing here runs until you or an agent of yours opens the list, and
+// nothing is installed, made or changed: what is missing is said, with where it comes from. The
+// commands are Apple's `simctl`, which comes with Xcode, and `emulator`, which comes with Android
+// Studio.
+import file
+import fs
+import json
+import os
+import pilot.subagents
+import process
+import time
+@experimental import testing
+
+pub enum Make { IPhone, Android }
+
+/// A device there is, started or not.
+pub struct Device {
+    pub make: Make = IPhone
+    /// Its own name at `simctl` (a long number) or at the emulator.
+    pub id: String = ""
+    pub name: String = ""
+    /// "iOS 26.4", "API 36".
+    pub system: String = ""
+    pub on: bool = false
+
+    pub fn said(self): String {
+        return if self.system.len > 0 { "{self.name}, {self.system}" } else { self.name.copy() }
+    }
+}
+
+/// All of them, and why there is none of a kind.
+pub struct Shelf {
+    pub iphones: List<Device> = []
+    pub androids: List<Device> = []
+    /// What is missing, and what to do about it. Empty when nothing is.
+    pub no_iphone: String = ""
+    pub no_android: String = ""
+
+    pub fn find(self, make: Make, id: str): Device? {
+        for all in [self.iphones.copy(), self.androids.copy()] {
+            for d in all {
+                if d.make == make && d.id == id {
+                    return Some(d.copy())
+                }
+            }
+        }
+        return None
+    }
+}
+
+/// How a running emulator is reached: what it notes down about itself as it starts.
+pub struct Way {
+    pub port: i64 = 0
+    /// What `adb` knows it by: "emulator-5554".
+    pub serial: String = ""
+    /// Shown to it with every call, and never to anyone else.
+    pub token: String = ""
+    pub pid: i64 = 0
+}
+
+/// Where the programs are. Tests name stand-ins.
+pub struct Kit {
+    pub mac: bool = false
+    pub xcode_select: String = "/usr/bin/xcode-select"
+    pub xcrun: String = "/usr/bin/xcrun"
+    pub ps: String = "/bin/ps"
+    /// Where Xcode is looked for when the Mac is set to the smaller command line tools.
+    pub xcodes: List<String> = []
+    /// Folders that may be the Android SDK, the one you named first.
+    pub sdks: List<String> = []
+    /// Where your shell finds programs.
+    pub programs: String = ""
+    /// Where emulators note down that they run.
+    pub running: String = ""
+    /// Where Android devices are kept.
+    pub avds: String = ""
+
+    @blocking
+    pub fn here(programs: str = ""): Kit {
+        const home = os.env("HOME") ?? ""
+        var sdks: List<String> = []
+        for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+            if const at = os.env(name) {
+                sdks.push(at)
+            }
+        }
+        sdks.push("{home}/Library/Android/sdk")
+        return Kit {
+            mac: fs.is_dir("/System/Library/Frameworks/AppKit.framework")
+            xcodes: ["/Applications/Xcode.app/Contents/Developer", "/Applications/Xcode-beta.app/Contents/Developer"]
+            sdks: sdks
+            programs: programs.copy()
+            running: "{home}/Library/Caches/TemporaryItems/avd/running"
+            avds: os.env("ANDROID_AVD_HOME") ?? "{home}/.android/avd"
+        }
+    }
+
+    // ---- Which there are.
+
+    /// Both kinds, looked for side by side.
+    @blocking
+    pub fn look(self): Shelf {
+        const other = self.copy()
+        const android = spawn(() => other.androids())
+        var s = Shelf {}
+        match self.iphones() {
+            Ok(all) => s.iphones = all.copy()
+            Err(e) => s.no_iphone = e.message.copy()
+        }
+        match android.wait() {
+            Ok(all) => s.androids = all.copy()
+            Err(e) => s.no_android = e.message.copy()
+        }
+        return s
+    }
+
+    /// Xcode's folder of tools, with the simulator's in it.
+    @blocking
+    pub fn developer(self): Result<String> {
+        if !self.mac {
+            return error("iPhone simulators are on a Mac.")
+        }
+        var at = String.new()
+        if const o = process.command(self.xcode_select, ["-p"]).timeout_ms(10000).output_blocking().ok() {
+            at = o.text().trim().copy()
+        }
+        var all: List<String> = [at]
+        all.extend(self.xcodes)
+        for d in all {
+            if d.len > 0 && fs.exists("{d}/usr/bin/simctl") {
+                return d.copy()
+            }
+        }
+        return error("iPhone simulators come with Xcode, which isn't on this Mac. It is free in the App Store. Open it once after it is there.")
+    }
+
+    @blocking
+    fn simctl(self, args: [str], ms: i64 = 30000): Result<String> {
+        const developer = self.developer()?
+        var all: List<String> = ["simctl"]
+        for a in args {
+            all.push(a.copy())
+        }
+        const o = match process.command(self.xcrun, all).env("DEVELOPER_DIR", developer).timeout_ms(ms).output_blocking() {
+            Ok(o) => o
+            Err(e) => return error(if process.is_timeout(e) { "Xcode's simulator service didn't answer. Open Simulator once from Xcode, and try again." } else { e.message.copy() })
+        }
+        if !o.status.is_success() {
+            return error(plainly(o.error_text()))
+        }
+        return o.text()
+    }
+
+    @blocking
+    pub fn iphones(self): Result<List<Device>> {
+        const all = simulators(self.simctl(["list", "devices", "available", "--json"])?)?
+        if all.len == 0 {
+            return error("Xcode has no iPhone simulator yet. In Xcode, open Settings, then Components, and get an iOS.")
+        }
+        return all
+    }
+
+    /// The emulator's program.
+    @blocking
+    pub fn emulator(self): Result<String> {
+        for d in self.sdks {
+            if d.len > 0 && fs.exists("{d}/emulator/emulator") {
+                return "{d}/emulator/emulator"
+            }
+        }
+        for d in self.programs.split(":") {
+            if d.len > 0 && fs.exists("{d}/emulator") && !fs.is_dir("{d}/emulator") {
+                return "{d}/emulator"
+            }
+        }
+        return error("Android emulators come with Android Studio, which isn't on this Mac. It is free from developer.android.com/studio.")
+    }
+
+    @blocking
+    pub fn androids(self): Result<List<Device>> {
+        const program = self.emulator()?
+        const o = process.command(program, ["-list-avds"]).timeout_ms(20000).output_blocking()?
+        if !o.status.is_success() {
+            return error("The Android emulator can't list its devices: {plainly(o.error_text())}")
+        }
+        const running = self.notes()
+        var out: List<Device> = []
+        for line in o.text().split("\n") {
+            const id = line.trim()
+            // What it has to say about itself is between the names, with spaces in it.
+            if id.len == 0 || !is_name(id) {
+                continue
+            }
+            const about = self.about(id)
+            out.push(Device { make: Android, id: id.copy(), name: if about.0.len > 0 { about.0.copy() } else { id.replace("_", " ") }, system: about.1.copy(), on: running.contains(id.copy()) })
+        }
+        if out.len == 0 {
+            return error("There is no Android device yet. In Android Studio, open Tools, then Device Manager, and add one.")
+        }
+        return out
+    }
+
+    /// A device's name as Android Studio shows it, and its Android.
+    @blocking
+    fn about(self, id: str): (String, String) {
+        const ini = fs.read_text("{self.avds}/{id}.ini").ok() ?? ""
+        const at = value(ini, "path") ?? "{self.avds}/{id}.avd"
+        const its = fs.read_text("{at}/config.ini").ok() ?? ""
+        var system = String.new()
+        for part in (value(its, "image.sysdir.1") ?? "").split("/") {
+            if part.starts_with("android-") {
+                system = "API {part["android-".len..part.len]}"
+            }
+        }
+        return (value(its, "avd.ini.displayname") ?? "", system)
+    }
+
+    // ---- Emulators that run.
+
+    /// The names of those whose notes are there. A note may be left behind by one that crashed: `way`
+    /// makes sure.
+    @blocking
+    fn notes(self): List<String> {
+        var out: List<String> = []
+        for (pid, text) in self.noted() {
+            if self.is_emulator(pid) {
+                out.push(value(text, "avd.id") ?? value(text, "avd.name") ?? "")
+            }
+        }
+        return out
+    }
+
+    @blocking
+    fn noted(self): List<(i64, String)> {
+        var out: List<(i64, String)> = []
+        for name in fs.list_dir(self.running).ok() ?? [] {
+            if name.starts_with("pid_") && name.ends_with(".ini") {
+                const pid = i64.parse(name[4..name.len - 4]).ok() ?? continue
+                out.push((pid, fs.read_text("{self.running}/{name}").ok() ?? continue))
+            }
+        }
+        return out
+    }
+
+    /// Whether the program `pid` is an emulator, and not another that has its number by now.
+    @blocking
+    fn is_emulator(self, pid: i64): bool {
+        const o = process.command(self.ps, ["-p", "{pid}", "-o", "comm="]).timeout_ms(5000).output_blocking().ok() ?? return false
+        const said = o.text().trim().copy()
+        const name = said.split("/").to_list().last() ?? ""
+        return name.starts_with("qemu-system-") || name == "emulator"
+    }
+
+    /// How the emulator `id` is reached; none when it doesn't run, or isn't far enough yet.
+    @blocking
+    pub fn way(self, id: str): Way? {
+        for (pid, text) in self.noted() {
+            if (value(text, "avd.id") ?? "") != id && (value(text, "avd.name") ?? "") != id {
+                continue
+            }
+            const port = i64.parse(value(text, "grpc.port") ?? "").ok() ?? continue
+            if port > 0 && self.is_emulator(pid) {
+                return Some(Way { port: port, serial: "emulator-{value(text, "port.serial") ?? "5554"}", token: value(text, "grpc.token") ?? "", pid: pid })
+            }
+        }
+        return None
+    }
+
+    // ---- Starting and stopping.
+
+    /// Starts a simulator and waits until it is ready, without Simulator's own window.
+    @blocking
+    pub fn start_iphone(self, id: str, stop: Atomic<bool>): Result<void> {
+        const developer = self.developer()?
+        const o = patiently(process.command(self.xcrun, ["simctl", "bootstatus", id, "-b"]).env("DEVELOPER_DIR", developer), 300000, stop)?
+        if const why = o {
+            return error(plainly(why))
+        }
+        return
+    }
+
+    /// Starts an emulator without a window of its own, in a session of its own. `way` tells once it can be
+    /// reached.
+    @blocking
+    pub fn start_android(self, id: str): Result<process.Child> {
+        // `-grpc-use-token`: only who can read your files can reach it.
+        // What it says is kept, for when it doesn't start. The shell becomes the emulator.
+        return process.command("/bin/sh", ["-c", "exec \"$0\" \"$@\" > \"$PILOT_CODE_SAYS\" 2>&1", self.emulator()?, "-avd", id, "-no-window", "-grpc-use-token"]).env("PILOT_CODE_SAYS", says(id)).stdin(process.Stdio.Null).stdout(process.Stdio.Null).stderr(process.Stdio.Null).new_session().spawn()
+    }
+
+    /// What the emulator `id` complained of last, since Pilot Code started it; empty when of nothing.
+    @blocking
+    pub fn last_words(self, id: str): String {
+        return complaint(fs.read_text(says(id)).ok() ?? "")
+    }
+
+    @blocking
+    pub fn stop_iphone(self, id: str): Result<void> {
+        const said = self.simctl(["shutdown", id], 90000)
+        // It may have been off already, which is as good.
+        const until = time.now_ms() + 30000
+        while time.now_ms() < until {
+            if state_of(self.simctl(["list", "devices", "--json"]).ok() ?? "", id) == "Shutdown" {
+                return
+            }
+            subagents.rest(500)
+        }
+        said?
+        return error("It was asked to stop, and still runs.")
+    }
+
+    /// Has a simulator turned off without waiting for it: the command ends by itself after Pilot Code.
+    @blocking
+    pub fn ask_iphone_off(self, id: str) {
+        const developer = self.developer().ok() ?? return
+        _ = process.command(self.xcrun, ["simctl", "shutdown", id]).env("DEVELOPER_DIR", developer).stdin(process.Stdio.Null).stdout(process.Stdio.Null).stderr(process.Stdio.Null).new_session().spawn()
+    }
+
+    // ---- An app on one.
+
+    /// Puts the app at `at` (an .app folder, or an .apk) on a device that runs and opens it; what it is
+    /// called there.
+    @blocking
+    pub fn put(self, d: Device, at: str): Result<String> {
+        return if d.make == IPhone { self.put_iphone(d.id, at) } else { self.put_android(d.id, at) }
+    }
+
+    @blocking
+    fn put_iphone(self, id: str, at: str): Result<String> {
+        if !at.ends_with(".app") || !fs.exists("{at}/Info.plist") {
+            return error("That is no app for a simulator: it is a folder ending in .app, as xcodebuild makes for the SDK iphonesimulator.")
+        }
+        const o = process.command("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "{at}/Info.plist"]).timeout_ms(10000).output_blocking()?
+        const name = o.text().trim().copy()
+        if !o.status.is_success() || name.len == 0 || name.starts_with("-") {
+            return error("The app's Info.plist has no CFBundleIdentifier.")
+        }
+        _ = self.simctl(["install", id, at], 180000)?
+        _ = self.simctl(["launch", "--terminate-running-process", id, name], 60000)?
+        return name
+    }
+
+    @blocking
+    fn put_android(self, id: str, at: str): Result<String> {
+        if !at.ends_with(".apk") || !fs.exists(at) {
+            return error("That is no app for an emulator: it is a file ending in .apk.")
+        }
+        const way = self.way(id) ?? return error("It doesn't run any more.")
+        const adb = self.tool("platform-tools/adb") ?? return error("adb isn't there. In Android Studio's SDK Manager, get Android SDK Platform-Tools.")
+        said(adb, ["-s", way.serial, "install", "-r", at], 180000)?
+        const names = self.tool("build-tools/*/aapt2") ?? return error("It is installed, but not opened: Android's build-tools, which tell its name, aren't there. Open it on the screen.")
+        const name = said(names, ["dump", "packagename", at], 20000)?.trim().copy()
+        if name.len == 0 || name.starts_with("-") {
+            return error("It is installed, but its name can't be read. Open it on the screen.")
+        }
+        said(adb, ["-s", way.serial, "shell", "monkey", "-p", name, "-c", "android.intent.category.LAUNCHER", "1"], 60000)?
+        return name
+    }
+
+    /// A program of the Android SDK; `*` is the newest of what is there.
+    @blocking
+    fn tool(self, what: str): String? {
+        for d in self.sdks {
+            if d.len == 0 {
+                continue
+            }
+            const star = what.find("/*/")
+            if star == None {
+                if fs.exists("{d}/{what}") {
+                    return Some("{d}/{what}")
+                }
+                continue
+            }
+            const k = star ?? 0
+            var best = String.new()
+            for v in fs.list_dir("{d}/{what[0..k]}").ok() ?? [] {
+                const at = "{d}/{what[0..k]}/{v}/{what[k + 3..what.len]}"
+                if fs.exists(at) && (best.len == 0 || newer(v, best)) {
+                    best = v.copy()
+                }
+            }
+            if best.len > 0 {
+                return Some("{d}/{what[0..k]}/{best}/{what[k + 3..what.len]}")
+            }
+        }
+        return None
+    }
+}
+
+@blocking
+fn said(program: str, args: [str], ms: i64): Result<String> {
+    const o = process.command(program, args).timeout_ms(ms).output_blocking()?
+    if !o.status.is_success() {
+        const why = o.error_text().trim().copy()
+        return error(plainly(if why.len > 0 { why } else { o.text() }))
+    }
+    return o.text()
+}
+
+/// Whether the version `a` is newer than `b`.
+fn newer(a: str, b: str): bool {
+    const x = a.split(".").map((n) => i64.parse(n).ok() ?? 0).to_list()
+    const y = b.split(".").map((n) => i64.parse(n).ok() ?? 0).to_list()
+    for i in 0..3 {
+        const p = if i < x.len { x[i] } else { 0 }
+        const q = if i < y.len { y[i] } else { 0 }
+        if p != q {
+            return p > q
+        }
+    }
+    return false
+}
+
+/// Runs a command that may take minutes: none when it went well, or what it said. Stop ends it.
+@blocking
+fn patiently(own c: process.Command, ms: i64, stop: Atomic<bool>): Result<String?> {
+    var child = c.stdin(process.Stdio.Null).stdout(process.Stdio.Piped).stderr_to_stdout().new_process_group().spawn()?
+    const until = time.now_ms() + ms
+    var said = String.new()
+    while true {
+        if stop.load() || time.now_ms() > until {
+            _ = child.terminate_blocking(1000)
+            return error(if stop.load() { "It was stopped." } else { "It took longer than {ms / 60000} minutes." })
+        }
+        match child.stdout.with_timeout(200).read_blocking() {
+            Ok(more) => {
+                if more.len == 0 {
+                    break
+                }
+                said.push(String.from_utf8_lossy(more))
+                if said.len > 8000 {
+                    said = said[said.ceil_char_boundary(said.len - 4000)..said.len].copy()
+                }
+            }
+            Err(e) => {
+                if !process.is_timeout(e) {
+                    break
+                }
+            }
+        }
+    }
+    const st = child.wait_blocking()?
+    return if st.is_success() { None } else { Some(said) }
+}
+
+/// `simctl`'s list as devices: iPhones and iPads, newest iOS first, in the order Xcode has them.
+fn simulators(text: str): Result<List<Device>> {
+    const v = json.parse(text).ok() ?? return error("Xcode's list of simulators can't be read.")
+    var all: List<(i64, Device)> = []
+    match v.get("devices") {
+        Object(kinds) => {
+            for kind in kinds.keys().to_list() {
+                const at = kind.find(".iOS-") ?? continue
+                const version = kind[at + 5..kind.len].replace("-", ".")
+                const n = version.split(".").map((p) => i64.parse(p).ok() ?? 0).to_list()
+                const order = (if n.len > 0 { n[0] } else { 0 }) * 1000 + (if n.len > 1 { n[1] } else { 0 })
+                for d in kinds[kind].items() {
+                    const id = d.text_at("udid") ?? ""
+                    if id.len == 0 || id.starts_with("-") || d.get("isAvailable").as_bool() == Some(false) {
+                        continue
+                    }
+                    const state = d.text_at("state") ?? ""
+                    all.push((order, Device { id: id.copy(), name: (d.text_at("name") ?? "iPhone").copy(), system: "iOS {version}", on: state == "Booted" || state == "Booting" }))
+                }
+            }
+        }
+        _ => return error("Xcode's list of simulators can't be read.")
+    }
+    var out: List<Device> = []
+    while all.len > 0 {
+        var best = 0
+        for i in 0..all.len {
+            if all[i].0 > all[best].0 {
+                best = i
+            }
+        }
+        out.push(all.remove(best).1.copy())
+    }
+    return out
+}
+
+/// How the simulator `id` stands, in `simctl`'s word for it.
+fn state_of(text: str, id: str): String {
+    const v = json.parse(text).ok() ?? return String.new()
+    match v.get("devices") {
+        Object(kinds) => {
+            for kind in kinds.keys().to_list() {
+                for d in kinds[kind].items() {
+                    if d.text_at("udid") == Some(id) {
+                        return (d.text_at("state") ?? "").copy()
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return String.new()
+}
+
+/// Whether it is written as the name of an Android device is.
+fn is_name(t: str): bool {
+    return t.chars().all((c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')
+}
+
+/// `key=value` or `key = value` in lines of them.
+fn value(text: str, key: str): String? {
+    for line in text.split("\n") {
+        const at = line.find("=") ?? continue
+        if line[0..at].trim() == key {
+            return Some(line[at + 1..line.len].trim().copy())
+        }
+    }
+    return None
+}
+
+/// What a tool complained of, as far as it can be used: a few words of Apple's in ours, or its last line.
+fn plainly(text: str): String {
+    const low = text.to_lower()
+    if low.contains("license") {
+        return "Xcode waits for you to agree to its licence. Open Xcode once.".copy()
+    }
+    if low.contains("unable to boot device because we cannot determine the runtime bundle") || low.contains("runtime is not available") {
+        return "The iOS it runs isn't on this Mac any more. In Xcode, open Settings, then Components, and get it.".copy()
+    }
+    if low.contains("no space left") {
+        return "The disk is full.".copy()
+    }
+    var last = String.new()
+    for line in text.split("\n") {
+        if line.trim().len > 0 {
+            last = line.trim().copy()
+        }
+    }
+    return if last.len > 0 { last.shorten(240).copy() } else { "it gave no reason".copy() }
+}
+
+/// Where what an emulator says is kept: one file for a device, written anew at each start.
+fn says(id: str): String {
+    return "{file.temp_root()}/pilot-code-{id}.txt"
+}
+
+/// The last thing an emulator said went wrong, among all that it tells.
+fn complaint(text: str): String {
+    var last = String.new()
+    for line in text.split("\n") {
+        const at = line.trim()
+        for mark in ["FATAL", "PANIC", "ERROR"] {
+            if at.starts_with(mark) {
+                var rest = at[mark.len..at.len].trim()
+                while rest.starts_with(":") || rest.starts_with("|") {
+                    rest = rest[1..rest.len].trim()
+                }
+                last = rest.shorten(300).copy()
+            }
+        }
+    }
+    return last
+}
+
+test "what an emulator complains of is found among what it says" {
+    assert complaint("INFO    | Android emulator version 36.2\nERROR   | Running multiple emulators with the same AVD\nINFO | bye\n") == "Running multiple emulators with the same AVD"
+    assert complaint("PANIC: Missing emulator engine program for 'arm64' CPU.\n") == "Missing emulator engine program for 'arm64' CPU."
+    assert complaint("INFO    | all is well\n") == ""
+}
+
+// ---- Stand-ins, for the tests here and of `code/device.uni`.
+
+/// A kit whose programs are scripts in `dir`: two iPhones, two Android devices, and an emulator that
+/// notes down `port` once it is started.
+@blocking
+pub fn stand_in(dir: str, port: i64 = 0): Kit {
+    const script = (at: String, text: String) => {
+        const parent = at[0..(at.rfind("/") ?? 0)].copy()
+        _ = fs.create_dir(parent)
+        _ = fs.write_text(at, "#!/bin/sh\n{text}")
+        _ = process.output_blocking("chmod", ["+x", at])
+    }
+    script("{dir}/xcode-select", "echo {dir}/Xcode\n")
+    script("{dir}/Xcode/usr/bin/simctl", "")
+    // `on` holds which runs; what is asked is noted down.
+    script("{dir}/xcrun", """
+        echo "$*" >> {dir}/asked
+        shift
+        case "$1" in
+        list) s=Shutdown; [ -e {dir}/on ] && s=Booted
+          echo '\{"devices":\{"com.apple.CoreSimulator.SimRuntime.iOS-18-5":[\{"udid":"TRIAL-OLD","name":"iPhone 16","state":"Shutdown","isAvailable":true\}],"com.apple.CoreSimulator.SimRuntime.watchOS-26-0":[\{"udid":"W","name":"Watch","state":"Shutdown"\}],"com.apple.CoreSimulator.SimRuntime.iOS-26-4":[\{"udid":"TRIAL-1","name":"iPhone 17","state":"'$s'","isAvailable":true\},\{"udid":"GONE","name":"iPhone 17e","state":"Shutdown","isAvailable":false\}]\}\}' ;;
+        bootstatus) if [ "$2" = TRIAL-OLD ]; then echo "An error was encountered"; echo "Unable to boot device because we cannot determine the runtime bundle."; exit 148; fi
+          [ -e {dir}/slow ] && sleep 20; touch {dir}/on ;;
+        shutdown) rm -f {dir}/on ;;
+        esac
+
+        """)
+    script("{dir}/sdk/emulator/emulator", """
+        if [ "$1" = -list-avds ]; then echo "INFO    | Storing crashdata in: /tmp/x"; echo Pixel_9; echo Small.1; exit 0; fi
+        mkdir -p {dir}/running
+        printf 'port.serial=5554\\navd.id=%s\\navd.name=%s\\ngrpc.port={port}\\ngrpc.token=secret\\n' "$2" "$2" > {dir}/running/pid_$$.ini
+        exec sleep 30
+
+        """)
+    script("{dir}/ps", "[ -e {dir}/gone ] || echo /sdk/emulator/qemu-system-aarch64\n")
+    _ = fs.create_dir("{dir}/avd/Pixel_9.avd")
+    _ = fs.write_text("{dir}/avd/Pixel_9.ini", "path={dir}/avd/Pixel_9.avd\n")
+    _ = fs.write_text("{dir}/avd/Pixel_9.avd/config.ini", "avd.ini.displayname=Pixel 9\nimage.sysdir.1 = system-images/android-36/google_apis/arm64-v8a/\n")
+    return Kit { mac: true, xcode_select: "{dir}/xcode-select", xcrun: "{dir}/xcrun", ps: "{dir}/ps", sdks: ["{dir}/sdk"], running: "{dir}/running", avds: "{dir}/avd" }
+}
+
+@blocking
+fn tidy(dir: str) {
+    _ = file.remove_all(dir)
+}
+
+test "the devices there are, newest first, and which run" {
+    const d = file.temp_dir("pilot-devices-").ok() ?? panic("no folder")
+    defer tidy(d)
+    const k = stand_in(d, 1234)
+    const s = k.look()
+    assert s.no_iphone == "" && s.no_android == ""
+    assert s.iphones.iter().map((x) => x.said()).to_list() == ["iPhone 17, iOS 26.4", "iPhone 16, iOS 18.5"] && !s.iphones[0].on
+    assert s.androids.iter().map((x) => x.said()).to_list() == ["Pixel 9, API 36", "Small.1"]
+    const never = Atomic<bool>.new(false)
+    assert k.start_iphone("TRIAL-1", never).is_ok() && k.look().iphones[0].on
+    assert (k.start_iphone("TRIAL-OLD", never).err()!).message.contains("Settings, then Components")
+    assert k.stop_iphone("TRIAL-1").is_ok() && !k.look().iphones[0].on
+}
+
+test "an emulator is reached by what it noted down, as long as it is one" {
+    const d = file.temp_dir("pilot-devices-").ok() ?? panic("no folder")
+    defer tidy(d)
+    const k = stand_in(d, 4321)
+    assert k.way("Pixel_9") == None
+    var c = k.start_android("Pixel_9").ok() ?? panic("no emulator")
+    var way: Way? = None
+    while way == None {
+        way = k.way("Pixel_9")
+        subagents.rest(20)
+    }
+    const w = way!
+    assert w.port == 4321 && w.token == "secret" && w.serial == "emulator-5554" && k.way("Small.1") == None
+    assert k.look().androids[0].on && !k.look().androids[1].on
+    _ = fs.write_text("{d}/gone", "")
+    assert k.way("Pixel_9") == None
+    _ = c.kill()
+    _ = c.wait_blocking()
+}
+
+test "what is missing is said, with where it comes from" {
+    const d = file.temp_dir("pilot-devices-").ok() ?? panic("no folder")
+    defer tidy(d)
+    var k = stand_in(d)
+    _ = fs.remove("{d}/Xcode/usr/bin/simctl")
+    k.sdks = []
+    const s = k.look()
+    assert s.no_iphone.contains("Xcode, which isn't on this Mac") && s.no_android.contains("Android Studio, which isn't on this Mac")
+    assert Kit {}.iphones().is_error() && Shelf {}.find(IPhone, "x") == None
+    assert simulators("\{\"devices\":\{\}\}").ok() == Some([])
+    assert plainly("x\nYou have not agreed to the Xcode license agreements.\n").contains("Open Xcode once") && plainly("a\nb: bad\n\n") == "b: bad"
+    assert newer("36.0.0", "35.0.1") && !newer("9.0", "36.0")
+}
+
+test "one that starts slowly can be left" {
+    const d = file.temp_dir("pilot-devices-").ok() ?? panic("no folder")
+    defer tidy(d)
+    const k = stand_in(d)
+    _ = fs.write_text("{d}/slow", "")
+    const stop = Atomic<bool>.new(false)
+    const s = stop
+    const t = spawn(() => k.start_iphone("TRIAL-1", s))
+    subagents.rest(300)
+    const from = time.now_ms()
+    stop.store(true)
+    assert t.wait().is_error() && time.now_ms() - from < 3000
+}
