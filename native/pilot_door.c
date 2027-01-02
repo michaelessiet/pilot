@@ -31,6 +31,10 @@ struct pd_peer {
 #endif
 #endif
 
+#if defined(__APPLE__) && !defined(LOCAL_PEERTOKEN)
+#define LOCAL_PEERTOKEN 0x006
+#endif
+
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
@@ -185,6 +189,130 @@ int32_t pd_who(int32_t fd, char *out, int32_t size) {
     }
     out[len] = 0;
     return 1;
+#endif
+}
+
+/* Writes what tells this run of the program at the other end from any other, also from what the same
+   process was before or became since (macOS counts that in its audit token). 0 when the system doesn't
+   say. */
+int32_t pd_mark(int32_t fd, char *out, int32_t size) {
+    if (size < 1) return 0;
+    out[0] = 0;
+#ifdef __APPLE__
+    uint32_t token[8];
+    socklen_t n = sizeof token;
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, token, &n) != 0 || n != sizeof token) return 0;
+    return snprintf(out, (size_t)size, "%x.%x.%x.%x.%x.%x.%x.%x", token[0], token[1], token[2], token[3], token[4], token[5], token[6], token[7]) < size;
+#else
+    char at[4096];
+    struct pd_peer who;
+    socklen_t n = sizeof who;
+    if (!pd_who(fd, at, sizeof at) || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) != 0) return 0;
+    return snprintf(out, (size_t)size, "%d %s", who.pid, at) < size;
+#endif
+}
+
+#ifdef __APPLE__
+/* What is used of the Security framework, found as it runs: nothing else of Pilot Code needs it. */
+struct signer {
+    const void *(*data)(const void *, const uint8_t *, long);
+    const void *(*pairs)(const void *, const void **, const void **, long, const void *, const void *);
+    const void *(*text)(const void *, const char *, uint32_t);
+    unsigned char (*chars)(const void *, char *, long, uint32_t);
+    void (*release)(const void *);
+    const void *keys, *values, **audit;
+    int32_t (*guest)(const void *, const void *, uint32_t, const void **);
+    int32_t (*check)(const void *, uint32_t, const void *);
+    int32_t (*on_disk)(const void *, uint32_t, const void **);
+    int32_t (*designated)(const void *, uint32_t, const void **);
+    int32_t (*written)(const void *, uint32_t, const void **);
+    int32_t (*read)(const void *, uint32_t, const void **);
+};
+
+#define UTF8 0x08000100
+#define UNSIGNED (-67062) /* errSecCSUnsigned */
+
+static int32_t signer_of(struct signer *s) {
+    void *lib = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+    if (!lib) return 0;
+    *(void **)&s->data = dlsym(lib, "CFDataCreate");
+    *(void **)&s->pairs = dlsym(lib, "CFDictionaryCreate");
+    *(void **)&s->text = dlsym(lib, "CFStringCreateWithCString");
+    *(void **)&s->chars = dlsym(lib, "CFStringGetCString");
+    *(void **)&s->release = dlsym(lib, "CFRelease");
+    s->keys = dlsym(lib, "kCFTypeDictionaryKeyCallBacks");
+    s->values = dlsym(lib, "kCFTypeDictionaryValueCallBacks");
+    s->audit = (const void **)dlsym(lib, "kSecGuestAttributeAudit");
+    *(void **)&s->guest = dlsym(lib, "SecCodeCopyGuestWithAttributes");
+    *(void **)&s->check = dlsym(lib, "SecCodeCheckValidity");
+    *(void **)&s->on_disk = dlsym(lib, "SecCodeCopyStaticCode");
+    *(void **)&s->designated = dlsym(lib, "SecCodeCopyDesignatedRequirement");
+    *(void **)&s->written = dlsym(lib, "SecRequirementCopyString");
+    *(void **)&s->read = dlsym(lib, "SecRequirementCreateWithString");
+    return s->data && s->pairs && s->text && s->chars && s->release && s->keys && s->values && s->audit && s->guest && s->check && s->on_disk && s->designated && s->written && s->read;
+}
+
+/* The program at the other end as it runs, for the Security framework; NULL when it can't say. */
+static const void *running(const struct signer *s, int32_t fd) {
+    uint32_t token[8];
+    socklen_t n = sizeof token;
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, token, &n) != 0 || n != sizeof token) return NULL;
+    const void *data = s->data(NULL, (const uint8_t *)token, sizeof token);
+    if (!data) return NULL;
+    const void *key = *s->audit;
+    const void *which = s->pairs(NULL, &key, &data, 1, s->keys, s->values);
+    s->release(data);
+    if (!which) return NULL;
+    const void *code = NULL;
+    int32_t err = s->guest(NULL, which, 0, &code);
+    s->release(which);
+    return err == 0 ? code : NULL;
+}
+#endif
+
+/* Writes what the program's signature says any version of it meets, and that this one does: its name and
+   its signer, or, without a signer, this very build. 0 when it isn't signed at all, and -1 when that can't
+   be said: it was altered, or replaced on the disk while it ran. */
+int32_t pd_sign(int32_t fd, char *out, int32_t size) {
+    if (size < 1) return -1;
+    out[0] = 0;
+#ifdef __APPLE__
+    struct signer s;
+    if (!signer_of(&s)) return -1;
+    const void *code = running(&s, fd), *disk = NULL, *need = NULL, *text = NULL;
+    int32_t err = code ? s.on_disk(code, 0, &disk) : -1;
+    if (err == 0) err = s.designated(disk, 0, &need);
+    if (err == 0) err = s.check(code, 0, need);
+    if (err == 0) err = s.written(need, 0, &text);
+    int32_t ok = err == 0 && s.chars(text, out, size, UTF8) && out[0] != 0;
+    if (!ok) out[0] = 0;
+    if (text) s.release(text);
+    if (need) s.release(need);
+    if (disk) s.release(disk);
+    if (code) s.release(code);
+    return ok ? 1 : err == UNSIGNED ? 0 : -1;
+#else
+    (void)fd;
+    return 0;
+#endif
+}
+
+/* Whether the program at the other end, as it runs, is unaltered and meets `sign`, once written by
+   pd_sign. What a program says of itself counts for nothing here: the signature is checked. */
+int32_t pd_fits(int32_t fd, const char *sign) {
+#ifdef __APPLE__
+    struct signer s;
+    if (!signer_of(&s)) return 0;
+    const void *text = s.text(NULL, sign, UTF8), *need = NULL, *code = NULL;
+    int32_t ok = text && s.read(text, 0, &need) == 0 && (code = running(&s, fd)) != NULL && s.check(code, 0, need) == 0;
+    if (code) s.release(code);
+    if (need) s.release(need);
+    if (text) s.release(text);
+    return ok;
+#else
+    (void)fd;
+    (void)sign;
+    return 0;
 #endif
 }
 
