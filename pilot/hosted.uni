@@ -33,6 +33,7 @@
 //   https://docs.fireworks.ai/api-reference/post-chatcompletions and .../guides/prompt-caching
 //   https://opencode.ai/docs/console/go, .../harnesses and .../api/models
 import crypto
+import date
 import encoding
 import file
 import fs
@@ -482,7 +483,7 @@ pub fn opencode_models(v: json.Value): List<Model> {
 
 /// What is used of a Go plan, from its `/v1/usage`: the limit that is nearest to used up, or the
 /// one that is, and when it opens again. Empty when it doesn't say.
-pub fn go_use(v: json.Value): String {
+pub fn go_use(v: json.Value, now_ms: i64, offset_min: i64): String {
     var most = -1
     var words = String.new()
     for (name, called) in [("rolling", "5-hour"), ("weekly", "weekly"), ("monthly", "monthly")] {
@@ -490,24 +491,18 @@ pub fn go_use(v: json.Value): String {
         const used = if meter.get("status").as_text() == Some("rate-limited") { 100 } else { meter.get("percent").as_int() ?? continue }
         if used > most {
             most = used
-            words = if used >= 100 { "{called} limit used up, opens {opens(meter.get("resetsAt").as_text() ?? "")}" } else { "{used}% of the {called} limit used" }
+            words = if used >= 100 { "{called} limit used up, opens {opens(meter.get("resetsAt").as_text() ?? "", now_ms, offset_min)}" } else { "{used}% of the {called} limit used" }
         }
     }
     return words
 }
 
-/// "on Nov 23 at 00:00 UTC", from "2026-11-23T00:00:00.000Z"; "later" for anything else.
-fn opens(at: str): String {
-    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    if at.len < 16 || at[10..11] != "T" || !at.ends_with("Z") {
-        return "later".copy()
-    }
-    const month = i64.parse(at[5..7]) ?? 0
-    const day = i64.parse(at[8..10]) ?? 0
-    if month < 1 || month > 12 || day < 1 {
-        return "later".copy()
-    }
-    return "on {months[month - 1]} {day} at {at[11..16]} UTC"
+/// "at 16:00", or "on Mon, Nov 23 at 01:00" when it is over 20 hours off: a time the service gives, as
+/// it is here (`offset_min` from UTC). "later" for what isn't one.
+fn opens(at: str, now_ms: i64, offset_min: i64): String {
+    const then = date.parse(at).ok() ?? return "later".copy()
+    const here = date.at_offset(then.unix_ms(), offset_min)
+    return here.format(if then.unix_ms() - now_ms < 20 * 3600000 { "at %R" } else { "on %a, %b %e at %R" }).replace("  ", " ")
 }
 
 /// OpenCode's address for what isn't a question to a model: the base without its API's part.
@@ -548,7 +543,8 @@ fn get(address: str, key: str, agent: str = ""): Result<json.Value> {
 @blocking
 pub fn go_usage(base: str, key: str): Result<String> {
     const root = go_root(base)
-    return if root.ends_with("/go") { go_use(get("{root}/v1/usage", key, agent: my_name())?) } else { String.new() }
+    const now = date.now_local()
+    return if root.ends_with("/go") { go_use(get("{root}/v1/usage", key, agent: my_name())?, now.unix_ms(), now.offset_min) } else { String.new() }
 }
 
 /// Checks a key with its service and reads the models it can use (OpenCode's list is open to all:
@@ -942,8 +938,16 @@ pub struct Hosted implements Brain {
 
     /// `explain`, and of a fast version also that the model itself is a switch away. Pilot doesn't go
     /// back to it by itself: that Fast is off would only be known from the bill, or not at all.
+    /// At a limit of OpenCode Go's plan, which one it is and when it opens are asked, for nothing.
+    @blocking
     fn told(self, why: str): String {
         const said = explain(self.id, self.key, why)
+        if self.id == providers.OPENCODE && why.starts_with("the model's server answered 429") {
+            const used = go_usage(self.lm.base, self.key).ok() ?? ""
+            if used.contains("used up") {
+                return "OpenCode Go: what your plan includes is used up for now ({used}). Until then, pick another provider's model."
+            }
+        }
         const key_or_bill = why.starts_with("the model's server answered 401") || why.starts_with("the model's server answered 402") || why.starts_with("the model's server answered 412")
         if self.standard.len == 0 || key_or_bill || !why.starts_with("the model's server") {
             return said
@@ -1386,12 +1390,14 @@ test "OpenCode Go's list becomes the models a plan runs for Pilot, with what eac
 }
 
 test "how much of a Go plan is used is the limit nearest to used up, and when it opens" {
-    const use = (rolling: str, weekly: str, monthly: str) => go_use(json.parse("\{\"usage\":\{\"rolling\":{rolling},\"weekly\":{weekly},\"monthly\":{monthly}\}\}").ok() ?? json.object())
+    const now = (date.parse("2026-11-22T12:00:00Z").ok() ?? panic("no date")).unix_ms()
+    const use = (rolling: str, weekly: str, monthly: str) => go_use(json.parse("\{\"usage\":\{\"rolling\":{rolling},\"weekly\":{weekly},\"monthly\":{monthly}\}\}").ok() ?? json.object(), now, 60)
     const at = (status: str, percent: i64) => "\{\"status\":\"{status}\",\"percent\":{percent},\"resetsAt\":\"2026-11-23T00:00:00.000Z\"\}"
     assert use(at("ok", 30), at("ok", 12), at("ok", 5)) == "30% of the 5-hour limit used"
-    assert use(at("ok", 30), at("rate-limited", 100), at("ok", 50)) == "weekly limit used up, opens on Nov 23 at 00:00 UTC"
+    assert use(at("ok", 30), at("rate-limited", 100), at("ok", 50)) == "weekly limit used up, opens at 01:00"
     assert use(at("ok", 0), at("ok", 0), at("ok", 0)) == "0% of the 5-hour limit used"
-    assert go_use(json.object()) == "" && opens("soon") == "later" && opens("2026-13-01T00:00:00Z") == "later"
+    assert opens("2026-11-30T00:00:00.000Z", now, 60) == "on Mon, Nov 30 at 01:00" && opens("2026-11-22T15:00:00.000Z", now, -300) == "at 10:00"
+    assert go_use(json.object(), now, 60) == "" && opens("soon", now, 0) == "later"
 }
 
 test "OpenCode Go is told who asks and which conversation it is of, and its key is checked for nothing" {
@@ -1406,6 +1412,8 @@ test "OpenCode Go is told who asks and which conversation it is of, and its key 
         json_answer(200, "\{\"data\":[{go_model("deep-1", "\"type\":\"chat\"")}]\}"),
         said.copy(),
         said.copy(),
+        json_answer(429, "\{\"type\":\"error\",\"error\":\{\"message\":\"Go usage limit reached.\"\}\}"),
+        json_answer(200, "\{\"usage\":\{\"monthly\":\{\"status\":\"rate-limited\",\"percent\":100\}\}\}"),
     ]
     const seen = asked
     const t = spawn(() => {
@@ -1429,6 +1437,8 @@ test "OpenCode Go is told who asks and which conversation it is of, and its key 
     for _ in 0..2 {
         assert h.start([Message { role: "user", content: "Command: open Mail" }], false).is_ok() && all_of(mut h).ok() == Some("done\n")
     }
+    const full = h.start([Message { role: "user", content: "Command: open Mail" }], false).err()?.message ?? ""
+    assert full == "OpenCode Go: what your plan includes is used up for now (monthly limit used up, opens later). Until then, pick another provider's model."
     t.wait()
     var got: List<List<String>> = []
     while const a = asked.try_receive() {

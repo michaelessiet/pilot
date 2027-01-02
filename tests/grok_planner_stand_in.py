@@ -2,7 +2,7 @@
 """A stand-in for xAI's `grok`, for testing Pilot without it or a plan. It asks nothing of anyone.
 
 In a test copy's settings.toml:   grok_path = "<this file>"
-    GROK_HOME=<home> tests/grok_stand_in.py login     "signs in" there: an empty file, stand-in-signed-in
+    GROK_HOME=<home> tests/grok_planner_stand_in.py login     "signs in" there: an empty file, stand-in-signed-in
 It speaks as much of the Agent Client Protocol as Pilot uses (`grok agent --no-leader stdio`), written from
 github.com/xai-org/grok-build (its user guide and its source of September 29, 2026). The real program may differ.
 It answers any command with:  say "Grok stand-in heard: <command>"  then done.

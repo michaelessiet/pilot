@@ -593,7 +593,7 @@ when you open Settings › Model. App skills and saved commands need no model of
 With Claude, Codex or Grok, what Pilot reads of your screen and what you say go to Anthropic,
 OpenAI or xAI; Settings › Providers says so.
 
-Grok has only been tried with a stand-in ([`tests/grok_stand_in.py`](../tests/grok_stand_in.py)), written from its published
+Grok has only been tried with a stand-in ([`tests/grok_planner_stand_in.py`](../tests/grok_planner_stand_in.py)), written from its published
 source of 29 September 2026: not yet with the real program.
 
 ## Hosted models: OpenRouter, Together AI, Fireworks Nexus and OpenCode Go
@@ -695,7 +695,7 @@ its cost on it, in the floating chat as a bolt. It is in the model's menu too. T
 - **An agent that is always on** is where that line is least clear: many requests, day and night, that nobody waits for. For those the
   same account's pay-as-you-go credit is the surer fit: `opencode_url = "https://opencode.ai/inference/openai/v1"`.
 - **The key** is made in OpenCode's [Console](https://opencode.ai/console). Pilot never reads the one that OpenCode itself keeps. Checking
-  it also says how much of the plan's nearest limit is used (5 hours, a week or a month) and when it opens again.
+  it also says how much of the plan's nearest limit is used (5 hours, a week or a month) and when it opens again. So does a command that meets a limit.
 - **The prices** are what a request counts towards the plan's allowance, not a charge.
 - **Models that train on what you send** say so in the list. Those that are free only inside OpenCode aren't listed.
 - **Thinking** is asked for as `reasoning_effort`, by the levels its list names. A model with only a switch is told "none" for off, and
