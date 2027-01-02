@@ -169,6 +169,13 @@ It is written in [`code/fence.uni`](../code/fence.uni).
   to Pilot Code is safe there too; one that it doesn't know isn't.
 - **Pilot Code's own tools and Claude Code's** read and write files by the rules above, and not in the sandbox.
 
+## While you do something else
+
+- **What needs you** shows as a number on Pilot Code's icon in the Dock. While its window is behind others, macOS also tells you when an
+  agent asks something, is done or couldn't go on, and a click opens that agent. macOS asks you once whether it may.
+- **While an agent works, the Mac doesn't go to sleep by itself.** The screen may go dark. Closing the lid still has it sleep, and the
+  agents go on when you open it. An agent that waits for you keeps nothing awake.
+
 ## When something goes wrong
 
 - **The line drops, or a service is busy.** The agent tries again, and goes on from where it was. If it gives up, it says why; write to

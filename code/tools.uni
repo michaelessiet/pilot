@@ -95,6 +95,52 @@ const THOUGHT = "</think>"
 const MARKUP: [str; 4] = ["<tool_call", "<function", "<invoke", "<tool_use"]
 const MARKUP_ENDS: [str; 4] = ["</tool_call>", "</function>", "</invoke>", "</tool_use>"]
 
+/// What some models leave at the end of a call, from a form of their own: `@run ls</arg_value></tool_call>`.
+const LEFT_OVER: [str; 11] = ["</arg_value>", "</arg_key>", "</tool_call>", "</tool_calls>", "</function>", "</function_calls>", "</invoke>", "</parameter>", "</parameters>", "</tool_use>", "</arguments>"]
+
+/// `text` without such ends, and how many there were. No command ends in one: a shell can't read it, since a
+/// tag that is meant stands in quotes.
+fn without_ends(text: str): (String, i64) {
+    var t = text[0..said_to(text)]
+    var n = 0
+    while const e = LEFT_OVER.iter().find((e) => t.ends_with(e)) {
+        t = t[0..said_to(t[0..t.len - e.len])]
+        n += 1
+    }
+    return if n == 0 { (text.copy(), 0) } else { (t.copy(), n) }
+}
+
+/// Where the spaces at the end of `text` begin.
+fn said_to(text: str): i64 {
+    return "x{text}".trim().len - 1
+}
+
+/// A reply as it is kept for the model to read again: without what was left over at the end of its calls.
+/// Some services can't answer a conversation that holds one.
+pub fn mended(raw: str): String {
+    if !LEFT_OVER.iter().any((e) => raw.contains(e)) {
+        return raw.copy()
+    }
+    var out: List<String> = []
+    for l in raw.split("\n") {
+        out.push(if l.trim().starts_with("@") { without_ends(l).0.copy() } else { l.copy() })
+    }
+    return out.join("\n")
+}
+
+/// The same for a conversation that a service fails on: every tag of such a form goes, wherever it is.
+pub fn without_markup(text: str): String {
+    var t = text.copy()
+    for e in LEFT_OVER {
+        for w in [e.copy(), e.replace("</", "<")] {
+            if t.contains(w) {
+                t = t.replace(w, "")
+            }
+        }
+    }
+    return t
+}
+
 /// Takes the calls out of a reply, piece by piece as it comes, and the model's thinking with its marks.
 pub struct Reader {
     pub whose: Whose = Agents
@@ -317,11 +363,18 @@ pub struct Reader {
             return Some(Heard.Asked(self.close()?))
         }
         if self.block == "run" && self.open {
-            self.lines.push(if raw.ends_with("\r") { raw[0..raw.len - 1].copy() } else { raw.copy() })
-            if t != "@end run" && cut_line(self.lines.join("\n")) != None {
-                return None
+            const mine = if raw.ends_with("\r") { raw[0..raw.len - 1].copy() } else { raw.copy() }
+            const over = without_ends(t).0 == "@end run"
+            self.lines.push(without_ends(mine).0.copy())
+            if !over && cut_line(self.lines.join("\n")) != None {
+                // Not its end yet: the line is as it was written.
+                _ = self.lines.pop()
+                self.lines.push(mine)
+                if cut_line(self.lines.join("\n")) != None {
+                    return None
+                }
             }
-            if t == "@end run" {
+            if over {
                 _ = self.lines.pop()
             }
             self.open = false
@@ -347,7 +400,8 @@ pub struct Reader {
             return Some(Heard.Asked(before))
         }
         if self.block.len > 0 {
-            if t == "@end {self.block}" || (t == "@end" && !self.holds_ends()) {
+            const end = without_ends(t).0
+            if end == "@end {self.block}" || (end == "@end" && !self.holds_ends()) {
                 return Some(Heard.Asked(self.close()?))
             }
             self.lines.push(if raw.ends_with("\r") { raw[0..raw.len - 1].copy() } else { raw.copy() })
@@ -368,7 +422,9 @@ pub struct Reader {
         }
         const at = t.find(" ") ?? t.len
         const word = t[1..at].copy()
-        const about = t[at..t.len].trim().copy()
+        const (less, ends) = without_ends(t[at..t.len].trim())
+        // One alone may be what is looked for.
+        const about = if word == "find" && ends < 2 { t[at..t.len].trim().copy() } else { less }
         if !known(word, self.whose) {
             return None
         }
@@ -428,6 +484,12 @@ pub struct Reader {
         if word == "markup" {
             const (name, args) = called(lines.join("\n")) ?? return Some(Call.Wrong("You wrote a call in a form that can't be read here. Your tools are lines that start with @, as you were told."))
             return Some(self.own(name, args))
+        }
+        if word != "write" && word != "edit" && lines.len > 0 {
+            const (less, ends) = without_ends(lines[lines.len - 1])
+            if ends > 1 || (ends == 1 && less.len == 0) {
+                lines[lines.len - 1] = less
+            }
         }
         if word != "run" && about.len == 0 {
             return Some(Call.Wrong("@{word} needs {if word == "write" || word == "edit" { "a file's path" } else if word == "ask" { "a project's name" } else { "an agent's name" }} after it."))
@@ -500,6 +562,22 @@ fn called(text: str): (String, String)? {
             rest = rest[e + gt + 1..rest.len]
             const close = rest.find("</parameter>") ?? rest.len
             args.set(key, json.text(rest[0..close].trim()))
+            rest = rest[close..rest.len]
+        }
+        return Some((name, args.to_json()))
+    }
+    if t.contains("<arg_key>") {
+        // `<tool_call>bash`, and a key and a value in tags of their own for each argument.
+        const begin = (t.find("<tool_call>") ?? return None) + "<tool_call>".len
+        var rest = t[begin..t.len]
+        const name = rest[0..(rest.find("<arg_key>") ?? rest.len)].trim().copy()
+        var args = json.object()
+        while const a = rest.find("<arg_key>") {
+            rest = rest[a + "<arg_key>".len..rest.len]
+            const key = rest[0..(rest.find("</arg_key>") ?? break)].trim().copy()
+            rest = rest[(rest.find("<arg_value>") ?? break) + "<arg_value>".len..rest.len]
+            const close = rest.find("</arg_value>") ?? rest.len
+            args.set(key, json.text(rest[0..close]))
             rest = rest[close..rest.len]
         }
         return Some((name, args.to_json()))
@@ -1477,6 +1555,18 @@ test "a script given to a command is run whole, and not said" {
         const (w2, c2) = heard("@run cat > a.txt <<'EOF'\none\ntwo\n", size)
         assert w2 == "" && c2.len == 1 && match c2[0] { Wrong(why) => why.contains("never came to its end") && why.contains("EOF"), _ => false }
     }
+}
+
+test "what a model leaves at the end of a call isn't part of it, and a tag that is meant stays" {
+    for size in [1, 7, 1000] {
+        for (text, call) in [("@run ls -R src | head -50</arg_value></tool_call>\n", Call.Run("ls -R src | head -50")), ("@run ls</tool_call>", Call.Run("ls")), ("@read a.txt 1-5</arg_value>\n", Call.Read("a.txt", 1, 5)), ("@find two in src</arg_value></tool_call>\n", Call.Find("two", "src")), ("@run python3 - <<'PY'\nprint(1)\nPY</arg_value></tool_call>\n", Call.Run("python3 - <<'PY'\nprint(1)\nPY")), ("@run\nls\n@end run</tool_call>\n", Call.Run("ls")), ("@start Ann\nDo it.</arg_value></tool_call>\n@end start\n", Call.Start("Ann", "Do it.")), ("@write a.md\n</tool_call>\n@end write</arg_value></tool_call>\n", Call.Write("a.md", "</tool_call>\n")), ("@run echo '</tool_call>'\n", Call.Run("echo '</tool_call>'")), ("@run grep -c \"</arg_value></tool_call>\" a.txt\n", Call.Run("grep -c \"</arg_value></tool_call>\" a.txt")), ("@run cat > b.txt <<'E'\n</tool_call>\nE\n", Call.Run("cat > b.txt <<'E'\n</tool_call>\nE")), ("@run printf 'a\n</arg_value></tool_call>\nb'\n", Call.Run("printf 'a\n</arg_value></tool_call>\nb'")), ("@find </tool_call>\n", Call.Find("</tool_call>", "")), ("<tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>npm test</arg_value>\n</tool_call>\n", Call.Run("npm test"))] {
+            const (w, c) = heard("Looking.\n{text}", size, whose: if text.starts_with("@start") { Leads } else { Agents })
+            if w != "Looking.\n" || c != [call.copy()] {
+                panic("{size}: {text}: {w}, {c.len}")
+            }
+        }
+    }
+    assert mended("So:\n@run ls | head</arg_value></tool_call>\nIt is </tool_call> here.") == "So:\n@run ls | head\nIt is </tool_call> here."
 }
 
 test "a call in a model's own format is the tool it stands for" {
